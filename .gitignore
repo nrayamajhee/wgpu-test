@@ -1,3 +1,8 @@
 /target
 /dist
 **/.DS_Store
+/tools/earth-heightmap/raw/
+/tools/earth-heightmap/output/
+/tools/earth-heightmap/jxl_tiled_encoder
+/tools/earth-heightmap/sphere_to_cubemap_jxl
+/tools/earth-heightmap/jxl_range_decode
