@@ -25,10 +25,11 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
   gpu_buffer_usage, gpu_texture_usage, GpuAdapter, GpuAddressMode, GpuBindGroup,
-  GpuBindGroupDescriptor, GpuBindGroupEntry, GpuBindGroupLayout, GpuBuffer, GpuBufferBinding,
-  GpuBufferDescriptor, GpuCanvasAlphaMode, GpuCanvasConfiguration, GpuCanvasContext,
-  GpuColorTargetState, GpuCompareFunction, GpuCullMode, GpuDepthStencilState, GpuDevice,
-  GpuFilterMode, GpuFragmentState, GpuFrontFace, GpuIndexFormat, GpuLoadOp, GpuMipmapFilterMode,
+  GpuBindGroupDescriptor, GpuBindGroupEntry, GpuBindGroupLayout, GpuBlendComponent, GpuBlendFactor,
+  GpuBlendOperation, GpuBlendState, GpuBuffer, GpuBufferBinding, GpuBufferDescriptor,
+  GpuCanvasAlphaMode, GpuCanvasConfiguration, GpuCanvasContext, GpuColorTargetState,
+  GpuCompareFunction, GpuCullMode, GpuDepthStencilState, GpuDevice, GpuFilterMode,
+  GpuFragmentState, GpuFrontFace, GpuIndexFormat, GpuLoadOp, GpuMipmapFilterMode,
   GpuPrimitiveState, GpuPrimitiveTopology, GpuRenderPassColorAttachment,
   GpuRenderPassDepthStencilAttachment, GpuRenderPassDescriptor, GpuRenderPipeline,
   GpuRenderPipelineDescriptor, GpuSampler, GpuSamplerDescriptor, GpuShaderModuleDescriptor,
@@ -62,6 +63,10 @@ pub struct Renderer {
   pipeline_pbr: GpuRenderPipeline,
   /// Skybox (cube map) pipeline.
   pipeline_cubemap: GpuRenderPipeline,
+  /// Cubemapped Earth topography + bathymetry heightmap pipeline.
+  pipeline_planet: GpuRenderPipeline,
+  /// Translucent reflective blue water pipeline.
+  pipeline_water: GpuRenderPipeline,
   /// Depth/stencil target sized to the canvas. Kept alive for `depth_attachment`.
   depth_texture: GpuTexture,
   /// Color attachment; its view is swapped each frame.
@@ -72,12 +77,18 @@ pub struct Renderer {
   render_pass_descriptor: GpuRenderPassDescriptor,
   /// Shared trilinear, anisotropic, repeating sampler.
   sampler: GpuSampler,
-  /// PBR group 0 uniforms: camera and lights.
+  /// Linear clamp-to-edge sampler for cubemap heightmap lookups.
+  height_sampler: GpuSampler,
+  /// Shared group 0 uniforms: camera, lights and elapsed time.
   frame_buffer: GpuBuffer,
   /// PBR group 0: `frame_buffer`, sampler, environment cube.
   frame_bind_group: GpuBindGroup,
-  /// Cube texture reflected by PBR surfaces: the scene's skybox once
-  /// loaded, a black 1×1 cube until then.
+  /// Planet group 0: `frame_buffer`, sampler, environment cube.
+  planet_frame_bind_group: GpuBindGroup,
+  /// Water group 0: `frame_buffer`, sampler, environment cube.
+  water_frame_bind_group: GpuBindGroup,
+  /// Cube texture reflected by PBR/Planet/Water surfaces: the scene's skybox
+  /// once loaded, a black 1×1 cube until then.
   environment: GpuTexture,
   /// Uploaded textures by source, so shared images upload once.
   textures: RefCell<TextureCache>,
@@ -122,6 +133,21 @@ impl Renderer {
     cull: GpuCullMode,
     depth: Option<(GpuCompareFunction, bool)>,
   ) -> GpuRenderPipeline {
+    Self::create_pipeline_with_blend(device, label, shader, buffers, target, cull, depth, None)
+  }
+
+  /// Same as [`Self::create_pipeline`], with optional alpha `blend` state.
+  #[allow(clippy::too_many_arguments)]
+  fn create_pipeline_with_blend(
+    device: &GpuDevice,
+    label: &str,
+    shader: &str,
+    buffers: &[BufferLayout],
+    target: GpuTextureFormat,
+    cull: GpuCullMode,
+    depth: Option<(GpuCompareFunction, bool)>,
+    blend: Option<&GpuBlendState>,
+  ) -> GpuRenderPipeline {
     let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(shader));
     let mut vertex = GpuVertexState::new(&module);
     vertex.entry_point("vs_main");
@@ -135,10 +161,11 @@ impl Renderer {
         ),
       )
     })));
-    let mut fragment = GpuFragmentState::new(
-      &module,
-      &iter_to_array([GpuColorTargetState::new(target)]),
-    );
+    let mut color_target = GpuColorTargetState::new(target);
+    if let Some(blend_state) = blend {
+      color_target.blend(blend_state);
+    }
+    let mut fragment = GpuFragmentState::new(&module, &iter_to_array([color_target]));
     fragment.entry_point("fs_main");
     let mut descriptor = GpuRenderPipelineDescriptor::new(&"auto".into(), &vertex);
     descriptor
@@ -236,6 +263,40 @@ impl Renderer {
       GpuCullMode::Front,
       Some((GpuCompareFunction::LessEqual, false)),
     );
+    let pipeline_planet = Self::create_pipeline(
+      &device,
+      "Planet heightmap pipeline",
+      include_str!("planet.wgsl"),
+      &[(12., &[(Float32x3, 0)])],
+      surface_format,
+      GpuCullMode::Back,
+      Some((GpuCompareFunction::Less, true)),
+    );
+    let mut water_color_blend = GpuBlendComponent::new();
+    water_color_blend
+      .src_factor(GpuBlendFactor::SrcAlpha)
+      .dst_factor(GpuBlendFactor::OneMinusSrcAlpha)
+      .operation(GpuBlendOperation::Add);
+    let mut water_alpha_blend = GpuBlendComponent::new();
+    water_alpha_blend
+      .src_factor(GpuBlendFactor::One)
+      .dst_factor(GpuBlendFactor::OneMinusSrcAlpha)
+      .operation(GpuBlendOperation::Add);
+    let water_blend = GpuBlendState::new(&water_alpha_blend, &water_color_blend);
+    let pipeline_water = Self::create_pipeline_with_blend(
+      &device,
+      "Reflective water pipeline",
+      include_str!("water.wgsl"),
+      &[
+        (12., &[(Float32x3, 0)]), // position
+        (12., &[(Float32x3, 1)]), // normal
+        (12., &[(Float32x3, 2)]), // color
+      ],
+      surface_format,
+      GpuCullMode::Back,
+      Some((GpuCompareFunction::Less, false)),
+      Some(&water_blend),
+    );
 
     let mut sampler_desc = GpuSamplerDescriptor::new();
     sampler_desc
@@ -247,6 +308,15 @@ impl Renderer {
       .max_anisotropy(8);
     let sampler = device.create_sampler_with_descriptor(&sampler_desc);
 
+    let mut height_sampler_desc = GpuSamplerDescriptor::new();
+    height_sampler_desc
+      .address_mode_u(GpuAddressMode::ClampToEdge)
+      .address_mode_v(GpuAddressMode::ClampToEdge)
+      .mag_filter(GpuFilterMode::Linear)
+      .min_filter(GpuFilterMode::Linear)
+      .mipmap_filter(GpuMipmapFilterMode::Linear);
+    let height_sampler = device.create_sampler_with_descriptor(&height_sampler_desc);
+
     let frame_buffer = device.create_buffer(&GpuBufferDescriptor::new(
       FRAME_UNIFORM_SIZE as f64,
       gpu_buffer_usage::UNIFORM | gpu_buffer_usage::COPY_DST,
@@ -255,6 +325,10 @@ impl Renderer {
     let environment = TextureCache::solid(&device, [0, 0, 0, 255], true, 6);
     let frame_bind_group =
       Self::frame_bind_group(&device, &pipeline_pbr, &frame_buffer, &sampler, &environment);
+    let planet_frame_bind_group =
+      Self::frame_bind_group(&device, &pipeline_planet, &frame_buffer, &sampler, &environment);
+    let water_frame_bind_group =
+      Self::frame_bind_group(&device, &pipeline_water, &frame_buffer, &sampler, &environment);
 
     Ok(Self {
       canvas,
@@ -263,20 +337,25 @@ impl Renderer {
       surface_format,
       pipeline_pbr,
       pipeline_cubemap,
+      pipeline_planet,
+      pipeline_water,
       depth_texture,
       color_attachment,
       depth_attachment,
       render_pass_descriptor,
       sampler,
+      height_sampler,
       frame_buffer,
       frame_bind_group,
+      planet_frame_bind_group,
+      water_frame_bind_group,
       environment,
       textures: RefCell::new(TextureCache::default()),
       mipmapper,
     })
   }
 
-  /// Builds PBR bind group 0 for `environment`.
+  /// Builds group 0 (`Frame`, env sampler, environment cube) for `pipeline`.
   fn frame_bind_group(
     device: &GpuDevice,
     pipeline: &GpuRenderPipeline,
@@ -297,11 +376,25 @@ impl Renderer {
     ))
   }
 
-  /// Makes PBR surfaces reflect `environment` (a cube texture).
+  /// Makes PBR, Planet and Water surfaces reflect `environment` (a cube texture).
   fn set_environment(&mut self, environment: GpuTexture) {
     self.frame_bind_group = Self::frame_bind_group(
       &self.device,
       &self.pipeline_pbr,
+      &self.frame_buffer,
+      &self.sampler,
+      &environment,
+    );
+    self.planet_frame_bind_group = Self::frame_bind_group(
+      &self.device,
+      &self.pipeline_planet,
+      &self.frame_buffer,
+      &self.sampler,
+      &environment,
+    );
+    self.water_frame_bind_group = Self::frame_bind_group(
+      &self.device,
+      &self.pipeline_water,
       &self.frame_buffer,
       &self.sampler,
       &environment,
@@ -312,6 +405,10 @@ impl Renderer {
   /// Shared trilinear, anisotropic, repeating sampler.
   pub fn texture_sampler(&self) -> &GpuSampler {
     &self.sampler
+  }
+  /// Linear clamp-to-edge sampler for cubemap heightmap textures.
+  pub fn height_sampler(&self) -> &GpuSampler {
+    &self.height_sampler
   }
   /// The canvas being rendered to.
   pub fn canvas(&self) -> &HtmlCanvasElement {
@@ -329,6 +426,14 @@ impl Renderer {
   pub fn pipeline_cubemap(&self) -> &GpuRenderPipeline {
     &self.pipeline_cubemap
   }
+  /// Cubemapped Earth heightmap pipeline (for bind group layouts).
+  pub fn pipeline_planet(&self) -> &GpuRenderPipeline {
+    &self.pipeline_planet
+  }
+  /// Reflective water pipeline (for bind group layouts).
+  pub fn pipeline_water(&self) -> &GpuRenderPipeline {
+    &self.pipeline_water
+  }
   /// Uploaded-texture cache.
   pub fn texture_cache(&self) -> &RefCell<TextureCache> {
     &self.textures
@@ -340,8 +445,9 @@ impl Renderer {
 
   /// Draws `scene` from `viewport` in one render pass.
   ///
-  /// Adopts the scene's cube map (if any) as the PBR environment, uploads
-  /// camera and light uniforms, then each mesh's uniforms, then draws.
+  /// Adopts the scene's cube map (if any) as the PBR/Planet/Water environment,
+  /// uploads camera and light uniforms, draws opaque meshes first, then draws
+  /// translucent reflective water meshes.
   pub fn render(&mut self, scene: &Scene, viewport: &Viewport) {
     let meshes = scene.meshes();
     if let Some(environment) = meshes.iter().find_map(|(m, _)| m.environment.as_ref()) {
@@ -370,7 +476,14 @@ impl Renderer {
     pass.set_viewport(0., 0., width as f32, height as f32, 0., 1.);
     pass.set_scissor_rect(0, 0, width, height);
 
-    for (mesh, transform) in meshes.iter() {
+    // Draw opaque meshes first, then alpha-blended Water meshes last so
+    // seafloor bathymetry and submerged shelves show through coastal water.
+    let ordered = meshes
+      .iter()
+      .filter(|(m, _)| m.material_type != MaterialType::Water)
+      .chain(meshes.iter().filter(|(m, _)| m.material_type == MaterialType::Water));
+
+    for (mesh, transform) in ordered {
       let uniforms: Vec<f32> = match mesh.material_type {
         MaterialType::CubeMap => {
           pass.set_pipeline(&self.pipeline_cubemap);
@@ -379,6 +492,35 @@ impl Renderer {
           (viewport.view_cube() * transform.to_homogeneous())
             .as_slice()
             .to_vec()
+        }
+        MaterialType::Planet => {
+          pass.set_pipeline(&self.pipeline_planet);
+          pass.set_bind_group(0, Some(&self.planet_frame_bind_group));
+          pass.set_bind_group(1, Some(&mesh.bind_groups[0]));
+          let mut data = transform.to_homogeneous().as_slice().to_vec();
+          data.extend([
+            mesh.displacement_scale,
+            mesh.heightmap_texel_step,
+            0.0,
+            mesh.roughness,
+          ]);
+          data
+        }
+        MaterialType::Water => {
+          pass.set_pipeline(&self.pipeline_water);
+          pass.set_bind_group(0, Some(&self.water_frame_bind_group));
+          pass.set_bind_group(1, Some(&mesh.bind_groups[0]));
+          let (d, s) = (mesh.water_deep_color, mesh.water_shallow_color);
+          let mut data = transform.to_homogeneous().as_slice().to_vec();
+          data.extend([d.r, d.g, d.b, d.a]);
+          data.extend([s.r, s.g, s.b, s.a]);
+          data.extend([
+            mesh.roughness,
+            mesh.water_reflectivity,
+            mesh.water_opacity,
+            mesh.water_ripple_strength,
+          ]);
+          data
         }
         MaterialType::Pbr => {
           pass.set_pipeline(&self.pipeline_pbr);
@@ -407,9 +549,8 @@ impl Renderer {
     queue.submit(&iter_to_array([command_encoder.finish()]));
   }
 
-  /// Packs camera, lights and environment info into `frame_buffer`
-  /// (layout of `Frame` in `pbr.wgsl`). Lights beyond the shader's limits
-  /// are dropped; ambients are summed.
+  /// Packs camera, lights, environment info and elapsed time into `frame_buffer`
+  /// (layout of `Frame` in `pbr.wgsl` / `planet.wgsl` / `water.wgsl`).
   fn write_frame_uniforms(&self, lights: &[(&Light, Similarity3<f32>)], viewport: &Viewport) {
     let mut ambient = [0f32; 3];
     let mut suns = Vec::with_capacity(MAX_SUNS * 8);
@@ -438,12 +579,21 @@ impl Renderer {
     }
     let eye = viewport.eye_position();
     let max_mip = self.environment.mip_level_count().saturating_sub(1) as f32;
+    let time_sec = window()
+      .performance()
+      .map(|p| (p.now() / 1000.0) as f32)
+      .unwrap_or(0.0);
 
     let mut data = Vec::with_capacity(FRAME_UNIFORM_SIZE / 4);
     data.extend_from_slice(viewport.view_proj().as_slice());
     data.extend([eye.x, eye.y, eye.z, 1.]);
     data.extend([ambient[0], ambient[1], ambient[2], 0.]);
-    data.extend([(suns.len() / 8) as f32, (points.len() / 8) as f32, max_mip, 0.]);
+    data.extend([
+      (suns.len() / 8) as f32,
+      (points.len() / 8) as f32,
+      max_mip,
+      time_sec,
+    ]);
     suns.resize(MAX_SUNS * 8, 0.);
     points.resize(MAX_POINT_LIGHTS * 8, 0.);
     data.extend(suns);

@@ -6,6 +6,7 @@ pub mod app_state;
 pub mod geometry;
 pub mod gltf;
 pub mod group;
+pub mod heightmap;
 pub mod input;
 pub mod material;
 pub mod mesh;

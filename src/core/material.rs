@@ -12,6 +12,12 @@ pub enum MaterialType {
   /// Six-face cube texture, drawn as the skybox (`shader_cube.wgsl`). Also
   /// becomes the PBR environment reflected by every surface.
   CubeMap,
+  /// Cubemapped Earth topography + bathymetry heightmap (`planet.wgsl`),
+  /// progressively streamed from multi-LOD JPEG XL cubemap files.
+  Planet,
+  /// Reflective, translucent blue ocean shader (`water.wgsl`) for the
+  /// noise-displaced hydrosphere.
+  Water,
 }
 
 /// Where a texture's image comes from.
@@ -65,6 +71,21 @@ pub struct Material {
   pub emissive: Color,
   /// Six face URLs (+x −x +y −y +z −z), for [`MaterialType::CubeMap`] only.
   pub cubemap_faces: Vec<String>,
+  /// URL of `cubemap_manifest.json` for [`MaterialType::Planet`] heightmaps.
+  pub heightmap_manifest: Option<String>,
+  /// Radial displacement amplitude for ±8000 m in unit-sphere radii
+  /// ([`MaterialType::Planet`]).
+  pub displacement_scale: f32,
+  /// Deep ocean tint for [`MaterialType::Water`].
+  pub water_deep_color: Color,
+  /// Shallow ocean tint for [`MaterialType::Water`].
+  pub water_shallow_color: Color,
+  /// Fresnel reflection strength for [`MaterialType::Water`].
+  pub water_reflectivity: f32,
+  /// Base nadir opacity for [`MaterialType::Water`].
+  pub water_opacity: f32,
+  /// Animated micro-ripple normal strength for [`MaterialType::Water`].
+  pub water_ripple_strength: f32,
 }
 
 impl Material {
@@ -86,6 +107,13 @@ impl Material {
       emissive_texture: None,
       emissive: Color::rgb(0., 0., 0.),
       cubemap_faces: vec![],
+      heightmap_manifest: None,
+      displacement_scale: 0.04,
+      water_deep_color: Color::rgb(0.005, 0.035, 0.14),
+      water_shallow_color: Color::rgb(0.02, 0.24, 0.58),
+      water_reflectivity: 1.4,
+      water_opacity: 0.78,
+      water_ripple_strength: 0.04,
     }
   }
 
@@ -121,6 +149,29 @@ impl Material {
       material_type: MaterialType::CubeMap,
       cubemap_faces: src_set.iter().map(|s| s.to_string()).collect(),
       ..Self::new(Color::rgb(1., 1., 1.))
+    }
+  }
+
+  /// Cubemapped Earth topography + bathymetry heightmap streamed from a
+  /// multi-LOD JPEG XL `cubemap_manifest.json` URL.
+  pub fn planet(manifest_url: &str, displacement_scale: f32) -> Self {
+    Self {
+      material_type: MaterialType::Planet,
+      heightmap_manifest: Some(manifest_url.to_owned()),
+      displacement_scale,
+      roughness: 0.85,
+      ..Self::new(Color::rgb(1., 1., 1.))
+    }
+  }
+
+  /// Reflective, translucent blue water material driven by a noise-displaced
+  /// sphere mesh and per-vertex wave crest colors.
+  pub fn water(vertex_colors: Vec<[f32; 3]>) -> Self {
+    Self {
+      material_type: MaterialType::Water,
+      vertex_colors,
+      roughness: 0.06,
+      ..Self::new(Color::rgb(0.02, 0.22, 0.55))
     }
   }
 

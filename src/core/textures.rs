@@ -97,8 +97,8 @@ fn create_texture(
 /// Downsamples mip level `n - 1` into level `n` with a linear-filtered
 /// fullscreen triangle (`mipmap.wgsl`), one pass per level and layer.
 pub struct Mipmapper {
-  /// Pipelines for linear and sRGB targets.
-  pipelines: [(GpuTextureFormat, GpuRenderPipeline); 2],
+  /// Pipelines for linear, sRGB and `R16float` heightmap targets.
+  pipelines: [(GpuTextureFormat, GpuRenderPipeline); 3],
   /// Linear clamp-to-edge sampler.
   sampler: GpuSampler,
 }
@@ -125,13 +125,13 @@ impl Mipmapper {
       .mag_filter(GpuFilterMode::Linear)
       .min_filter(GpuFilterMode::Linear);
     Self {
-      pipelines: [format(false), format(true)].map(pipeline),
+      pipelines: [format(false), format(true), GpuTextureFormat::R16float].map(pipeline),
       sampler: device.create_sampler_with_descriptor(&desc),
     }
   }
 
   /// Fills mip levels `1..` of every layer of `texture` from level 0.
-  fn generate(&self, device: &GpuDevice, texture: &GpuTexture) {
+  pub(crate) fn generate(&self, device: &GpuDevice, texture: &GpuTexture) {
     let texture_format = texture.format();
     let Some((_, pipeline)) = self.pipelines.iter().find(|(f, _)| *f == texture_format) else {
       return;

@@ -9,13 +9,15 @@ Overview of the render pipelines. Details live in:
 
 | Pipeline | File | Used for | Culling | Depth |
 |---|---|---|---|---|
-| PBR | `src/core/pbr.wgsl` | every mesh except the skybox | back faces | `Less`, writes |
+| PBR | `src/core/pbr.wgsl` | every regular mesh | back faces | `Less`, writes |
 | Cube map | `src/core/shader_cube.wgsl` | skybox | front faces | `LessEqual`, no writes, drawn at depth 1 |
-| Mipmap | `src/core/mipmap.wgsl` | internal: generates texture mip levels | none | none |
+| Planet | `src/core/planet.wgsl` | Earth topography + bathymetry cubemap heightmap | back faces | `Less`, writes |
+| Water | `src/core/water.wgsl` | noise-displaced reflective blue ocean shell | back faces | `Less`, no writes, alpha blended |
+| Mipmap | `src/core/mipmap.wgsl` | internal: generates texture mip levels (`rgba8`, `srgb`, `r16float`) | none | none |
 
 `Renderer::render` picks the pipeline per mesh from its `MaterialType`
-(`Pbr` or `CubeMap`). Both drawing pipelines share one render pass and a
-`Depth24plusStencil8` depth buffer.
+(`Pbr`, `CubeMap`, `Planet`, or `Water`), drawing opaque passes first and
+translucent `Water` last so submerged bathymetry shows through coastal water.
 
 ## Color pipeline
 

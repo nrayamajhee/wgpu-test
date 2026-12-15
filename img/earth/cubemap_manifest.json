@@ -1,0 +1,890 @@
+{
+  "format": "ISO/IEC 18181-2 Multi-Resolution Tiled Progressive Cubemap Heightmap (6 JPEG XL files)",
+  "total_size_bytes": 7017668,
+  "lod_pyramid_summary": [
+    {
+      "lod": 0,
+      "resolution_per_face": 512,
+      "tile_size": 512,
+      "tiles_per_face_axis": 1,
+      "tiles_per_face": 1,
+      "total_tiles_6_faces": 6,
+      "standalone_jxl": true,
+      "box_type": "lod0",
+      "total_payload_bytes_6_faces": 1441147
+    },
+    {
+      "lod": 1,
+      "resolution_per_face": 1024,
+      "tile_size": 512,
+      "tiles_per_face_axis": 2,
+      "tiles_per_face": 4,
+      "total_tiles_6_faces": 24,
+      "standalone_jxl": false,
+      "box_type": "jxlp",
+      "total_payload_bytes_6_faces": 5563377
+    }
+  ],
+  "projection": {
+    "type": "Gnomonic Spherical Cubemap (WebGPU texture_cube convention, Y-up right-handed)",
+    "sphere_orientation": {
+      "+Y": "+90 deg N (North Pole)",
+      "-Y": "-90 deg S (South Pole)",
+      "+Z": "0 deg E (Prime Meridian)",
+      "+X": "+90 deg E (Asia/Indian)",
+      "-X": "-90 deg W (Americas)",
+      "-Z": "+/-180 deg (Pacific)"
+    },
+    "face_order": [
+      "posx",
+      "negx",
+      "posy",
+      "negy",
+      "posz",
+      "negz"
+    ],
+    "face_uv_to_dir": {
+      "posx": "[+1, -v, -u]",
+      "negx": "[-1, -v, +u]",
+      "posy": "[+u, +1, +v]",
+      "negy": "[+u, -1, -v]",
+      "posz": "[+u, -v, +1]",
+      "negz": "[-u, -v, -1]"
+    },
+    "texel_center_uv": "u = ((px + 0.5) / res) * 2.0 - 1.0, v = ((py + 0.5) / res) * 2.0 - 1.0"
+  },
+  "encoding": {
+    "face_size": 1024,
+    "tile_size": 512,
+    "num_lods": 2,
+    "progressive_tiles": true,
+    "bits_per_sample": 12,
+    "max_sample_value": 4095,
+    "color_space": "Linear Grayscale (D65)",
+    "lossless": true,
+    "min_elevation_m": -8000.0,
+    "max_elevation_m": 6400.0,
+    "sea_level_integer": 2275,
+    "sea_level_normalized": 0.5555555555555556,
+    "mapping": "Strictly linear 12-bit [-8000.0 m .. +6400.0 m], step = 3.5165 m (sea level 0.0m = 2275/4095)",
+    "wgsl_decode": "fn decode_elevation_m(h: f32) -> f32 { return mix(-8000.0, 6400.0, h); }"
+  },
+  "faces": {
+    "posx": {
+      "face": "posx",
+      "layer": 0,
+      "file": "posx.jxl",
+      "face_size": 1024,
+      "tile_size": 512,
+      "num_lods": 2,
+      "total_tiles": 5,
+      "bits_per_sample": 12,
+      "progressive_tiles": true,
+      "codestream_header": {
+        "offset": 44,
+        "length": 8
+      },
+      "lods": [
+        {
+          "lod": 0,
+          "resolution": 512,
+          "tile_size": 512,
+          "tiles_per_axis": 1,
+          "tile_count": 1,
+          "box_type": "lod0",
+          "standalone_jxl": true,
+          "box_offset": 52,
+          "box_length": 244266,
+          "total_payload_bytes": 244258,
+          "tiles": [
+            {
+              "tx": 0,
+              "ty": 0,
+              "x0": 0,
+              "y0": 0,
+              "min_elev_m": -8000.0,
+              "max_elev_m": 6181.47,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                1.0,
+                -0.0,
+                -0.0
+              ],
+              "angular_radius_rad": 0.955317,
+              "payload_offset": 60,
+              "payload_length": 244258
+            }
+          ]
+        },
+        {
+          "lod": 1,
+          "resolution": 1024,
+          "tile_size": 512,
+          "tiles_per_axis": 2,
+          "tile_count": 4,
+          "box_type": "jxlp",
+          "standalone_jxl": false,
+          "box_offset": 244318,
+          "box_length": 938956,
+          "total_payload_bytes": 938908,
+          "tiles": [
+            {
+              "tx": 0,
+              "ty": 0,
+              "x0": 0,
+              "y0": 0,
+              "min_elev_m": -5666.24,
+              "max_elev_m": 6400.0,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                0.816497,
+                0.408248,
+                0.408248
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 244330,
+              "payload_length": 217261
+            },
+            {
+              "tx": 1,
+              "ty": 0,
+              "x0": 512,
+              "y0": 0,
+              "min_elev_m": -8000.0,
+              "max_elev_m": 6400.0,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                0.816497,
+                0.408248,
+                -0.408248
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 461603,
+              "payload_length": 238609
+            },
+            {
+              "tx": 0,
+              "ty": 1,
+              "x0": 0,
+              "y0": 512,
+              "min_elev_m": -6829.01,
+              "max_elev_m": 2707.93,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                0.816497,
+                -0.408248,
+                0.408248
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 700224,
+              "payload_length": 258106
+            },
+            {
+              "tx": 1,
+              "ty": 1,
+              "x0": 512,
+              "y0": 512,
+              "min_elev_m": -7691.2,
+              "max_elev_m": 3029.57,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                0.816497,
+                -0.408248,
+                -0.408248
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 958342,
+              "payload_length": 224932
+            }
+          ]
+        }
+      ],
+      "file_size_bytes": 1185355
+    },
+    "negx": {
+      "face": "negx",
+      "layer": 1,
+      "file": "negx.jxl",
+      "face_size": 1024,
+      "tile_size": 512,
+      "num_lods": 2,
+      "total_tiles": 5,
+      "bits_per_sample": 12,
+      "progressive_tiles": true,
+      "codestream_header": {
+        "offset": 44,
+        "length": 8
+      },
+      "lods": [
+        {
+          "lod": 0,
+          "resolution": 512,
+          "tile_size": 512,
+          "tiles_per_axis": 1,
+          "tile_count": 1,
+          "box_type": "lod0",
+          "standalone_jxl": true,
+          "box_offset": 52,
+          "box_length": 235461,
+          "total_payload_bytes": 235453,
+          "tiles": [
+            {
+              "tx": 0,
+              "ty": 0,
+              "x0": 0,
+              "y0": 0,
+              "min_elev_m": -8000.0,
+              "max_elev_m": 5661.26,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                -1.0,
+                -0.0,
+                0.0
+              ],
+              "angular_radius_rad": 0.955317,
+              "payload_offset": 60,
+              "payload_length": 235453
+            }
+          ]
+        },
+        {
+          "lod": 1,
+          "resolution": 1024,
+          "tile_size": 512,
+          "tiles_per_axis": 2,
+          "tile_count": 4,
+          "box_type": "jxlp",
+          "standalone_jxl": false,
+          "box_offset": 235513,
+          "box_length": 926637,
+          "total_payload_bytes": 926589,
+          "tiles": [
+            {
+              "tx": 0,
+              "ty": 0,
+              "x0": 0,
+              "y0": 0,
+              "min_elev_m": -6606.78,
+              "max_elev_m": 4374.03,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                -0.816497,
+                0.408248,
+                -0.408248
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 235525,
+              "payload_length": 236650
+            },
+            {
+              "tx": 1,
+              "ty": 0,
+              "x0": 512,
+              "y0": 0,
+              "min_elev_m": -8000.0,
+              "max_elev_m": 4656.53,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                -0.816497,
+                0.408248,
+                0.408248
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 472187,
+              "payload_length": 228002
+            },
+            {
+              "tx": 0,
+              "ty": 1,
+              "x0": 0,
+              "y0": 512,
+              "min_elev_m": -6585.8,
+              "max_elev_m": 1497.78,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                -0.816497,
+                -0.408248,
+                -0.408248
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 700201,
+              "payload_length": 253161
+            },
+            {
+              "tx": 1,
+              "ty": 1,
+              "x0": 512,
+              "y0": 512,
+              "min_elev_m": -8000.0,
+              "max_elev_m": 5996.94,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                -0.816497,
+                -0.408248,
+                0.408248
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 953374,
+              "payload_length": 208776
+            }
+          ]
+        }
+      ],
+      "file_size_bytes": 1164235
+    },
+    "posy": {
+      "face": "posy",
+      "layer": 2,
+      "file": "posy.jxl",
+      "face_size": 1024,
+      "tile_size": 512,
+      "num_lods": 2,
+      "total_tiles": 5,
+      "bits_per_sample": 12,
+      "progressive_tiles": true,
+      "codestream_header": {
+        "offset": 44,
+        "length": 8
+      },
+      "lods": [
+        {
+          "lod": 0,
+          "resolution": 512,
+          "tile_size": 512,
+          "tiles_per_axis": 1,
+          "tile_count": 1,
+          "box_type": "lod0",
+          "standalone_jxl": true,
+          "box_offset": 52,
+          "box_length": 220543,
+          "total_payload_bytes": 220535,
+          "tiles": [
+            {
+              "tx": 0,
+              "ty": 0,
+              "x0": 0,
+              "y0": 0,
+              "min_elev_m": -8000.0,
+              "max_elev_m": 3594.65,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                0.0,
+                1.0,
+                0.0
+              ],
+              "angular_radius_rad": 0.955317,
+              "payload_offset": 60,
+              "payload_length": 220535
+            }
+          ]
+        },
+        {
+          "lod": 1,
+          "resolution": 1024,
+          "tile_size": 512,
+          "tiles_per_axis": 2,
+          "tile_count": 4,
+          "box_type": "jxlp",
+          "standalone_jxl": false,
+          "box_offset": 220595,
+          "box_length": 850411,
+          "total_payload_bytes": 850363,
+          "tiles": [
+            {
+              "tx": 0,
+              "ty": 0,
+              "x0": 0,
+              "y0": 0,
+              "min_elev_m": -7656.02,
+              "max_elev_m": 5336.92,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                -0.408248,
+                0.816497,
+                -0.408248
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 220607,
+              "payload_length": 223187
+            },
+            {
+              "tx": 1,
+              "ty": 0,
+              "x0": 512,
+              "y0": 0,
+              "min_elev_m": -8000.0,
+              "max_elev_m": 3748.59,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                0.408248,
+                0.816497,
+                -0.408248
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 443806,
+              "payload_length": 229138
+            },
+            {
+              "tx": 0,
+              "ty": 1,
+              "x0": 0,
+              "y0": 512,
+              "min_elev_m": -5921.37,
+              "max_elev_m": 3237.65,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                -0.408248,
+                0.816497,
+                0.408248
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 672956,
+              "payload_length": 214498
+            },
+            {
+              "tx": 1,
+              "ty": 1,
+              "x0": 512,
+              "y0": 512,
+              "min_elev_m": -5383.8,
+              "max_elev_m": 4312.0,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                0.408248,
+                0.816497,
+                0.408248
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 887466,
+              "payload_length": 183540
+            }
+          ]
+        }
+      ],
+      "file_size_bytes": 1073085
+    },
+    "negy": {
+      "face": "negy",
+      "layer": 3,
+      "file": "negy.jxl",
+      "face_size": 1024,
+      "tile_size": 512,
+      "num_lods": 2,
+      "total_tiles": 5,
+      "bits_per_sample": 12,
+      "progressive_tiles": true,
+      "codestream_header": {
+        "offset": 44,
+        "length": 8
+      },
+      "lods": [
+        {
+          "lod": 0,
+          "resolution": 512,
+          "tile_size": 512,
+          "tiles_per_axis": 1,
+          "tile_count": 1,
+          "box_type": "lod0",
+          "standalone_jxl": true,
+          "box_offset": 52,
+          "box_length": 245936,
+          "total_payload_bytes": 245928,
+          "tiles": [
+            {
+              "tx": 0,
+              "ty": 0,
+              "x0": 0,
+              "y0": 0,
+              "min_elev_m": -7885.22,
+              "max_elev_m": 4088.46,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                0.0,
+                -1.0,
+                -0.0
+              ],
+              "angular_radius_rad": 0.955317,
+              "payload_offset": 60,
+              "payload_length": 245928
+            }
+          ]
+        },
+        {
+          "lod": 1,
+          "resolution": 1024,
+          "tile_size": 512,
+          "tiles_per_axis": 2,
+          "tile_count": 4,
+          "box_type": "jxlp",
+          "standalone_jxl": false,
+          "box_offset": 245988,
+          "box_length": 948388,
+          "total_payload_bytes": 948340,
+          "tiles": [
+            {
+              "tx": 0,
+              "ty": 0,
+              "x0": 0,
+              "y0": 0,
+              "min_elev_m": -8000.0,
+              "max_elev_m": 3061.96,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                -0.408248,
+                -0.816497,
+                0.408248
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 246000,
+              "payload_length": 224904
+            },
+            {
+              "tx": 1,
+              "ty": 0,
+              "x0": 512,
+              "y0": 0,
+              "min_elev_m": -6775.04,
+              "max_elev_m": 4090.98,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                0.408248,
+                -0.816497,
+                0.408248
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 470916,
+              "payload_length": 239815
+            },
+            {
+              "tx": 0,
+              "ty": 1,
+              "x0": 0,
+              "y0": 512,
+              "min_elev_m": -6981.72,
+              "max_elev_m": 3714.51,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                -0.408248,
+                -0.816497,
+                -0.408248
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 710743,
+              "payload_length": 246997
+            },
+            {
+              "tx": 1,
+              "ty": 1,
+              "x0": 512,
+              "y0": 512,
+              "min_elev_m": -7233.07,
+              "max_elev_m": 3814.9,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                0.408248,
+                -0.816497,
+                -0.408248
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 957752,
+              "payload_length": 236624
+            }
+          ]
+        }
+      ],
+      "file_size_bytes": 1196461
+    },
+    "posz": {
+      "face": "posz",
+      "layer": 4,
+      "file": "posz.jxl",
+      "face_size": 1024,
+      "tile_size": 512,
+      "num_lods": 2,
+      "total_tiles": 5,
+      "bits_per_sample": 12,
+      "progressive_tiles": true,
+      "codestream_header": {
+        "offset": 44,
+        "length": 8
+      },
+      "lods": [
+        {
+          "lod": 0,
+          "resolution": 512,
+          "tile_size": 512,
+          "tiles_per_axis": 1,
+          "tile_count": 1,
+          "box_type": "lod0",
+          "standalone_jxl": true,
+          "box_offset": 52,
+          "box_length": 235901,
+          "total_payload_bytes": 235893,
+          "tiles": [
+            {
+              "tx": 0,
+              "ty": 0,
+              "x0": 0,
+              "y0": 0,
+              "min_elev_m": -6919.71,
+              "max_elev_m": 3885.01,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                0.0,
+                -0.0,
+                1.0
+              ],
+              "angular_radius_rad": 0.955317,
+              "payload_offset": 60,
+              "payload_length": 235893
+            }
+          ]
+        },
+        {
+          "lod": 1,
+          "resolution": 1024,
+          "tile_size": 512,
+          "tiles_per_axis": 2,
+          "tile_count": 4,
+          "box_type": "jxlp",
+          "standalone_jxl": false,
+          "box_offset": 235953,
+          "box_length": 907174,
+          "total_payload_bytes": 907126,
+          "tiles": [
+            {
+              "tx": 0,
+              "ty": 0,
+              "x0": 0,
+              "y0": 0,
+              "min_elev_m": -7165.36,
+              "max_elev_m": 3565.43,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                -0.408248,
+                0.408248,
+                0.816497
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 235965,
+              "payload_length": 242168
+            },
+            {
+              "tx": 1,
+              "ty": 0,
+              "x0": 512,
+              "y0": 0,
+              "min_elev_m": -5107.15,
+              "max_elev_m": 4445.05,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                0.408248,
+                0.408248,
+                0.816497
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 478145,
+              "payload_length": 201443
+            },
+            {
+              "tx": 0,
+              "ty": 1,
+              "x0": 0,
+              "y0": 512,
+              "min_elev_m": -7692.17,
+              "max_elev_m": 2454.58,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                -0.408248,
+                -0.408248,
+                0.816497
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 679600,
+              "payload_length": 246250
+            },
+            {
+              "tx": 1,
+              "ty": 1,
+              "x0": 512,
+              "y0": 512,
+              "min_elev_m": -6377.39,
+              "max_elev_m": 4848.71,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                0.408248,
+                -0.408248,
+                0.816497
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 925862,
+              "payload_length": 217265
+            }
+          ]
+        }
+      ],
+      "file_size_bytes": 1145207
+    },
+    "negz": {
+      "face": "negz",
+      "layer": 5,
+      "file": "negz.jxl",
+      "face_size": 1024,
+      "tile_size": 512,
+      "num_lods": 2,
+      "total_tiles": 5,
+      "bits_per_sample": 12,
+      "progressive_tiles": true,
+      "codestream_header": {
+        "offset": 44,
+        "length": 8
+      },
+      "lods": [
+        {
+          "lod": 0,
+          "resolution": 512,
+          "tile_size": 512,
+          "tiles_per_axis": 1,
+          "tile_count": 1,
+          "box_type": "lod0",
+          "standalone_jxl": true,
+          "box_offset": 52,
+          "box_length": 259088,
+          "total_payload_bytes": 259080,
+          "tiles": [
+            {
+              "tx": 0,
+              "ty": 0,
+              "x0": 0,
+              "y0": 0,
+              "min_elev_m": -8000.0,
+              "max_elev_m": 3868.14,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                -0.0,
+                -0.0,
+                -1.0
+              ],
+              "angular_radius_rad": 0.955317,
+              "payload_offset": 60,
+              "payload_length": 259080
+            }
+          ]
+        },
+        {
+          "lod": 1,
+          "resolution": 1024,
+          "tile_size": 512,
+          "tiles_per_axis": 2,
+          "tile_count": 4,
+          "box_type": "jxlp",
+          "standalone_jxl": false,
+          "box_offset": 259140,
+          "box_length": 992099,
+          "total_payload_bytes": 992051,
+          "tiles": [
+            {
+              "tx": 0,
+              "ty": 0,
+              "x0": 0,
+              "y0": 0,
+              "min_elev_m": -8000.0,
+              "max_elev_m": 3238.25,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                0.408248,
+                0.408248,
+                -0.816497
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 259152,
+              "payload_length": 259227
+            },
+            {
+              "tx": 1,
+              "ty": 0,
+              "x0": 512,
+              "y0": 0,
+              "min_elev_m": -8000.0,
+              "max_elev_m": 3949.57,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                -0.408248,
+                0.408248,
+                -0.816497
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 518391,
+              "payload_length": 249576
+            },
+            {
+              "tx": 0,
+              "ty": 1,
+              "x0": 0,
+              "y0": 512,
+              "min_elev_m": -8000.0,
+              "max_elev_m": 4343.29,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                0.408248,
+                -0.408248,
+                -0.816497
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 767979,
+              "payload_length": 222641
+            },
+            {
+              "tx": 1,
+              "ty": 1,
+              "x0": 512,
+              "y0": 512,
+              "min_elev_m": -8000.0,
+              "max_elev_m": 1434.19,
+              "has_land": true,
+              "has_ocean": true,
+              "center_dir": [
+                -0.408248,
+                -0.408248,
+                -0.816497
+              ],
+              "angular_radius_rad": 0.61548,
+              "payload_offset": 990632,
+              "payload_length": 260607
+            }
+          ]
+        }
+      ],
+      "file_size_bytes": 1253325
+    }
+  }
+}
