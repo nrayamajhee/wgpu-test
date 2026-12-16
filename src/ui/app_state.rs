@@ -3,7 +3,8 @@
 use fluid::{Context, Signal};
 use gloo_utils::window;
 use std::rc::Rc;
-use web_sys::HtmlCanvasElement;
+use wasm_bindgen::JsCast;
+use web_sys::{HtmlCanvasElement, KeyboardEvent};
 
 use crate::renderer::get_window_dimension;
 
@@ -19,6 +20,7 @@ use crate::renderer::get_window_dimension;
 ///
 /// # Events handled
 /// - `pointerlockchange`: paused = pointer not locked (Esc pauses).
+/// - `keydown` (`KeyP`): toggles pause by requesting or exiting pointer lock.
 /// - `fullscreenchange`: syncs the fullscreen signal.
 /// - `resize`: records the new window size.
 pub struct AppState {
@@ -59,6 +61,23 @@ impl AppState {
       let size = size.clone();
       fluid::add_event_and_forget(&window, "resize", move |_| {
         size.set(get_window_dimension());
+      });
+    }
+    {
+      let paused = paused.clone();
+      let document = document.clone();
+      let canvas = canvas.clone();
+      fluid::add_event_and_forget(&window, "keydown", move |e| {
+        let Ok(e) = e.dyn_into::<KeyboardEvent>() else {
+          return;
+        };
+        if !e.repeat() && e.code() == "KeyP" {
+          if *paused.get() {
+            canvas.request_pointer_lock();
+          } else {
+            document.exit_pointer_lock();
+          }
+        }
       });
     }
     Self {

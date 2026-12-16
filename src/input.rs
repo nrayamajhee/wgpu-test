@@ -103,12 +103,20 @@ pub struct InputState {
 }
 
 impl InputState {
-  /// Starts a new frame and folds `events` in, in order.
-  pub fn apply(&mut self, events: impl IntoIterator<Item = Event>) {
+  /// Clears per-frame edge events (`pressed`, `released`, `mouse_delta`,
+  /// `wheel`) while keeping `held` keys intact. Used between fixed-timestep
+  /// physics sub-steps within the same render frame so edge triggers like jump
+  /// or board/exit fire at most once per frame.
+  pub fn clear_edge_events(&mut self) {
     self.pressed.clear();
     self.released.clear();
     self.mouse_delta = (0, 0);
     self.wheel = 0.;
+  }
+
+  /// Starts a new frame and folds `events` in, in order.
+  pub fn apply(&mut self, events: impl IntoIterator<Item = Event>) {
+    self.clear_edge_events();
     for event in events {
       match event {
         Event::KeyDown(code) => {

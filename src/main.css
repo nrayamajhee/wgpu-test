@@ -105,3 +105,59 @@ button:active,
   gap: var(--gap);
   padding: var(--gap);
 }
+
+.fps-counter {
+  position: fixed;
+  top: 12px;
+  right: 12px;
+  z-index: 3;
+  pointer-events: none;
+  user-select: none;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: var(--rad);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(10px);
+}
+
+.fps-label {
+  font:
+    600 13px/1 "SFMono-Regular",
+    ui-monospace,
+    monospace;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.92);
+  white-space: nowrap;
+  min-width: 58px;
+  text-align: right;
+}
+
+.fps-graph {
+  width: 140px;
+  height: 36px;
+  display: block;
+  overflow: visible;
+}
+
+.fps-guide {
+  stroke: rgba(255, 255, 255, 0.15);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.fps-line {
+  fill: none;
+  stroke: #4ade80;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.fps-area {
+  fill: rgba(74, 222, 128, 0.16);
+  stroke: none;
+}

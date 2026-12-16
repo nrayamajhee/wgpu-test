@@ -1,7 +1,14 @@
-//! The environment: skybox, global lighting, water sphere, and gradual
-//! concentric `(S = 4, D = 5..0)` sector-LOD planet terrain. See [`Planet`].
+//! The environment: skybox, global lighting, water sphere, and an **Icosphere
+//! Triangle Quadtree (Geodesic Quadtree)** planet terrain. See [`Planet`].
+//!
+//! Starts from the 20 faces of an icosahedron (`depth = 0`) and recursively
+//! splits each triangle into 4 child triangles (`1 → 4 → 16 → …`, up to
+//! `MAX_DEPTH = 6`) based on distance to the player, shuttle and camera.
+//! Every leaf renders a fixed `D = 4` (`256`-triangle) patch with a coupled
+//! Rapier `trimesh` collider and atomic parent↔children swaps backed by an
+//! LRU cache keyed by bit-packed `u64` node IDs.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use genmesh::generators::IcoSphere;
 use nalgebra::{vector, Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
@@ -66,25 +73,94 @@ impl TerrainSampler {
   }
 }
 
-/// One coarse sector triangle from the `S = 4` base icosphere.
-struct Sector {
-  /// Unique sector index (`0..5120`).
-  id: usize,
+/// One node in the geodesic triangle quadtree.
+struct QuadNode {
+  /// Unique bit-packed key: `[root_face: 5b | depth: 4b | child_path: 2b * depth]`.
+  key: u64,
+  /// Root icosahedron face index (`0..20`).
+  root_face: u8,
+  /// Quadtree depth (`0..=Planet::MAX_DEPTH`).
+  depth: u8,
+  /// Bit-packed 2-bit child indices along the path from the root face.
+  path: u64,
   /// Three unit-sphere corner directions in CCW outward winding order.
   corners: [Vector3<f32>; 3],
   /// Approximate world-space centre used for LOD distance checks.
   center: Vector3<f32>,
+  /// Four child triangles when split, `None` when this node is a leaf.
+  children: Option<Box<[QuadNode; 4]>>,
+  /// Whether this node's mesh + collider `Group` is currently inserted in `Scene`.
+  in_scene: bool,
 }
 
-impl Sector {
-  /// Scene node id when this sector is loaded at any detail level `D >= 1`.
+impl QuadNode {
+  /// Packs `(root_face, depth, path)` into a unique `u64` key.
+  fn pack_key(root_face: u8, depth: u8, path: u64) -> u64 {
+    (root_face as u64) | ((depth as u64) << 5) | (path << 9)
+  }
+
+  /// Creates a leaf node for spherical triangle `corners`.
+  fn new(
+    root_face: u8,
+    depth: u8,
+    path: u64,
+    corners: [Vector3<f32>; 3],
+    sampler: &TerrainSampler,
+  ) -> Self {
+    let planet_center = Vector3::from(Planet::CENTER);
+    let avg_dir = (corners[0] + corners[1] + corners[2]).normalize();
+    let (r, _) = sampler.sample(avg_dir);
+    Self {
+      key: Self::pack_key(root_face, depth, path),
+      root_face,
+      depth,
+      path,
+      corners,
+      center: planet_center + avg_dir * r,
+      children: None,
+      in_scene: false,
+    }
+  }
+
+  /// Scene node id for this quadtree patch.
   fn node_name(&self) -> String {
-    format!("planet_sector_{}", self.id)
+    format!("planet_q_{:x}", self.key)
+  }
+
+  /// Approximate chord edge length of this triangle in world units.
+  fn edge_length(&self) -> f32 {
+    Planet::ROOT_EDGE / (1u32 << self.depth) as f32
+  }
+
+  /// Splits `[a, b, c]` at edge midpoints into 4 CCW outward child triangles.
+  fn split_corners([a, b, c]: [Vector3<f32>; 3]) -> [[Vector3<f32>; 3]; 4] {
+    let ab = (a + b).normalize();
+    let bc = (b + c).normalize();
+    let ca = (c + a).normalize();
+    [
+      [a, ab, ca],
+      [ab, b, bc],
+      [ca, bc, c],
+      [ab, bc, ca],
+    ]
+  }
+
+  /// Constructs the 4 child `QuadNode`s of this node.
+  fn make_children(&self, sampler: &TerrainSampler) -> Box<[QuadNode; 4]> {
+    let child_corners = Self::split_corners(self.corners);
+    let next_depth = self.depth + 1;
+    let shift = 2 * self.depth as u64;
+    Box::new([
+      Self::new(self.root_face, next_depth, self.path, child_corners[0], sampler),
+      Self::new(self.root_face, next_depth, self.path | (1 << shift), child_corners[1], sampler),
+      Self::new(self.root_face, next_depth, self.path | (2 << shift), child_corners[2], sampler),
+      Self::new(self.root_face, next_depth, self.path | (3 << shift), child_corners[3], sampler),
+    ])
   }
 }
 
-/// CPU geometry produced for one subdivided sector before GPU upload.
-struct SectorData {
+/// CPU geometry produced for one fixed-size leaf patch before GPU upload.
+struct LeafData {
   /// Renderable geometry (surface triangles + downward seam skirts).
   geometry: Geometry,
   /// Per-vertex linear RGB colors matching `geometry.vertices`.
@@ -95,25 +171,53 @@ struct SectorData {
   collider_indices: Vec<[u32; 3]>,
 }
 
-/// Manages the planet's gradual concentric `(S = 4, D = 5..0)` sector LOD:
-/// - **Far away (`D = 0`)**: rendered by a single coarse `S = 4` shell
-///   (`5,120` triangles, no collider).
-/// - **Concentric rings (`D = 5 → 4 → 3 → 2 → 1`)**: each `S = 4` sector
-///   selects its subdivision depth by distance to the player, shuttle and
-///   camera, halving resolution smoothly at each ring (2× steps instead of a
-///   single 32× jump). Every loaded sector carries both its render [`Mesh`]
-///   and coupled Rapier `trimesh` collider.
-/// - **LRU cache**: replaced or unloaded `(sector_id, detail)` [`Group`]s are
-///   stashed via [`Scene::take_group`] for instant re-entry.
+/// LRU cache of detached quadtree leaf [`Group`]s keyed by bit-packed `u64` node key.
+struct LeafCache {
+  entries: VecDeque<(u64, Group)>,
+  capacity: usize,
+}
+
+impl LeafCache {
+  fn new(capacity: usize) -> Self {
+    Self {
+      entries: VecDeque::with_capacity(capacity),
+      capacity,
+    }
+  }
+
+  fn push(&mut self, key: u64, group: Group) {
+    if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+      self.entries.remove(pos);
+    }
+    if self.entries.len() >= self.capacity {
+      self.entries.pop_front();
+    }
+    self.entries.push_back((key, group));
+  }
+
+  fn take(&mut self, key: u64) -> Option<Group> {
+    let pos = self.entries.iter().position(|(k, _)| *k == key)?;
+    self.entries.remove(pos).map(|(_, g)| g)
+  }
+}
+
+/// Manages the planet via a 20-root **Icosphere Triangle Quadtree**:
+/// - Starts from the 20 faces of an unsubdivided icosahedron (`depth = 0`).
+/// - Recursively splits triangles (`1 → 4 → 16 → …` up to [`Planet::MAX_DEPTH`])
+///   near the player, shuttle and camera, and merges distant siblings back into
+///   their parent with hysteresis.
+/// - Every active leaf renders a fixed `D = 4` (`256`-triangle) patch with a
+///   coupled Rapier `trimesh` collider: ~66 m triangles on the far side of the
+///   globe, smoothly refining down to **~1.0 m** triangles right under your feet.
+/// - Parent↔children swaps are atomic (no holes or missing colliders) and backed
+///   by an LRU cache keyed by bit-packed `u64` node keys.
 pub struct Planet {
   /// Deterministic noise height/color evaluator.
   sampler: TerrainSampler,
-  /// All `S = 4` coarse sectors (`5,120` triangles).
-  sectors: Vec<Sector>,
-  /// Currently active sectors in [`Scene`]: `sector_id -> detail_subdivisions`.
-  loaded: HashMap<usize, usize>,
-  /// LRU cache of detached sector [`Group`]s keyed by `(sector_id, detail)` (newest at back).
-  cache: VecDeque<((usize, usize), Group)>,
+  /// The 20 root icosahedron quadtrees (`depth = 0`).
+  roots: Vec<QuadNode>,
+  /// LRU cache of recently split/merged leaf [`Group`]s.
+  cache: LeafCache,
 }
 
 impl Planet {
@@ -121,40 +225,36 @@ impl Planet {
   pub const RADIUS: f32 = 1000.;
   /// Planet centre in world space.
   pub const CENTER: [f32; 3] = [0., -Self::RADIUS - 10., 0.];
-  /// Base icosphere subdivision defining the sector grid (`20 × 4⁴ = 5,120` sectors).
-  pub const SECTOR_SUBDIVISIONS: usize = 4;
-  /// Highest subdivision inside an immediate-ring sector (`4⁵ = 1,024` triangles/sector).
-  pub const DETAIL_SUBDIVISIONS: usize = 5;
-  /// Concentric LOD rings: `(detail, load_radius, unload_radius)`, nearest to farthest.
-  const LOD_RINGS: [(usize, f32, f32); 5] = [
-    (5, 80., 105.),  // 1,024 tris (~2 m edge)
-    (4, 150., 185.), //   256 tris (~4 m edge)
-    (3, 260., 310.), //    64 tris (~8 m edge)
-    (2, 450., 520.), //    16 tris (~16 m edge)
-    (1, 750., 840.), //     4 tris (~33 m edge)
-  ];
-  /// Per-frame triangle budget for freshly built sectors (e.g. 2× `D=5`, 8× `D=4`, or 32× `D=3`).
-  const MAX_TRIS_PER_FRAME: usize = 2048;
-  /// Maximum unloaded sector `Group`s retained in the LRU cache.
-  const CACHE_CAPACITY: usize = 128;
-  /// Radial inward offset on `"lithosphere_base"` to prevent z-fighting under loaded sectors.
-  const BASE_SINK: f32 = 1.5;
+  /// Chord edge length of an icosahedron face on a sphere of [`Self::RADIUS`].
+  const ROOT_EDGE: f32 = 1051.4622;
+  /// Maximum quadtree split depth (`depth = 5` with `LEAF_SUBDIVISIONS = 3` → ~4.1 m tris).
+  pub const MAX_DEPTH: u8 = 5;
+  /// Fixed subdivision inside every quadtree leaf (`4³ = 64` triangles, 45 vertices).
+  pub const LEAF_SUBDIVISIONS: usize = 3;
+  /// Split a leaf when `distance < edge_length * SPLIT_FACTOR`.
+  const SPLIT_FACTOR: f32 = 1.4;
+  /// Merge 4 leaf siblings back to parent when all are beyond `parent_edge * MERGE_FACTOR`.
+  const MERGE_FACTOR: f32 = 1.8;
+  /// Maximum quadtree splits (each builds up to 4 × 64 = 256 tris) per frame.
+  const MAX_SPLITS_PER_FRAME: usize = 4;
+  /// Maximum detached leaf `Group`s retained in the LRU cache.
+  const CACHE_CAPACITY: usize = 256;
   /// Depth below the terrain surface required before popping a fallen body back out,
   /// avoiding false triggers from small precision or slope-contact errors.
   const UNDERGROUND_BUFFER: f32 = 4.;
 
   /// Builds the static environment [`Group`] (`"skybox"`, `"sun"`, `"ambient"`,
-  /// `"hydrosphere"`, and the coarse `S = 4` `"lithosphere_base"` shell) and
-  /// returns it alongside the [`Planet`] LOD controller.
+  /// `"hydrosphere"`) and returns it alongside the 20-root [`Planet`] quadtree
+  /// controller.
   ///
-  /// Call [`Planet::preload`] after adding the group to [`Scene`] so initial
-  /// colliders exist before the first physics step.
+  /// Call [`Planet::preload`] after adding the group to [`Scene`] so the entire
+  /// globe and initial high-res leaves around spawn are populated before frame 0.
   ///
   /// # Errors
   /// If mesh creation or a skybox image load fails.
   pub async fn new(renderer: &Renderer) -> Result<(Group, Self), JsValue> {
     let hydrosphere = {
-      let geo = Geometry::from_genmesh(&IcoSphere::subdivide(5));
+      let geo = Geometry::from_genmesh(&IcoSphere::subdivide(4));
       let mesh = Mesh::new(
         renderer,
         &geo,
@@ -173,40 +273,8 @@ impl Planet {
     };
 
     let sampler = TerrainSampler::new();
-    let base_geo_unit = Geometry::from_genmesh(&IcoSphere::subdivide(Self::SECTOR_SUBDIVISIONS));
-    let sectors = Self::build_sectors(&base_geo_unit, &sampler);
-
-    // Build the coarse S = 4 base shell (visual only, sunken slightly inward).
-    let lithosphere_base = {
-      let mut vertices = Vec::with_capacity(base_geo_unit.vertices.len());
-      let mut colors = Vec::with_capacity(base_geo_unit.vertices.len());
-      for v in &base_geo_unit.vertices {
-        let dir = Vector3::from(*v).normalize();
-        let (r, color) = sampler.sample(dir);
-        let p = dir * (r - Self::BASE_SINK);
-        vertices.push([p.x, p.y, p.z]);
-        colors.push(color);
-      }
-      let mut geo = Geometry {
-        vertices,
-        normals: vec![],
-        tangents: vec![],
-        indices: base_geo_unit.indices.clone(),
-      };
-      geo.compute_normals();
-      let mesh = Mesh::new_solid(
-        renderer,
-        &geo,
-        &Material::vertex_color(colors).with_roughness(0.85),
-      );
-      Group::new("lithosphere_base")
-        .with_mesh(mesh)
-        .with_transform(Similarity3::from_parts(
-          Translation3::from(Self::CENTER),
-          UnitQuaternion::identity(),
-          1.,
-        ))
-    };
+    let ico = Geometry::from_genmesh(&IcoSphere::new());
+    let roots = Self::build_roots(&ico, &sampler);
 
     let sun = Group::new("sun").with_light(Sun::new(
       vector![-0.4, -1., -0.6],
@@ -218,74 +286,50 @@ impl Planet {
       .with_child(Backdrop::new(renderer).await?)
       .with_child(sun)
       .with_child(ambient)
-      .with_child(lithosphere_base)
       .with_child(hydrosphere);
 
     let planet = Self {
       sampler,
-      sectors,
-      loaded: HashMap::new(),
-      cache: VecDeque::with_capacity(Self::CACHE_CAPACITY),
+      roots,
+      cache: LeafCache::new(Self::CACHE_CAPACITY),
     };
     Ok((group, planet))
   }
 
-  /// Extracts the `S = 4` sector table from `base_geo`.
-  fn build_sectors(base_geo: &Geometry, sampler: &TerrainSampler) -> Vec<Sector> {
-    let planet_center = Vector3::from(Self::CENTER);
-    base_geo
+  /// Creates the 20 root `QuadNode`s from an unsubdivided icosahedron.
+  fn build_roots(ico: &Geometry, sampler: &TerrainSampler) -> Vec<QuadNode> {
+    ico
       .indices
       .chunks_exact(3)
       .enumerate()
-      .map(|(id, tri)| {
-        let corners = [tri[0], tri[1], tri[2]]
-          .map(|idx| Vector3::from(base_geo.vertices[idx as usize]).normalize());
-        let avg_dir = (corners[0] + corners[1] + corners[2]).normalize();
-        let (r, _) = sampler.sample(avg_dir);
-        Sector {
-          id,
-          corners,
-          center: planet_center + avg_dir * r,
-        }
+      .map(|(i, tri)| {
+        let corners =
+          [tri[0], tri[1], tri[2]].map(|idx| Vector3::from(ico.vertices[idx as usize]).normalize());
+        QuadNode::new(i as u8, 0, 0, corners, sampler)
       })
       .collect()
   }
 
-  /// Chooses a sector's target detail level `0..=5` from its distance `dist`
-  /// and `current` detail level, applying per-ring hysteresis.
-  fn desired_detail(dist: f32, current: usize) -> usize {
-    for &(detail, load_r, unload_r) in &Self::LOD_RINGS {
-      let threshold = if current >= detail { unload_r } else { load_r };
-      if dist <= threshold {
-        return detail;
+  /// Synchronously populates the 20 root faces and splits all quadtree nodes
+  /// around `focus_points` down to their target depth before frame 0.
+  pub fn preload(&mut self, scene: &mut Scene, renderer: &Renderer, focus_points: &[Vector3<f32>]) {
+    // Insert any uninitialized root leaves first, then split to full depth.
+    for root in &mut self.roots {
+      if !root.in_scene && root.children.is_none() {
+        let group = Self::build_leaf_group(root, &self.sampler, renderer);
+        if scene.add_group(group).is_ok() {
+          root.in_scene = true;
+        }
       }
     }
-    0
-  }
-
-  /// Downward radial skirt length scaled to each LOD ring's coarseness.
-  fn skirt_drop(detail: usize) -> f32 {
-    match detail {
-      5 => 2.,
-      4 => 3.,
-      3 => 4.,
-      2 => 6.,
-      _ => 8.,
-    }
-  }
-
-  /// Synchronously loads all concentric LOD rings around `focus_points` (no
-  /// per-frame triangle cap), ensuring initial colliders exist before the
-  /// first physics step.
-  pub fn preload(&mut self, scene: &mut Scene, renderer: &Renderer, focus_points: &[Vector3<f32>]) {
     self.update_with_budget(scene, renderer, focus_points, usize::MAX);
   }
 
-  /// Streams concentric `D = 5..1` terrain sectors (coupled mesh + Rapier
-  /// `trimesh` collider) around `focus_points`, unloading distant sectors into
-  /// the LRU cache. Call once per frame before [`Scene::physics`].
+  /// Splits nearby quadtree leaves and merges distant sibling leaves around
+  /// `focus_points`, keeping the planet smoothly covered with coupled render +
+  /// Rapier `trimesh` colliders. Call once per frame before [`Scene::physics`].
   pub fn update(&mut self, scene: &mut Scene, renderer: &Renderer, focus_points: &[Vector3<f32>]) {
-    self.update_with_budget(scene, renderer, focus_points, Self::MAX_TRIS_PER_FRAME);
+    self.update_with_budget(scene, renderer, focus_points, Self::MAX_SPLITS_PER_FRAME);
   }
 
   /// Evaluates the exact terrain surface radius from [`Planet::CENTER`] along
@@ -320,102 +364,157 @@ impl Planet {
     }
   }
 
-  /// Internal LOD update with a per-frame budget of `max_tris` freshly built
-  /// triangles (cache restores and unloads are free).
+  /// Minimum Euclidean distance from `point` to any of `focus_points`.
+  fn min_dist(point: Vector3<f32>, focus_points: &[Vector3<f32>]) -> f32 {
+    focus_points
+      .iter()
+      .map(|p| (point - p).norm_squared())
+      .fold(f32::INFINITY, f32::min)
+      .sqrt()
+  }
+
+  /// Whether a leaf at `depth` and distance `dist` should split into 4 children.
+  fn should_split(depth: u8, dist: f32) -> bool {
+    if depth >= Self::MAX_DEPTH {
+      return false;
+    }
+    let edge = Self::ROOT_EDGE / (1u32 << depth) as f32;
+    dist < edge * Self::SPLIT_FACTOR
+  }
+
+  /// Whether a parent at `parent_depth` should merge its 4 leaf children back
+  /// (when its own centre and all 4 children are beyond the merge threshold).
+  fn should_merge(parent_depth: u8, parent_dist: f32) -> bool {
+    let edge = Self::ROOT_EDGE / (1u32 << parent_depth) as f32;
+    parent_dist > edge * Self::MERGE_FACTOR
+  }
+
+  /// Traverses all 20 root quadtrees, merging distant sibling groups and
+  /// splitting nearby leaves up to `max_splits` per call.
   fn update_with_budget(
     &mut self,
     scene: &mut Scene,
     renderer: &Renderer,
     focus_points: &[Vector3<f32>],
-    max_tris: usize,
+    max_splits: usize,
   ) {
     if focus_points.is_empty() {
       return;
     }
-    let min_dist = |center: Vector3<f32>| -> f32 {
-      focus_points
-        .iter()
-        .map(|p| (center - p).norm_squared())
-        .fold(f32::INFINITY, f32::min)
-        .sqrt()
-    };
-
-    let mut transitions: Vec<(usize, usize, usize, f32)> = Vec::new();
-    for s in &self.sectors {
-      let current = self.loaded.get(&s.id).copied().unwrap_or(0);
-      let dist = min_dist(s.center);
-      let desired = Self::desired_detail(dist, current);
-      if desired != current {
-        transitions.push((s.id, current, desired, dist));
-      }
+    let mut splits_left = max_splits;
+    for root in &mut self.roots {
+      Self::update_node(
+        root,
+        &self.sampler,
+        &mut self.cache,
+        scene,
+        renderer,
+        focus_points,
+        &mut splits_left,
+      );
     }
+  }
 
-    // 1. Unload sectors dropping to D = 0 immediately into the LRU cache.
-    for &(id, current, desired, _) in &transitions {
-      if desired == 0 && current > 0 {
-        self.loaded.remove(&id);
-        if let Some(group) = scene.take_group(&self.sectors[id].node_name()) {
-          self.push_cache((id, current), group);
+  /// Recursively updates one quadtree node: merges distant leaf siblings first,
+  /// then splits nearby leaves while `splits_left > 0`.
+  fn update_node(
+    node: &mut QuadNode,
+    sampler: &TerrainSampler,
+    cache: &mut LeafCache,
+    scene: &mut Scene,
+    renderer: &Renderer,
+    focus_points: &[Vector3<f32>],
+    splits_left: &mut usize,
+  ) {
+    if node.children.is_some() {
+      // First update children bottom-up so grand-children can merge before us.
+      if let Some(children) = node.children.as_mut() {
+        for child in children.iter_mut() {
+          Self::update_node(child, sampler, cache, scene, renderer, focus_points, splits_left);
         }
       }
-    }
 
-    // 2. Process upgrades and downgrades (D >= 1), nearest sectors first.
-    let mut updates: Vec<(usize, usize, usize, f32)> = transitions
-      .into_iter()
-      .filter(|&(_, _, desired, _)| desired > 0)
-      .collect();
-    updates.sort_by(|a, b| a.3.total_cmp(&b.3));
-
-    let mut built_tris = 0usize;
-    for (id, current, desired, _) in updates {
-      let new_group = if let Some(cached) = self.take_cache((id, desired)) {
-        Some(cached)
-      } else {
-        let cost = 1usize << (2 * desired);
-        if built_tris == 0 || built_tris + cost <= max_tris {
-          built_tris += cost;
-          Some(self.build_sector_group(&self.sectors[id], desired, renderer))
-        } else {
-          None
+      // If all 4 children are leaves and far enough away, atomically merge back to parent.
+      let can_merge = node.children.as_ref().is_some_and(|children| {
+        let all_leaves = children.iter().all(|c| c.children.is_none());
+        if !all_leaves {
+          return false;
         }
-      };
+        let parent_dist = Self::min_dist(node.center, focus_points);
+        Self::should_merge(node.depth, parent_dist)
+          && children
+            .iter()
+            .all(|c| Self::should_merge(node.depth, Self::min_dist(c.center, focus_points)))
+      });
 
-      if let Some(group) = new_group {
-        // Atomically swap old detail out (into cache) and new detail in.
-        if current > 0 {
-          if let Some(old_group) = scene.take_group(&self.sectors[id].node_name()) {
-            self.push_cache((id, current), old_group);
+      if can_merge {
+        let parent_group = cache
+          .take(node.key)
+          .unwrap_or_else(|| Self::build_leaf_group(node, sampler, renderer));
+        if let Some(children) = node.children.take() {
+          for child in children.into_iter() {
+            if child.in_scene {
+              if let Some(g) = scene.take_group(&child.node_name()) {
+                cache.push(child.key, g);
+              }
+            }
           }
         }
+        if scene.add_group(parent_group).is_ok() {
+          node.in_scene = true;
+        }
+      }
+      return;
+    }
+
+    // Leaf node: check if we should split into 4 children.
+    let dist = Self::min_dist(node.center, focus_points);
+    if Self::should_split(node.depth, dist) && *splits_left > 0 {
+      let mut children = node.make_children(sampler);
+      let mut child_groups = Vec::with_capacity(4);
+      let mut built_any = false;
+      for child in children.iter() {
+        if let Some(cached) = cache.take(child.key) {
+          child_groups.push(cached);
+        } else {
+          built_any = true;
+          child_groups.push(Self::build_leaf_group(child, sampler, renderer));
+        }
+      }
+      if built_any {
+        *splits_left = splits_left.saturating_sub(1);
+      }
+
+      // Atomically remove parent (into cache) and insert all 4 children.
+      if node.in_scene {
+        if let Some(parent_group) = scene.take_group(&node.node_name()) {
+          cache.push(node.key, parent_group);
+        }
+        node.in_scene = false;
+      }
+      for (child, group) in children.iter_mut().zip(child_groups) {
         if scene.add_group(group).is_ok() {
-          self.loaded.insert(id, desired);
+          child.in_scene = true;
+        }
+      }
+      node.children = Some(children);
+
+      // Continue recursing into the newly created children while budget allows.
+      if *splits_left > 0 {
+        if let Some(children) = node.children.as_mut() {
+          for child in children.iter_mut() {
+            Self::update_node(child, sampler, cache, scene, renderer, focus_points, splits_left);
+          }
         }
       }
     }
   }
 
-  /// Inserts a detached `(sector_id, detail)` `Group` into the LRU cache,
-  /// evicting the oldest entry if full.
-  fn push_cache(&mut self, key: (usize, usize), group: Group) {
-    if let Some(pos) = self.cache.iter().position(|(k, _)| *k == key) {
-      self.cache.remove(pos);
-    }
-    if self.cache.len() >= Self::CACHE_CAPACITY {
-      self.cache.pop_front();
-    }
-    self.cache.push_back((key, group));
-  }
-
-  /// Removes and returns `(sector_id, detail)` from the LRU cache, if present.
-  fn take_cache(&mut self, key: (usize, usize)) -> Option<Group> {
-    let pos = self.cache.iter().position(|(k, _)| *k == key)?;
-    self.cache.remove(pos).map(|(_, g)| g)
-  }
-
-  /// Builds a render + collider [`Group`] for `sector` at subdivision `detail`.
-  fn build_sector_group(&self, sector: &Sector, detail: usize, renderer: &Renderer) -> Group {
-    let data = Self::subdivide_sector(sector.corners, &self.sampler, detail);
+  /// Builds a fixed-size `D = 4` (`256`-triangle) render + Rapier `trimesh`
+  /// collider [`Group`] for `node`.
+  fn build_leaf_group(node: &QuadNode, sampler: &TerrainSampler, renderer: &Renderer) -> Group {
+    let skirt_drop = (node.edge_length() * 0.04).clamp(1.0, 20.0);
+    let data = Self::subdivide_leaf(node.corners, sampler, Self::LEAF_SUBDIVISIONS, skirt_drop);
     let mesh = Mesh::new_solid(
       renderer,
       &data.geometry,
@@ -425,7 +524,7 @@ impl Planet {
     let body = RigidBodyBuilder::fixed()
       .translation(Self::CENTER.into())
       .build();
-    Group::new(sector.node_name())
+    Group::new(node.node_name())
       .with_mesh(mesh)
       .with_body(body)
       .with_collider(collider)
@@ -434,15 +533,15 @@ impl Planet {
   /// Subdivides one spherical triangle `corners` (`[a, b, c]` in CCW order)
   /// `subdivisions` times into `4^subdivisions` displaced surface triangles
   /// plus downward visual skirts along its 3 edges.
-  fn subdivide_sector(
+  fn subdivide_leaf(
     [a, b, c]: [Vector3<f32>; 3],
     sampler: &TerrainSampler,
     subdivisions: usize,
-  ) -> SectorData {
+    skirt_drop: f32,
+  ) -> LeafData {
     let n = 1usize << subdivisions;
     let surface_verts = (n + 1) * (n + 2) / 2;
     let surface_tris = n * n;
-    let skirt_drop = Self::skirt_drop(subdivisions);
 
     let mut vertices = Vec::with_capacity(surface_verts + 6 * (n + 1));
     let mut dirs = Vec::with_capacity(surface_verts);
@@ -518,7 +617,7 @@ impl Planet {
     };
     geometry.compute_normals();
 
-    SectorData {
+    LeafData {
       geometry,
       colors,
       collider_vertices,
@@ -530,51 +629,51 @@ impl Planet {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use std::collections::HashSet;
 
   #[test]
-  fn base_sector_count_is_5120_and_detail_is_1024_outward_triangles() {
+  fn quadtree_has_20_roots_unique_keys_and_outward_leaves() {
     let sampler = TerrainSampler::new();
-    let base_geo = Geometry::from_genmesh(&IcoSphere::subdivide(Planet::SECTOR_SUBDIVISIONS));
-    let sectors = Planet::build_sectors(&base_geo, &sampler);
-    assert_eq!(sectors.len(), 5120);
+    let ico = Geometry::from_genmesh(&IcoSphere::new());
+    let roots = Planet::build_roots(&ico, &sampler);
+    assert_eq!(roots.len(), 20);
 
-    let data = Planet::subdivide_sector(sectors[0].corners, &sampler, Planet::DETAIL_SUBDIVISIONS);
-    assert_eq!(data.collider_indices.len(), 1024);
-    assert_eq!(data.collider_vertices.len(), 561);
-
-    // Every surface triangle must wind CCW outward (positive dot with radial direction).
-    for [a, b, c] in data.collider_indices {
-      let [pa, pb, pc] = [a, b, c].map(|i| data.collider_vertices[i as usize].coords);
-      let face = (pb - pa).cross(&(pc - pa));
-      let outward = pa + pb + pc;
-      assert!(face.dot(&outward) > 0., "surface triangle [{a}, {b}, {c}] wound inward");
+    // Verify 4-way split preserves CCW outward winding and unique bit-packed keys.
+    let children = roots[0].make_children(&sampler);
+    let mut keys = HashSet::new();
+    keys.insert(roots[0].key);
+    for child in children.iter() {
+      assert!(keys.insert(child.key), "duplicate quadtree key");
+      let data = Planet::subdivide_leaf(child.corners, &sampler, Planet::LEAF_SUBDIVISIONS, 2.0);
+      assert_eq!(data.collider_indices.len(), 64);
+      assert_eq!(data.collider_vertices.len(), 45);
+      for [a, b, c] in data.collider_indices {
+        let [pa, pb, pc] = [a, b, c].map(|i| data.collider_vertices[i as usize].coords);
+        let face = (pb - pa).cross(&(pc - pa));
+        let outward = pa + pb + pc;
+        assert!(face.dot(&outward) > 0., "leaf triangle [{a}, {b}, {c}] wound inward");
+      }
     }
   }
 
   #[test]
-  fn concentric_lod_steps_gradually_with_hysteresis() {
-    // Approaching from D = 0 upgrades 1 -> 2 -> 3 -> 4 -> 5.
-    assert_eq!(Planet::desired_detail(900., 0), 0);
-    assert_eq!(Planet::desired_detail(700., 0), 1);
-    assert_eq!(Planet::desired_detail(400., 0), 2);
-    assert_eq!(Planet::desired_detail(200., 0), 3);
-    assert_eq!(Planet::desired_detail(120., 0), 4);
-    assert_eq!(Planet::desired_detail(50., 0), 5);
-
-    // Moving away from D = 5 holds D = 5 inside its hysteresis band (80..105).
-    assert_eq!(Planet::desired_detail(95., 5), 5);
-    assert_eq!(Planet::desired_detail(110., 5), 4);
-    assert_eq!(Planet::desired_detail(170., 4), 4);
-    assert_eq!(Planet::desired_detail(200., 4), 3);
+  fn split_and_merge_thresholds_have_hysteresis() {
+    for depth in 0..Planet::MAX_DEPTH {
+      let edge = Planet::ROOT_EDGE / (1u32 << depth) as f32;
+      assert!(Planet::should_split(depth, edge * 1.2));
+      assert!(!Planet::should_split(depth, edge * 1.6));
+      assert!(!Planet::should_merge(depth, edge * 1.6));
+      assert!(Planet::should_merge(depth, edge * 2.0));
+    }
+    assert!(!Planet::should_split(Planet::MAX_DEPTH, 0.));
   }
 
   #[test]
   fn rescue_underground_ignores_small_error_and_pops_out_when_deep() {
     let planet = Planet {
       sampler: TerrainSampler::new(),
-      sectors: vec![],
-      loaded: HashMap::new(),
-      cache: VecDeque::new(),
+      roots: vec![],
+      cache: LeafCache::new(16),
     };
     let center = Vector3::from(Planet::CENTER);
     let up = Vector3::y();

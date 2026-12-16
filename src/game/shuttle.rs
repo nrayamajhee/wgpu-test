@@ -47,7 +47,7 @@ impl Shuttle {
 
     let body = RigidBodyBuilder::dynamic()
       .sleeping(false)
-      .translation(vector![20., 30., 0.])
+      .translation(vector![0., 30., 0.])
       .additional_mass(5.)
       .linear_damping(0.)
       .lock_rotations()
