@@ -9,10 +9,12 @@ use web_sys::Element;
 
 use crate::ui::AppState;
 
-/// Overlay with **Resume**, **fullscreen toggle** and **Documentation** buttons.
+/// Overlay with **Resume**, **fullscreen toggle**, **Docs** and **API Docs**
+/// buttons.
 ///
-/// The docs link is relative (`docs/`), so it resolves under any Trunk
-/// `public_url`; the docs are built by `scripts/build-docs.nu`.
+/// Both docs links are relative (`docs/` for the mdBook and `docs/api/` for
+/// rustdoc), so they resolve under any Trunk `public_url`; both are built by
+/// `scripts/build-docs.nu`.
 ///
 /// Shown (`.overlay.shown`) while [`AppState::paused`] is true. Buttons only
 /// act on [`AppState`]; the frame loop applies the resulting state.
@@ -58,7 +60,13 @@ impl PauseMenu {
                  href="docs/"
                  target="_blank"
                  rel="noopener"
-                 { "Documentation" }
+                 { "Docs" }
+                 a
+                 class="button"
+                 href="docs/api/"
+                 target="_blank"
+                 rel="noopener"
+                 { "API Docs" }
              }
             }
         }

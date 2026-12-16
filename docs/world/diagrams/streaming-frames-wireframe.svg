@@ -1,0 +1,180 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 460" width="960" height="460" role="img" aria-label="Per-Frame Budgeted LOD Streaming Wireframe Filmstrip">
+  <defs>
+    <style>
+      .title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 18px; font-weight: 700; fill: #e6edf3; }
+      .subtitle { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12.5px; fill: #8b949e; }
+      .heading { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 700; fill: #e6edf3; }
+      .label { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; fill: #e6edf3; }
+      .label-sm { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; fill: #8b949e; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11.5px; fill: #e6edf3; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 10.5px; fill: #8b949e; }
+      .badge { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; }
+    </style>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+    </marker>
+    <marker id="arrow-yellow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#facc15" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80" />
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f97316" />
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#8b949e" />
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="960" height="460" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+<text x="28" y="36" class="title">Progressive Per-Frame LOD Loading (MAX_SPLITS_PER_FRAME = 4)</text>
+<text x="28" y="56" class="subtitle">As the focus point moves across terrain, distant siblings merge immediately while new splits are amortized across frames</text>
+  <rect x="28" y="80" width="212" height="294" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="40" y="102" class="heading" font-size="12.5">Frame 0 (Preload)</text>
+  <text x="40" y="118" class="label-sm" font-size="10.5">Unlimited budget around spawn</text>
+  <rect x="34" y="132" width="200" height="170" rx="5" fill="#0a101a" stroke="#30363d" stroke-width="1"/>
+  <polygon points="44.0,287.0 89.0,287.0 44.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="89.0,287.0 134.0,287.0 89.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="44.0,252.0 66.5,252.0 44.0,234.5" fill="rgba(74, 222, 128, 0.16)" stroke="#4ade80" stroke-width="1.0"/>
+  <polygon points="66.5,252.0 89.0,252.0 66.5,234.5" fill="rgba(74, 222, 128, 0.16)" stroke="#4ade80" stroke-width="1.0"/>
+  <polygon points="44.0,234.5 66.5,234.5 44.0,217.0" fill="rgba(74, 222, 128, 0.16)" stroke="#4ade80" stroke-width="1.0"/>
+  <polygon points="66.5,252.0 66.5,234.5 44.0,234.5" fill="rgba(74, 222, 128, 0.16)" stroke="#4ade80" stroke-width="1.0"/>
+  <polygon points="89.0,287.0 89.0,269.5 66.5,269.5" fill="rgba(74, 222, 128, 0.16)" stroke="#4ade80" stroke-width="1.0"/>
+  <polygon points="89.0,269.5 89.0,252.0 66.5,252.0" fill="rgba(74, 222, 128, 0.16)" stroke="#4ade80" stroke-width="1.0"/>
+  <polygon points="66.5,269.5 66.5,252.0 44.0,252.0" fill="rgba(74, 222, 128, 0.16)" stroke="#4ade80" stroke-width="1.0"/>
+  <polygon points="89.0,269.5 66.5,252.0 66.5,269.5" fill="rgba(74, 222, 128, 0.16)" stroke="#4ade80" stroke-width="1.0"/>
+  <polygon points="134.0,287.0 224.0,287.0 134.0,217.0" fill="rgba(56, 189, 248, 0.14)" stroke="#38bdf8" stroke-width="1.0"/>
+  <polygon points="44.0,217.0 89.0,217.0 44.0,182.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="89.0,217.0 134.0,217.0 89.0,182.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="44.0,182.0 89.0,182.0 44.0,147.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="89.0,217.0 89.0,182.0 44.0,182.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="134.0,287.0 134.0,252.0 89.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="134.0,252.0 134.0,217.0 89.0,217.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="89.0,252.0 89.0,234.5 66.5,234.5" fill="rgba(74, 222, 128, 0.16)" stroke="#4ade80" stroke-width="1.0"/>
+  <polygon points="89.0,234.5 89.0,217.0 66.5,217.0" fill="rgba(74, 222, 128, 0.16)" stroke="#4ade80" stroke-width="1.0"/>
+  <polygon points="66.5,234.5 66.5,217.0 44.0,217.0" fill="rgba(74, 222, 128, 0.16)" stroke="#4ade80" stroke-width="1.0"/>
+  <polygon points="89.0,234.5 66.5,217.0 66.5,234.5" fill="rgba(74, 222, 128, 0.16)" stroke="#4ade80" stroke-width="1.0"/>
+  <polygon points="134.0,252.0 111.5,234.5 111.5,252.0" fill="rgba(74, 222, 128, 0.16)" stroke="#4ade80" stroke-width="1.0"/>
+  <polygon points="111.5,234.5 89.0,217.0 89.0,234.5" fill="rgba(74, 222, 128, 0.16)" stroke="#4ade80" stroke-width="1.0"/>
+  <polygon points="111.5,252.0 89.0,234.5 89.0,252.0" fill="rgba(74, 222, 128, 0.16)" stroke="#4ade80" stroke-width="1.0"/>
+  <polygon points="111.5,234.5 89.0,234.5 111.5,252.0" fill="rgba(74, 222, 128, 0.16)" stroke="#4ade80" stroke-width="1.0"/>
+  <polygon points="224.0,287.0 224.0,217.0 134.0,217.0" fill="rgba(56, 189, 248, 0.14)" stroke="#38bdf8" stroke-width="1.0"/>
+  <polygon points="224.0,217.0 224.0,147.0 134.0,147.0" fill="rgba(56, 189, 248, 0.14)" stroke="#38bdf8" stroke-width="1.0"/>
+  <polygon points="134.0,217.0 134.0,147.0 44.0,147.0" fill="rgba(56, 189, 248, 0.14)" stroke="#38bdf8" stroke-width="1.0"/>
+  <polygon points="224.0,217.0 134.0,147.0 134.0,217.0" fill="rgba(56, 189, 248, 0.14)" stroke="#38bdf8" stroke-width="1.0"/>
+  <circle cx="86" cy="242" r="4.5" fill="#f87171" stroke="#fff" stroke-width="1.3"/>
+  <text x="40" y="324" class="mono-sm" fill="#e6edf3">Active leaves: 29</text>
+  <text x="40" y="342" class="label-sm">All initial depths ready</text>
+  <line x1="242" y1="217" x2="256" y2="217" stroke="#8b949e" stroke-width="1.6" marker-end="url(#arrow-muted)"/>
+  <rect x="258" y="80" width="212" height="294" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="270" y="102" class="heading" font-size="12.5">Frame N (Move →)</text>
+  <text x="270" y="118" class="label-sm" font-size="10.5">Budget caps new splits ahead</text>
+  <rect x="264" y="132" width="200" height="170" rx="5" fill="#0a101a" stroke="#30363d" stroke-width="1"/>
+  <polygon points="274.0,287.0 319.0,287.0 274.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="319.0,287.0 364.0,287.0 319.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="274.0,252.0 319.0,252.0 274.0,217.0" fill="rgba(192,132,252,0.24)" stroke="#c084fc" stroke-width="1.6"/>
+  <polygon points="319.0,287.0 319.0,252.0 274.0,252.0" fill="rgba(192,132,252,0.24)" stroke="#c084fc" stroke-width="1.6"/>
+  <polygon points="364.0,287.0 409.0,287.0 364.0,252.0" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="409.0,287.0 454.0,287.0 409.0,252.0" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="364.0,252.0 386.5,252.0 364.0,234.5" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="386.5,252.0 409.0,252.0 386.5,234.5" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="364.0,234.5 386.5,234.5 364.0,217.0" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="386.5,252.0 386.5,234.5 364.0,234.5" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="409.0,287.0 409.0,252.0 364.0,252.0" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="274.0,217.0 319.0,217.0 274.0,182.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="319.0,217.0 364.0,217.0 319.0,182.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="274.0,182.0 319.0,182.0 274.0,147.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="319.0,217.0 319.0,182.0 274.0,182.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="364.0,287.0 364.0,252.0 319.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="364.0,252.0 364.0,217.0 319.0,217.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="319.0,252.0 319.0,217.0 274.0,217.0" fill="rgba(192,132,252,0.24)" stroke="#c084fc" stroke-width="1.6"/>
+  <polygon points="364.0,252.0 319.0,217.0 319.0,252.0" fill="rgba(192,132,252,0.24)" stroke="#c084fc" stroke-width="1.6"/>
+  <polygon points="454.0,287.0 454.0,217.0 364.0,217.0" fill="rgba(56, 189, 248, 0.14)" stroke="#38bdf8" stroke-width="1.0"/>
+  <polygon points="454.0,217.0 454.0,147.0 364.0,147.0" fill="rgba(56, 189, 248, 0.14)" stroke="#38bdf8" stroke-width="1.0"/>
+  <polygon points="364.0,217.0 364.0,147.0 274.0,147.0" fill="rgba(56, 189, 248, 0.14)" stroke="#38bdf8" stroke-width="1.0"/>
+  <polygon points="454.0,217.0 364.0,147.0 364.0,217.0" fill="rgba(56, 189, 248, 0.14)" stroke="#38bdf8" stroke-width="1.0"/>
+  <line x1="316" y1="242" x2="371" y2="218" stroke="#facc15" stroke-width="1.5" stroke-dasharray="3 2" marker-end="url(#arrow-yellow)"/>
+  <circle cx="376" cy="216" r="4.5" fill="#f87171" stroke="#fff" stroke-width="1.3"/>
+  <text x="270" y="324" class="mono-sm" fill="#e6edf3">Active leaves: 23</text>
+  <text x="270" y="342" class="label-sm">Trailing merges + 2 splits</text>
+  <line x1="472" y1="217" x2="486" y2="217" stroke="#8b949e" stroke-width="1.6" marker-end="url(#arrow-muted)"/>
+  <rect x="488" y="80" width="212" height="294" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="500" y="102" class="heading" font-size="12.5">Frame N+1 (Move →)</text>
+  <text x="500" y="118" class="label-sm" font-size="10.5">Next wave refines new area</text>
+  <rect x="494" y="132" width="200" height="170" rx="5" fill="#0a101a" stroke="#30363d" stroke-width="1"/>
+  <polygon points="504.0,287.0 594.0,287.0 504.0,217.0" fill="rgba(192,132,252,0.24)" stroke="#c084fc" stroke-width="1.6"/>
+  <polygon points="594.0,287.0 639.0,287.0 594.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="639.0,287.0 684.0,287.0 639.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="594.0,252.0 639.0,252.0 594.0,217.0" fill="rgba(192,132,252,0.24)" stroke="#c084fc" stroke-width="1.6"/>
+  <polygon points="639.0,287.0 639.0,252.0 594.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="504.0,217.0 549.0,217.0 504.0,182.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="549.0,217.0 594.0,217.0 549.0,182.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="504.0,182.0 549.0,182.0 504.0,147.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="549.0,217.0 549.0,182.0 504.0,182.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="594.0,287.0 594.0,252.0 549.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="594.0,252.0 594.0,217.0 549.0,217.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="549.0,252.0 549.0,217.0 504.0,217.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="594.0,252.0 549.0,217.0 549.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="684.0,287.0 684.0,252.0 639.0,252.0" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="684.0,252.0 684.0,217.0 639.0,217.0" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="639.0,252.0 639.0,217.0 594.0,217.0" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="684.0,252.0 639.0,217.0 639.0,252.0" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="684.0,217.0 684.0,182.0 639.0,182.0" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="684.0,182.0 684.0,147.0 639.0,147.0" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="639.0,182.0 639.0,147.0 594.0,147.0" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="684.0,182.0 639.0,147.0 639.0,182.0" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="594.0,217.0 594.0,147.0 504.0,147.0" fill="rgba(56, 189, 248, 0.14)" stroke="#38bdf8" stroke-width="1.0"/>
+  <polygon points="684.0,217.0 594.0,147.0 594.0,217.0" fill="rgba(56, 189, 248, 0.14)" stroke="#38bdf8" stroke-width="1.0"/>
+  <line x1="606" y1="216" x2="637" y2="194" stroke="#facc15" stroke-width="1.5" stroke-dasharray="3 2" marker-end="url(#arrow-yellow)"/>
+  <circle cx="642" cy="192" r="4.5" fill="#f87171" stroke="#fff" stroke-width="1.3"/>
+  <text x="500" y="324" class="mono-sm" fill="#e6edf3">Active leaves: 23</text>
+  <text x="500" y="342" class="label-sm">Trailing merges + 2 splits</text>
+  <line x1="702" y1="217" x2="716" y2="217" stroke="#8b949e" stroke-width="1.6" marker-end="url(#arrow-muted)"/>
+  <rect x="718" y="80" width="212" height="294" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="730" y="102" class="heading" font-size="12.5">Frame N+2 (Settling)</text>
+  <text x="730" y="118" class="label-sm" font-size="10.5">Final wave reaches target depth</text>
+  <rect x="724" y="132" width="200" height="170" rx="5" fill="#0a101a" stroke="#30363d" stroke-width="1"/>
+  <polygon points="734.0,287.0 824.0,287.0 734.0,217.0" fill="rgba(56, 189, 248, 0.14)" stroke="#38bdf8" stroke-width="1.0"/>
+  <polygon points="824.0,287.0 869.0,287.0 824.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="869.0,287.0 914.0,287.0 869.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="824.0,252.0 869.0,252.0 824.0,217.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="869.0,287.0 869.0,252.0 824.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="734.0,217.0 779.0,217.0 734.0,182.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="779.0,217.0 824.0,217.0 779.0,182.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="734.0,182.0 779.0,182.0 734.0,147.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="779.0,217.0 779.0,182.0 734.0,182.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="824.0,287.0 824.0,252.0 779.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="824.0,252.0 824.0,217.0 779.0,217.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="779.0,252.0 779.0,217.0 734.0,217.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="824.0,252.0 779.0,217.0 779.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="914.0,287.0 914.0,252.0 869.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="914.0,252.0 914.0,217.0 869.0,217.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="869.0,252.0 869.0,217.0 824.0,217.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="914.0,252.0 869.0,217.0 869.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="914.0,217.0 914.0,199.5 891.5,199.5" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="914.0,199.5 914.0,182.0 891.5,182.0" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="891.5,199.5 891.5,182.0 869.0,182.0" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="914.0,199.5 891.5,182.0 891.5,199.5" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="914.0,182.0 914.0,147.0 869.0,147.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="869.0,182.0 869.0,147.0 824.0,147.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
+  <polygon points="914.0,182.0 891.5,164.5 891.5,182.0" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="891.5,164.5 869.0,147.0 869.0,164.5" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="891.5,182.0 869.0,164.5 869.0,182.0" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="891.5,164.5 869.0,164.5 891.5,182.0" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.6"/>
+  <polygon points="824.0,217.0 824.0,147.0 734.0,147.0" fill="rgba(56, 189, 248, 0.14)" stroke="#38bdf8" stroke-width="1.0"/>
+  <polygon points="914.0,217.0 824.0,147.0 824.0,217.0" fill="rgba(56, 189, 248, 0.14)" stroke="#38bdf8" stroke-width="1.0"/>
+  <circle cx="872" cy="192" r="4.5" fill="#f87171" stroke="#fff" stroke-width="1.3"/>
+  <text x="730" y="324" class="mono-sm" fill="#e6edf3">Active leaves: 29</text>
+  <text x="730" y="342" class="label-sm">2 final splits → steady state</text>
+  <rect x="28" y="392" width="904" height="48" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <rect x="46" y="410" width="12" height="12" rx="2" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.4"/>
+  <text x="64" y="420" class="label-sm" fill="#e6edf3">Newly split children (consumes 1 split if uncached; cache hits are free)</text>
+  <rect x="466" y="410" width="12" height="12" rx="2" fill="rgba(192,132,252,0.24)" stroke="#c084fc" stroke-width="1.4"/>
+  <text x="484" y="420" class="label-sm" fill="#e6edf3">Merged to parent (4 → 1, cached)</text>
+  <circle cx="748" cy="416" r="4.5" fill="#f87171" stroke="#fff" stroke-width="1.2"/>
+  <text x="760" y="420" class="label-sm" fill="#e6edf3">Moving focus point</text>
+</svg>

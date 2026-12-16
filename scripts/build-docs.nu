@@ -1,5 +1,6 @@
 #!/usr/bin/env nu
-# Builds rustdoc (including private items) into <trunk staging dir>/docs.
+# Builds the mdBook (docs/) into <trunk staging dir>/docs and rustdoc
+# (including private items) into <trunk staging dir>/docs/api.
 # Run by Trunk as a post_build hook; see Trunk.toml.
 
 def main [] {
@@ -7,21 +8,28 @@ def main [] {
 
   let target = "wasm32-unknown-unknown"
   let out = ($env.TRUNK_STAGING_DIR? | default "dist") | path join "docs"
+  let api_out = $out | path join "api"
 
+  rm -rf $out
+  mkdir $out
+
+  # 1. Build the mdBook from docs/ into <staging>/docs.
+  ^mdbook build docs --dest-dir $out
+
+  # 2. Build rustdoc into <staging>/docs/api.
   ^cargo doc --document-private-items --no-deps --target $target
 
   let target_dir = (^cargo metadata --format-version 1 --no-deps | from json).target_directory
   let doc_dir = $target_dir | path join $target "doc"
 
-  rm -rf $out
-  mkdir $out
-  ls $doc_dir | each {|entry| cp -r $entry.name $out }
+  mkdir $api_out
+  ls $doc_dir | each {|entry| cp -r $entry.name $api_out }
 
-  # rustdoc has no root index for a single crate; redirect docs/ to it.
+  # rustdoc has no root index for a single crate; redirect docs/api/ to it.
   [
     '<!DOCTYPE html>'
     '<meta charset="utf-8">'
     '<meta http-equiv="refresh" content="0; url=wgpu_test/index.html">'
-    '<a href="wgpu_test/index.html">Documentation</a>'
-  ] | str join "\n" | save -f ($out | path join "index.html")
+    '<a href="wgpu_test/index.html">API Documentation</a>'
+  ] | str join "\n" | save -f ($api_out | path join "index.html")
 }

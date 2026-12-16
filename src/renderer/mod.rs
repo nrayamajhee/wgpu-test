@@ -1,7 +1,7 @@
 //! WebGPU rendering: setup, pipelines, meshes, geometry, materials, textures,
 //! glTF loading and the orbit camera ([`Viewport`]).
 //!
-//! Pipelines (see `docs/shaders.md`):
+//! Pipelines (see `docs/renderer/shaders.md`):
 //! - **PBR** (`pbr.wgsl`): every regular mesh; lit by scene [lights](crate::lights)
 //!   and reflects the environment cube map.
 //! - **Cube map** (`shader_cube.wgsl`): skybox at infinite depth.

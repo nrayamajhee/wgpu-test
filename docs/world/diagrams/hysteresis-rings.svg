@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 490" width="960" height="490" role="img" aria-label="Split and Merge Hysteresis Zones Across Quadtree Depths">
+  <defs>
+    <style>
+      .title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 18px; font-weight: 700; fill: #e6edf3; }
+      .subtitle { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12.5px; fill: #8b949e; }
+      .heading { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 700; fill: #e6edf3; }
+      .label { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; fill: #e6edf3; }
+      .label-sm { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; fill: #8b949e; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11.5px; fill: #e6edf3; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 10.5px; fill: #8b949e; }
+      .badge { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; }
+    </style>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+    </marker>
+    <marker id="arrow-yellow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#facc15" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80" />
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f97316" />
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#8b949e" />
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="960" height="490" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+<text x="28" y="36" class="title">Distance-Based Split &amp; Merge Hysteresis</text>
+<text x="28" y="56" class="subtitle">Split when dist &lt; 1.4 × edge_length; merge 4 leaf siblings when parent &amp; all 4 children have dist &gt; 1.8 × parent_edge</text>
+  <rect x="28" y="76" width="390" height="390" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="42" y="100" class="heading">1. Hysteresis Dead-Band Around a Focus Point</text>
+  <text x="42" y="117" class="label-sm">For any single parent at depth d (edge = E)</text>
+  <circle cx="223.0" cy="294" r="158" fill="rgba(76,120,168,0.10)" stroke="#30363d" stroke-width="1" stroke-dasharray="3 3"/>
+  <circle cx="223.0" cy="294" r="128" fill="rgba(250,204,21,0.14)" stroke="#facc15" stroke-width="2" stroke-dasharray="6 4"/>
+  <circle cx="223.0" cy="294" r="86" fill="rgba(74,222,128,0.18)" stroke="#4ade80" stroke-width="2.2"/>
+  <circle cx="223.0" cy="294" r="5.5" fill="#f87171" stroke="#fff" stroke-width="1.5"/>
+  <text x="223.0" y="312" text-anchor="middle" class="badge" fill="#f87171">Focus</text>
+  <text x="223.0" y="248" text-anchor="middle" class="badge" fill="#4ade80">SPLIT ZONE</text>
+  <text x="223.0" y="263" text-anchor="middle" class="mono-sm" fill="#e6edf3">dist &lt; 1.4 · E</text>
+  <text x="223.0" y="191" text-anchor="middle" class="badge" fill="#facc15">HYSTERESIS BAND (no change)</text>
+  <text x="223.0" y="441" text-anchor="middle" class="badge" fill="#38bdf8">MERGE ZONE (dist &gt; 1.8 · E)</text>
+  <line x1="223.0" y1="294" x2="296.1" y2="338.7" stroke="#4ade80" stroke-width="1.5" marker-end="url(#arrow-green)"/>
+  <text x="259.0" y="336" class="mono-sm" fill="#4ade80">1.4E</text>
+  <line x1="223.0" y1="294" x2="118.0" y2="367.0" stroke="#facc15" stroke-width="1.5" marker-end="url(#arrow-yellow)"/>
+  <text x="121.0" y="346" class="mono-sm" fill="#facc15">1.8E</text>
+  <rect x="434" y="76" width="498" height="390" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="448" y="100" class="heading">2. Split vs. Merge Distance Across Depths 0 → 4 (Log Scale)</text>
+  <text x="448" y="117" class="label-sm">Each depth doubles resolution; dead-band prevents frame-to-frame oscillation</text>
+  <line x1="521.9" y1="140" x2="521.9" y2="380" stroke="#21262d" stroke-width="1"/>
+  <text x="521.9" y="396" text-anchor="middle" class="mono-sm">50m</text>
+  <line x1="590.0" y1="140" x2="590.0" y2="380" stroke="#21262d" stroke-width="1"/>
+  <text x="590.0" y="396" text-anchor="middle" class="mono-sm">100m</text>
+  <line x1="658.0" y1="140" x2="658.0" y2="380" stroke="#21262d" stroke-width="1"/>
+  <text x="658.0" y="396" text-anchor="middle" class="mono-sm">200m</text>
+  <line x1="748.0" y1="140" x2="748.0" y2="380" stroke="#21262d" stroke-width="1"/>
+  <text x="748.0" y="396" text-anchor="middle" class="mono-sm">500m</text>
+  <line x1="816.0" y1="140" x2="816.0" y2="380" stroke="#21262d" stroke-width="1"/>
+  <text x="816.0" y="396" text-anchor="middle" class="mono-sm">1000m</text>
+  <line x1="884.1" y1="140" x2="884.1" y2="380" stroke="#21262d" stroke-width="1"/>
+  <text x="884.1" y="396" text-anchor="middle" class="mono-sm">2000m</text>
+  <line x1="500" y1="380" x2="906" y2="380" stroke="#30363d" stroke-width="1.2"/>
+  <text x="703.0" y="416" text-anchor="middle" class="label-sm">Minimum Euclidean distance to {player, shuttle, camera} (metres)</text>
+  <text x="490" y="168.0" text-anchor="end" class="mono" fill="#4c78a8">d=0→1</text>
+  <rect x="500" y="155.0" width="354.0" height="18" rx="3" fill="rgba(74,222,128,0.22)" stroke="#4ade80" stroke-width="1.2"/>
+  <rect x="854.0" y="155.0" width="24.7" height="18" fill="rgba(250,204,21,0.26)" stroke="#facc15" stroke-width="1.2"/>
+  <rect x="878.7" y="155.0" width="27.3" height="18" rx="3" fill="rgba(76,120,168,0.16)" stroke="#4c78a8" stroke-width="1"/>
+  <text x="850.0" y="151.0" text-anchor="end" class="mono-sm" fill="#4ade80">1472m</text>
+  <text x="882.7" y="151.0" text-anchor="start" class="mono-sm" fill="#facc15">1893m</text>
+  <text x="490" y="216.0" text-anchor="end" class="mono" fill="#38bdf8">d=1→2</text>
+  <rect x="500" y="203.0" width="285.9" height="18" rx="3" fill="rgba(74,222,128,0.22)" stroke="#4ade80" stroke-width="1.2"/>
+  <rect x="785.9" y="203.0" width="24.7" height="18" fill="rgba(250,204,21,0.26)" stroke="#facc15" stroke-width="1.2"/>
+  <rect x="810.6" y="203.0" width="95.4" height="18" rx="3" fill="rgba(76,120,168,0.16)" stroke="#4c78a8" stroke-width="1"/>
+  <text x="781.9" y="199.0" text-anchor="end" class="mono-sm" fill="#4ade80">736m</text>
+  <text x="814.6" y="199.0" text-anchor="start" class="mono-sm" fill="#facc15">946m</text>
+  <text x="490" y="264.0" text-anchor="end" class="mono" fill="#2dd4bf">d=2→3</text>
+  <rect x="500" y="251.0" width="217.9" height="18" rx="3" fill="rgba(74,222,128,0.22)" stroke="#4ade80" stroke-width="1.2"/>
+  <rect x="717.9" y="251.0" width="24.7" height="18" fill="rgba(250,204,21,0.26)" stroke="#facc15" stroke-width="1.2"/>
+  <rect x="742.6" y="251.0" width="163.4" height="18" rx="3" fill="rgba(76,120,168,0.16)" stroke="#4c78a8" stroke-width="1"/>
+  <text x="713.9" y="247.0" text-anchor="end" class="mono-sm" fill="#4ade80">368m</text>
+  <text x="746.6" y="247.0" text-anchor="start" class="mono-sm" fill="#facc15">473m</text>
+  <text x="490" y="312.0" text-anchor="end" class="mono" fill="#4ade80">d=3→4</text>
+  <rect x="500" y="299.0" width="149.8" height="18" rx="3" fill="rgba(74,222,128,0.22)" stroke="#4ade80" stroke-width="1.2"/>
+  <rect x="649.8" y="299.0" width="24.7" height="18" fill="rgba(250,204,21,0.26)" stroke="#facc15" stroke-width="1.2"/>
+  <rect x="674.5" y="299.0" width="231.5" height="18" rx="3" fill="rgba(76,120,168,0.16)" stroke="#4c78a8" stroke-width="1"/>
+  <text x="645.8" y="295.0" text-anchor="end" class="mono-sm" fill="#4ade80">184m</text>
+  <text x="678.5" y="295.0" text-anchor="start" class="mono-sm" fill="#facc15">237m</text>
+  <text x="490" y="360.0" text-anchor="end" class="mono" fill="#facc15">d=4→5</text>
+  <rect x="500" y="347.0" width="81.8" height="18" rx="3" fill="rgba(74,222,128,0.22)" stroke="#4ade80" stroke-width="1.2"/>
+  <rect x="581.8" y="347.0" width="24.7" height="18" fill="rgba(250,204,21,0.26)" stroke="#facc15" stroke-width="1.2"/>
+  <rect x="606.5" y="347.0" width="299.5" height="18" rx="3" fill="rgba(76,120,168,0.16)" stroke="#4c78a8" stroke-width="1"/>
+  <text x="577.8" y="343.0" text-anchor="end" class="mono-sm" fill="#4ade80">92m</text>
+  <text x="610.5" y="343.0" text-anchor="start" class="mono-sm" fill="#facc15">118m</text>
+  <line x1="452" y1="428" x2="914" y2="428" stroke="#21262d" stroke-width="1"/>
+  <rect x="482" y="437" width="12" height="10" rx="2" fill="rgba(74,222,128,0.3)" stroke="#4ade80"/>
+  <text x="500" y="446" class="label-sm">Split (&lt; 1.4E)</text>
+  <rect x="606" y="437" width="12" height="10" rx="2" fill="rgba(250,204,21,0.3)" stroke="#facc15"/>
+  <text x="624" y="446" class="label-sm">Hold (dead-band)</text>
+  <rect x="752" y="437" width="12" height="10" rx="2" fill="rgba(76,120,168,0.25)" stroke="#4c78a8"/>
+  <text x="770" y="446" class="label-sm">Merge (&gt; 1.8E)</text>
+</svg>
