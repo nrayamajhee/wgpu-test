@@ -50,8 +50,10 @@ impl MovementSpeed {
 /// Use [`Player::group`] to build the character's scene [`Group`], then call
 /// [`Player::update`] every frame.
 pub struct Player {
-  /// Id of the player scene node.
+  /// Id of the player body scene node.
   node: String,
+  /// Id of the upper white head capsule node targeted by the camera on foot.
+  head_node: String,
   /// World-space centre of the planet pulling bodies down.
   planet_center: Vector3<f32>,
   /// Last world-space facing direction of the player capsule.
@@ -65,16 +67,18 @@ pub struct Player {
 impl Player {
   /// Default scene node id for the player capsule.
   pub const NODE: &'static str = "player";
-  /// Body capsule radius (~1×1×1 total character footprint on a 1000-unit planet).
-  const RADIUS: f32 = 0.22;
-  /// Half-height of the body capsule's cylindrical midsection (body height = 0.70).
-  const HALF_HEIGHT: f32 = 0.13;
+  /// Body capsule radius (total combined body + head height = 2.0 m).
+  const RADIUS: f32 = 0.44;
+  /// Half-height of the body capsule's cylindrical midsection (body height = 1.40 m).
+  const HALF_HEIGHT: f32 = 0.26;
   /// Head capsule radius.
-  const HEAD_RADIUS: f32 = 0.15;
-  /// Half-height of the head capsule's cylindrical midsection (head height = 0.34).
-  const HEAD_HALF_HEIGHT: f32 = 0.02;
+  const HEAD_RADIUS: f32 = 0.30;
+  /// Half-height of the head capsule's cylindrical midsection (head height = 0.68 m).
+  const HEAD_HALF_HEIGHT: f32 = 0.04;
+  /// Vertical overlap where the head meets the body (`1.40 + 0.68 - 0.08 = 2.00 m`).
+  const HEAD_OVERLAP: f32 = 0.08;
   /// Nose cuboid `[width, height, depth]`.
-  const NOSE_SIZE: [f32; 3] = [0.06, 0.06, 0.18];
+  const NOSE_SIZE: [f32; 3] = [0.12, 0.12, 0.36];
 
   /// Body albedo (linear).
   const BODY_COLOR: Color = Color::rgb(0.85, 0.35, 0.2);
@@ -119,8 +123,11 @@ impl Player {
 
   /// Controls node `node` under gravity pulling toward `planet_center`.
   pub fn new(node: impl Into<String>, planet_center: Vector3<f32>) -> Self {
+    let node = node.into();
+    let head_node = format!("{node}_head");
     Self {
-      node: node.into(),
+      node,
+      head_node,
       planet_center,
       facing: -Vector3::z(),
       shuttle_facing: -Vector3::z(),
@@ -140,13 +147,23 @@ impl Player {
     self.stashed_player.is_some()
   }
 
-  /// Scene node id currently controlled and followed by the camera
-  /// ([`Shuttle::NODE`] while piloting, otherwise the player node).
+  /// Scene node id of the active rigid body ([`Shuttle::NODE`] while piloting,
+  /// otherwise the player body node).
   pub fn active_node(&self) -> &str {
     if self.in_shuttle() {
       Shuttle::NODE
     } else {
       &self.node
+    }
+  }
+
+  /// Scene node id followed by the orbit camera: [`Shuttle::NODE`] while
+  /// piloting, otherwise the upper white head capsule (`"{node}_head"`).
+  pub fn camera_target_node(&self) -> &str {
+    if self.in_shuttle() {
+      Shuttle::NODE
+    } else {
+      &self.head_node
     }
   }
 
@@ -187,7 +204,7 @@ impl Player {
     let nose_mat = Material::new(Self::NOSE_COLOR).with_roughness(Self::ROUGHNESS);
     let nose_mesh = Mesh::new(renderer, &nose_geo, &nose_mat).await?;
 
-    let nose_z = -(Self::HEAD_RADIUS + Self::NOSE_SIZE[2] / 2. - 0.02);
+    let nose_z = -(Self::HEAD_RADIUS + Self::NOSE_SIZE[2] / 2. - 0.04);
     let nose = Group::new(format!("{}_nose", Self::NODE))
       .with_mesh(nose_mesh)
       .with_transform(Similarity3::from_parts(
@@ -196,7 +213,8 @@ impl Player {
         1.,
       ));
 
-    let head_y = Self::HALF_HEIGHT + Self::RADIUS + Self::HEAD_HALF_HEIGHT + Self::HEAD_RADIUS - 0.04;
+    let head_y =
+      Self::HALF_HEIGHT + Self::RADIUS + Self::HEAD_HALF_HEIGHT + Self::HEAD_RADIUS - Self::HEAD_OVERLAP;
     let head = Group::new(format!("{}_head", Self::NODE))
       .with_mesh(head_mesh)
       .with_transform(Similarity3::from_parts(
@@ -600,9 +618,25 @@ mod tests {
       .unwrap();
     assert!(!player.in_shuttle());
     assert_eq!(player.active_node(), Player::NODE);
+    assert_eq!(player.camera_target_node(), "player_head");
     let p_pos = *scene.get_body(Player::NODE).expect("player should respawn").translation();
     let s_pos = *scene.get_body(Shuttle::NODE).unwrap().translation();
     let dist = (p_pos - s_pos).norm();
     assert!(dist > 10.0 && dist < 20.0, "player should respawn next to shuttle, dist = {dist}");
+  }
+
+  #[test]
+  fn player_capsules_total_two_meters_and_camera_targets_head() {
+    let body_height = 2. * (Player::HALF_HEIGHT + Player::RADIUS);
+    let head_height = 2. * (Player::HEAD_HALF_HEIGHT + Player::HEAD_RADIUS);
+    let total_height = body_height + head_height - Player::HEAD_OVERLAP;
+    assert!(
+      (total_height - 2.0).abs() < 1e-5,
+      "expected 2.0 m combined player height, got {total_height}"
+    );
+    let player = Player::new(Player::NODE, Vector3::zeros());
+    assert_eq!(player.camera_target_node(), "player_head");
+    let in_shuttle = player.with_shuttle_start(Group::new(Player::NODE));
+    assert_eq!(in_shuttle.camera_target_node(), Shuttle::NODE);
   }
 }

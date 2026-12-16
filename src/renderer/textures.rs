@@ -5,6 +5,7 @@
 //! Color textures use `rgba8unorm-srgb` so sampling returns linear values.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use js_sys::{Object, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue};
@@ -37,6 +38,7 @@ impl TextureCache {
     match source {
       TextureSource::Url(url) => format!("{srgb}:url:{url}"),
       TextureSource::Bytes(bytes) => format!("{srgb}:bytes:{:p}", bytes.as_ptr()),
+      TextureSource::Rgba { pixels, .. } => format!("{srgb}:rgba:{:p}", pixels.as_ptr()),
     }
   }
 
@@ -115,6 +117,7 @@ impl Mipmapper {
         format,
         GpuCullMode::None,
         None,
+        false,
       );
       (format, pipeline)
     };
@@ -182,9 +185,18 @@ impl Renderer {
     if let Some((_, texture)) = self.texture_cache().borrow().entries.get(&key) {
       return Ok(texture.clone());
     }
+    if let TextureSource::Rgba {
+      width,
+      height,
+      pixels,
+    } = source
+    {
+      return Ok(self.rgba_texture(*width, *height, pixels, srgb));
+    }
     let (bitmap, rect) = match source {
       TextureSource::Url(url) => Self::create_bitmap(url).await?,
       TextureSource::Bytes(bytes) => Self::create_bitmap_from_bytes(bytes).await?,
+      TextureSource::Rgba { .. } => unreachable!(),
     };
     let texture = self.texture_from_bitmaps(&[bitmap], rect, srgb);
     self
@@ -193,6 +205,47 @@ impl Renderer {
       .entries
       .insert(key, (Some(source.clone()), texture.clone()));
     Ok(texture)
+  }
+
+  /// Synchronously uploads (or returns cached) a raw RGBA8 texture with a full
+  /// GPU mip chain. Cached by `pixels` pointer so shared procedural maps upload once.
+  pub fn rgba_texture(
+    &self,
+    width: u32,
+    height: u32,
+    pixels: &Rc<[u8]>,
+    srgb: bool,
+  ) -> GpuTexture {
+    let source = TextureSource::Rgba {
+      width,
+      height,
+      pixels: pixels.clone(),
+    };
+    let key = TextureCache::key(&source, srgb);
+    if let Some((_, texture)) = self.texture_cache().borrow().entries.get(&key) {
+      return texture.clone();
+    }
+    let rect = Rect { width, height };
+    let texture = create_texture(self.device(), rect, 1, format(srgb), mip_levels(rect));
+    let mut layout = GpuImageDataLayout::new();
+    layout.bytes_per_row(width * 4).rows_per_image(height);
+    let destination = GpuImageCopyTexture::new(&texture);
+    self
+      .device()
+      .queue()
+      .write_texture_with_u8_array_and_u32_sequence(
+        &destination,
+        pixels,
+        &layout,
+        &iter_to_array([width, height, 1]),
+      );
+    self.mipmapper().generate(self.device(), &texture);
+    self
+      .texture_cache()
+      .borrow_mut()
+      .entries
+      .insert(key, (Some(source), texture.clone()));
+    texture
   }
 
   /// Cached 1×1 texture of `rgba`, used as a default for missing maps.

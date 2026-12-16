@@ -39,7 +39,8 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
   gpu_buffer_usage, gpu_texture_usage, GpuAdapter, GpuAddressMode, GpuBindGroup,
-  GpuBindGroupDescriptor, GpuBindGroupEntry, GpuBindGroupLayout, GpuBuffer, GpuBufferBinding,
+  GpuBindGroupDescriptor, GpuBindGroupEntry, GpuBindGroupLayout, GpuBlendComponent,
+  GpuBlendFactor, GpuBlendOperation, GpuBlendState, GpuBuffer, GpuBufferBinding,
   GpuBufferDescriptor, GpuCanvasAlphaMode, GpuCanvasConfiguration, GpuCanvasContext,
   GpuColorTargetState, GpuCompareFunction, GpuCullMode, GpuDepthStencilState, GpuDevice,
   GpuFilterMode, GpuFragmentState, GpuFrontFace, GpuIndexFormat, GpuLoadOp, GpuMipmapFilterMode,
@@ -74,8 +75,10 @@ pub struct Renderer {
   surface_format: GpuTextureFormat,
   /// PBR mesh pipeline (back-face culled).
   pipeline_pbr: GpuRenderPipeline,
-  /// PBR mesh pipeline with culling disabled (for double-sided surfaces like water).
+  /// PBR mesh pipeline with culling disabled (for opaque double-sided surfaces).
   pipeline_pbr_double_sided: GpuRenderPipeline,
+  /// PBR mesh pipeline with alpha blending, no culling, and depth writes disabled (for water).
+  pipeline_pbr_transparent: GpuRenderPipeline,
   /// Skybox (cube map) pipeline.
   pipeline_cubemap: GpuRenderPipeline,
   /// Depth/stencil target sized to the canvas. Kept alive for `depth_attachment`.
@@ -94,6 +97,8 @@ pub struct Renderer {
   frame_bind_group: GpuBindGroup,
   /// PBR group 0 for `pipeline_pbr_double_sided`.
   frame_bind_group_double_sided: GpuBindGroup,
+  /// PBR group 0 for `pipeline_pbr_transparent`.
+  frame_bind_group_transparent: GpuBindGroup,
   /// Cube texture reflected by PBR surfaces: the scene's skybox once
   /// loaded, a black 1×1 cube until then.
   environment: GpuTexture,
@@ -131,6 +136,7 @@ impl Renderer {
   /// entry points `vs_main` / `fs_main`.
   ///
   /// `depth` is `(compare, write)`; `None` disables depth testing.
+  /// When `blend` is `true`, standard source-over alpha blending is enabled.
   pub fn create_pipeline(
     device: &GpuDevice,
     label: &str,
@@ -139,6 +145,7 @@ impl Renderer {
     target: GpuTextureFormat,
     cull: GpuCullMode,
     depth: Option<(GpuCompareFunction, bool)>,
+    blend: bool,
   ) -> GpuRenderPipeline {
     let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(shader));
     let mut vertex = GpuVertexState::new(&module);
@@ -153,10 +160,21 @@ impl Renderer {
         ),
       )
     })));
-    let mut fragment = GpuFragmentState::new(
-      &module,
-      &iter_to_array([GpuColorTargetState::new(target)]),
-    );
+    let mut color_target = GpuColorTargetState::new(target);
+    if blend {
+      let mut color_blend = GpuBlendComponent::new();
+      color_blend
+        .src_factor(GpuBlendFactor::SrcAlpha)
+        .dst_factor(GpuBlendFactor::OneMinusSrcAlpha)
+        .operation(GpuBlendOperation::Add);
+      let mut alpha_blend = GpuBlendComponent::new();
+      alpha_blend
+        .src_factor(GpuBlendFactor::One)
+        .dst_factor(GpuBlendFactor::OneMinusSrcAlpha)
+        .operation(GpuBlendOperation::Add);
+      color_target.blend(&GpuBlendState::new(&alpha_blend, &color_blend));
+    }
+    let mut fragment = GpuFragmentState::new(&module, &iter_to_array([color_target]));
     fragment.entry_point("fs_main");
     let mut descriptor = GpuRenderPipelineDescriptor::new(&"auto".into(), &vertex);
     descriptor
@@ -243,6 +261,7 @@ impl Renderer {
       surface_format,
       GpuCullMode::Back,
       Some((GpuCompareFunction::Less, true)),
+      false,
     );
     let pipeline_pbr_double_sided = Self::create_pipeline(
       &device,
@@ -252,6 +271,17 @@ impl Renderer {
       surface_format,
       GpuCullMode::None,
       Some((GpuCompareFunction::Less, true)),
+      false,
+    );
+    let pipeline_pbr_transparent = Self::create_pipeline(
+      &device,
+      "PBR transparent pipeline",
+      include_str!("pbr.wgsl"),
+      pbr_buffers,
+      surface_format,
+      GpuCullMode::None,
+      Some((GpuCompareFunction::Less, false)),
+      true,
     );
     // Skybox sits at depth 1 (the far plane): drawn wherever nothing else
     // is, in any order, without writing depth.
@@ -263,6 +293,7 @@ impl Renderer {
       surface_format,
       GpuCullMode::Front,
       Some((GpuCompareFunction::LessEqual, false)),
+      false,
     );
 
     let mut sampler_desc = GpuSamplerDescriptor::new();
@@ -290,6 +321,13 @@ impl Renderer {
       &sampler,
       &environment,
     );
+    let frame_bind_group_transparent = Self::frame_bind_group(
+      &device,
+      &pipeline_pbr_transparent,
+      &frame_buffer,
+      &sampler,
+      &environment,
+    );
 
     Ok(Self {
       canvas,
@@ -298,6 +336,7 @@ impl Renderer {
       surface_format,
       pipeline_pbr,
       pipeline_pbr_double_sided,
+      pipeline_pbr_transparent,
       pipeline_cubemap,
       depth_texture,
       color_attachment,
@@ -307,6 +346,7 @@ impl Renderer {
       frame_buffer,
       frame_bind_group,
       frame_bind_group_double_sided,
+      frame_bind_group_transparent,
       environment,
       textures: RefCell::new(TextureCache::default()),
       mipmapper,
@@ -350,6 +390,13 @@ impl Renderer {
       &self.sampler,
       &environment,
     );
+    self.frame_bind_group_transparent = Self::frame_bind_group(
+      &self.device,
+      &self.pipeline_pbr_transparent,
+      &self.frame_buffer,
+      &self.sampler,
+      &environment,
+    );
     self.environment = environment;
   }
 
@@ -365,17 +412,21 @@ impl Renderer {
   pub fn device(&self) -> &GpuDevice {
     &self.device
   }
-  /// PBR pipeline for single- or double-sided meshes (for bind group layouts).
-  pub fn pipeline_pbr_for(&self, double_sided: bool) -> &GpuRenderPipeline {
-    if double_sided {
+  /// PBR pipeline matching `(double_sided, transparent)` (for bind group layouts).
+  pub fn pipeline_pbr_for(&self, double_sided: bool, transparent: bool) -> &GpuRenderPipeline {
+    if transparent {
+      &self.pipeline_pbr_transparent
+    } else if double_sided {
       &self.pipeline_pbr_double_sided
     } else {
       &self.pipeline_pbr
     }
   }
-  /// PBR frame bind group matching `pipeline_pbr_for(double_sided)`.
-  fn frame_bind_group_for(&self, double_sided: bool) -> &GpuBindGroup {
-    if double_sided {
+  /// PBR frame bind group matching `pipeline_pbr_for(double_sided, transparent)`.
+  fn frame_bind_group_for(&self, double_sided: bool, transparent: bool) -> &GpuBindGroup {
+    if transparent {
+      &self.frame_bind_group_transparent
+    } else if double_sided {
       &self.frame_bind_group_double_sided
     } else {
       &self.frame_bind_group
@@ -426,7 +477,13 @@ impl Renderer {
     pass.set_viewport(0., 0., width as f32, height as f32, 0., 1.);
     pass.set_scissor_rect(0, 0, width, height);
 
-    for (mesh, transform) in meshes.iter() {
+    // Draw opaque meshes (and skybox) first, then alpha-blended transparent meshes.
+    let ordered = meshes
+      .iter()
+      .filter(|(m, _)| !m.transparent)
+      .chain(meshes.iter().filter(|(m, _)| m.transparent));
+
+    for (mesh, transform) in ordered {
       let uniforms: Vec<f32> = match mesh.material_type {
         MaterialType::CubeMap => {
           pass.set_pipeline(&self.pipeline_cubemap);
@@ -437,8 +494,11 @@ impl Renderer {
             .to_vec()
         }
         MaterialType::Pbr => {
-          pass.set_pipeline(self.pipeline_pbr_for(mesh.double_sided));
-          pass.set_bind_group(0, Some(self.frame_bind_group_for(mesh.double_sided)));
+          pass.set_pipeline(self.pipeline_pbr_for(mesh.double_sided, mesh.transparent));
+          pass.set_bind_group(
+            0,
+            Some(self.frame_bind_group_for(mesh.double_sided, mesh.transparent)),
+          );
           pass.set_bind_group(1, Some(&mesh.bind_groups[0]));
           let (c, e) = (mesh.color, mesh.emissive);
           let mut data = transform.to_homogeneous().as_slice().to_vec();
@@ -626,6 +686,12 @@ impl Color {
   /// Opaque color.
   pub const fn rgb(r: f32, g: f32, b: f32) -> Self {
     Self { r, g, b, a: 1. }
+  }
+
+  /// Color with explicit alpha (`0.0` transparent .. `1.0` opaque).
+  #[allow(dead_code)]
+  pub const fn rgba(r: f32, g: f32, b: f32, a: f32) -> Self {
+    Self { r, g, b, a }
   }
 }
 

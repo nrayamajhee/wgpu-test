@@ -24,6 +24,16 @@ pub enum TextureSource {
   Url(String),
   /// Encoded image bytes (PNG, JPEG, …), e.g. embedded in a glTF.
   Bytes(Rc<[u8]>),
+  /// Raw RGBA8 pixel buffer `(width, height, pixels)` uploaded synchronously
+  /// with a full GPU mip chain (e.g. procedural normal maps).
+  Rgba {
+    /// Width in pixels.
+    width: u32,
+    /// Height in pixels.
+    height: u32,
+    /// Packed `width * height * 4` RGBA8 bytes.
+    pixels: Rc<[u8]>,
+  },
 }
 
 /// Surface description consumed by [`Mesh::new`](crate::renderer::Mesh::new).
@@ -139,6 +149,18 @@ impl Material {
     self
   }
 
+  /// Sets the base color (albedo) texture, multiplied by `color` and vertex colors.
+  pub fn with_base_color_texture(mut self, source: TextureSource) -> Self {
+    self.base_color_texture = Some(source);
+    self
+  }
+
+  /// Sets per-vertex UV coordinates shared by all textures on this material.
+  pub fn with_uvs(mut self, coordinates: Vec<[f32; 2]>) -> Self {
+    self.texture_coordinates = coordinates;
+    self
+  }
+
   /// Sets the normal map and its strength.
   pub fn with_normal_texture(mut self, source: TextureSource, scale: f32) -> Self {
     self.normal_texture = Some(source);
@@ -176,5 +198,17 @@ impl Material {
   pub fn with_double_sided(mut self, double_sided: bool) -> Self {
     self.double_sided = double_sided;
     self
+  }
+
+  /// Sets the base color alpha (`0.0` fully transparent, `1.0` opaque).
+  /// Values below `1.0` automatically select the alpha-blended PBR pipeline.
+  pub fn with_alpha(mut self, alpha: f32) -> Self {
+    self.color.a = alpha;
+    self
+  }
+
+  /// Whether this material requires alpha blending (`color.a < 1.0`).
+  pub fn is_transparent(&self) -> bool {
+    self.color.a < 1.
   }
 }

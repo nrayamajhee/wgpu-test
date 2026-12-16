@@ -9,7 +9,7 @@ use web_sys::{
   GpuTextureViewDescriptor, GpuTextureViewDimension,
 };
 
-use crate::renderer::{Color, Geometry, Material, MaterialType, Renderer};
+use crate::renderer::{Color, Geometry, Material, MaterialType, Renderer, TextureSource};
 
 /// Size of a PBR mesh's uniform block (`Object` in `pbr.wgsl`): model
 /// matrix, base color, `[metallic, roughness, normal_scale, occlusion_strength]`
@@ -55,6 +55,8 @@ pub struct Mesh {
   pub emissive: Color,
   /// Whether back-face culling is disabled for this mesh.
   pub double_sided: bool,
+  /// Whether this mesh uses the alpha-blended PBR pipeline and transparent pass.
+  pub transparent: bool,
   /// Vertex buffers in slot order (see table above).
   pub vertex_buffers: Vec<GpuBuffer>,
   /// `u32` triangle indices.
@@ -146,6 +148,7 @@ impl Mesh {
         let (uniform_buffer, bind_group) = Self::pbr_bind_group(
           renderer,
           material.double_sided,
+          material.is_transparent(),
           &base_color,
           &normal,
           &metallic_roughness,
@@ -167,6 +170,7 @@ impl Mesh {
       occlusion_strength: material.occlusion_strength,
       emissive: material.emissive,
       double_sided: material.double_sided,
+      transparent: material.is_transparent(),
       vertex_buffers,
       index_buffer,
       uniform_buffer,
@@ -203,12 +207,28 @@ impl Mesh {
     ];
     let white_srgb = renderer.solid_texture(WHITE, true);
     let white_lin = renderer.solid_texture(WHITE, false);
-    let flat_normal = renderer.solid_texture(FLAT_NORMAL, false);
+    let base_color = match &material.base_color_texture {
+      Some(TextureSource::Rgba {
+        width,
+        height,
+        pixels,
+      }) => renderer.rgba_texture(*width, *height, pixels, true),
+      _ => white_srgb.clone(),
+    };
+    let normal = match &material.normal_texture {
+      Some(TextureSource::Rgba {
+        width,
+        height,
+        pixels,
+      }) => renderer.rgba_texture(*width, *height, pixels, false),
+      _ => renderer.solid_texture(FLAT_NORMAL, false),
+    };
     let (uniform_buffer, bind_group) = Self::pbr_bind_group(
       renderer,
       material.double_sided,
-      &white_srgb,
-      &flat_normal,
+      material.is_transparent(),
+      &base_color,
+      &normal,
       &white_lin,
       &white_lin,
       &white_srgb,
@@ -224,6 +244,7 @@ impl Mesh {
       occlusion_strength: material.occlusion_strength,
       emissive: material.emissive,
       double_sided: material.double_sided,
+      transparent: material.is_transparent(),
       vertex_buffers,
       index_buffer,
       uniform_buffer,
@@ -236,6 +257,7 @@ impl Mesh {
   fn pbr_bind_group(
     renderer: &Renderer,
     double_sided: bool,
+    transparent: bool,
     base_color: &GpuTexture,
     normal: &GpuTexture,
     metallic_roughness: &GpuTexture,
@@ -245,7 +267,7 @@ impl Mesh {
     let uniform_buffer = renderer.create_uniform_buffer(PBR_UNIFORM_SIZE);
     let bind_group = renderer.create_bind_group(
       &renderer
-        .pipeline_pbr_for(double_sided)
+        .pipeline_pbr_for(double_sided, transparent)
         .get_bind_group_layout(1),
       &[
         GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&uniform_buffer)),
