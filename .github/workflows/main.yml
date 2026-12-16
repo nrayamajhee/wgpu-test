@@ -19,13 +19,13 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: taiki-e/install-action@v2
         with:
-          tool: trunk@0.21.14
+          tool: trunk@0.21.14, mdbook@0.5.4
       # Runs scripts/build-docs.nu (Trunk post_build hook).
       - uses: hustcer/setup-nu@v3
         with:
           version: "0.114.1"
       - name: Build app and docs
-        # Trunk.toml's post_build hook writes rustdoc to dist/docs.
+        # Trunk.toml's post_build hook writes mdBook to dist/docs and rustdoc to dist/docs/api.
         # Trunk automatically downloads wasm-bindgen matching Cargo.lock.
         run: trunk build --release --public-url /wgpu-test/
       - if: github.event_name != 'pull_request'

@@ -1,0 +1,23 @@
+[book]
+title = "wgpu-test Documentation"
+authors = ["nrayamajhee"]
+description = "Architecture, rendering pipelines, and geodesic quadtree planet LOD documentation for wgpu-test."
+language = "en"
+src = "."
+
+[build]
+build-dir = "../target/book"
+create-missing = false
+
+[output.html]
+default-theme = "navy"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/nrayamajhee/wgpu-test"
+edit-url-template = "https://github.com/nrayamajhee/wgpu-test/edit/main/docs/{path}"
+additional-css = ["theme/custom.css"]
+additional-js = ["theme/mermaid-init.js"]
+no-section-label = false
+
+[output.html.fold]
+enable = true
+level = 1

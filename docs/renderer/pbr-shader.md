@@ -1,6 +1,6 @@
 # PBR shader
 
-`src/core/pbr.wgsl`, the default pipeline for every mesh except the
+`src/renderer/pbr.wgsl`, the default pipeline for every mesh except the
 skybox. It implements the glTF 2.0 metallic-roughness material, lit by scene
 lights and the environment cube map. Overview in [shaders.md](shaders.md);
 skybox in [cubemap-shader.md](cubemap-shader.md).

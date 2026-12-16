@@ -1,4 +1,4 @@
-# Build rustdoc into dist/docs so it is served at <public_url>/docs/.
+# Build mdBook into dist/docs and rustdoc into dist/docs/api so they are served at <public_url>/docs/.
 [[hooks]]
 stage = "post_build"
 command = "nu"

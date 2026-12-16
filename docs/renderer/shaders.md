@@ -9,9 +9,9 @@ Overview of the render pipelines. Details live in:
 
 | Pipeline | File | Used for | Culling | Depth |
 |---|---|---|---|---|
-| PBR | `src/core/pbr.wgsl` | every mesh except the skybox | back faces | `Less`, writes |
-| Cube map | `src/core/shader_cube.wgsl` | skybox | front faces | `LessEqual`, no writes, drawn at depth 1 |
-| Mipmap | `src/core/mipmap.wgsl` | internal: generates texture mip levels | none | none |
+| PBR | `src/renderer/pbr.wgsl` | every mesh except the skybox | back faces (or none when `double_sided`) | `Less`, writes |
+| Cube map | `src/renderer/shader_cube.wgsl` | skybox | front faces | `LessEqual`, no writes, drawn at depth 1 |
+| Mipmap | `src/renderer/mipmap.wgsl` | internal: generates texture mip levels | none | none |
 
 `Renderer::render` picks the pipeline per mesh from its `MaterialType`
 (`Pbr` or `CubeMap`). Both drawing pipelines share one render pass and a
@@ -56,10 +56,11 @@ Lights beyond the limits are ignored.
 
 | Mesh | Material |
 |---|---|
-| Skybox (`Backdrop`) | cube map; also the environment every PBR surface reflects |
-| Ocean (`World`) | vertex-color albedo, roughness 0.25 |
-| Piano keys (`Device`) | ivory / black lacquer dielectric, roughness 0.2; pressed keys turn orange and glow |
-| Case (`Device`) | gray metal, roughness 0.35 |
+| Skybox (`Backdrop`) | cube map (`img/milkyway/`); also the environment every PBR surface reflects |
+| Planet terrain (`Planet` LOD leaves) | vertex-color lowland/highland albedo (`Mesh::new_solid`), roughness 0.85 |
+| Hydrosphere (`Planet`) | deep blue water sphere (`R = 1000`), roughness 0.2, double-sided |
+| Space Shuttle (`Shuttle`) | glTF 2.0 metallic-roughness PBR materials (`orbiter_space_shuttle_ov-103_discovery.glb`) |
+| Player capsule (`Player`) | solid PBR dielectric (body, head, nose), roughness 0.35 |
 
-Lit by a warm sun and a faint blue ambient (`World`), plus a point lamp in
-front of the piano (`Device`).
+Lit by a warm sun (`Sun`) and a faint blue ambient (`Ambient`) attached under
+the `"planet"` scene group.

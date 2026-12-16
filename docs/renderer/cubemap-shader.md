@@ -1,12 +1,12 @@
 # Cube map (skybox) shader
 
-`src/core/shader_cube.wgsl`, drawn with the cube map pipeline
+`src/renderer/shader_cube.wgsl`, drawn with the cube map pipeline
 (`Renderer::pipeline_cubemap`). Overview in [shaders.md](shaders.md);
 PBR in [pbr-shader.md](pbr-shader.md).
 
 ## How it works
 
-- **Mesh:** `things::Backdrop` builds an icosphere, scales it by 10000 and
+- **Mesh:** `world::Backdrop` builds an icosphere, scales it by 10000 and
   gives it `Material::cubemap` with six face images from `img/milkyway/`
   (order +x, −x, +y, −y, +z, −z).
 - **Texture:** the six images are copied into one 6-layer `rgba8unorm-srgb`

@@ -1,0 +1,24 @@
+/* Make SVG wireframe diagrams and Mermaid blocks fit cleanly across viewports */
+.content main img[src$=".svg"] {
+  display: block;
+  width: 100%;
+  max-width: 960px;
+  height: auto;
+  margin: 1.5rem auto;
+  border-radius: 10px;
+}
+
+.mermaid {
+  display: flex;
+  justify-content: center;
+  margin: 1.5rem 0;
+  padding: 1rem;
+  border-radius: 10px;
+  background: rgba(13, 17, 23, 0.45);
+  overflow-x: auto;
+}
+
+html.light .mermaid,
+html.rust .mermaid {
+  background: rgba(15, 23, 42, 0.04);
+}
