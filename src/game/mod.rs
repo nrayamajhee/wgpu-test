@@ -1,4 +1,12 @@
-//! Gameplay: the player and its car. Not wired into `main` yet.
+//! Gameplay: the [`Player`] capsule and [`Shuttle`].
 
-pub mod car;
-pub mod player;
+#[doc(hidden)]
+mod player;
+#[doc(hidden)]
+mod shuttle;
+
+#[doc(inline)]
+#[allow(unused_imports)]
+pub use player::{MovementSpeed, Player};
+#[doc(inline)]
+pub use shuttle::Shuttle;

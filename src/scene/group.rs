@@ -3,12 +3,12 @@
 use nalgebra::Similarity3;
 use rapier3d::prelude::{Collider, RigidBody};
 
-use crate::core::Mesh;
 use crate::lights::Light;
+use crate::renderer::Mesh;
 
 /// A named tree of scene content, built up front and inserted with
-/// [`Scene::add_group`](crate::core::Scene::add_group) or
-/// [`Scene::add_group_to`](crate::core::Scene::add_group_to).
+/// [`Scene::add_group`](crate::scene::Scene::add_group) or
+/// [`Scene::add_group_to`](crate::scene::Scene::add_group_to).
 ///
 /// Every part is optional, so one type covers all cases:
 /// - empty node (transform only), e.g. a pivot for children

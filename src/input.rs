@@ -6,7 +6,7 @@
 //! within one frame still shows up as [`just_pressed`](InputState::just_pressed).
 //!
 //! UI concerns (pause, fullscreen, resize) stay in
-//! [`AppState`](crate::core::AppState) and don't go through here.
+//! [`AppState`](crate::ui::AppState) and don't go through here.
 
 use std::cell::RefCell;
 use std::collections::HashSet;

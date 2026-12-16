@@ -1,4 +1,5 @@
-//! WebGPU setup, pipelines and per-frame drawing.
+//! WebGPU rendering: setup, pipelines, meshes, geometry, materials, textures,
+//! glTF loading and the orbit camera ([`Viewport`]).
 //!
 //! Pipelines (see `docs/shaders.md`):
 //! - **PBR** (`pbr.wgsl`): every regular mesh; lit by scene [lights](crate::lights)
@@ -9,10 +10,34 @@
 //! The canvas is rendered through an `-srgb` view, so shaders output linear
 //! color and the GPU encodes it.
 
+#[doc(hidden)]
+mod geometry;
+#[doc(hidden)]
+mod gltf;
+#[doc(hidden)]
+mod material;
+#[doc(hidden)]
+mod mesh;
+#[doc(hidden)]
+mod textures;
+#[doc(hidden)]
+mod viewport;
+
+#[doc(inline)]
+pub use geometry::Geometry;
+#[doc(inline)]
+pub use material::{Material, MaterialType, TextureSource};
+#[doc(inline)]
+#[allow(unused_imports)]
+pub use mesh::{Mesh, CUBEMAP_UNIFORM_SIZE, PBR_UNIFORM_SIZE};
+#[doc(inline)]
+pub use textures::{Mipmapper, TextureCache};
+#[doc(inline)]
+pub use viewport::Viewport;
+
 use std::cell::RefCell;
 
-use crate::core::textures::{Mipmapper, TextureCache};
-use crate::core::{MaterialType, Scene, Viewport};
+use crate::scene::Scene;
 use crate::lights::{Light, MAX_POINT_LIGHTS, MAX_SUNS};
 use crate::utils::iter_to_array;
 use gloo_utils::format::JsValueSerdeExt;
@@ -58,8 +83,10 @@ pub struct Renderer {
   device: GpuDevice,
   /// `-srgb` view format of the canvas, used as the render target format.
   surface_format: GpuTextureFormat,
-  /// PBR mesh pipeline.
+  /// PBR mesh pipeline (back-face culled).
   pipeline_pbr: GpuRenderPipeline,
+  /// PBR mesh pipeline with culling disabled (for double-sided surfaces like water).
+  pipeline_pbr_double_sided: GpuRenderPipeline,
   /// Skybox (cube map) pipeline.
   pipeline_cubemap: GpuRenderPipeline,
   /// Depth/stencil target sized to the canvas. Kept alive for `depth_attachment`.
@@ -76,6 +103,8 @@ pub struct Renderer {
   frame_buffer: GpuBuffer,
   /// PBR group 0: `frame_buffer`, sampler, environment cube.
   frame_bind_group: GpuBindGroup,
+  /// PBR group 0 for `pipeline_pbr_double_sided`.
+  frame_bind_group_double_sided: GpuBindGroup,
   /// Cube texture reflected by PBR surfaces: the scene's skybox once
   /// loaded, a black 1×1 cube until then.
   environment: GpuTexture,
@@ -210,19 +239,29 @@ impl Renderer {
     render_pass_descriptor.depth_stencil_attachment(&depth_attachment);
 
     use GpuVertexFormat::{Float32x2, Float32x3, Float32x4};
+    let pbr_buffers: &[BufferLayout] = &[
+      (12., &[(Float32x3, 0)]), // position
+      (12., &[(Float32x3, 1)]), // normal
+      (16., &[(Float32x4, 2)]), // tangent
+      (8., &[(Float32x2, 3)]),  // uv
+      (12., &[(Float32x3, 4)]), // color
+    ];
     let pipeline_pbr = Self::create_pipeline(
       &device,
       "PBR pipeline",
       include_str!("pbr.wgsl"),
-      &[
-        (12., &[(Float32x3, 0)]), // position
-        (12., &[(Float32x3, 1)]), // normal
-        (16., &[(Float32x4, 2)]), // tangent
-        (8., &[(Float32x2, 3)]),  // uv
-        (12., &[(Float32x3, 4)]), // color
-      ],
+      pbr_buffers,
       surface_format,
       GpuCullMode::Back,
+      Some((GpuCompareFunction::Less, true)),
+    );
+    let pipeline_pbr_double_sided = Self::create_pipeline(
+      &device,
+      "PBR double-sided pipeline",
+      include_str!("pbr.wgsl"),
+      pbr_buffers,
+      surface_format,
+      GpuCullMode::None,
       Some((GpuCompareFunction::Less, true)),
     );
     // Skybox sits at depth 1 (the far plane): drawn wherever nothing else
@@ -255,6 +294,13 @@ impl Renderer {
     let environment = TextureCache::solid(&device, [0, 0, 0, 255], true, 6);
     let frame_bind_group =
       Self::frame_bind_group(&device, &pipeline_pbr, &frame_buffer, &sampler, &environment);
+    let frame_bind_group_double_sided = Self::frame_bind_group(
+      &device,
+      &pipeline_pbr_double_sided,
+      &frame_buffer,
+      &sampler,
+      &environment,
+    );
 
     Ok(Self {
       canvas,
@@ -262,6 +308,7 @@ impl Renderer {
       device,
       surface_format,
       pipeline_pbr,
+      pipeline_pbr_double_sided,
       pipeline_cubemap,
       depth_texture,
       color_attachment,
@@ -270,6 +317,7 @@ impl Renderer {
       sampler,
       frame_buffer,
       frame_bind_group,
+      frame_bind_group_double_sided,
       environment,
       textures: RefCell::new(TextureCache::default()),
       mipmapper,
@@ -306,6 +354,13 @@ impl Renderer {
       &self.sampler,
       &environment,
     );
+    self.frame_bind_group_double_sided = Self::frame_bind_group(
+      &self.device,
+      &self.pipeline_pbr_double_sided,
+      &self.frame_buffer,
+      &self.sampler,
+      &environment,
+    );
     self.environment = environment;
   }
 
@@ -321,9 +376,21 @@ impl Renderer {
   pub fn device(&self) -> &GpuDevice {
     &self.device
   }
-  /// PBR pipeline (for bind group layouts).
-  pub fn pipeline_pbr(&self) -> &GpuRenderPipeline {
-    &self.pipeline_pbr
+  /// PBR pipeline for single- or double-sided meshes (for bind group layouts).
+  pub fn pipeline_pbr_for(&self, double_sided: bool) -> &GpuRenderPipeline {
+    if double_sided {
+      &self.pipeline_pbr_double_sided
+    } else {
+      &self.pipeline_pbr
+    }
+  }
+  /// PBR frame bind group matching `pipeline_pbr_for(double_sided)`.
+  fn frame_bind_group_for(&self, double_sided: bool) -> &GpuBindGroup {
+    if double_sided {
+      &self.frame_bind_group_double_sided
+    } else {
+      &self.frame_bind_group
+    }
   }
   /// Cube map pipeline (for bind group layouts).
   pub fn pipeline_cubemap(&self) -> &GpuRenderPipeline {
@@ -381,8 +448,8 @@ impl Renderer {
             .to_vec()
         }
         MaterialType::Pbr => {
-          pass.set_pipeline(&self.pipeline_pbr);
-          pass.set_bind_group(0, Some(&self.frame_bind_group));
+          pass.set_pipeline(self.pipeline_pbr_for(mesh.double_sided));
+          pass.set_bind_group(0, Some(self.frame_bind_group_for(mesh.double_sided)));
           pass.set_bind_group(1, Some(&mesh.bind_groups[0]));
           let (c, e) = (mesh.color, mesh.emissive);
           let mut data = transform.to_homogeneous().as_slice().to_vec();
@@ -457,7 +524,7 @@ impl Renderer {
 
   /// Resizes the canvas and depth texture to `(width, height)`, if different
   /// from the current size. Call every frame with
-  /// [`AppState::size`](crate::core::AppState::size).
+  /// [`AppState::size`](crate::ui::AppState::size).
   pub fn fit(&mut self, (width, height): (u32, u32)) {
     let (width, height) = (width.max(1), height.max(1));
     if (width, height) == (self.canvas.width(), self.canvas.height()) {

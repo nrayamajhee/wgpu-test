@@ -2,7 +2,7 @@
 
 use nalgebra::{Unit, Vector3};
 
-use crate::core::Color;
+use crate::renderer::Color;
 
 /// Directional light: parallel rays with no falloff, like sunlight.
 pub struct Sun {

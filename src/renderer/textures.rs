@@ -18,7 +18,7 @@ use web_sys::{
   GpuTextureViewDimension, ImageBitmap, Response,
 };
 
-use crate::core::{Rect, Renderer, TextureSource};
+use crate::renderer::{Rect, Renderer, TextureSource};
 use crate::utils::iter_to_array;
 
 /// Uploaded textures keyed by source and color space.

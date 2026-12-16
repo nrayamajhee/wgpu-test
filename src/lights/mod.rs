@@ -1,5 +1,5 @@
 //! Light sources. Attach one to a scene node with
-//! [`Group::with_light`](crate::core::Group::with_light); the renderer
+//! [`Group::with_light`](crate::scene::Group::with_light); the renderer
 //! gathers them every frame.
 //!
 //! | Type | Placement from its node |
@@ -8,12 +8,18 @@
 //! | [`Sun`] | direction is rotated by the node's world rotation |
 //! | [`PointLight`] | position is the node's world translation |
 
+#[doc(hidden)]
 mod ambient;
+#[doc(hidden)]
 mod point;
+#[doc(hidden)]
 mod sun;
 
+#[doc(inline)]
 pub use ambient::Ambient;
+#[doc(inline)]
 pub use point::PointLight;
+#[doc(inline)]
 pub use sun::Sun;
 
 /// Most suns the PBR shader evaluates; extras are ignored.

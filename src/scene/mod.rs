@@ -1,20 +1,28 @@
-//! Scene graph and physics world.
+//! Scene graph, node hierarchy, detached [`Group`] builders and Rapier physics.
 //!
 //! Nodes are keyed by unique string ids. Each node may have a local
 //! transform, a [`Mesh`], a [`Light`], a rigid body and a collider. Content is added via
 //! [`Group`]s; see [`Scene::add_group`].
 
+#[doc(hidden)]
+mod group;
+
+#[doc(inline)]
+pub use group::Group;
+
 use std::collections::HashMap;
 
-use crate::core::{Group, Mesh};
 use crate::lights::Light;
-use nalgebra::{vector, Similarity3};
+use crate::renderer::Mesh;
+use nalgebra::{vector, Isometry3, Point3, Similarity3, Vector3};
 use rapier3d::{
   dynamics::RigidBodyHandle,
-  geometry::BroadPhaseMultiSap,
+  geometry::{Ball, BroadPhaseMultiSap},
+  parry::query::ShapeCastOptions,
   prelude::{
     CCDSolver, ColliderHandle, ColliderSet, ImpulseJointSet, IntegrationParameters, IslandManager,
-    MultibodyJointSet, NarrowPhase, PhysicsPipeline, RigidBody, RigidBodySet,
+    MultibodyJointSet, NarrowPhase, PhysicsPipeline, QueryFilter, QueryPipeline, Ray, RigidBody,
+    RigidBodySet,
   },
 };
 use wasm_bindgen::JsValue;
@@ -65,6 +73,8 @@ pub struct Scene {
   multibody_joint_set: MultibodyJointSet,
   /// Rapier: continuous collision detection.
   ccd_solver: CCDSolver,
+  /// Rapier: spatial queries (raycasts).
+  query_pipeline: QueryPipeline,
 }
 
 impl Default for Scene {
@@ -93,6 +103,7 @@ impl Scene {
       impulse_joint_set: ImpulseJointSet::new(),
       multibody_joint_set: MultibodyJointSet::new(),
       ccd_solver: CCDSolver::new(),
+      query_pipeline: QueryPipeline::new(),
     }
   }
 
@@ -197,6 +208,58 @@ impl Scene {
     Ok(())
   }
 
+  /// Removes node `id` and its entire subtree from the scene (including meshes,
+  /// lights, rigid bodies and colliders) and returns it as a detached [`Group`]
+  /// that can be re-inserted later with [`Scene::add_group`].
+  pub fn take_group(&mut self, id: &str) -> Option<Group> {
+    let parent = self.nodes.get(id)?.parent.clone();
+    if let Some(parent_id) = parent {
+      if let Some(parent_node) = self.nodes.get_mut(&parent_id) {
+        parent_node.children.retain(|c| c != id);
+      }
+    }
+    let group = self.take_node_recursive(id)?;
+    self.query_pipeline.update(&self.collider_set);
+    Some(group)
+  }
+
+  /// Recursively extracts node `id` and its children into a [`Group`].
+  fn take_node_recursive(&mut self, id: &str) -> Option<Group> {
+    let node = self.nodes.remove(id)?;
+    let transform = self.transforms.remove(id).unwrap_or_else(Similarity3::identity);
+    let mesh = self.meshes.remove(id);
+    let light = self.lights.remove(id);
+    let collider = self.c_handles.remove(id).and_then(|h| {
+      self
+        .collider_set
+        .remove(h, &mut self.island_manager, &mut self.rigid_body_set, false)
+    });
+    let body = self.r_handles.remove(id).and_then(|h| {
+      self.rigid_body_set.remove(
+        h,
+        &mut self.island_manager,
+        &mut self.collider_set,
+        &mut self.impulse_joint_set,
+        &mut self.multibody_joint_set,
+        false,
+      )
+    });
+    let children = node
+      .children
+      .into_iter()
+      .filter_map(|child_id| self.take_node_recursive(&child_id))
+      .collect();
+    Some(Group {
+      name: node.id,
+      transform,
+      mesh,
+      body,
+      collider,
+      light,
+      children,
+    })
+  }
+
   /// All meshes paired with their world transforms, for rendering.
   pub fn meshes(&self) -> Vec<(&Mesh, Similarity3<f32>)> {
     Self::collect(&self.meshes, self.world_transforms())
@@ -294,6 +357,7 @@ impl Scene {
       &(),
       &(),
     );
+    self.query_pipeline.update(&self.collider_set);
   }
 
   /// Transform of a node relative to its parent.
@@ -327,5 +391,76 @@ impl Scene {
   pub fn get_body_mut(&mut self, key: &str) -> Option<&mut RigidBody> {
     let handle = self.r_handles.get(key)?;
     self.rigid_body_set.get_mut(*handle)
+  }
+
+  /// Whether node `key`'s collider currently has an active contact with any
+  /// other collider (used for ground detection).
+  pub fn has_contact(&self, key: &str) -> bool {
+    let Some(&handle) = self.c_handles.get(key) else {
+      return false;
+    };
+    self
+      .narrow_phase
+      .contact_pairs_with(handle)
+      .any(|pair| pair.has_any_active_contact)
+  }
+
+  /// Casts a ray from `origin` along `direction` up to `max_distance`,
+  /// ignoring `exclude_node`'s collider. Returns the hit distance along
+  /// `direction`, if any.
+  pub fn cast_ray(
+    &self,
+    origin: Point3<f32>,
+    direction: Vector3<f32>,
+    max_distance: f32,
+    exclude_node: Option<&str>,
+  ) -> Option<f32> {
+    let filter = match exclude_node.and_then(|id| self.c_handles.get(id).copied()) {
+      Some(handle) => QueryFilter::default().exclude_collider(handle),
+      None => QueryFilter::default(),
+    };
+    let ray = Ray::new(origin, direction);
+    self
+      .query_pipeline
+      .cast_ray(
+        &self.rigid_body_set,
+        &self.collider_set,
+        &ray,
+        max_distance,
+        true,
+        filter,
+      )
+      .map(|(_, toi)| toi)
+  }
+
+  /// Sweeps a sphere of `radius` from `origin` along unit `direction` up to
+  /// `max_distance`, ignoring `exclude_node`'s collider. Returns the hit
+  /// distance along `direction`, if any.
+  pub fn cast_sphere(
+    &self,
+    origin: Point3<f32>,
+    direction: Vector3<f32>,
+    radius: f32,
+    max_distance: f32,
+    exclude_node: Option<&str>,
+  ) -> Option<f32> {
+    let filter = match exclude_node.and_then(|id| self.c_handles.get(id).copied()) {
+      Some(handle) => QueryFilter::default().exclude_collider(handle),
+      None => QueryFilter::default(),
+    };
+    let shape = Ball::new(radius);
+    let pos = Isometry3::translation(origin.x, origin.y, origin.z);
+    self
+      .query_pipeline
+      .cast_shape(
+        &self.rigid_body_set,
+        &self.collider_set,
+        &pos,
+        &direction,
+        &shape,
+        ShapeCastOptions::with_max_time_of_impact(max_distance),
+        filter,
+      )
+      .map(|(_, hit)| hit.time_of_impact)
   }
 }

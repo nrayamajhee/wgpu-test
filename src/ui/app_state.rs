@@ -5,14 +5,14 @@ use gloo_utils::window;
 use std::rc::Rc;
 use web_sys::HtmlCanvasElement;
 
-use crate::core::renderer::get_window_dimension;
+use crate::renderer::get_window_dimension;
 
 /// Reactive UI state: pause, fullscreen and canvas size.
 ///
 /// The UI layer and browser listeners **write** here; nothing in the UI
 /// touches the renderer. The frame loop **reads** it every frame and applies
-/// changes: the [`Renderer`](crate::core::Renderer) and
-/// [`Viewport`](crate::core::Viewport) resize when [`size`](AppState::size)
+/// changes: the [`Renderer`](crate::renderer::Renderer) and
+/// [`Viewport`](crate::renderer::Viewport) resize when [`size`](AppState::size)
 /// changes, and simulation stops while [`paused`](AppState::paused).
 /// Signals also drive the [`PauseMenu`](crate::ui::PauseMenu) markup via
 /// fluid effects.

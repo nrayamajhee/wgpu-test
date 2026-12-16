@@ -156,8 +156,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
   let roughness = clamp(object.params.y * mr_sample.g, 0.04, 1.0);
   let occlusion = mix(1.0, occlusion_sample, object.params.w);
 
-  // Normal: perturb by the normal map in tangent space, if a tangent exists.
-  let geometric_n = normalize(in.normal);
+  // Flat shading: derive the face normal per triangle from world-space derivatives.
+  // In WebGPU framebuffer space (+X right, +Y down), dpdy × dpdx points outward
+  // for CCW front faces. Perturb by the normal map in tangent space if present.
+  let face = cross(dpdy(in.world_position), dpdx(in.world_position));
+  let geometric_n = select(normalize(in.normal), normalize(face), dot(face, face) > 1e-12);
   let t = in.tangent.xyz - geometric_n * dot(geometric_n, in.tangent.xyz);
   let has_tangent = dot(t, t) > 1e-12;
   let tangent = normalize(select(vec3(1.0, 0.0, 0.0), t, has_tangent));

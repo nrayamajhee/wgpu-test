@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use crate::core::Color;
+use crate::renderer::Color;
 
 /// Which pipeline draws a mesh.
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -26,7 +26,7 @@ pub enum TextureSource {
   Bytes(Rc<[u8]>),
 }
 
-/// Surface description consumed by [`Mesh::new`](crate::core::Mesh::new).
+/// Surface description consumed by [`Mesh::new`](crate::renderer::Mesh::new).
 ///
 /// PBR values follow glTF metallic-roughness: each factor multiplies its
 /// texture, and missing textures act as white (flat for normals). The
@@ -63,6 +63,8 @@ pub struct Material {
   pub emissive_texture: Option<TextureSource>,
   /// Emissive factor (linear RGB, alpha unused); black = no emission.
   pub emissive: Color,
+  /// Disables back-face culling so both sides of triangles are rendered.
+  pub double_sided: bool,
   /// Six face URLs (+x −x +y −y +z −z), for [`MaterialType::CubeMap`] only.
   pub cubemap_faces: Vec<String>,
 }
@@ -85,6 +87,7 @@ impl Material {
       occlusion_strength: 1.,
       emissive_texture: None,
       emissive: Color::rgb(0., 0., 0.),
+      double_sided: false,
       cubemap_faces: vec![],
     }
   }
@@ -166,6 +169,12 @@ impl Material {
   /// defaults to black, so set both).
   pub fn with_emissive_texture(mut self, source: TextureSource) -> Self {
     self.emissive_texture = Some(source);
+    self
+  }
+
+  /// Renders both front and back faces when `double_sided` is `true`.
+  pub fn with_double_sided(mut self, double_sided: bool) -> Self {
+    self.double_sided = double_sided;
     self
   }
 }
