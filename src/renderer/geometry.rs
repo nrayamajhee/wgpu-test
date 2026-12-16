@@ -50,7 +50,7 @@ impl Geometry {
   /// Box centred on the origin with `[width, height, depth]` along X, Y, Z,
   /// with flat per-face normals.
   ///
-  /// Use this for non-uniform shapes: [`Group`](crate::core::Group)
+  /// Use this for non-uniform shapes: [`Group`](crate::scene::Group)
   /// transforms only support uniform scale.
   pub fn cuboid([width, height, depth]: [f32; 3]) -> Self {
     let mut geometry = Self::from_genmesh(&genmesh::generators::Cube::new());
@@ -72,6 +72,61 @@ impl Geometry {
       normals: vec![[0., 1., 0.]; 4],
       tangents: vec![],
       indices: vec![0, 2, 1, 0, 3, 2],
+    }
+  }
+
+  /// Y-aligned capsule centred on the origin: a cylinder of height
+  /// `2 * half_height` capped by hemispheres of `radius` (total height
+  /// `2 * (half_height + radius)`), matching Rapier's `capsule_y`.
+  pub fn capsule(radius: f32, half_height: f32) -> Self {
+    const SEGMENTS: usize = 24;
+    const RINGS: usize = 8;
+
+    let mut vertices = Vec::new();
+    let mut normals = Vec::new();
+    let mut push_ring = |theta: f32, y_offset: f32| {
+      let (sin_t, cos_t) = theta.sin_cos();
+      for s in 0..=SEGMENTS {
+        let phi = std::f32::consts::TAU * (s as f32 / SEGMENTS as f32);
+        let (sin_p, cos_p) = phi.sin_cos();
+        let nx = sin_t * cos_p;
+        let ny = cos_t;
+        let nz = sin_t * sin_p;
+        vertices.push([nx * radius, ny * radius + y_offset, nz * radius]);
+        normals.push([nx, ny, nz]);
+      }
+    };
+
+    // Top hemisphere: north pole (0) down to top equator (PI/2).
+    for r in 0..=RINGS {
+      let theta = std::f32::consts::FRAC_PI_2 * (r as f32 / RINGS as f32);
+      push_ring(theta, half_height);
+    }
+    // Bottom hemisphere: bottom equator (PI/2) down to south pole (PI).
+    // The strip between the last top ring and first bottom ring forms the cylinder.
+    for r in 0..=RINGS {
+      let theta = std::f32::consts::FRAC_PI_2 * (1. + r as f32 / RINGS as f32);
+      push_ring(theta, -half_height);
+    }
+
+    let stride = (SEGMENTS + 1) as u32;
+    let total_rings = 2 * RINGS + 2;
+    let mut indices = Vec::with_capacity((total_rings - 1) * SEGMENTS * 6);
+    for r in 0..(total_rings - 1) as u32 {
+      for s in 0..SEGMENTS as u32 {
+        let i00 = r * stride + s;
+        let i01 = i00 + 1;
+        let i10 = (r + 1) * stride + s;
+        let i11 = i10 + 1;
+        indices.extend_from_slice(&[i00, i01, i10, i01, i11, i10]);
+      }
+    }
+
+    Geometry {
+      vertices,
+      normals,
+      tangents: vec![],
+      indices,
     }
   }
 
@@ -145,5 +200,36 @@ impl Geometry {
         }
       })
       .collect();
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn capsule_has_expected_bounds_and_outward_winding() {
+    let radius = 0.5;
+    let half_height = 0.75;
+    let geo = Geometry::capsule(radius, half_height);
+
+    assert_eq!(geo.vertices.len(), geo.normals.len());
+    assert!(!geo.indices.is_empty());
+
+    let max_y = geo.vertices.iter().map(|v| v[1]).fold(f32::NEG_INFINITY, f32::max);
+    let min_y = geo.vertices.iter().map(|v| v[1]).fold(f32::INFINITY, f32::min);
+    assert!((max_y - (half_height + radius)).abs() < 1e-5);
+    assert!((min_y + (half_height + radius)).abs() < 1e-5);
+
+    for [a, b, c] in geo.triangles() {
+      let [pa, pb, pc] = [a, b, c].map(|i| Vector3::from(geo.vertices[i]));
+      let face = (pb - pa).cross(&(pc - pa));
+      if face.norm() < 1e-8 {
+        continue;
+      }
+      let avg_normal =
+        Vector3::from(geo.normals[a]) + Vector3::from(geo.normals[b]) + Vector3::from(geo.normals[c]);
+      assert!(face.dot(&avg_normal) > 0., "triangle [{a}, {b}, {c}] is wound inward");
+    }
   }
 }

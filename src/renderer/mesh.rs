@@ -1,7 +1,7 @@
 //! GPU-uploaded drawables. See [`Mesh`].
 //!
 //! Flow: build a [`Geometry`] + [`Material`] → [`Mesh::new`] uploads them →
-//! add the mesh to a [`Group`](crate::core::Group).
+//! add the mesh to a [`Group`](crate::scene::Group).
 
 use wasm_bindgen::JsValue;
 use web_sys::{
@@ -9,7 +9,7 @@ use web_sys::{
   GpuTextureViewDescriptor, GpuTextureViewDimension,
 };
 
-use crate::core::{Color, Geometry, Material, MaterialType, Renderer};
+use crate::renderer::{Color, Geometry, Material, MaterialType, Renderer};
 
 /// Size of a PBR mesh's uniform block (`Object` in `pbr.wgsl`): model
 /// matrix, base color, `[metallic, roughness, normal_scale, occlusion_strength]`
@@ -53,6 +53,8 @@ pub struct Mesh {
   pub occlusion_strength: f32,
   /// Emissive factor, written to uniforms every frame.
   pub emissive: Color,
+  /// Whether back-face culling is disabled for this mesh.
+  pub double_sided: bool,
   /// Vertex buffers in slot order (see table above).
   pub vertex_buffers: Vec<GpuBuffer>,
   /// `u32` triangle indices.
@@ -143,7 +145,9 @@ impl Mesh {
 
         let uniform_buffer = renderer.create_uniform_buffer(PBR_UNIFORM_SIZE);
         let bind_group = renderer.create_bind_group(
-          &renderer.pipeline_pbr().get_bind_group_layout(1),
+          &renderer
+            .pipeline_pbr_for(material.double_sided)
+            .get_bind_group_layout(1),
           &[
             GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&uniform_buffer)),
             GpuBindGroupEntry::new(1, renderer.texture_sampler()),
@@ -168,6 +172,7 @@ impl Mesh {
       normal_scale: material.normal_scale,
       occlusion_strength: material.occlusion_strength,
       emissive: material.emissive,
+      double_sided: material.double_sided,
       vertex_buffers,
       index_buffer,
       uniform_buffer,

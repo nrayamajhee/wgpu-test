@@ -7,7 +7,7 @@ use fluid_macro::html;
 use wasm_bindgen::prelude::*;
 use web_sys::Element;
 
-use crate::core::AppState;
+use crate::ui::AppState;
 
 /// Overlay with **Resume**, **fullscreen toggle** and **Documentation** buttons.
 ///

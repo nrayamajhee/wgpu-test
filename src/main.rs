@@ -4,20 +4,17 @@
 //!
 //! ## Modules
 //!
-//! - [`core`] — engine:
-//!   - [`Renderer`] owns the WebGPU device, PBR and skybox pipelines and canvas,
-//!     and draws a [`Scene`] (see `docs/shaders.md`).
-//!   - [`Scene`] is a node tree of transforms, meshes, lights and Rapier physics objects.
-//!   - [`Group`](core::Group) is detached scene content, inserted with [`Scene::add_group`].
-//!   - [`Viewport`] is an orbit camera, driven by mouse input each frame.
-//!   - [`EventQueue`] and [`InputState`] carry scene input
-//!     (see [Data flow](#data-flow)).
-//!   - [`AppState`] holds pause, fullscreen and canvas size, written by the UI
-//!     and applied to the renderer by the frame loop.
+//! - [`renderer`] — WebGPU rendering: [`Renderer`], [`Mesh`](renderer::Mesh),
+//!   [`Geometry`](renderer::Geometry), [`Material`](renderer::Material),
+//!   textures, glTF loading and the orbit camera ([`Viewport`]).
+//! - [`scene`] — [`Scene`] node graph, [`Group`](scene::Group) builders and
+//!   Rapier physics.
+//! - [`input`] — [`EventQueue`] and [`InputState`] carrying scene input
+//!   (see [Data flow](#data-flow)).
 //! - [`lights`] — sun, point and ambient lights, attached to scene nodes.
-//! - [`things`] — scene content builders ([`World`], [`Device`], a playable piano).
-//! - [`game`] — player and car (not wired in yet).
-//! - [`ui`] — DOM overlays ([`PauseMenu`]).
+//! - [`world`] — world environment builders ([`Planet`], [`Backdrop`](world::Backdrop)).
+//! - [`game`] — [`Player`] capsule and [`Shuttle`].
+//! - [`ui`] — DOM overlays ([`PauseMenu`]) and shared [`AppState`].
 //! - [`utils`] — small helpers.
 //!
 //! ## Data flow
@@ -25,7 +22,7 @@
 //! ```text
 //! browser events ──► EventQueue ──(drained per frame)──► InputState
 //!                                                           │
-//!   run_loop: Viewport::update, Device::update, physics ◄───┘ ──► render
+//!   run_loop: Viewport::update, Player::update, physics ◄───┘ ──► render
 //!
 //! UI (fluid) / browser ──► AppState (paused, fullscreen, size)
 //!                              │ read every frame
@@ -40,23 +37,27 @@
 //!
 //! See [`run_loop`]: apply queued events → apply [`AppState`] (resize the
 //! renderer and camera) →
-//! (if not paused) orbit/zoom, update the [`Device`], step physics, follow
-//! the device → render.
+//! (if not paused) orbit/zoom, update the [`Player`], step physics, follow
+//! the player → render.
 
-// Content constructors like `World::new` intentionally return a `Group`.
+// Content constructors like `Planet::new` intentionally return a `Group`.
 #![allow(clippy::new_ret_no_self)]
 
-mod core;
-#[allow(dead_code)]
 mod game;
+mod input;
 mod lights;
-mod things;
+mod renderer;
+mod scene;
 mod ui;
 mod utils;
+mod world;
 
-use crate::core::{AppState, EventQueue, InputState, Renderer, Scene, Viewport};
-use things::{Device, World};
-use ui::PauseMenu;
+use game::{Player, Shuttle};
+use input::{EventQueue, InputState};
+use renderer::{Renderer, Viewport};
+use scene::Scene;
+use ui::{AppState, PauseMenu};
+use world::Planet;
 
 use fluid::{on_animation_frame, Context};
 use gloo_console::log;
@@ -84,12 +85,14 @@ async fn async_main() -> Result<(), JsValue> {
   let renderer = Renderer::new().await?;
 
   let mut viewport = Viewport::new(renderer.canvas());
-  viewport.set_min_distance(1.);
-  viewport.set_max_distance(World::RADIUS);
+  viewport.set_min_distance(0.5);
+  viewport.set_max_distance(Planet::RADIUS);
 
   let mut scene = Scene::new();
-  scene.add_group(World::new(&renderer).await?)?;
-  scene.add_group(Device::new(&renderer).await?)?;
+  scene.add_group(Planet::new(&renderer).await?)?;
+  scene.add_group(Player::group(&renderer).await?)?;
+  scene.add_group(Shuttle::new(&renderer).await?)?;
+  let player = Player::new(Player::NODE, Planet::CENTER.into());
 
   let events = EventQueue::new();
   events.register();
@@ -102,21 +105,22 @@ async fn async_main() -> Result<(), JsValue> {
   body().append_child(&pause_menu)?;
 
   // Run
-  run_loop(scene, viewport, events, renderer, app_state);
+  run_loop(scene, player, viewport, events, renderer, app_state);
   Ok(())
 }
 
-/// Starts the per-frame loop, which owns the `renderer`, `scene`, `viewport`
-/// and input.
+/// Starts the per-frame loop, which owns the `renderer`, `scene`, `player`,
+/// `viewport` and input.
 ///
 /// Each frame: drain `events` into [`InputState`], apply [`AppState`] (the
 /// renderer and camera resize when its size changed), and render. While not paused, also orbit/zoom the camera, update
-/// the [`Device`], step physics and follow the device.
+/// the [`Player`], step physics and follow the player.
 ///
 /// Input is applied even while paused, so keys released during the pause
 /// aren't stuck down afterwards.
 fn run_loop(
   mut scene: Scene,
+  mut player: Player,
   mut viewport: Viewport,
   events: EventQueue,
   mut renderer: Renderer,
@@ -132,12 +136,14 @@ fn run_loop(
       viewport.fit(size);
       viewport.update(&input, paused);
       if !paused {
-        Device::update(&mut scene, &input);
+        player.update(&mut scene, &viewport, &input);
         scene.physics();
         scene.sync_transforms();
-        if let Some(target) = scene.world_transform(Device::NODE) {
+        let active = player.active_node();
+        if let Some(target) = scene.world_transform(active) {
           viewport.follow(target.isometry);
         }
+        viewport.resolve_collision(&scene, Some(active));
       }
       renderer.render(&scene, &viewport);
     },

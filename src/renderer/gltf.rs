@@ -5,7 +5,7 @@ use std::rc::Rc;
 use gltf::mesh::util::ReadIndices;
 use nalgebra::{Matrix4, Similarity, Similarity3, Translation3, UnitQuaternion, Vector3};
 
-use crate::core::{Color, Geometry, Material, TextureSource};
+use crate::renderer::{Color, Geometry, Material, TextureSource};
 
 /// Embedded buffers and images of a glTF file, indexed like the document.
 struct Sources {

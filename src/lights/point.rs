@@ -1,6 +1,6 @@
 //! See [`PointLight`].
 
-use crate::core::Color;
+use crate::renderer::Color;
 
 /// Omnidirectional light at its node's position.
 ///

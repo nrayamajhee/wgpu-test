@@ -1,0 +1,327 @@
+//! Orbit camera. See [`Viewport`].
+
+use nalgebra::{Isometry3, Matrix4, Perspective3, Point3, Unit, UnitQuaternion, Vector2, Vector3};
+use std::f32::consts::PI;
+use web_sys::HtmlCanvasElement;
+
+use crate::input::InputState;
+use crate::scene::Scene;
+
+/// Perspective camera orbiting a target.
+///
+/// The final view is `proj * view * target⁻¹`: `target` places the orbit
+/// center in the world and `view` is the eye's offset/orientation around it.
+/// Owned by the frame loop and driven by [`Viewport::update`].
+pub struct Viewport {
+  /// Eye transform relative to the target; its translation length is the effective orbit distance.
+  view: Isometry3<f32>,
+  /// World-space orbit center, updated by [`Viewport::follow`].
+  target: Isometry3<f32>,
+  /// Perspective projection.
+  proj: Perspective3<f32>,
+  /// User's chosen orbit distance before terrain-collision zoom-in.
+  desired_distance: f32,
+  /// Closest allowed manual zoom distance.
+  min_distance: f32,
+  /// Farthest allowed orbit distance.
+  max_distance: f32,
+  /// Minimum distance terrain-collision zoom-in will pull to; if the surface is
+  /// closer than this, the camera stops zooming in and may dip below the surface.
+  collision_min_distance: f32,
+  /// Size the projection was built for; see [`Viewport::fit`].
+  size: (u32, u32),
+}
+
+impl Viewport {
+  /// Vertical field of view: 72°.
+  const FOV: f32 = PI * 0.4;
+  /// Near clip plane distance.
+  const NEAR: f32 = 0.1;
+  /// Far clip plane distance (the skybox is drawn at infinity regardless).
+  const FAR: f32 = 100000.;
+  /// Radius of the sphere swept for camera terrain-collision avoidance,
+  /// keeping the near plane well clear of the ground surface.
+  const COLLISION_RADIUS: f32 = 0.45;
+  /// Upward offset from the target centre where the collision sweep starts,
+  /// so the sweep sphere clears the ground under the player's feet.
+  const COLLISION_ORIGIN_UP: f32 = 0.4;
+  /// Default closest distance terrain-collision avoidance will zoom in to.
+  const DEFAULT_COLLISION_MIN_DISTANCE: f32 = 1.5;
+
+  /// Perspective projection for a `(width, height)` viewport.
+  fn projection((width, height): (u32, u32)) -> Perspective3<f32> {
+    let aspect = width.max(1) as f32 / height.max(1) as f32;
+    Perspective3::new(aspect, Self::FOV, Self::NEAR, Self::FAR)
+  }
+
+  /// Camera positioned slightly above and behind the origin, with no distance limits.
+  pub fn new(canvas: &HtmlCanvasElement) -> Self {
+    let target = Isometry3::identity();
+    let size = (canvas.width(), canvas.height());
+    let proj = Self::projection(size);
+    let eye: Point3<f32> = [0., 1.8, 5.].into();
+    let view = Isometry3::look_at_rh(&eye, &target.translation.vector.into(), &Vector3::y());
+    let desired_distance = eye.coords.norm();
+    Self {
+      view,
+      target,
+      proj,
+      desired_distance,
+      min_distance: 0.,
+      max_distance: f32::INFINITY,
+      collision_min_distance: Self::DEFAULT_COLLISION_MIN_DISTANCE,
+      size,
+    }
+  }
+
+  /// Tracks `target`'s position and aligns the orbit frame's up axis (`+Y`)
+  /// with `target`'s up axis via minimal-twist parallel transport (ignoring
+  /// target yaw so turning/flipping the character doesn't spin the camera).
+  pub fn follow(&mut self, target: Isometry3<f32>) {
+    self.target.translation = target.translation;
+    let current_up = self.target.rotation * Vector3::y();
+    let desired_up = target.rotation * Vector3::y();
+    if let Some(delta) = UnitQuaternion::rotation_between(&current_up, &desired_up) {
+      self.target.rotation = delta * self.target.rotation;
+    } else if current_up.dot(&desired_up) < 0. {
+      let axis = Unit::new_normalize(self.target.rotation * Vector3::x());
+      self.target.rotation = UnitQuaternion::from_axis_angle(&axis, PI) * self.target.rotation;
+    }
+  }
+
+  /// World-to-camera rotation (combines target orientation and orbit rotation).
+  fn camera_rotation(&self) -> UnitQuaternion<f32> {
+    self.view.rotation * self.target.rotation.inverse()
+  }
+
+  /// Projection × camera rotation only, for the skybox (no translation).
+  pub fn view_cube(&self) -> Matrix4<f32> {
+    self.proj.to_homogeneous() * self.camera_rotation().to_homogeneous()
+  }
+
+  /// Camera position in world space (for view-dependent shading).
+  pub fn eye_position(&self) -> Point3<f32> {
+    (self.target * self.view.inverse()).translation.vector.into()
+  }
+
+  /// Full world → clip-space matrix.
+  pub fn view_proj(&self) -> Matrix4<f32> {
+    self.proj.to_homogeneous() * self.view.to_homogeneous() * self.target.inverse().to_homogeneous()
+  }
+
+  /// Rebuilds the projection if `size` differs from the last one. Call every
+  /// frame with [`AppState::size`](crate::ui::AppState::size).
+  pub fn fit(&mut self, size: (u32, u32)) {
+    if size != self.size {
+      self.size = size;
+      self.proj = Self::projection(size);
+    }
+  }
+
+  /// Caps how close the camera can zoom in to its target.
+  pub fn set_min_distance(&mut self, min_distance: f32) {
+    self.min_distance = min_distance;
+    self.clamp_distance();
+  }
+
+  /// Caps how far the camera can zoom out from its target.
+  pub fn set_max_distance(&mut self, max_distance: f32) {
+    self.max_distance = max_distance;
+    self.clamp_distance();
+  }
+
+  /// Applies this frame's mouse input: movement orbits, wheel zooms.
+  /// Ignored while `paused`.
+  pub fn update(&mut self, input: &InputState, paused: bool) {
+    if paused {
+      return;
+    }
+    let (dx, dy) = input.mouse_delta();
+    if dx != 0 || dy != 0 {
+      self.orbit(dx, dy);
+    }
+    let wheel = input.wheel();
+    if wheel != 0. {
+      self.zoom(wheel);
+    }
+  }
+
+  /// Zooms 5% per frame with scroll: `wheel > 0` out, `< 0` in. Clamped to
+  /// the min/max distance.
+  fn zoom(&mut self, wheel: f32) {
+    let factor = if wheel > 0. { 1.05 } else { 0.95 };
+    self.desired_distance *= factor;
+    self.clamp_distance();
+  }
+
+  /// Clamps `desired_distance` into `min_distance..=max_distance` and updates
+  /// the rendered eye distance.
+  fn clamp_distance(&mut self) {
+    self.desired_distance = self.desired_distance.clamp(self.min_distance, self.max_distance);
+    self.set_effective_distance(self.desired_distance);
+  }
+
+  /// Sets the rendered eye distance from the target without altering `desired_distance`.
+  fn set_effective_distance(&mut self, distance: f32) {
+    let offset = &mut self.view.translation.vector;
+    let current = offset.norm();
+    if current <= f32::EPSILON {
+      return;
+    }
+    *offset *= distance / current;
+  }
+
+  /// Sweeps a sphere of [`Self::COLLISION_RADIUS`] from slightly above the
+  /// target toward the desired camera position and zooms in if the Earth's
+  /// terrain comes too close (preventing near-plane surface clipping). Stops
+  /// zooming in at `collision_min_distance` so the camera doesn't crowd the
+  /// target (allowing it to dip below the surface at very small distances).
+  pub fn resolve_collision(&mut self, scene: &Scene, exclude_node: Option<&str>) {
+    let up = self.target.rotation * Vector3::y();
+    let origin = Point3::from(self.target.translation.vector + up * Self::COLLISION_ORIGIN_UP);
+    let ray_dir = -self.forward();
+    let effective = match scene.cast_sphere(
+      origin,
+      ray_dir,
+      Self::COLLISION_RADIUS,
+      self.desired_distance,
+      exclude_node,
+    ) {
+      Some(hit) => hit
+        .max(self.collision_min_distance)
+        .min(self.desired_distance),
+      None => self.desired_distance,
+    };
+    self.set_effective_distance(effective);
+  }
+
+  /// Orbits by mouse movement in pixels: `dy` pitches about the camera's
+  /// X axis, `dx` yaws about the target's up (`+Y`) axis.
+  fn orbit(&mut self, dx: i32, dy: i32) {
+    let pitch = dy as f32 * 0.002;
+    let yaw = dx as f32 * 0.002;
+    let axis = Unit::new_normalize(self.view.rotation.conjugate() * Vector3::x());
+    let q_ver = UnitQuaternion::from_axis_angle(&axis, pitch);
+    let q_hor = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), yaw);
+    self.view.rotation *= q_ver * q_hor;
+  }
+
+  /// Camera forward direction in world space (unit vector).
+  pub fn forward(&self) -> Vector3<f32> {
+    self.camera_rotation().inverse() * (-Vector3::z())
+  }
+
+  /// Camera right direction in world space (unit vector).
+  pub fn right(&self) -> Vector3<f32> {
+    self.camera_rotation().inverse() * Vector3::x()
+  }
+
+  /// Camera forward direction projected onto the XZ plane, normalized.
+  /// Falls back to `(0, -1)` when looking straight up/down.
+  pub fn facing_xz(&self) -> Vector2<f32> {
+    let forward_world = self.forward();
+    let xz = Vector2::new(forward_world.x, forward_world.z);
+    if xz.norm() < 1e-6 {
+      Vector2::new(0., -1.)
+    } else {
+      xz.normalize()
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use nalgebra::Translation3;
+
+  fn test_viewport() -> Viewport {
+    let target = Isometry3::identity();
+    let size = (800, 600);
+    let proj = Viewport::projection(size);
+    let eye = [0., 0., 10.].into();
+    let view = Isometry3::look_at_rh(&eye, &target.translation.vector.into(), &Vector3::y());
+    Viewport {
+      view,
+      target,
+      proj,
+      desired_distance: 10.,
+      min_distance: 0.,
+      max_distance: f32::INFINITY,
+      collision_min_distance: Viewport::DEFAULT_COLLISION_MIN_DISTANCE,
+      size,
+    }
+  }
+
+  #[test]
+  fn follow_tracks_target_up_without_spinning_on_target_yaw() {
+    let mut vp = test_viewport();
+    // Tilt target so its up (+Y) points along +X (equator of the planet).
+    let tilt = UnitQuaternion::rotation_between(&Vector3::y(), &Vector3::x()).unwrap();
+    vp.follow(Isometry3::from_parts(Translation3::new(100., 0., 0.), tilt));
+
+    // Camera's screen-up in world space should now match +X.
+    let cam_up = vp.camera_rotation().inverse() * Vector3::y();
+    assert!((cam_up - Vector3::x()).norm() < 1e-5, "expected cam_up +X, got {cam_up:?}");
+
+    // Flipping the target 180° around its own up (+X) should not spin the camera.
+    let forward_before = vp.forward();
+    let flipped = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), PI) * tilt;
+    vp.follow(Isometry3::from_parts(Translation3::new(100., 0., 0.), flipped));
+    assert!(
+      (vp.forward() - forward_before).norm() < 1e-5,
+      "camera should not spin when target yaws"
+    );
+  }
+
+  #[test]
+  fn orbit_yaws_around_target_up() {
+    let mut vp = test_viewport();
+    let tilt = UnitQuaternion::rotation_between(&Vector3::y(), &Vector3::x()).unwrap();
+    vp.follow(Isometry3::from_parts(Translation3::new(100., 0., 0.), tilt));
+
+    vp.orbit(500, 0);
+    // Pure horizontal orbit must keep camera up aligned with target up (+X).
+    let cam_up = vp.camera_rotation().inverse() * Vector3::y();
+    assert!((cam_up - Vector3::x()).norm() < 1e-5, "orbit tilted cam_up to {cam_up:?}");
+  }
+
+  #[test]
+  fn collision_zooms_in_but_respects_min_distance_limit() {
+    use crate::scene::Group;
+    use nalgebra::vector;
+    use rapier3d::{dynamics::RigidBodyBuilder, geometry::ColliderBuilder};
+
+    let mut scene = Scene::new();
+    // Flat ground at y = -1.0 (top surface at y = 0.0, center at y = -0.5 with half-height 0.5).
+    let ground = Group::new("ground")
+      .with_body(RigidBodyBuilder::fixed().translation(vector![0., -0.5, 0.]).build())
+      .with_collider(ColliderBuilder::cuboid(50., 0.5, 50.).build());
+    scene.add_group(ground).unwrap();
+    scene.physics();
+
+    let mut vp = test_viewport();
+    // Place target at y = 3.0 above the ground and pitch camera down so ray hits ground.
+    vp.follow(Isometry3::translation(0., 3., 0.));
+    vp.orbit(0, -300); // pitch down: eye goes below target toward ground
+    vp.resolve_collision(&scene, None);
+
+    let dist = vp.view.translation.vector.norm();
+    assert!(
+      dist < vp.desired_distance && dist >= vp.collision_min_distance,
+      "expected camera to zoom in above ground (between {} and {}), got {dist}",
+      vp.collision_min_distance,
+      vp.desired_distance
+    );
+
+    // Move target very close to ground (y = 0.5) so hit distance < collision_min_distance:
+    // camera must stop zooming in at collision_min_distance (allowing it below ground).
+    vp.follow(Isometry3::translation(0., 0.5, 0.));
+    vp.resolve_collision(&scene, None);
+    let clamped_dist = vp.view.translation.vector.norm();
+    assert!(
+      (clamped_dist - vp.collision_min_distance).abs() < 1e-4,
+      "expected camera to stop zooming at {}, got {clamped_dist}",
+      vp.collision_min_distance
+    );
+  }
+}

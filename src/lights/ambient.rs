@@ -1,6 +1,6 @@
 //! See [`Ambient`].
 
-use crate::core::Color;
+use crate::renderer::Color;
 
 /// Constant light added to every surface's diffuse term, regardless of
 /// direction. Multiple ambients add up.

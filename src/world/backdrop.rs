@@ -3,7 +3,8 @@
 use genmesh::generators::IcoSphere;
 use wasm_bindgen::JsValue;
 
-use crate::core::{Geometry, Group, Material, Mesh, Renderer};
+use crate::renderer::{Geometry, Material, Mesh, Renderer};
+use crate::scene::Group;
 
 /// Builder for the Milky Way skybox.
 pub struct Backdrop;
