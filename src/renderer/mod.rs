@@ -10,29 +10,18 @@
 //! The canvas is rendered through an `-srgb` view, so shaders output linear
 //! color and the GPU encodes it.
 
-#[doc(hidden)]
 mod geometry;
-#[doc(hidden)]
 mod gltf;
-#[doc(hidden)]
 mod material;
-#[doc(hidden)]
 mod mesh;
-#[doc(hidden)]
 mod textures;
-#[doc(hidden)]
 mod viewport;
 
-#[doc(inline)]
 pub use geometry::Geometry;
-#[doc(inline)]
 pub use material::{Material, MaterialType, TextureSource};
-#[doc(inline)]
 #[allow(unused_imports)]
 pub use mesh::{Mesh, CUBEMAP_UNIFORM_SIZE, PBR_UNIFORM_SIZE};
-#[doc(inline)]
 pub use textures::{Mipmapper, TextureCache};
-#[doc(inline)]
 pub use viewport::Viewport;
 
 use std::cell::RefCell;

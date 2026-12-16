@@ -54,9 +54,10 @@ mod world;
 
 use game::{Player, Shuttle};
 use input::{EventQueue, InputState};
+use nalgebra::Vector3;
 use renderer::{Renderer, Viewport};
 use scene::Scene;
-use ui::{AppState, PauseMenu};
+use ui::{AppState, FpsCounter, PauseMenu};
 use world::Planet;
 
 use fluid::{on_animation_frame, Context};
@@ -87,12 +88,24 @@ async fn async_main() -> Result<(), JsValue> {
   let mut viewport = Viewport::new(renderer.canvas());
   viewport.set_min_distance(0.5);
   viewport.set_max_distance(Planet::RADIUS);
+  viewport.set_distance(Player::SHUTTLE_CAMERA_DISTANCE);
+  viewport.set_collision_min_distance(Player::SHUTTLE_COLLISION_MIN_DISTANCE);
 
   let mut scene = Scene::new();
-  scene.add_group(Planet::new(&renderer).await?)?;
-  scene.add_group(Player::group(&renderer).await?)?;
+  let (planet_group, mut planet) = Planet::new(&renderer).await?;
+  scene.add_group(planet_group)?;
   scene.add_group(Shuttle::new(&renderer).await?)?;
-  let player = Player::new(Player::NODE, Planet::CENTER.into());
+  let player_group = Player::group(&renderer).await?;
+  let player = Player::new(Player::NODE, Planet::CENTER.into()).with_shuttle_start(player_group);
+
+  // Frame the shuttle before the first render (even while initially paused).
+  if let Some(target) = scene.world_transform(player.active_node()) {
+    viewport.follow(target.isometry);
+  }
+
+  // Preload high-detail sectors around the initial shuttle position.
+  let initial_focus = focus_points(&scene, &viewport);
+  planet.preload(&mut scene, &renderer, &initial_focus);
 
   let events = EventQueue::new();
   events.register();
@@ -101,44 +114,94 @@ async fn async_main() -> Result<(), JsValue> {
   let ctx = Context::new();
   let app_state = Rc::new(AppState::new(&ctx, renderer.canvas().clone()));
   let pause_menu = PauseMenu::new(&ctx, &app_state)?;
+  let fps_counter = FpsCounter::new(&ctx)?;
   body().append_child(renderer.canvas())?;
   body().append_child(&pause_menu)?;
+  body().append_child(fps_counter.element())?;
 
   // Run
-  run_loop(scene, player, viewport, events, renderer, app_state);
+  run_loop(scene, planet, player, viewport, events, renderer, app_state, fps_counter);
   Ok(())
 }
 
-/// Starts the per-frame loop, which owns the `renderer`, `scene`, `player`,
-/// `viewport` and input.
+/// Collects world-space positions that require high-detail terrain sectors
+/// (player, shuttle and camera).
+fn focus_points(scene: &Scene, viewport: &Viewport) -> Vec<Vector3<f32>> {
+  let mut pts = Vec::with_capacity(3);
+  if let Some(t) = scene.world_transform(Player::NODE) {
+    pts.push(t.isometry.translation.vector);
+  }
+  if let Some(t) = scene.world_transform(Shuttle::NODE) {
+    pts.push(t.isometry.translation.vector);
+  }
+  pts.push(viewport.eye_position().coords);
+  pts
+}
+
+/// Starts the per-frame loop, which owns the `renderer`, `scene`, `planet`,
+/// `player`, `viewport` and input.
 ///
 /// Each frame: drain `events` into [`InputState`], apply [`AppState`] (the
-/// renderer and camera resize when its size changed), and render. While not paused, also orbit/zoom the camera, update
-/// the [`Player`], step physics and follow the player.
+/// renderer and camera resize when its size changed), and render. While not paused, also orbit/zoom the camera, stream
+/// nearby [`Planet`] LOD sectors, update the [`Player`], step physics and follow the active target.
 ///
 /// Input is applied even while paused, so keys released during the pause
 /// aren't stuck down afterwards.
 fn run_loop(
   mut scene: Scene,
+  mut planet: Planet,
   mut player: Player,
   mut viewport: Viewport,
   events: EventQueue,
   mut renderer: Renderer,
   app_state: Rc<AppState>,
+  mut fps_counter: FpsCounter,
 ) {
+  /// Fixed simulation step (60 Hz), matching Rapier's default `IntegrationParameters::dt`.
+  const FIXED_DT: f32 = 1. / 60.;
+  /// Cap frame delta to prevent a spiral of death after tab switches or lag spikes.
+  const MAX_FRAME_DT: f32 = 0.1;
+  /// Cap catch-up sub-steps per render frame.
+  const MAX_STEPS_PER_FRAME: usize = 4;
+
   let mut input = InputState::default();
+  let mut last_time_ms = fluid::now();
+  let mut accumulator = 0f32;
+
   on_animation_frame(
     move |_| {
+      let now_ms = fluid::now();
+      let frame_dt = ((now_ms - last_time_ms) / 1000.) as f32;
+      last_time_ms = now_ms;
+
       input.apply(events.drain());
       let paused = app_state.paused();
       let size = app_state.size();
       renderer.fit(size);
       viewport.fit(size);
       viewport.update(&input, paused);
-      if !paused {
-        player.update(&mut scene, &viewport, &input);
-        scene.physics();
-        scene.sync_transforms();
+      if paused {
+        accumulator = 0.;
+      } else {
+        let focus = focus_points(&scene, &viewport);
+        planet.update(&mut scene, &renderer, &focus);
+
+        accumulator = (accumulator + frame_dt.clamp(0., MAX_FRAME_DT))
+          .min(FIXED_DT * MAX_STEPS_PER_FRAME as f32);
+        let mut stepped = false;
+        while accumulator >= FIXED_DT {
+          player.update(&mut scene, &mut viewport, &input, FIXED_DT);
+          scene.physics();
+          planet.rescue_underground(&mut scene, Player::NODE, 1.);
+          planet.rescue_underground(&mut scene, Shuttle::NODE, Shuttle::RADIUS + 1.);
+          // Edge events (F, Space) should fire at most once per render frame.
+          input.clear_edge_events();
+          accumulator -= FIXED_DT;
+          stepped = true;
+        }
+        if stepped {
+          scene.sync_transforms();
+        }
         let active = player.active_node();
         if let Some(target) = scene.world_transform(active) {
           viewport.follow(target.isometry);
@@ -146,6 +209,7 @@ fn run_loop(
         viewport.resolve_collision(&scene, Some(active));
       }
       renderer.render(&scene, &viewport);
+      fps_counter.tick();
     },
     None,
   );

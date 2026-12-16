@@ -143,20 +143,14 @@ impl Mesh {
         let occlusion = texture(material.occlusion_texture.as_ref(), false, WHITE).await?;
         let emissive = texture(material.emissive_texture.as_ref(), true, WHITE).await?;
 
-        let uniform_buffer = renderer.create_uniform_buffer(PBR_UNIFORM_SIZE);
-        let bind_group = renderer.create_bind_group(
-          &renderer
-            .pipeline_pbr_for(material.double_sided)
-            .get_bind_group_layout(1),
-          &[
-            GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&uniform_buffer)),
-            GpuBindGroupEntry::new(1, renderer.texture_sampler()),
-            GpuBindGroupEntry::new(2, &base_color.create_view()),
-            GpuBindGroupEntry::new(3, &normal.create_view()),
-            GpuBindGroupEntry::new(4, &metallic_roughness.create_view()),
-            GpuBindGroupEntry::new(5, &occlusion.create_view()),
-            GpuBindGroupEntry::new(6, &emissive.create_view()),
-          ],
+        let (uniform_buffer, bind_group) = Self::pbr_bind_group(
+          renderer,
+          material.double_sided,
+          &base_color,
+          &normal,
+          &metallic_roughness,
+          &occlusion,
+          &emissive,
         );
         (vertex_buffers, uniform_buffer, vec![bind_group], None)
       }
@@ -179,6 +173,91 @@ impl Mesh {
       bind_groups,
       environment,
     })
+  }
+
+  /// Synchronously uploads an untextured PBR `geometry` and `material`
+  /// (solid/vertex-color only, using default 1×1 textures). Useful for
+  /// runtime-streamed geometry such as terrain LOD sectors.
+  pub fn new_solid(renderer: &Renderer, geometry: &Geometry, material: &Material) -> Self {
+    let count = geometry.vertices.len();
+    let positions = renderer.create_buffer(&flatten(&geometry.vertices));
+    let index_buffer = renderer.create_index_buffer(&geometry.indices);
+    let normals = if geometry.normals.len() == count {
+      flatten(&geometry.normals)
+    } else {
+      let mut computed = Geometry {
+        vertices: geometry.vertices.clone(),
+        normals: vec![],
+        tangents: vec![],
+        indices: geometry.indices.clone(),
+      };
+      computed.compute_normals();
+      flatten(&computed.normals)
+    };
+    let vertex_buffers = vec![
+      positions,
+      renderer.create_buffer(&normals),
+      renderer.create_buffer(&filled(&geometry.tangents, count, [0.; 4])),
+      renderer.create_buffer(&filled(&material.texture_coordinates, count, [0.; 2])),
+      renderer.create_buffer(&filled(&material.vertex_colors, count, [1.; 3])),
+    ];
+    let white_srgb = renderer.solid_texture(WHITE, true);
+    let white_lin = renderer.solid_texture(WHITE, false);
+    let flat_normal = renderer.solid_texture(FLAT_NORMAL, false);
+    let (uniform_buffer, bind_group) = Self::pbr_bind_group(
+      renderer,
+      material.double_sided,
+      &white_srgb,
+      &flat_normal,
+      &white_lin,
+      &white_lin,
+      &white_srgb,
+    );
+    Self {
+      vertext_count: count as u32,
+      index_count: geometry.indices.len() as u32,
+      material_type: MaterialType::Pbr,
+      color: material.color,
+      metallic: material.metallic,
+      roughness: material.roughness,
+      normal_scale: material.normal_scale,
+      occlusion_strength: material.occlusion_strength,
+      emissive: material.emissive,
+      double_sided: material.double_sided,
+      vertex_buffers,
+      index_buffer,
+      uniform_buffer,
+      bind_groups: vec![bind_group],
+      environment: None,
+    }
+  }
+
+  /// Creates the per-mesh PBR uniform buffer and bind group 1.
+  fn pbr_bind_group(
+    renderer: &Renderer,
+    double_sided: bool,
+    base_color: &GpuTexture,
+    normal: &GpuTexture,
+    metallic_roughness: &GpuTexture,
+    occlusion: &GpuTexture,
+    emissive: &GpuTexture,
+  ) -> (GpuBuffer, GpuBindGroup) {
+    let uniform_buffer = renderer.create_uniform_buffer(PBR_UNIFORM_SIZE);
+    let bind_group = renderer.create_bind_group(
+      &renderer
+        .pipeline_pbr_for(double_sided)
+        .get_bind_group_layout(1),
+      &[
+        GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&uniform_buffer)),
+        GpuBindGroupEntry::new(1, renderer.texture_sampler()),
+        GpuBindGroupEntry::new(2, &base_color.create_view()),
+        GpuBindGroupEntry::new(3, &normal.create_view()),
+        GpuBindGroupEntry::new(4, &metallic_roughness.create_view()),
+        GpuBindGroupEntry::new(5, &occlusion.create_view()),
+        GpuBindGroupEntry::new(6, &emissive.create_view()),
+      ],
+    );
+    (uniform_buffer, bind_group)
   }
 }
 

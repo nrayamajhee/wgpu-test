@@ -34,18 +34,18 @@ impl MovementSpeed {
   /// Target tangential speed in world units per second.
   fn speed(self) -> f32 {
     match self {
-      MovementSpeed::Normal => 30.,
-      MovementSpeed::Fast => 80.,
+      MovementSpeed::Normal => 7.5,
+      MovementSpeed::Fast => 7.5 * 1.5,
     }
   }
 }
 
 /// Drives the player capsule (or the [`Shuttle`] when inside it) with planetary
 /// gravity toward `planet_center`, Space to jump on foot, WASD relative to the
-/// camera, and Return (`Enter`) to enter/exit the nearby shuttle.
+/// camera, and `F` to enter/exit the nearby shuttle.
 ///
 /// While piloting the shuttle, the player capsule is despawned from the [`Scene`]
-/// and stashed until the user presses Return again to respawn next to it.
+/// and stashed until the user presses `F` again to respawn next to it.
 ///
 /// Use [`Player::group`] to build the character's scene [`Group`], then call
 /// [`Player::update`] every frame.
@@ -86,6 +86,7 @@ impl Player {
   const ROUGHNESS: f32 = 0.35;
 
   /// Fixed timestep matching Rapier's default `IntegrationParameters` (60 Hz).
+  #[cfg(test)]
   const DT: f32 = 1. / 60.;
   /// Radial gravitational acceleration toward `planet_center` (units / s²).
   const GRAVITY: f32 = 25.;
@@ -100,7 +101,21 @@ impl Player {
   /// Sideways distance from the shuttle where the player respawns on exit.
   const EXIT_OFFSET: f32 = 14.;
   /// Speed multiplier when piloting the shuttle compared to walking.
-  const SHUTTLE_SPEED_MULTIPLIER: f32 = 3.;
+  const SHUTTLE_SPEED_MULTIPLIER: f32 = 12.;
+  /// Shuttle steering rate when pressing A/D (radians / second).
+  const SHUTTLE_TURN_SPEED: f32 = 1.6;
+  /// Slerp responsiveness for player capsule rotation (1 / s).
+  const PLAYER_ROT_SMOOTH: f32 = 12.;
+  /// Slerp responsiveness for shuttle rotation (1 / s).
+  const SHUTTLE_ROT_SMOOTH: f32 = 6.;
+  /// Default orbit camera distance when walking as the player.
+  pub const PLAYER_CAMERA_DISTANCE: f32 = 5.;
+  /// Default orbit camera distance when piloting the shuttle.
+  pub const SHUTTLE_CAMERA_DISTANCE: f32 = 35.;
+  /// Camera collision zoom-in floor when walking as the player.
+  pub const PLAYER_COLLISION_MIN_DISTANCE: f32 = 1.5;
+  /// Camera collision zoom-in floor when piloting the shuttle.
+  pub const SHUTTLE_COLLISION_MIN_DISTANCE: f32 = 10.;
 
   /// Controls node `node` under gravity pulling toward `planet_center`.
   pub fn new(node: impl Into<String>, planet_center: Vector3<f32>) -> Self {
@@ -111,6 +126,13 @@ impl Player {
       shuttle_facing: -Vector3::z(),
       stashed_player: None,
     }
+  }
+
+  /// Starts the session inside the [`Shuttle`], stashing `player_group` until
+  /// the user presses `F` to disembark next to the ship.
+  pub fn with_shuttle_start(mut self, player_group: Group) -> Self {
+    self.stashed_player = Some(player_group);
+    self
   }
 
   /// Whether the player is currently inside the [`Shuttle`].
@@ -195,61 +217,60 @@ impl Player {
     )
   }
 
-  /// Handles Return (`Enter`) to board/exit the nearby shuttle, then applies
-  /// planetary gravity, movement, jump and upright orientation.
+  /// Handles `F` to board/exit the nearby shuttle (adjusting
+  /// camera zoom to match), then applies planetary gravity, movement, jump and
+  /// smoothly interpolated upright orientation for a timestep of `dt` seconds.
   /// Returns `None` if the active node has no rigid body.
-  pub fn update(&mut self, scene: &mut Scene, viewport: &Viewport, input: &InputState) -> Option<()> {
-    self.update_with_basis(scene, viewport.forward(), viewport.right(), input)
+  pub fn update(
+    &mut self,
+    scene: &mut Scene,
+    viewport: &mut Viewport,
+    input: &InputState,
+    dt: f32,
+  ) -> Option<()> {
+    let was_in_shuttle = self.in_shuttle();
+    let result = self.update_with_basis(scene, viewport.forward(), viewport.right(), input, dt);
+    if self.in_shuttle() != was_in_shuttle {
+      if self.in_shuttle() {
+        viewport.set_distance(Self::SHUTTLE_CAMERA_DISTANCE);
+        viewport.set_collision_min_distance(Self::SHUTTLE_COLLISION_MIN_DISTANCE);
+      } else {
+        viewport.set_distance(Self::PLAYER_CAMERA_DISTANCE);
+        viewport.set_collision_min_distance(Self::PLAYER_COLLISION_MIN_DISTANCE);
+      }
+    }
+    result
   }
 
-  /// Core per-frame update using explicit camera `cam_forward` and `cam_right`
-  /// basis vectors.
+  /// Core per-step update using explicit camera `cam_forward` and `cam_right`
+  /// basis vectors (used only in player mode; shuttle mode steers and thrusts
+  /// along the shuttle's own heading) over timestep `dt` (seconds).
   fn update_with_basis(
     &mut self,
     scene: &mut Scene,
     cam_forward: Vector3<f32>,
     cam_right: Vector3<f32>,
     input: &InputState,
+    dt: f32,
   ) -> Option<()> {
-    if input.just_pressed("Enter") || input.just_pressed("NumpadEnter") {
+    if input.just_pressed("KeyF") {
       self.toggle_vehicle(scene);
     }
 
     if self.in_shuttle() {
-      Self::step_body(
-        scene,
-        Shuttle::NODE,
-        self.planet_center,
-        &mut self.shuttle_facing,
-        cam_forward,
-        cam_right,
-        Some(input),
-        Self::SHUTTLE_SPEED_MULTIPLIER,
-        false,
-      )
+      Self::step_shuttle_body(scene, self.planet_center, &mut self.shuttle_facing, Some(input), dt)
     } else {
       // Keep the parked shuttle grounded on the planet with damping.
-      let _ = Self::step_body(
-        scene,
-        Shuttle::NODE,
-        self.planet_center,
-        &mut self.shuttle_facing,
-        cam_forward,
-        cam_right,
-        None,
-        1.,
-        false,
-      );
-      Self::step_body(
+      let _ = Self::step_shuttle_body(scene, self.planet_center, &mut self.shuttle_facing, None, dt);
+      Self::step_player_body(
         scene,
         &self.node,
         self.planet_center,
         &mut self.facing,
         cam_forward,
         cam_right,
-        Some(input),
-        1.,
-        true,
+        input,
+        dt,
       )
     }
   }
@@ -288,19 +309,18 @@ impl Player {
     }
   }
 
-  /// Advances one planetary rigid body: gravity toward `planet_center`,
-  /// optional camera-relative WASD + jump, and upright orientation.
+  /// Advances the player capsule: planetary gravity, camera-relative WASD +
+  /// Space jump, and smoothly interpolated upright orientation.
   #[allow(clippy::too_many_arguments)]
-  fn step_body(
+  fn step_player_body(
     scene: &mut Scene,
     node: &str,
     planet_center: Vector3<f32>,
     facing_state: &mut Vector3<f32>,
     cam_forward: Vector3<f32>,
     cam_right: Vector3<f32>,
-    input: Option<&InputState>,
-    speed_mult: f32,
-    can_jump: bool,
+    input: &InputState,
+    dt: f32,
   ) -> Option<()> {
     let grounded = scene.has_contact(node);
     let body = scene.get_body_mut(node)?;
@@ -324,40 +344,106 @@ impl Player {
       });
     let right = forward.cross(&up).normalize();
 
-    // Split current velocity into radial (gravity/jump) and tangential (movement).
     let vel = *body.linvel();
     let mut v_up = vel.dot(&up);
     let mut v_horiz = vel - up * v_up;
 
-    // Pull toward the Earth's centre every update.
-    v_up = (v_up - Self::GRAVITY * Self::DT).max(-Self::MAX_FALL_SPEED);
+    // Pull toward the Earth's centre every step.
+    v_up = (v_up - Self::GRAVITY * dt).max(-Self::MAX_FALL_SPEED);
 
-    if let Some(input) = input {
-      if can_jump && grounded && input.just_pressed("Space") {
-        v_up = Self::JUMP_SPEED;
-      }
-      let axis = |plus, minus| (input.is_held(plus) as i8 - input.is_held(minus) as i8) as f32;
-      let (dx, dy) = (axis("KeyD", "KeyA"), axis("KeyW", "KeyS"));
-      let move_dir = forward * dy + right * dx;
-
-      if let Some(dir) = move_dir.try_normalize(1e-6) {
-        let target_horiz = dir * (MovementSpeed::from_input(input).speed() * speed_mult);
-        let blend = (Self::HORIZ_DAMPING * Self::DT).min(1.);
-        v_horiz += (target_horiz - v_horiz) * blend;
-        *facing_state = dir;
-      } else {
-        v_horiz *= (1. - Self::HORIZ_DAMPING * Self::DT).max(0.);
-      }
-    } else {
-      v_horiz *= (1. - Self::HORIZ_DAMPING * Self::DT).max(0.);
+    if grounded && input.just_pressed("Space") {
+      v_up = Self::JUMP_SPEED;
     }
 
-    // Keep facing tangent to the planet and orient +Y along `up`, -Z along `facing`.
+    let axis = |plus, minus| (input.is_held(plus) as i8 - input.is_held(minus) as i8) as f32;
+    let (dx, dy) = (axis("KeyD", "KeyA"), axis("KeyW", "KeyS"));
+    let move_dir = forward * dy + right * dx;
+
+    if let Some(dir) = move_dir.try_normalize(1e-6) {
+      let target_horiz = dir * MovementSpeed::from_input(input).speed();
+      let blend = (Self::HORIZ_DAMPING * dt).min(1.);
+      v_horiz += (target_horiz - v_horiz) * blend;
+      *facing_state = dir;
+    } else {
+      v_horiz *= (1. - Self::HORIZ_DAMPING * dt).max(0.);
+    }
+
     let facing = (*facing_state - up * facing_state.dot(&up))
       .try_normalize(1e-6)
       .unwrap_or(forward);
     *facing_state = facing;
-    body.set_rotation(UnitQuaternion::face_towards(&-facing, &up), true);
+    let target_rot = UnitQuaternion::face_towards(&-facing, &up);
+    let smooth_rot = body
+      .rotation()
+      .slerp(&target_rot, (Self::PLAYER_ROT_SMOOTH * dt).min(1.));
+    body.set_rotation(smooth_rot, true);
+    body.set_linvel(v_horiz + up * v_up, true);
+    Some(())
+  }
+
+  /// Advances the shuttle: planetary gravity, shuttle-local steering (`A`/`D`
+  /// yaw around local `up`) and thrust (`W`/`S` along the shuttle's own
+  /// heading, independent of camera angle), with smoothly interpolated rotation.
+  fn step_shuttle_body(
+    scene: &mut Scene,
+    planet_center: Vector3<f32>,
+    facing_state: &mut Vector3<f32>,
+    input: Option<&InputState>,
+    dt: f32,
+  ) -> Option<()> {
+    let body = scene.get_body_mut(Shuttle::NODE)?;
+
+    let up = (*body.translation() - planet_center)
+      .try_normalize(1e-6)
+      .unwrap_or_else(Vector3::y);
+
+    // Keep shuttle heading tangent to the planet.
+    let mut heading = (*facing_state - up * facing_state.dot(&up))
+      .try_normalize(1e-6)
+      .unwrap_or_else(|| {
+        let fallback = if up.z.abs() < 0.9 {
+          -Vector3::z()
+        } else {
+          Vector3::x()
+        };
+        (fallback - up * fallback.dot(&up)).normalize()
+      });
+
+    let vel = *body.linvel();
+    let mut v_up = vel.dot(&up);
+    let mut v_horiz = vel - up * v_up;
+
+    v_up = (v_up - Self::GRAVITY * dt).max(-Self::MAX_FALL_SPEED);
+
+    if let Some(input) = input {
+      let axis = |plus, minus| (input.is_held(plus) as i8 - input.is_held(minus) as i8) as f32;
+      let turn = axis("KeyA", "KeyD"); // A = turn left (+CCW around up), D = turn right
+      let thrust = axis("KeyW", "KeyS"); // W = forward along shuttle heading, S = reverse
+
+      if turn != 0. {
+        let up_unit = nalgebra::Unit::new_normalize(up);
+        let yaw = UnitQuaternion::from_axis_angle(&up_unit, turn * Self::SHUTTLE_TURN_SPEED * dt);
+        heading = (yaw * heading).normalize();
+      }
+
+      if thrust != 0. {
+        let target_horiz =
+          heading * (thrust * MovementSpeed::from_input(input).speed() * Self::SHUTTLE_SPEED_MULTIPLIER);
+        let blend = (Self::HORIZ_DAMPING * dt).min(1.);
+        v_horiz += (target_horiz - v_horiz) * blend;
+      } else {
+        v_horiz *= (1. - Self::HORIZ_DAMPING * dt).max(0.);
+      }
+    } else {
+      v_horiz *= (1. - Self::HORIZ_DAMPING * dt).max(0.);
+    }
+
+    *facing_state = heading;
+    let target_rot = UnitQuaternion::face_towards(&-heading, &up);
+    let smooth_rot = body
+      .rotation()
+      .slerp(&target_rot, (Self::SHUTTLE_ROT_SMOOTH * dt).min(1.));
+    body.set_rotation(smooth_rot, true);
     body.set_linvel(v_horiz + up * v_up, true);
     Some(())
   }
@@ -392,15 +478,17 @@ mod tests {
     let mut player = Player::new(Player::NODE, center);
     let input = InputState::default();
 
-    player
-      .update_with_basis(&mut scene, -Vector3::z(), Vector3::x(), &input)
-      .unwrap();
+    for _ in 0..40 {
+      player
+        .update_with_basis(&mut scene, -Vector3::z(), Vector3::x(), &input, Player::DT)
+        .unwrap();
+    }
 
     let body = scene.get_body(Player::NODE).unwrap();
     // Radial up is +X, so gravity pulls along -X.
     assert!(body.linvel().x < 0., "expected velocity toward center (-X), got {:?}", body.linvel());
     let body_up = body.rotation() * Vector3::y();
-    assert!((body_up - Vector3::x()).norm() < 1e-5, "expected body +Y along +X, got {body_up:?}");
+    assert!((body_up - Vector3::x()).norm() < 1e-2, "expected body +Y along +X, got {body_up:?}");
   }
 
   #[test]
@@ -410,21 +498,25 @@ mod tests {
     let mut player = Player::new(Player::NODE, center);
     let mut input = InputState::default();
 
-    // Press D -> nose (-Z) should point right (+X).
+    // Press D -> nose (-Z) smoothly interpolates toward right (+X).
     input.apply([Event::KeyDown("KeyD".to_owned())]);
-    player
-      .update_with_basis(&mut scene, -Vector3::z(), Vector3::x(), &input)
-      .unwrap();
+    for _ in 0..40 {
+      player
+        .update_with_basis(&mut scene, -Vector3::z(), Vector3::x(), &input, Player::DT)
+        .unwrap();
+    }
     let nose_right = scene.get_body(Player::NODE).unwrap().rotation() * (-Vector3::z());
-    assert!((nose_right - Vector3::x()).norm() < 1e-5, "D should face +X, got {nose_right:?}");
+    assert!((nose_right - Vector3::x()).norm() < 1e-2, "D should face +X, got {nose_right:?}");
 
-    // Release D, press A -> nose (-Z) should flip to left (-X).
+    // Release D, press A -> nose (-Z) smoothly interpolates to left (-X).
     input.apply([Event::KeyUp("KeyD".to_owned()), Event::KeyDown("KeyA".to_owned())]);
-    player
-      .update_with_basis(&mut scene, -Vector3::z(), Vector3::x(), &input)
-      .unwrap();
+    for _ in 0..40 {
+      player
+        .update_with_basis(&mut scene, -Vector3::z(), Vector3::x(), &input, Player::DT)
+        .unwrap();
+    }
     let nose_left = scene.get_body(Player::NODE).unwrap().rotation() * (-Vector3::z());
-    assert!((nose_left - (-Vector3::x())).norm() < 1e-5, "A should face -X, got {nose_left:?}");
+    assert!((nose_left - (-Vector3::x())).norm() < 1e-2, "A should face -X, got {nose_left:?}");
   }
 
   #[test]
@@ -444,7 +536,7 @@ mod tests {
     // Let gravity pull the player onto the ground until contact is established.
     for _ in 0..30 {
       player
-        .update_with_basis(&mut scene, -Vector3::z(), Vector3::x(), &input)
+        .update_with_basis(&mut scene, -Vector3::z(), Vector3::x(), &input, Player::DT)
         .unwrap();
       scene.physics();
     }
@@ -453,14 +545,14 @@ mod tests {
     // Press Space to jump.
     input.apply([Event::KeyDown("Space".to_owned())]);
     player
-      .update_with_basis(&mut scene, -Vector3::z(), Vector3::x(), &input)
+      .update_with_basis(&mut scene, -Vector3::z(), Vector3::x(), &input, Player::DT)
       .unwrap();
     let vel_y = scene.get_body(Player::NODE).unwrap().linvel().y;
     assert!((vel_y - Player::JUMP_SPEED).abs() < 1e-4, "expected jump velocity, got {vel_y}");
   }
 
   #[test]
-  fn enter_switches_to_shuttle_despawns_player_and_respawns_on_exit() {
+  fn key_f_switches_to_shuttle_despawns_player_and_respawns_on_exit() {
     let center = vector![0., -100., 0.];
     let mut scene = scene_with_player(vector![0., 0., 0.]);
     let shuttle_body = RigidBodyBuilder::dynamic()
@@ -481,26 +573,30 @@ mod tests {
     let mut player = Player::new(Player::NODE, center);
     let mut input = InputState::default();
 
-    // Press Enter while nearby -> board shuttle, despawn player, active node becomes Shuttle::NODE.
-    input.apply([Event::KeyDown("Enter".to_owned())]);
+    // Press F while nearby -> board shuttle, despawn player, active node becomes Shuttle::NODE.
+    input.apply([Event::KeyDown("KeyF".to_owned())]);
     player
-      .update_with_basis(&mut scene, -Vector3::z(), Vector3::x(), &input)
+      .update_with_basis(&mut scene, -Vector3::z(), Vector3::x(), &input, Player::DT)
       .unwrap();
     assert!(player.in_shuttle());
     assert_eq!(player.active_node(), Shuttle::NODE);
     assert!(scene.get_body(Player::NODE).is_none(), "player should be despawned in shuttle");
 
-    // Hold W while in shuttle -> shuttle moves forward (-Z).
-    input.apply([Event::KeyUp("Enter".to_owned()), Event::KeyDown("KeyW".to_owned())]);
+    // Hold W while in shuttle with camera looking sideways (+X) -> shuttle still moves along its own heading (-Z), not camera!
+    input.apply([Event::KeyUp("KeyF".to_owned()), Event::KeyDown("KeyW".to_owned())]);
     player
-      .update_with_basis(&mut scene, -Vector3::z(), Vector3::x(), &input)
+      .update_with_basis(&mut scene, Vector3::x(), Vector3::z(), &input, Player::DT)
       .unwrap();
-    assert!(scene.get_body(Shuttle::NODE).unwrap().linvel().z < 0., "shuttle should move forward");
+    let vel = *scene.get_body(Shuttle::NODE).unwrap().linvel();
+    assert!(
+      vel.z < -5. && vel.x <= 0.,
+      "shuttle W must follow shuttle heading (-Z), not camera (+X), got {vel:?}"
+    );
 
-    // Press Enter again -> exit shuttle, respawn player next to shuttle, active node returns to Player::NODE.
-    input.apply([Event::KeyUp("KeyW".to_owned()), Event::KeyDown("Enter".to_owned())]);
+    // Press F again -> exit shuttle, respawn player next to shuttle, active node returns to Player::NODE.
+    input.apply([Event::KeyUp("KeyW".to_owned()), Event::KeyDown("KeyF".to_owned())]);
     player
-      .update_with_basis(&mut scene, -Vector3::z(), Vector3::x(), &input)
+      .update_with_basis(&mut scene, -Vector3::z(), Vector3::x(), &input, Player::DT)
       .unwrap();
     assert!(!player.in_shuttle());
     assert_eq!(player.active_node(), Player::NODE);

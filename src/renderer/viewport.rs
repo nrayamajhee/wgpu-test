@@ -130,6 +130,17 @@ impl Viewport {
     self.clamp_distance();
   }
 
+  /// Sets the desired orbit distance (clamped to `min_distance..=max_distance`).
+  pub fn set_distance(&mut self, distance: f32) {
+    self.desired_distance = distance;
+    self.clamp_distance();
+  }
+
+  /// Sets the closest distance terrain-collision avoidance will zoom in to.
+  pub fn set_collision_min_distance(&mut self, distance: f32) {
+    self.collision_min_distance = distance;
+  }
+
   /// Applies this frame's mouse input: movement orbits, wheel zooms.
   /// Ignored while `paused`.
   pub fn update(&mut self, input: &InputState, paused: bool) {
