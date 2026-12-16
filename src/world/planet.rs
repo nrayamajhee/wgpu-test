@@ -1,7 +1,7 @@
-//! The environment: skybox, global lighting, water sphere, and `(S = 4, D = 5)`
-//! sector-LOD planet terrain. See [`Planet`].
+//! The environment: skybox, global lighting, water sphere, and gradual
+//! concentric `(S = 4, D = 5..0)` sector-LOD planet terrain. See [`Planet`].
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use genmesh::generators::IcoSphere;
 use nalgebra::{vector, Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
@@ -77,13 +77,13 @@ struct Sector {
 }
 
 impl Sector {
-  /// Scene node id when this sector is loaded at `D = 5`.
+  /// Scene node id when this sector is loaded at any detail level `D >= 1`.
   fn node_name(&self) -> String {
     format!("planet_sector_{}", self.id)
   }
 }
 
-/// CPU geometry produced for one `D = 5` subdivided sector before GPU upload.
+/// CPU geometry produced for one subdivided sector before GPU upload.
 struct SectorData {
   /// Renderable geometry (surface triangles + downward seam skirts).
   geometry: Geometry,
@@ -95,24 +95,25 @@ struct SectorData {
   collider_indices: Vec<[u32; 3]>,
 }
 
-/// Manages the planet's `(S = 4, D = 5)` sector LOD:
-/// - **Far away**: rendered by a single coarse `S = 4` shell (`5,120` triangles,
-///   no collider).
-/// - **Nearby**: each `S = 4` sector within [`Planet::LOAD_RADIUS`] is
-///   subdivided `D = 5` more times (`1,024` triangles, ~2.05 m edge) and
-///   inserted into [`Scene`] with both its render [`Mesh`] and coupled Rapier
-///   `trimesh` collider.
-/// - **Unloaded sectors** beyond [`Planet::UNLOAD_RADIUS`] are stashed in an
-///   LRU cache via [`Scene::take_group`] for instant re-entry.
+/// Manages the planet's gradual concentric `(S = 4, D = 5..0)` sector LOD:
+/// - **Far away (`D = 0`)**: rendered by a single coarse `S = 4` shell
+///   (`5,120` triangles, no collider).
+/// - **Concentric rings (`D = 5 → 4 → 3 → 2 → 1`)**: each `S = 4` sector
+///   selects its subdivision depth by distance to the player, shuttle and
+///   camera, halving resolution smoothly at each ring (2× steps instead of a
+///   single 32× jump). Every loaded sector carries both its render [`Mesh`]
+///   and coupled Rapier `trimesh` collider.
+/// - **LRU cache**: replaced or unloaded `(sector_id, detail)` [`Group`]s are
+///   stashed via [`Scene::take_group`] for instant re-entry.
 pub struct Planet {
   /// Deterministic noise height/color evaluator.
   sampler: TerrainSampler,
   /// All `S = 4` coarse sectors (`5,120` triangles).
   sectors: Vec<Sector>,
-  /// Sector IDs currently active in [`Scene`].
-  loaded: HashSet<usize>,
-  /// LRU cache of detached high-res sector [`Group`]s (newest at back).
-  cache: VecDeque<(usize, Group)>,
+  /// Currently active sectors in [`Scene`]: `sector_id -> detail_subdivisions`.
+  loaded: HashMap<usize, usize>,
+  /// LRU cache of detached sector [`Group`]s keyed by `(sector_id, detail)` (newest at back).
+  cache: VecDeque<((usize, usize), Group)>,
 }
 
 impl Planet {
@@ -122,18 +123,20 @@ impl Planet {
   pub const CENTER: [f32; 3] = [0., -Self::RADIUS - 10., 0.];
   /// Base icosphere subdivision defining the sector grid (`20 × 4⁴ = 5,120` sectors).
   pub const SECTOR_SUBDIVISIONS: usize = 4;
-  /// Additional subdivision inside each loaded sector (`4⁵ = 1,024` triangles/sector).
+  /// Highest subdivision inside an immediate-ring sector (`4⁵ = 1,024` triangles/sector).
   pub const DETAIL_SUBDIVISIONS: usize = 5;
-  /// Distance within which a sector loads at `D = 5` detail.
-  const LOAD_RADIUS: f32 = 150.;
-  /// Distance beyond which a loaded sector unloads (hysteresis prevents thrashing).
-  const UNLOAD_RADIUS: f32 = 200.;
-  /// Maximum uncached sectors built per frame during normal movement.
-  const MAX_BUILDS_PER_FRAME: usize = 2;
+  /// Concentric LOD rings: `(detail, load_radius, unload_radius)`, nearest to farthest.
+  const LOD_RINGS: [(usize, f32, f32); 5] = [
+    (5, 80., 105.),  // 1,024 tris (~2 m edge)
+    (4, 150., 185.), //   256 tris (~4 m edge)
+    (3, 260., 310.), //    64 tris (~8 m edge)
+    (2, 450., 520.), //    16 tris (~16 m edge)
+    (1, 750., 840.), //     4 tris (~33 m edge)
+  ];
+  /// Per-frame triangle budget for freshly built sectors (e.g. 2× `D=5`, 8× `D=4`, or 32× `D=3`).
+  const MAX_TRIS_PER_FRAME: usize = 2048;
   /// Maximum unloaded sector `Group`s retained in the LRU cache.
-  const CACHE_CAPACITY: usize = 64;
-  /// Downward radial skirt length on loaded sector borders to hide LOD seams.
-  const SKIRT_DROP: f32 = 6.;
+  const CACHE_CAPACITY: usize = 128;
   /// Radial inward offset on `"lithosphere_base"` to prevent z-fighting under loaded sectors.
   const BASE_SINK: f32 = 1.5;
   /// Depth below the terrain surface required before popping a fallen body back out,
@@ -221,7 +224,7 @@ impl Planet {
     let planet = Self {
       sampler,
       sectors,
-      loaded: HashSet::new(),
+      loaded: HashMap::new(),
       cache: VecDeque::with_capacity(Self::CACHE_CAPACITY),
     };
     Ok((group, planet))
@@ -248,18 +251,41 @@ impl Planet {
       .collect()
   }
 
-  /// Synchronously loads all sectors within [`Self::LOAD_RADIUS`] of
-  /// `focus_points` (no per-frame cap), ensuring initial colliders exist before
-  /// the first physics step.
+  /// Chooses a sector's target detail level `0..=5` from its distance `dist`
+  /// and `current` detail level, applying per-ring hysteresis.
+  fn desired_detail(dist: f32, current: usize) -> usize {
+    for &(detail, load_r, unload_r) in &Self::LOD_RINGS {
+      let threshold = if current >= detail { unload_r } else { load_r };
+      if dist <= threshold {
+        return detail;
+      }
+    }
+    0
+  }
+
+  /// Downward radial skirt length scaled to each LOD ring's coarseness.
+  fn skirt_drop(detail: usize) -> f32 {
+    match detail {
+      5 => 2.,
+      4 => 3.,
+      3 => 4.,
+      2 => 6.,
+      _ => 8.,
+    }
+  }
+
+  /// Synchronously loads all concentric LOD rings around `focus_points` (no
+  /// per-frame triangle cap), ensuring initial colliders exist before the
+  /// first physics step.
   pub fn preload(&mut self, scene: &mut Scene, renderer: &Renderer, focus_points: &[Vector3<f32>]) {
     self.update_with_budget(scene, renderer, focus_points, usize::MAX);
   }
 
-  /// Streams `D = 6` terrain sectors (coupled mesh + Rapier `trimesh` collider)
-  /// around `focus_points` (e.g. player, shuttle, camera), unloading distant
-  /// sectors into the LRU cache. Call once per frame before [`Scene::physics`].
+  /// Streams concentric `D = 5..1` terrain sectors (coupled mesh + Rapier
+  /// `trimesh` collider) around `focus_points`, unloading distant sectors into
+  /// the LRU cache. Call once per frame before [`Scene::physics`].
   pub fn update(&mut self, scene: &mut Scene, renderer: &Renderer, focus_points: &[Vector3<f32>]) {
-    self.update_with_budget(scene, renderer, focus_points, Self::MAX_BUILDS_PER_FRAME);
+    self.update_with_budget(scene, renderer, focus_points, Self::MAX_TRIS_PER_FRAME);
   }
 
   /// Evaluates the exact terrain surface radius from [`Planet::CENTER`] along
@@ -294,90 +320,102 @@ impl Planet {
     }
   }
 
-  /// Internal LOD update with a cap of `max_builds` freshly generated sectors.
+  /// Internal LOD update with a per-frame budget of `max_tris` freshly built
+  /// triangles (cache restores and unloads are free).
   fn update_with_budget(
     &mut self,
     scene: &mut Scene,
     renderer: &Renderer,
     focus_points: &[Vector3<f32>],
-    max_builds: usize,
+    max_tris: usize,
   ) {
     if focus_points.is_empty() {
       return;
     }
-    let min_dist_sq = |center: Vector3<f32>| -> f32 {
+    let min_dist = |center: Vector3<f32>| -> f32 {
       focus_points
         .iter()
         .map(|p| (center - p).norm_squared())
         .fold(f32::INFINITY, f32::min)
+        .sqrt()
     };
 
-    // 1. Unload sectors beyond UNLOAD_RADIUS into the LRU cache.
-    let unload_sq = Self::UNLOAD_RADIUS * Self::UNLOAD_RADIUS;
-    let to_unload: Vec<usize> = self
-      .loaded
-      .iter()
-      .copied()
-      .filter(|&id| min_dist_sq(self.sectors[id].center) > unload_sq)
-      .collect();
-    for id in to_unload {
-      self.loaded.remove(&id);
-      if let Some(group) = scene.take_group(&self.sectors[id].node_name()) {
-        self.push_cache(id, group);
+    let mut transitions: Vec<(usize, usize, usize, f32)> = Vec::new();
+    for s in &self.sectors {
+      let current = self.loaded.get(&s.id).copied().unwrap_or(0);
+      let dist = min_dist(s.center);
+      let desired = Self::desired_detail(dist, current);
+      if desired != current {
+        transitions.push((s.id, current, desired, dist));
       }
     }
 
-    // 2. Find sectors within LOAD_RADIUS not yet loaded, nearest first.
-    let load_sq = Self::LOAD_RADIUS * Self::LOAD_RADIUS;
-    let mut needed: Vec<(usize, f32)> = self
-      .sectors
-      .iter()
-      .filter(|s| !self.loaded.contains(&s.id))
-      .filter_map(|s| {
-        let d2 = min_dist_sq(s.center);
-        (d2 <= load_sq).then_some((s.id, d2))
-      })
-      .collect();
-    needed.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // 1. Unload sectors dropping to D = 0 immediately into the LRU cache.
+    for &(id, current, desired, _) in &transitions {
+      if desired == 0 && current > 0 {
+        self.loaded.remove(&id);
+        if let Some(group) = scene.take_group(&self.sectors[id].node_name()) {
+          self.push_cache((id, current), group);
+        }
+      }
+    }
 
-    // 3. Restore cached sectors immediately (0 ms), and build up to `max_builds` fresh ones.
-    let mut built = 0;
-    for (id, _) in needed {
-      if let Some(group) = self.take_cache(id) {
-        if scene.add_group(group).is_ok() {
-          self.loaded.insert(id);
+    // 2. Process upgrades and downgrades (D >= 1), nearest sectors first.
+    let mut updates: Vec<(usize, usize, usize, f32)> = transitions
+      .into_iter()
+      .filter(|&(_, _, desired, _)| desired > 0)
+      .collect();
+    updates.sort_by(|a, b| a.3.total_cmp(&b.3));
+
+    let mut built_tris = 0usize;
+    for (id, current, desired, _) in updates {
+      let new_group = if let Some(cached) = self.take_cache((id, desired)) {
+        Some(cached)
+      } else {
+        let cost = 1usize << (2 * desired);
+        if built_tris == 0 || built_tris + cost <= max_tris {
+          built_tris += cost;
+          Some(self.build_sector_group(&self.sectors[id], desired, renderer))
+        } else {
+          None
         }
-      } else if built < max_builds {
-        let group = self.build_sector_group(&self.sectors[id], renderer);
-        if scene.add_group(group).is_ok() {
-          self.loaded.insert(id);
+      };
+
+      if let Some(group) = new_group {
+        // Atomically swap old detail out (into cache) and new detail in.
+        if current > 0 {
+          if let Some(old_group) = scene.take_group(&self.sectors[id].node_name()) {
+            self.push_cache((id, current), old_group);
+          }
         }
-        built += 1;
+        if scene.add_group(group).is_ok() {
+          self.loaded.insert(id, desired);
+        }
       }
     }
   }
 
-  /// Inserts a detached sector `Group` into the LRU cache, evicting the oldest
-  /// entry if full.
-  fn push_cache(&mut self, id: usize, group: Group) {
-    if let Some(pos) = self.cache.iter().position(|(cached_id, _)| *cached_id == id) {
+  /// Inserts a detached `(sector_id, detail)` `Group` into the LRU cache,
+  /// evicting the oldest entry if full.
+  fn push_cache(&mut self, key: (usize, usize), group: Group) {
+    if let Some(pos) = self.cache.iter().position(|(k, _)| *k == key) {
       self.cache.remove(pos);
     }
     if self.cache.len() >= Self::CACHE_CAPACITY {
       self.cache.pop_front();
     }
-    self.cache.push_back((id, group));
+    self.cache.push_back((key, group));
   }
 
-  /// Removes and returns sector `id` from the LRU cache, if present.
-  fn take_cache(&mut self, id: usize) -> Option<Group> {
-    let pos = self.cache.iter().position(|(cached_id, _)| *cached_id == id)?;
+  /// Removes and returns `(sector_id, detail)` from the LRU cache, if present.
+  fn take_cache(&mut self, key: (usize, usize)) -> Option<Group> {
+    let pos = self.cache.iter().position(|(k, _)| *k == key)?;
     self.cache.remove(pos).map(|(_, g)| g)
   }
 
-  /// Builds a high-res `D = 5` render + collider [`Group`] for `sector`.
-  fn build_sector_group(&self, sector: &Sector, renderer: &Renderer) -> Group {
-    let data = Self::subdivide_sector(sector.corners, &self.sampler, Self::DETAIL_SUBDIVISIONS);
+  /// Builds a render + collider [`Group`] for `sector` at subdivision `detail`.
+  fn build_sector_group(&self, sector: &Sector, detail: usize, renderer: &Renderer) -> Group {
+    let data = Self::subdivide_sector(sector.corners, &self.sampler, detail);
     let mesh = Mesh::new_solid(
       renderer,
       &data.geometry,
@@ -404,6 +442,7 @@ impl Planet {
     let n = 1usize << subdivisions;
     let surface_verts = (n + 1) * (n + 2) / 2;
     let surface_tris = n * n;
+    let skirt_drop = Self::skirt_drop(subdivisions);
 
     let mut vertices = Vec::with_capacity(surface_verts + 6 * (n + 1));
     let mut dirs = Vec::with_capacity(surface_verts);
@@ -458,7 +497,7 @@ impl Planet {
       let skirt_start = vertices.len() as u32;
       for &top_idx in &edge {
         let top = Vector3::from(vertices[top_idx as usize]);
-        let bot = top - dirs[top_idx as usize] * Self::SKIRT_DROP;
+        let bot = top - dirs[top_idx as usize] * skirt_drop;
         vertices.push([bot.x, bot.y, bot.z]);
         colors.push(colors[top_idx as usize]);
       }
@@ -513,21 +552,20 @@ mod tests {
   }
 
   #[test]
-  fn sector_lod_selects_nearby_ring_with_hysteresis() {
-    let sampler = TerrainSampler::new();
-    let base_geo = Geometry::from_genmesh(&IcoSphere::subdivide(Planet::SECTOR_SUBDIVISIONS));
-    let sectors = Planet::build_sectors(&base_geo, &sampler);
+  fn concentric_lod_steps_gradually_with_hysteresis() {
+    // Approaching from D = 0 upgrades 1 -> 2 -> 3 -> 4 -> 5.
+    assert_eq!(Planet::desired_detail(900., 0), 0);
+    assert_eq!(Planet::desired_detail(700., 0), 1);
+    assert_eq!(Planet::desired_detail(400., 0), 2);
+    assert_eq!(Planet::desired_detail(200., 0), 3);
+    assert_eq!(Planet::desired_detail(120., 0), 4);
+    assert_eq!(Planet::desired_detail(50., 0), 5);
 
-    let focus = vector![0., 0., 0.];
-    let load_sq = Planet::LOAD_RADIUS * Planet::LOAD_RADIUS;
-    let nearby = sectors
-      .iter()
-      .filter(|s| (s.center - focus).norm_squared() <= load_sq)
-      .count();
-    assert!(
-      (10..=40).contains(&nearby),
-      "expected a local ring of ~15-30 sectors near spawn, got {nearby}"
-    );
+    // Moving away from D = 5 holds D = 5 inside its hysteresis band (80..105).
+    assert_eq!(Planet::desired_detail(95., 5), 5);
+    assert_eq!(Planet::desired_detail(110., 5), 4);
+    assert_eq!(Planet::desired_detail(170., 4), 4);
+    assert_eq!(Planet::desired_detail(200., 4), 3);
   }
 
   #[test]
@@ -535,7 +573,7 @@ mod tests {
     let planet = Planet {
       sampler: TerrainSampler::new(),
       sectors: vec![],
-      loaded: HashSet::new(),
+      loaded: HashMap::new(),
       cache: VecDeque::new(),
     };
     let center = Vector3::from(Planet::CENTER);
