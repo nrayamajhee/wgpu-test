@@ -161,6 +161,8 @@ fn run_loop(
         planet.update(&mut scene, &renderer, &focus);
         player.update(&mut scene, &viewport, &input);
         scene.physics();
+        planet.rescue_underground(&mut scene, Player::NODE, 1.);
+        planet.rescue_underground(&mut scene, Shuttle::NODE, Shuttle::RADIUS + 1.);
         scene.sync_transforms();
         let active = player.active_node();
         if let Some(target) = scene.world_transform(active) {

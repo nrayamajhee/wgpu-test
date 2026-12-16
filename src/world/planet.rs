@@ -136,6 +136,9 @@ impl Planet {
   const SKIRT_DROP: f32 = 6.;
   /// Radial inward offset on `"lithosphere_base"` to prevent z-fighting under loaded sectors.
   const BASE_SINK: f32 = 1.5;
+  /// Depth below the terrain surface required before popping a fallen body back out,
+  /// avoiding false triggers from small precision or slope-contact errors.
+  const UNDERGROUND_BUFFER: f32 = 4.;
 
   /// Builds the static environment [`Group`] (`"skybox"`, `"sun"`, `"ambient"`,
   /// `"hydrosphere"`, and the coarse `S = 4` `"lithosphere_base"` shell) and
@@ -252,11 +255,43 @@ impl Planet {
     self.update_with_budget(scene, renderer, focus_points, usize::MAX);
   }
 
-  /// Streams `D = 5` terrain sectors (coupled mesh + Rapier `trimesh` collider)
+  /// Streams `D = 6` terrain sectors (coupled mesh + Rapier `trimesh` collider)
   /// around `focus_points` (e.g. player, shuttle, camera), unloading distant
   /// sectors into the LRU cache. Call once per frame before [`Scene::physics`].
   pub fn update(&mut self, scene: &mut Scene, renderer: &Renderer, focus_points: &[Vector3<f32>]) {
     self.update_with_budget(scene, renderer, focus_points, Self::MAX_BUILDS_PER_FRAME);
+  }
+
+  /// Evaluates the exact terrain surface radius from [`Planet::CENTER`] along
+  /// unit direction `dir`.
+  pub fn surface_radius(&self, dir: Vector3<f32>) -> f32 {
+    self.sampler.sample(dir).0
+  }
+
+  /// If node `node`'s rigid body has fallen more than
+  /// [`Self::UNDERGROUND_BUFFER`] units beneath the terrain surface, pops it
+  /// back out to `surface_radius + clearance` and cancels inward radial velocity.
+  pub fn rescue_underground(&self, scene: &mut Scene, node: &str, clearance: f32) {
+    let Some(body) = scene.get_body_mut(node) else {
+      return;
+    };
+    let center = Vector3::from(Self::CENTER);
+    let offset = *body.translation() - center;
+    let dist = offset.norm();
+    let up = if dist > 1e-6 {
+      offset / dist
+    } else {
+      Vector3::y()
+    };
+    let surface_r = self.surface_radius(up);
+    if dist < surface_r - Self::UNDERGROUND_BUFFER {
+      body.set_translation(center + up * (surface_r + clearance), true);
+      let vel = *body.linvel();
+      let v_up = vel.dot(&up);
+      if v_up < 0. {
+        body.set_linvel(vel - up * v_up, true);
+      }
+    }
   }
 
   /// Internal LOD update with a cap of `max_builds` freshly generated sectors.
@@ -493,5 +528,48 @@ mod tests {
       (10..=40).contains(&nearby),
       "expected a local ring of ~15-30 sectors near spawn, got {nearby}"
     );
+  }
+
+  #[test]
+  fn rescue_underground_ignores_small_error_and_pops_out_when_deep() {
+    let planet = Planet {
+      sampler: TerrainSampler::new(),
+      sectors: vec![],
+      loaded: HashSet::new(),
+      cache: VecDeque::new(),
+    };
+    let center = Vector3::from(Planet::CENTER);
+    let up = Vector3::y();
+    let surface_r = planet.surface_radius(up);
+
+    // 1. Slightly below surface (1.0 < UNDERGROUND_BUFFER = 4.0): should NOT pop out.
+    let mut scene = Scene::new();
+    let shallow_pos = center + up * (surface_r - 1.0);
+    scene
+      .add_group(
+        Group::new("test").with_body(
+          RigidBodyBuilder::dynamic()
+            .translation(shallow_pos)
+            .linvel(vector![0., -5., 0.])
+            .build(),
+        ),
+      )
+      .unwrap();
+    planet.rescue_underground(&mut scene, "test", 1.0);
+    let after_shallow = *scene.get_body("test").unwrap().translation();
+    assert!((after_shallow - shallow_pos).norm() < 1e-5, "small error should not trigger pop-out");
+
+    // 2. Significantly underground (10.0 > UNDERGROUND_BUFFER): should pop out & cancel fall velocity.
+    let deep_pos = center + up * (surface_r - 10.0);
+    scene.get_body_mut("test").unwrap().set_translation(deep_pos, true);
+    planet.rescue_underground(&mut scene, "test", 1.0);
+    let body = scene.get_body("test").unwrap();
+    let dist_after = (*body.translation() - center).norm();
+    assert!(
+      (dist_after - (surface_r + 1.0)).abs() < 1e-3,
+      "expected pop-out to surface + 1.0, got {dist_after} vs {}",
+      surface_r + 1.0
+    );
+    assert!(body.linvel().y >= 0., "downward velocity should be cancelled");
   }
 }
