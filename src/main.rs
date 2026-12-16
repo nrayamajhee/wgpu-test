@@ -57,7 +57,7 @@ use input::{EventQueue, InputState};
 use nalgebra::Vector3;
 use renderer::{Renderer, Viewport};
 use scene::Scene;
-use ui::{AppState, FpsCounter, PauseMenu};
+use ui::{AppState, FpsCounter, LoadingScreen, LoadingState, PauseMenu};
 use world::Planet;
 
 use fluid::{on_animation_frame, Context};
@@ -82,7 +82,14 @@ fn main() {
 /// # Errors
 /// Fails if WebGPU is unavailable, an asset fails to load, or DOM insertion fails.
 async fn async_main() -> Result<(), JsValue> {
+  // Mount the loading screen immediately before any GPU or asset work.
+  let ctx = Context::new();
+  let loading = Rc::new(LoadingState::new(&ctx, "Initializing WebGPU renderer..."));
+  let loading_screen = LoadingScreen::new(&ctx, &loading)?;
+  body().append_child(&loading_screen)?;
+
   // Configure
+  loading.step("Initializing WebGPU renderer...").await;
   let renderer = Renderer::new().await?;
 
   let mut viewport = Viewport::new(renderer.canvas());
@@ -92,32 +99,43 @@ async fn async_main() -> Result<(), JsValue> {
   viewport.set_collision_min_distance(Player::SHUTTLE_COLLISION_MIN_DISTANCE);
 
   let mut scene = Scene::new();
+  loading
+    .step("Loading planet skybox & generating textures...")
+    .await;
   let (planet_group, mut planet) = Planet::new(&renderer).await?;
   scene.add_group(planet_group)?;
+
+  loading.step("Loading shuttle...").await;
   scene.add_group(Shuttle::new(&renderer).await?)?;
+
+  loading.step("Loading player...").await;
   let player_group = Player::group(&renderer).await?;
   let player = Player::new(Player::NODE, Planet::CENTER.into()).with_shuttle_start(player_group);
 
-  // Frame the shuttle before the first render (even while initially paused).
-  if let Some(target) = scene.world_transform(player.active_node()) {
+  // Frame the active camera target before the first render (even while initially paused).
+  if let Some(target) = scene.world_transform(player.camera_target_node()) {
     viewport.follow(target.isometry);
   }
 
   // Preload high-detail sectors around the initial shuttle position.
   let initial_focus = focus_points(&scene, &viewport);
-  planet.preload(&mut scene, &renderer, &initial_focus);
+  loading.step("Generating planet land mesh...").await;
+  planet.preload_terrain(&mut scene, &renderer, &initial_focus);
+
+  loading.step("Generating planet water mesh...").await;
+  planet.preload_water(&mut scene, &renderer, &initial_focus);
 
   let events = EventQueue::new();
   events.register();
 
-  // Mount UI
-  let ctx = Context::new();
+  // Mount game canvas & UI, then hide the loading screen to reveal the pause menu.
   let app_state = Rc::new(AppState::new(&ctx, renderer.canvas().clone()));
   let pause_menu = PauseMenu::new(&ctx, &app_state)?;
   let fps_counter = FpsCounter::new(&ctx)?;
   body().append_child(renderer.canvas())?;
   body().append_child(&pause_menu)?;
   body().append_child(fps_counter.element())?;
+  loading.finish();
 
   // Run
   run_loop(scene, planet, player, viewport, events, renderer, app_state, fps_counter);
@@ -203,7 +221,7 @@ fn run_loop(
           scene.sync_transforms();
         }
         let active = player.active_node();
-        if let Some(target) = scene.world_transform(active) {
+        if let Some(target) = scene.world_transform(player.camera_target_node()) {
           viewport.follow(target.isometry);
         }
         viewport.resolve_collision(&scene, Some(active));

@@ -142,7 +142,7 @@ fn tone_map(x: vec3<f32>) -> vec3<f32> {
 }
 
 @fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
   // Sample every map up front: textureSample needs uniform control flow.
   let base_sample = textureSample(base_color_texture, tex_sampler, in.uv);
   let normal_sample = textureSample(normal_texture, tex_sampler, in.uv).xyz;
@@ -156,11 +156,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
   let roughness = clamp(object.params.y * mr_sample.g, 0.04, 1.0);
   let occlusion = mix(1.0, occlusion_sample, object.params.w);
 
-  // Flat shading: derive the face normal per triangle from world-space derivatives.
-  // In WebGPU framebuffer space (+X right, +Y down), dpdy × dpdx points outward
-  // for CCW front faces. Perturb by the normal map in tangent space if present.
-  let face = cross(dpdy(in.world_position), dpdx(in.world_position));
-  let geometric_n = select(normalize(in.normal), normalize(face), dot(face, face) > 1e-12);
+  // Smooth shading using interpolated vertex normals, flipped on back faces so
+  // double-sided surfaces (e.g. water from below) shade and reflect properly.
+  let smooth_n = normalize(in.normal);
+  let geometric_n = select(-smooth_n, smooth_n, front_facing);
   let t = in.tangent.xyz - geometric_n * dot(geometric_n, in.tangent.xyz);
   let has_tangent = dot(t, t) > 1e-12;
   let tangent = normalize(select(vec3(1.0, 0.0, 0.0), t, has_tangent));

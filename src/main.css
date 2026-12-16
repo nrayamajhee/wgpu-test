@@ -161,3 +161,37 @@ button:active,
   fill: rgba(74, 222, 128, 0.16);
   stroke: none;
 }
+
+.loading-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: none;
+  place-items: center;
+  padding: var(--gap);
+  background: linear-gradient(
+    180deg,
+    #080f1e 0%,
+    #111d34 22%,
+    #213552 45%,
+    #374d6a 65%,
+    #52627d 82%,
+    #636c84 90%,
+    #727489 96%,
+    #7c798c 100%
+  );
+}
+
+.loading-screen.shown {
+  display: grid;
+}
+
+.loading-text {
+  text-align: center;
+  user-select: none;
+  font:
+    500 18px/1.4 "Inter",
+    sans-serif;
+  letter-spacing: 0.01em;
+  color: white;
+}
