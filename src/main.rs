@@ -54,6 +54,7 @@ mod world;
 
 use game::{Player, Shuttle};
 use input::{EventQueue, InputState};
+use nalgebra::Vector3;
 use renderer::{Renderer, Viewport};
 use scene::Scene;
 use ui::{AppState, PauseMenu};
@@ -89,10 +90,15 @@ async fn async_main() -> Result<(), JsValue> {
   viewport.set_max_distance(Planet::RADIUS);
 
   let mut scene = Scene::new();
-  scene.add_group(Planet::new(&renderer).await?)?;
+  let (planet_group, mut planet) = Planet::new(&renderer).await?;
+  scene.add_group(planet_group)?;
   scene.add_group(Player::group(&renderer).await?)?;
   scene.add_group(Shuttle::new(&renderer).await?)?;
   let player = Player::new(Player::NODE, Planet::CENTER.into());
+
+  // Preload high-detail sectors around the initial player & shuttle positions.
+  let initial_focus = focus_points(&scene, &viewport);
+  planet.preload(&mut scene, &renderer, &initial_focus);
 
   let events = EventQueue::new();
   events.register();
@@ -105,21 +111,36 @@ async fn async_main() -> Result<(), JsValue> {
   body().append_child(&pause_menu)?;
 
   // Run
-  run_loop(scene, player, viewport, events, renderer, app_state);
+  run_loop(scene, planet, player, viewport, events, renderer, app_state);
   Ok(())
 }
 
-/// Starts the per-frame loop, which owns the `renderer`, `scene`, `player`,
-/// `viewport` and input.
+/// Collects world-space positions that require high-detail terrain sectors
+/// (player, shuttle and camera).
+fn focus_points(scene: &Scene, viewport: &Viewport) -> Vec<Vector3<f32>> {
+  let mut pts = Vec::with_capacity(3);
+  if let Some(t) = scene.world_transform(Player::NODE) {
+    pts.push(t.isometry.translation.vector);
+  }
+  if let Some(t) = scene.world_transform(Shuttle::NODE) {
+    pts.push(t.isometry.translation.vector);
+  }
+  pts.push(viewport.eye_position().coords);
+  pts
+}
+
+/// Starts the per-frame loop, which owns the `renderer`, `scene`, `planet`,
+/// `player`, `viewport` and input.
 ///
 /// Each frame: drain `events` into [`InputState`], apply [`AppState`] (the
-/// renderer and camera resize when its size changed), and render. While not paused, also orbit/zoom the camera, update
-/// the [`Player`], step physics and follow the player.
+/// renderer and camera resize when its size changed), and render. While not paused, also orbit/zoom the camera, stream
+/// nearby [`Planet`] LOD sectors, update the [`Player`], step physics and follow the active target.
 ///
 /// Input is applied even while paused, so keys released during the pause
 /// aren't stuck down afterwards.
 fn run_loop(
   mut scene: Scene,
+  mut planet: Planet,
   mut player: Player,
   mut viewport: Viewport,
   events: EventQueue,
@@ -136,6 +157,8 @@ fn run_loop(
       viewport.fit(size);
       viewport.update(&input, paused);
       if !paused {
+        let focus = focus_points(&scene, &viewport);
+        planet.update(&mut scene, &renderer, &focus);
         player.update(&mut scene, &viewport, &input);
         scene.physics();
         scene.sync_transforms();

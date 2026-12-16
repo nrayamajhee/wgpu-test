@@ -4,10 +4,8 @@
 //! transform, a [`Mesh`], a [`Light`], a rigid body and a collider. Content is added via
 //! [`Group`]s; see [`Scene::add_group`].
 
-#[doc(hidden)]
 mod group;
 
-#[doc(inline)]
 pub use group::Group;
 
 use std::collections::HashMap;
