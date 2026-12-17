@@ -149,13 +149,61 @@ pub const DEFAULT_BIOME_PALETTE: [BiomeStop; 6] = [
   },
 ];
 
+/// Spherical tectonic plate layout, coastline domain warp, 3-pair boundary
+/// relief, and plate-interior flatness parameters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TectonicParams {
+  /// Deterministic seed controlling plate centers, land/ocean shuffle, and Euler spin axes.
+  pub seed: u32,
+  /// Number of spherical Voronoi tectonic plates (`4..=48`).
+  pub plate_count: usize,
+  /// Target fraction of continental (land) plates (`0.0..=1.0`).
+  pub land_ratio: f32,
+  /// Tangent-plane coastline domain warp amplitude (`0.0..=0.5`).
+  pub warp_strength: f32,
+  /// Coarse domain warp cell size (`4.0..=64.0`); larger values yield broader continent bends.
+  pub warp_size: f64,
+  /// Angular/chord half-width of tectonic boundary belts (`0.04..=0.45`).
+  pub boundary_width: f32,
+  /// Convergent mountain belt and volcanic arc uplift amplitude (`0.0..=1.2`).
+  pub mountain_height: f32,
+  /// Divergent rift valley and subduction trench carve depth (`0.0..=1.0`).
+  pub rift_depth: f32,
+  /// Plate-interior flatness exponent (`0.0` rolling hills .. `1.0` flat plains & abyssal beds).
+  pub flatness: f32,
+  /// Background interior OpenSimplex relief amplitude away from plate seams (`0.0..=0.4`).
+  pub interior_amp: f32,
+}
+
+impl Default for TectonicParams {
+  fn default() -> Self {
+    Self {
+      seed: 42,
+      plate_count: 16,
+      land_ratio: 0.38,
+      warp_strength: 0.18,
+      warp_size: 24.0,
+      boundary_width: 0.18,
+      mountain_height: 0.75,
+      rift_depth: 0.45,
+      flatness: 0.55,
+      interior_amp: 0.15,
+    }
+  }
+}
+
 /// User-tunable terrain procedural noise and PBR material parameters,
 /// persisted as `world.terrain` in `localStorage`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerrainParams {
-  // --- Displacement (OpenSimplex FBM) ---
-  /// Terrain elevation [`Fbm<OpenSimplex>`] noise (`Seed`, `Size`, `Details`, `Persistence`).
+  // --- Spherical Tectonics ---
+  /// Spherical Voronoi plate layout, coastline warp, boundary relief, and flatness settings.
+  pub tectonics: TectonicParams,
+
+  // --- Displacement (Ridged & Interior OpenSimplex FBM) ---
+  /// Terrain ridged detail [`Fbm<OpenSimplex>`] noise (`Seed`, `Size`, `Details`, `Persistence`).
   pub displacement: NoiseParams,
   /// Terrain displacement amplitude (fraction of [`Planet::RADIUS`]).
   pub displacement_amp: f64,
@@ -191,6 +239,8 @@ pub struct TerrainParams {
 impl Default for TerrainParams {
   fn default() -> Self {
     Self {
+      tectonics: TectonicParams::default(),
+
       displacement: NoiseParams {
         seed: 1,
         size: 37.0,
@@ -300,6 +350,12 @@ trait SurfaceSampler {
   /// Returns `(world_radius, linear_rgb, [roughness, metallic])` for unit direction `dir`.
   fn sample(&self, dir: Vector3<f32>) -> (f32, [f32; 3], [f32; 2]);
 
+  /// Returns only `world_radius` for unit direction `dir` (used by finite-difference
+  /// normal estimation to avoid unnecessary color/PBR work).
+  fn radius(&self, dir: Vector3<f32>) -> f32 {
+    self.sample(dir).0
+  }
+
   /// Evaluates the continuous smooth outward surface normal at unit direction
   /// `dir` via central finite differences on the tangent plane. Because this
   /// depends only on `dir` (not on a leaf's local triangles or skirts),
@@ -314,10 +370,10 @@ trait SurfaceSampler {
     let t1 = ref_axis.cross(&dir).normalize();
     let t2 = dir.cross(&t1);
 
-    let r1p = self.sample((dir + t1 * EPS).normalize()).0;
-    let r1m = self.sample((dir - t1 * EPS).normalize()).0;
-    let r2p = self.sample((dir + t2 * EPS).normalize()).0;
-    let r2m = self.sample((dir - t2 * EPS).normalize()).0;
+    let r1p = self.radius((dir + t1 * EPS).normalize());
+    let r1m = self.radius((dir - t1 * EPS).normalize());
+    let r2p = self.radius((dir + t2 * EPS).normalize());
+    let r2m = self.radius((dir - t2 * EPS).normalize());
 
     let inv_2eps_r = 1. / (2. * EPS * radius);
     let slope1 = (r1p - r1m) * inv_2eps_r;
@@ -331,6 +387,196 @@ trait SurfaceSampler {
 /// frequency (`freq = SPHERE_NOISE_SPAN / size`).
 const SPHERE_NOISE_SPAN: f64 = 96.0;
 
+/// Maximum supported number of spherical Voronoi tectonic plates.
+const MAX_PLATES: usize = 48;
+
+/// Deterministic SplitMix64 PRNG for repeatable spherical plate generation across
+/// native and `wasm32` targets without external RNG dependencies.
+struct Rng64(u64);
+
+impl Rng64 {
+  fn new(seed: u32) -> Self {
+    let mut r = Self((seed as u64).wrapping_add(0x9E37_79B9_7F4A_7C15));
+    let _ = r.next_u64();
+    r
+  }
+
+  fn next_u64(&mut self) -> u64 {
+    self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = self.0;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+  }
+
+  fn next_f32(&mut self) -> f32 {
+    ((self.next_u64() >> 40) as f32) / ((1u32 << 24) as f32)
+  }
+
+  fn range(&mut self, lo: f32, hi: f32) -> f32 {
+    lo + (hi - lo) * self.next_f32()
+  }
+
+  fn unit_sphere(&mut self) -> Vector3<f32> {
+    let z = self.range(-1.0, 1.0);
+    let phi = self.range(0.0, std::f32::consts::TAU);
+    let r = (1.0 - z * z).max(0.0).sqrt();
+    Vector3::new(r * phi.cos(), z, r * phi.sin())
+  }
+}
+
+/// C2-smooth compactly supported bell curve `(1 - x^2)^3` on `|x| < 1`, `0` outside.
+#[inline]
+fn bell(x: f32) -> f32 {
+  let a = x.abs();
+  if a >= 1.0 {
+    0.0
+  } else {
+    let t = 1.0 - a * a;
+    t * t * t
+  }
+}
+
+/// C1-smooth cubic falloff from `1` at `t <= 0` to `0` at `t >= 1` with zero
+/// derivative at both endpoints (`t = 0` and `t = 1`).
+#[inline]
+fn smooth_fade(t: f32) -> f32 {
+  if t <= 0.0 {
+    1.0
+  } else if t >= 1.0 {
+    0.0
+  } else {
+    1.0 - t * t * (3.0 - 2.0 * t)
+  }
+}
+
+/// C1-smooth Hermite ramp from `0` at `x <= edge0` to `1` at `x >= edge1`.
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+  let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+  t * t * (3.0 - 2.0 * t)
+}
+
+/// One spherical Voronoi tectonic plate carrying drift velocity, a subtle
+/// elevation offset, and paired continental/oceanic debug tints.
+///
+/// Continental vs. oceanic crust is decoupled from plate boundaries and sampled
+/// from a continuous crustal thickness field (unless overridden in unit tests).
+#[derive(Clone, Debug)]
+struct Plate {
+  id: usize,
+  center: Vector3<f32>,
+  /// Subtle per-plate vertical offset (`-0.04..=0.04`) for tectonic variety.
+  elev_offset: f32,
+  /// 3D Euler angular velocity giving tangent drift `v_i(p) = spin_axis.cross(&p)`.
+  spin_axis: Vector3<f32>,
+  /// Muted linear-RGB debug tint over continental crust inside this plate.
+  land_debug_color: [f32; 3],
+  /// Muted linear-RGB debug tint over oceanic crust inside this plate.
+  ocean_debug_color: [f32; 3],
+  /// Optional constant crustal thickness override used by deterministic unit tests.
+  crust_override: Option<f32>,
+}
+
+/// Curated muted sRGB tints for continental (land) plates in the debug overlay.
+const LAND_DEBUG_PALETTE: [[u8; 3]; 10] = [
+  [104, 134, 86],  // muted sage
+  [148, 132, 92],  // warm khaki
+  [84, 122, 82],   // mossy green
+  [162, 124, 86],  // sandstone tan
+  [124, 142, 84],  // olive meadow
+  [136, 118, 86],  // muted ochre
+  [76, 114, 88],   // pine green
+  [154, 142, 102], // dry steppe
+  [112, 128, 78],  // lichen green
+  [144, 114, 88],  // clay tan
+];
+
+/// Curated muted sRGB tints for oceanic plates in the debug overlay.
+const OCEAN_DEBUG_PALETTE: [[u8; 3]; 10] = [
+  [52, 96, 128],  // slate blue
+  [46, 114, 122], // deep teal
+  [64, 106, 142], // steel blue
+  [44, 86, 118],  // dusty navy
+  [58, 122, 126], // seafoam slate
+  [72, 98, 136],  // indigo slate
+  [48, 104, 112], // abyssal teal
+  [68, 118, 144], // muted cerulean
+  [54, 92, 116],  // storm blue
+  [60, 112, 132], // fjord teal
+];
+
+/// Cascaded Ridged OpenSimplex FBM evaluator normalized into `[0.0, 1.0]`.
+struct RidgedSimplex {
+  octaves: Vec<OpenSimplex>,
+  base_freq: f64,
+  persistence: f64,
+}
+
+impl RidgedSimplex {
+  fn from_noise(params: &NoiseParams, domain_span: f64) -> Self {
+    let count = params.details.clamp(1, 6);
+    let octaves = (0..count)
+      .map(|i| OpenSimplex::new(params.seed.wrapping_add((i as u32).wrapping_mul(1013))))
+      .collect();
+    Self {
+      octaves,
+      base_freq: domain_span / params.size.max(1.0),
+      persistence: params.persistence.clamp(0.0, 1.0),
+    }
+  }
+
+  /// Evaluates cascaded ridged multifractal noise on the unit sphere, returning
+  /// values in `[0.0, 1.0]` with sharp crests and smooth valleys.
+  fn sample(&self, dir: Vector3<f32>) -> f32 {
+    let px = dir.x as f64;
+    let py = dir.y as f64;
+    let pz = dir.z as f64;
+    let mut freq = self.base_freq;
+    let mut amp = 1.0_f64;
+    let mut weight = 1.0_f64;
+    let mut sum = 0.0_f64;
+    let mut max_sum = 0.0_f64;
+
+    for simplex in &self.octaves {
+      let raw = simplex.get([px * freq, py * freq, pz * freq]);
+      // Smooth |raw| (C∞ at raw = 0) so finite-difference normals remain crease-free.
+      const EPS: f64 = 0.03;
+      let smooth_abs = (raw * raw + EPS * EPS).sqrt() - EPS;
+      let mut signal = 1.0 - (smooth_abs * 1.35).min(1.0);
+      signal *= signal;
+      signal *= weight;
+      weight = (signal * 1.8).clamp(0.25, 1.0);
+      sum += signal * amp;
+      max_sum += amp;
+      freq *= 2.0;
+      amp *= self.persistence;
+    }
+
+    if max_sum <= 1e-9 {
+      0.5
+    } else {
+      (sum / max_sum).clamp(0.0, 1.0) as f32
+    }
+  }
+}
+
+/// Output of the tectonic and crustal thickness field evaluation at a unit-sphere direction.
+struct TectonicField {
+  primary_plate: usize,
+  /// Smooth continental crust blend factor (`0.0` pure ocean .. `1.0` pure continent).
+  land_mask: f32,
+  base_elev: f32,
+  uplift: f32,
+  rift_carve: f32,
+  shoulder_uplift: f32,
+  transform_weight: f32,
+  boundary_mask: f32,
+  conv_debug: f32,
+  div_debug: f32,
+  trans_debug: f32,
+}
+
 /// Pre-converted linear-RGB biome stop sorted by elevation percentage.
 #[derive(Clone, Copy)]
 struct BiomeStopLinear {
@@ -340,11 +586,26 @@ struct BiomeStopLinear {
   metallic: f32,
 }
 
-/// Deterministic terrain elevation, biome vertex-color, and per-biome PBR
-/// (`roughness`, `metallic`) sampler on the unit sphere driven by [`Fbm<OpenSimplex>`].
+/// Deterministic spherical-tectonic terrain elevation, biome vertex-color, debug
+/// plate overlay, and per-biome PBR (`roughness`, `metallic`) sampler on the unit sphere.
 struct TerrainSampler {
-  noise: Fbm<OpenSimplex>,
-  amp_norm: f64,
+  plates: Vec<Plate>,
+  /// Coarse low-frequency crustal thickness field decoupled from Voronoi seams
+  /// (`> 0` continental crust, `< 0` oceanic crust).
+  crust_noise: Fbm<OpenSimplex>,
+  crust_norm: f64,
+  crust_bias: f32,
+  warp_noise: Fbm<OpenSimplex>,
+  warp_norm: f64,
+  warp_strength: f32,
+  boundary_width: f32,
+  mountain_height: f32,
+  rift_depth: f32,
+  flatness: f32,
+  interior_amp: f32,
+  ridged: RidgedSimplex,
+  interior_noise: Fbm<OpenSimplex>,
+  interior_norm: f64,
   amp: f64,
   stops: [BiomeStopLinear; 6],
   roughness_blend: f32,
@@ -363,15 +624,462 @@ impl TerrainSampler {
     stops
   }
 
+  /// Generates `plate_count` deterministic spherical Voronoi plates via a
+  /// randomly rotated Fibonacci lattice + tangent-plane jitter, Fisher-Yates
+  /// land/ocean shuffle, base elevation assignment, and 3D Euler spin axes.
+  fn generate_plates(t: &TectonicParams) -> Vec<Plate> {
+    let n = t.plate_count.clamp(4, MAX_PLATES);
+    let mut rng = Rng64::new(t.seed);
+
+    // Random global 3D orientation so the Fibonacci pole varies per seed.
+    let rot_axis = rng.unit_sphere();
+    let rot_angle = rng.range(0.0, std::f32::consts::TAU);
+    let global_rot = UnitQuaternion::from_axis_angle(
+      &nalgebra::Unit::new_normalize(rot_axis),
+      rot_angle,
+    );
+
+    let golden_angle = std::f32::consts::PI * (3.0 - 5.0_f32.sqrt());
+    let phi0 = rng.range(0.0, std::f32::consts::TAU);
+    let jitter_max = 0.35 * (4.0 / n as f32).sqrt();
+
+    let mut centers = Vec::with_capacity(n);
+    for i in 0..n {
+      let y = 1.0 - 2.0 * (i as f32 + 0.5) / n as f32;
+      let r = (1.0 - y * y).max(0.0).sqrt();
+      let theta = phi0 + golden_angle * i as f32;
+      let base = Vector3::new(r * theta.cos(), y, r * theta.sin());
+
+      let ref_axis = if base.y.abs() < 0.9 {
+        Vector3::y()
+      } else {
+        Vector3::x()
+      };
+      let t1 = ref_axis.cross(&base).normalize();
+      let t2 = base.cross(&t1);
+      let ang = rng.range(0.0, std::f32::consts::TAU);
+      let rad = jitter_max * rng.next_f32().sqrt();
+      let jittered = (base + t1 * (rad * ang.cos()) + t2 * (rad * ang.sin())).normalize();
+      centers.push((global_rot * jittered).normalize());
+    }
+
+    let mut plates = Vec::with_capacity(n);
+    for (id, center) in centers.into_iter().enumerate() {
+      let elev_offset = rng.range(-0.04, 0.04);
+
+      // 3D Euler angular velocity vector giving tangent velocity `v_i(p) = spin_axis.cross(&p)`.
+      let spin_dir = rng.unit_sphere();
+      let spin_speed = rng.range(0.55, 1.0);
+      let spin_axis = spin_dir * spin_speed;
+
+      let land_srgb = LAND_DEBUG_PALETTE[id % LAND_DEBUG_PALETTE.len()].map(|ch| {
+        let delta = rng.range(-10.0, 10.0);
+        (ch as f32 + delta).clamp(24.0, 220.0).round() as u8
+      });
+      let ocean_srgb = OCEAN_DEBUG_PALETTE[id % OCEAN_DEBUG_PALETTE.len()].map(|ch| {
+        let delta = rng.range(-10.0, 10.0);
+        (ch as f32 + delta).clamp(24.0, 220.0).round() as u8
+      });
+
+      plates.push(Plate {
+        id,
+        center,
+        elev_offset,
+        spin_axis,
+        land_debug_color: srgb_u8_to_linear(land_srgb),
+        ocean_debug_color: srgb_u8_to_linear(ocean_srgb),
+        crust_override: None,
+      });
+    }
+
+    plates
+  }
+
   fn from_params(p: &TerrainParams) -> Self {
-    let (noise, amp_norm) = p.displacement.build_fbm(SPHERE_NOISE_SPAN);
+    let plates = Self::generate_plates(&p.tectonics);
+    Self::from_params_and_plates(p, plates)
+  }
+
+  fn from_params_and_plates(p: &TerrainParams, plates: Vec<Plate>) -> Self {
+    let t = &p.tectonics;
+    // Coarse low-frequency crustal thickness field decoupled from Voronoi seams
+    // so continents form independent passive margins while tectonic boundaries
+    // consult local crust on each side.
+    let crust_params = NoiseParams {
+      seed: t.seed.wrapping_add(13_337),
+      size: (t.warp_size * 1.85).clamp(24.0, 96.0),
+      details: 3,
+      persistence: 0.48,
+    };
+    let (crust_noise, crust_norm) = crust_params.build_fbm(SPHERE_NOISE_SPAN);
+    let lr = 2.0 * t.land_ratio.clamp(0.0, 1.0) - 1.0;
+    let crust_bias = lr * (0.72 + 0.68 * lr * lr);
+
+    let warp_params = NoiseParams {
+      seed: t.seed.wrapping_add(7_919),
+      size: t.warp_size.clamp(4.0, 64.0),
+      details: 2,
+      persistence: 0.5,
+    };
+    let (warp_noise, warp_norm) = warp_params.build_fbm(SPHERE_NOISE_SPAN);
+
+    let ridged = RidgedSimplex::from_noise(&p.displacement, SPHERE_NOISE_SPAN);
+
+    let interior_params = NoiseParams {
+      seed: p.displacement.seed.wrapping_add(50_021),
+      size: (p.displacement.size * 1.35).clamp(4.0, 128.0),
+      details: p.displacement.details.clamp(1, 3),
+      persistence: p.displacement.persistence.clamp(0.0, 1.0),
+    };
+    let (interior_noise, interior_norm) = interior_params.build_fbm(SPHERE_NOISE_SPAN);
+
     Self {
-      noise,
-      amp_norm,
+      plates,
+      crust_noise,
+      crust_norm,
+      crust_bias,
+      warp_noise,
+      warp_norm,
+      warp_strength: t.warp_strength.clamp(0.0, 0.5),
+      boundary_width: t.boundary_width.clamp(0.04, 0.45),
+      mountain_height: t.mountain_height.clamp(0.0, 1.2),
+      rift_depth: t.rift_depth.clamp(0.0, 1.0),
+      flatness: t.flatness.clamp(0.0, 1.0),
+      interior_amp: t.interior_amp.clamp(0.0, 0.4),
+      ridged,
+      interior_noise,
+      interior_norm,
       amp: p.displacement_amp,
       stops: Self::build_stops(&p.palette),
       roughness_blend: p.roughness_blend,
       metallic_blend: p.metallic_blend,
+    }
+  }
+
+  /// Evaluates the decoupled spherical crustal thickness field at unit direction `p`:
+  /// positive values represent continental crust (land), negative values oceanic crust.
+  #[inline]
+  fn crust_at(&self, p: Vector3<f32>) -> f32 {
+    (self.crust_noise.get([p.x as f64, p.y as f64, p.z as f64]) / self.crust_norm) as f32
+      + self.crust_bias
+  }
+
+  /// Maps a signed crustal thickness value to a smooth passive-margin base elevation
+  /// (`-0.52` abyssal ocean basin .. `+0.22` continental plain).
+  #[inline]
+  fn crust_base_elevation(crust: f32) -> (f32, f32) {
+    let land_mask = smoothstep(-0.28, 0.28, crust);
+    let base = -0.46 + 0.64 * land_mask + 0.06 * crust.clamp(-1.0, 1.0);
+    (land_mask, base)
+  }
+
+  /// Applies coarse 2-octave tangent-plane domain warp to unit direction `dir`.
+  fn warp_dir(&self, dir: Vector3<f32>) -> Vector3<f32> {
+    if self.warp_strength <= 1e-6 {
+      return dir;
+    }
+    let px = dir.x as f64;
+    let py = dir.y as f64;
+    let pz = dir.z as f64;
+    let wx = self.warp_noise.get([px + 13.7, py - 5.3, pz + 29.1]) / self.warp_norm;
+    let wy = self.warp_noise.get([px - 41.2, py + 17.9, pz - 11.4]) / self.warp_norm;
+    let wz = self.warp_noise.get([px + 7.1, py + 53.6, pz - 37.8]) / self.warp_norm;
+    let raw = Vector3::new(wx as f32, wy as f32, wz as f32);
+    let tangent = raw - dir * raw.dot(&dir);
+    (dir + tangent * self.warp_strength).normalize()
+  }
+
+  /// Evaluates the smooth Voronoi plate base elevation, 3-pair tectonic boundary
+  /// matrix (Land–Land, Land–Ocean, Ocean–Ocean + Transform), and debug boundary
+  /// intensities at unit direction `dir`.
+  fn eval_tectonic_field(&self, dir: Vector3<f32>) -> TectonicField {
+    let p_w = self.warp_dir(dir);
+    let n = self.plates.len().min(MAX_PLATES);
+
+    // 1. Chord distances to all plates and primary plate A (`d_a` minimal).
+    let mut dists = [0.0_f32; MAX_PLATES];
+    let mut a_idx = 0usize;
+    let mut d_a = f32::INFINITY;
+    for (i, plate) in self.plates.iter().take(n).enumerate() {
+      let d = (2.0 * (1.0 - p_w.dot(&plate.center)).max(0.0) + 1e-8).sqrt();
+      dists[i] = d;
+      if d < d_a {
+        d_a = d;
+        a_idx = i;
+      }
+    }
+
+    // 2. Smooth C∞ per-plate offset and decoupled passive-margin crustal elevation.
+    let bw = self.boundary_width;
+    let softmax_k = 3.5 / bw;
+    let mut w_sum = 0.0_f32;
+    let mut offset_sum = 0.0_f32;
+    let mut override_land_sum = 0.0_f32;
+    let mut override_base_sum = 0.0_f32;
+    let mut has_override = false;
+    let mut active = [0usize; MAX_PLATES];
+    let mut active_len = 0usize;
+    let active_cutoff = 2.6 * bw;
+
+    for (i, plate) in self.plates.iter().take(n).enumerate() {
+      let dd = dists[i] - d_a;
+      let w = (-softmax_k * dd).exp();
+      w_sum += w;
+      offset_sum += w * plate.elev_offset;
+      if let Some(c_ov) = plate.crust_override {
+        has_override = true;
+        let (lm, cb) = Self::crust_base_elevation(c_ov);
+        override_land_sum += w * lm;
+        override_base_sum += w * cb;
+      }
+      if dd < active_cutoff {
+        active[active_len] = i;
+        active_len += 1;
+      }
+    }
+    let inv_w = if w_sum > 1e-8 { 1.0 / w_sum } else { 1.0 };
+    let plate_offset = if w_sum > 1e-8 {
+      offset_sum * inv_w
+    } else {
+      self.plates[a_idx].elev_offset
+    };
+    let (land_mask, crust_base) = if has_override {
+      (override_land_sum * inv_w, override_base_sum * inv_w)
+    } else {
+      Self::crust_base_elevation(self.crust_at(dir))
+    };
+    let base_elev = crust_base + plate_offset;
+
+    // 3. Continuous local-crust 3-pair tectonic boundary matrix over active unordered pairs `(i, j)`.
+    // Each seam samples local crustal thickness on side `i` vs side `j` and blends the
+    // Land–Land, Land–Ocean, and Ocean–Ocean responses bilinearly so coastlines crossing
+    // plate boundaries stay C1-smooth everywhere.
+    let mut uplift = 0.0_f32;
+    let mut rift_carve = 0.0_f32;
+    let mut shoulder_uplift = 0.0_f32;
+    let mut transform_weight = 0.0_f32;
+    let mut mountain_mask = 0.0_f32;
+    let mut rift_mask = 0.0_f32;
+    let mut conv_debug = 0.0_f32;
+    let mut div_debug = 0.0_f32;
+    let mut trans_debug = 0.0_f32;
+    let off_seam_scale = 1.0 / (0.6 * bw);
+
+    for ai in 0..active_len {
+      let i = active[ai];
+      let di = dists[i];
+      let pi = &self.plates[i];
+      for &j in &active[(ai + 1)..active_len] {
+        let dj = dists[j];
+        let signed_d = (dj - di) * 0.5;
+        let u = signed_d / bw;
+        if u.abs() >= 1.0 {
+          continue;
+        }
+        let off_seam = di.min(dj) - d_a;
+        let fade = smooth_fade(off_seam * off_seam_scale);
+        if fade <= 1e-5 {
+          continue;
+        }
+
+        let pj = &self.plates[j];
+        let raw_n = pj.center - pi.center;
+        let tang_n = raw_n - dir * raw_n.dot(&dir);
+        let tang_n_sq = tang_n.norm_squared();
+        if tang_n_sq <= 1e-10 {
+          continue;
+        }
+        let n_ij = tang_n / tang_n_sq.sqrt();
+
+        // Relative tangent velocity: positive convergence when `i` moves toward `j`.
+        let dv = (pi.spin_axis - pj.spin_axis).cross(&dir);
+        let conv_raw = dv.dot(&n_ij);
+        let c = conv_raw.clamp(-1.0, 1.0);
+        let shear_vec = dv - n_ij * conv_raw;
+        let s = shear_vec.norm().min(1.0);
+
+        // Debug seam highlight intensities (crisp band along the plate boundary).
+        let seam_hl = bell(u * 2.8) * fade;
+        if c > 0.0 {
+          conv_debug = conv_debug.max((c * 1.4).min(1.0) * seam_hl);
+        } else if c < 0.0 {
+          div_debug = div_debug.max(((-c) * 1.4).min(1.0) * seam_hl);
+        }
+        let trans = s * (1.0 - c.abs()).max(0.0);
+        trans_debug = trans_debug.max((trans * 1.4).min(1.0) * seam_hl);
+
+        // Transform fault scarp / ridge texture (all plate pairs).
+        if trans > 1e-4 {
+          let fault_band = bell(u * 2.4) * fade;
+          transform_weight += trans * fault_band;
+          mountain_mask += 0.2 * trans * fault_band;
+        }
+
+        // Local crustal type on side `i` vs side `j` of this boundary seam.
+        let sample_step = 0.35 * bw;
+        let crust_i = pi
+          .crust_override
+          .unwrap_or_else(|| self.crust_at((dir - n_ij * sample_step).normalize()));
+        let crust_j = pj
+          .crust_override
+          .unwrap_or_else(|| self.crust_at((dir + n_ij * sample_step).normalize()));
+        let li = smoothstep(-0.14, 0.14, crust_i);
+        let lj = smoothstep(-0.14, 0.14, crust_j);
+        let w_ll = li * lj;
+        let w_lo_i = li * (1.0 - lj);
+        let w_lo_j = (1.0 - li) * lj;
+        let w_oo = (1.0 - li) * (1.0 - lj);
+
+        // --- Land–Land ---
+        if w_ll > 1e-4 {
+          if c > 0.0 {
+            // Symmetric wide folded mountain belt (Himalayan collision).
+            let b = bell(u) * fade * w_ll;
+            uplift += self.mountain_height * c * b;
+            mountain_mask += c * b;
+          } else if c < 0.0 {
+            // Continental rift valley with subtle raised shoulders.
+            let div = -c;
+            let narrow = bell(u * 2.2) * fade * w_ll;
+            let shoulder = bell((u.abs() - 0.50) * 2.2) * fade * w_ll;
+            rift_carve += self.rift_depth * div * narrow;
+            shoulder_uplift += 0.14 * self.rift_depth * div * shoulder;
+            rift_mask += div * narrow;
+          }
+        }
+
+        // --- Land–Ocean (side `i` continental, side `j` oceanic) ---
+        if w_lo_i > 1e-4 && c > 0.0 {
+          let s_land = u;
+          let trench = bell((s_land + 0.32) / 0.48) * fade * w_lo_i;
+          let arc = bell((s_land - 0.42) / 0.58) * fade * w_lo_i;
+          uplift += self.mountain_height * 0.85 * c * arc;
+          rift_carve += self.rift_depth * 0.90 * c * trench;
+          mountain_mask += c * arc;
+          rift_mask += c * trench;
+        }
+
+        // --- Land–Ocean (side `j` continental, side `i` oceanic) ---
+        if w_lo_j > 1e-4 && c > 0.0 {
+          let s_land = -u;
+          let trench = bell((s_land + 0.32) / 0.48) * fade * w_lo_j;
+          let arc = bell((s_land - 0.42) / 0.58) * fade * w_lo_j;
+          uplift += self.mountain_height * 0.85 * c * arc;
+          rift_carve += self.rift_depth * 0.90 * c * trench;
+          mountain_mask += c * arc;
+          rift_mask += c * trench;
+        }
+
+        // --- Ocean–Ocean ---
+        if w_oo > 1e-4 {
+          if c > 0.0 {
+            // Asymmetric subduction trench + volcanic island arc on overriding plate.
+            let i_overrides = if (pi.elev_offset - pj.elev_offset).abs() > 1e-5 {
+              pi.elev_offset > pj.elev_offset
+            } else {
+              pi.id < pj.id
+            };
+            let s_override = if i_overrides { u } else { -u };
+            let trench = bell((s_override + 0.30) / 0.45) * fade * w_oo;
+            let arc = bell((s_override - 0.38) / 0.50) * fade * w_oo;
+            uplift += self.mountain_height * 0.72 * c * arc;
+            rift_carve += self.rift_depth * 0.95 * c * trench;
+            mountain_mask += 0.75 * c * arc;
+            rift_mask += c * trench;
+          } else if c < 0.0 {
+            // Broad mid-ocean ridge rise with narrow central axial rift.
+            let div = -c;
+            let ridge = bell(u) * fade * w_oo;
+            let axial = bell(u * 3.0) * fade * w_oo;
+            uplift += 0.32 * self.mountain_height * div * ridge;
+            rift_carve += 0.40 * self.rift_depth * div * axial;
+            mountain_mask += 0.25 * div * ridge;
+            rift_mask += 0.40 * div * axial;
+          }
+        }
+      }
+    }
+
+    TectonicField {
+      primary_plate: a_idx,
+      land_mask,
+      base_elev,
+      uplift,
+      rift_carve,
+      shoulder_uplift,
+      transform_weight,
+      boundary_mask: (mountain_mask + rift_mask).clamp(0.0, 1.0),
+      conv_debug,
+      div_debug,
+      trans_debug,
+    }
+  }
+
+  /// Evaluates the normalized soft-clamped terrain elevation in `(-1.0, 1.0)` at `dir`.
+  fn evaluate_height(&self, dir: Vector3<f32>) -> f32 {
+    let ts = self.eval_tectonic_field(dir);
+    let has_boundary =
+      ts.uplift > 1e-5 || ts.rift_carve > 1e-5 || ts.transform_weight > 1e-5;
+    let ridged = if has_boundary {
+      self.ridged.sample(dir)
+    } else {
+      0.5
+    };
+
+    let tectonic_delta = ts.uplift * (0.4 + 0.6 * ridged) + ts.shoulder_uplift
+      - ts.rift_carve * (0.55 + 0.45 * ridged)
+      + ts.transform_weight * 0.12 * self.mountain_height * (ridged - 0.45);
+
+    let interior_mask = (1.0 - ts.boundary_mask) * self.interior_amp;
+    let interior_delta = if interior_mask > 1e-5 {
+      let raw = (self
+        .interior_noise
+        .get([dir.x as f64, dir.y as f64, dir.z as f64])
+        / self.interior_norm) as f32;
+      let delta = raw.clamp(-1.0, 1.0);
+      let flat_exp = 1.0 + 3.0 * self.flatness;
+      let delta_flat = delta.signum() * delta.abs().powf(flat_exp);
+      delta_flat * interior_mask
+    } else {
+      0.0
+    };
+
+    let h = ts.base_elev + tectonic_delta + interior_delta;
+    (h * 1.15).tanh()
+  }
+
+  /// Evaluates the linear-RGB debug overlay color at `dir`: per-plate muted
+  /// continental (green/tan) vs. oceanic (slate-blue/teal) tints blended by
+  /// local crustal thickness, plus Red (convergent), Cyan (divergent), and
+  /// Yellow (transform) tectonic seam highlights.
+  fn debug_color(&self, dir: Vector3<f32>) -> [f32; 3] {
+    let ts = self.eval_tectonic_field(dir);
+    let plate = &self.plates[ts.primary_plate];
+    let base = [
+      plate.ocean_debug_color[0]
+        + (plate.land_debug_color[0] - plate.ocean_debug_color[0]) * ts.land_mask,
+      plate.ocean_debug_color[1]
+        + (plate.land_debug_color[1] - plate.ocean_debug_color[1]) * ts.land_mask,
+      plate.ocean_debug_color[2]
+        + (plate.land_debug_color[2] - plate.ocean_debug_color[2]) * ts.land_mask,
+    ];
+    let total = ts.conv_debug + ts.div_debug + ts.trans_debug;
+    if total > 1e-4 {
+      let inv = 1.0 / total;
+      // Red = convergent, Cyan = divergent (contrasts clearly against oceanic blue), Yellow = transform.
+      let seam_col = [
+        (0.95 * ts.conv_debug + 0.02 * ts.div_debug + 0.98 * ts.trans_debug) * inv,
+        (0.08 * ts.conv_debug + 0.72 * ts.div_debug + 0.82 * ts.trans_debug) * inv,
+        (0.06 * ts.conv_debug + 0.96 * ts.div_debug + 0.04 * ts.trans_debug) * inv,
+      ];
+      let blend = total.clamp(0.0, 1.0);
+      [
+        (base[0] + (seam_col[0] - base[0]) * blend).clamp(0.0, 1.0),
+        (base[1] + (seam_col[1] - base[1]) * blend).clamp(0.0, 1.0),
+        (base[2] + (seam_col[2] - base[2]) * blend).clamp(0.0, 1.0),
+      ]
+    } else {
+      base
     }
   }
 
@@ -434,11 +1142,16 @@ impl TerrainSampler {
 }
 
 impl SurfaceSampler for TerrainSampler {
-  fn sample(&self, dir: Vector3<f32>) -> (f32, [f32; 3], [f32; 2]) {
-    let n = self.noise.get([dir.x as f64, dir.y as f64, dir.z as f64]) / self.amp_norm;
-    let disp = (self.amp * n) as f32;
-    let radius = (Planet::RADIUS * (1. + disp)).max(1.0);
+  fn radius(&self, dir: Vector3<f32>) -> f32 {
+    let h = self.evaluate_height(dir);
     let max_disp = (Planet::RADIUS as f64 * self.amp) as f32;
+    (Planet::RADIUS + h * max_disp).max(1.0)
+  }
+
+  fn sample(&self, dir: Vector3<f32>) -> (f32, [f32; 3], [f32; 2]) {
+    let h = self.evaluate_height(dir);
+    let max_disp = (Planet::RADIUS as f64 * self.amp) as f32;
+    let radius = (Planet::RADIUS + h * max_disp).max(1.0);
     let (color, pbr) = Self::biome_surface(
       &self.stops,
       Self::elevation_percent(radius, max_disp),
@@ -732,6 +1445,16 @@ impl PreviewSphereTemplate {
     (geometry, colors, pbr)
   }
 
+  /// Samples tectonic debug vertex colors (`plates + Red/Blue/Yellow seams`)
+  /// across the sphere directions without modifying geometry or normals.
+  fn sample_debug_colors(&self, sampler: &TerrainSampler) -> Vec<[f32; 3]> {
+    self
+      .dirs
+      .iter()
+      .map(|&dir| sampler.debug_color(dir))
+      .collect()
+  }
+
   /// Scales unit UVs by `uv_scale`.
   fn scaled_uvs(&self, uv_scale: f32) -> Vec<[f32; 2]> {
     self
@@ -747,10 +1470,12 @@ impl PreviewSphereTemplate {
 ///
 /// Supports staged visibility (`Water` shows only water; `Terrain` adds
 /// terrain alongside water) and caches displaced geometry + textures so
-/// material tweaks update instantaneously without re-sampling displacement.
+/// material tweaks and the tectonic plate debug overlay update instantaneously
+/// without re-sampling displacement.
 pub struct PlanetPreview {
   template: PreviewSphereTemplate,
   params: PlanetParams,
+  show_plates_debug: bool,
   water_normal: TextureSource,
   water_geo: Option<(Geometry, Vec<[f32; 3]>, Vec<[f32; 2]>)>,
   water_visible: bool,
@@ -758,6 +1483,7 @@ pub struct PlanetPreview {
   land_albedo: Option<TextureSource>,
   land_normal: Option<TextureSource>,
   land_geo: Option<(Geometry, Vec<[f32; 3]>, Vec<[f32; 2]>)>,
+  land_debug_colors: Option<Vec<[f32; 3]>>,
   land_visible: bool,
   stashed_land: Option<Group>,
 }
@@ -778,6 +1504,7 @@ impl PlanetPreview {
     let mut preview = Self {
       template,
       params: params.clone(),
+      show_plates_debug: false,
       water_normal,
       water_geo: None,
       water_visible: true,
@@ -785,6 +1512,7 @@ impl PlanetPreview {
       land_albedo: None,
       land_normal: None,
       land_geo: None,
+      land_debug_colors: None,
       land_visible: false,
       stashed_land: None,
     };
@@ -832,10 +1560,16 @@ impl PlanetPreview {
     }
   }
 
-  /// Incrementally applies updated [`PlanetParams`], rebuilding only dirty
-  /// textures or displaced icospheres.
-  pub fn sync(&mut self, scene: &mut Scene, renderer: &Renderer, next: &PlanetParams) {
-    if next == &self.params {
+  /// Incrementally applies updated [`PlanetParams`] and `show_plates_debug`
+  /// toggle, rebuilding only dirty textures or displaced icospheres.
+  pub fn sync(
+    &mut self,
+    scene: &mut Scene,
+    renderer: &Renderer,
+    next: &PlanetParams,
+    show_plates_debug: bool,
+  ) {
+    if next == &self.params && show_plates_debug == self.show_plates_debug {
       return;
     }
 
@@ -845,8 +1579,11 @@ impl PlanetPreview {
     let water_norm_dirty = next.water.normal != self.params.water.normal
       || next.water.normal_strength != self.params.water.normal_strength;
 
-    let land_changed = next.terrain != self.params.terrain;
-    let land_disp_dirty = next.terrain.displacement != self.params.terrain.displacement
+    let debug_changed = show_plates_debug != self.show_plates_debug;
+    let land_changed = next.terrain != self.params.terrain || debug_changed;
+    let tectonics_dirty = next.terrain.tectonics != self.params.terrain.tectonics;
+    let land_disp_dirty = tectonics_dirty
+      || next.terrain.displacement != self.params.terrain.displacement
       || next.terrain.displacement_amp != self.params.terrain.displacement_amp;
     let land_surface_dirty = next.terrain.palette != self.params.terrain.palette
       || next.terrain.roughness_blend != self.params.terrain.roughness_blend
@@ -857,6 +1594,7 @@ impl PlanetPreview {
       || next.terrain.normal_strength != self.params.terrain.normal_strength;
 
     self.params = next.clone();
+    self.show_plates_debug = show_plates_debug;
 
     if water_changed {
       if water_norm_dirty {
@@ -884,6 +1622,9 @@ impl PlanetPreview {
         self.land_normal = Some(build_land_normal(Planet::NORMAL_MAP_SIZE, &self.params.terrain));
       }
       self.stashed_land = None;
+      if tectonics_dirty {
+        self.land_debug_colors = None;
+      }
       if land_disp_dirty {
         self.land_geo = None;
       } else if land_surface_dirty {
@@ -946,25 +1687,50 @@ impl PlanetPreview {
   fn rebuild_land(&mut self, scene: &mut Scene, renderer: &Renderer, resample_geo: bool) {
     let _ = scene.take_group(Self::LAND_NODE);
     let t = &self.params.terrain;
+    let mut cached_sampler: Option<TerrainSampler> = None;
     if resample_geo || self.land_geo.is_none() {
       let sampler = TerrainSampler::from_params(t);
       self.land_geo = Some(self.template.sample(&sampler));
+      if self.show_plates_debug {
+        self.land_debug_colors = Some(self.template.sample_debug_colors(&sampler));
+      }
+      cached_sampler = Some(sampler);
     }
-    let (geo, colors, pbr) = self.land_geo.as_ref().unwrap();
+    if self.show_plates_debug && self.land_debug_colors.is_none() {
+      let sampler = cached_sampler.unwrap_or_else(|| TerrainSampler::from_params(t));
+      self.land_debug_colors = Some(self.template.sample_debug_colors(&sampler));
+    }
+    let (geo, biome_colors, pbr) = self.land_geo.as_ref().unwrap();
+    let active_colors = if self.show_plates_debug {
+      self.land_debug_colors.as_ref().unwrap()
+    } else {
+      biome_colors
+    };
     let uvs = self.template.scaled_uvs(t.uv_scale);
-    let flat = t.flat_shading.then(|| flatten_mesh(geo, colors, pbr, &uvs));
+    let flat = t
+      .flat_shading
+      .then(|| flatten_mesh(geo, active_colors, pbr, &uvs));
     let (mesh_geo, mesh_colors, mesh_pbr, mesh_uvs) = match &flat {
       Some((g, c, p, u)) => (g, c.clone(), p.clone(), u.clone()),
-      None => (geo, colors.clone(), pbr.clone(), uvs),
+      None => (geo, active_colors.clone(), pbr.clone(), uvs),
     };
-    let material = Material::vertex_color(mesh_colors)
-      .with_vertex_pbr(mesh_pbr)
+    // Keep the debug plate view matte and free of micro-normal glare so
+    // glossy snowcap roughness does not wash plate colors out to white.
+    let (final_pbr, final_normal_scale) = if self.show_plates_debug {
+      (vec![[0.92, 0.0]; mesh_pbr.len()], 0.0)
+    } else {
+      (mesh_pbr, t.normal_scale)
+    };
+    let mut material = Material::vertex_color(mesh_colors)
+      .with_vertex_pbr(final_pbr)
       .with_uvs(mesh_uvs)
-      .with_base_color_texture(self.land_albedo.as_ref().unwrap().clone())
-      .with_normal_texture(self.land_normal.as_ref().unwrap().clone(), t.normal_scale)
+      .with_normal_texture(self.land_normal.as_ref().unwrap().clone(), final_normal_scale)
       .with_metallic(1.0)
       .with_roughness(1.0)
       .with_triplanar(t.uv_scale / Planet::RADIUS);
+    if !self.show_plates_debug {
+      material = material.with_base_color_texture(self.land_albedo.as_ref().unwrap().clone());
+    }
     let mesh = Mesh::new_solid(renderer, mesh_geo, &material);
     let group = Group::new(Self::LAND_NODE)
       .with_mesh(mesh)
@@ -2138,5 +2904,334 @@ mod tests {
       surface_r + 1.0
     );
     assert!(body.linvel().y >= 0., "downward velocity should be cancelled");
+  }
+
+  #[test]
+  fn plate_generation_is_deterministic_with_unit_centers_and_spin_axes() {
+    let mut t = TectonicParams::default();
+    t.seed = 123;
+    t.plate_count = 20;
+    let plates = TerrainSampler::generate_plates(&t);
+    let plates_again = TerrainSampler::generate_plates(&t);
+    assert_eq!(plates.len(), 20);
+    for (p, q) in plates.iter().zip(plates_again.iter()) {
+      assert_eq!(p.id, q.id);
+      assert!((p.center - q.center).norm() < 1e-6, "plate generation must be deterministic");
+      assert!((p.center.norm() - 1.0).abs() < 1e-5, "plate center must be unit length");
+      assert!(p.spin_axis.norm() > 0.1, "plate spin axis must be non-zero");
+      assert!(
+        (-0.04..=0.04).contains(&p.elev_offset),
+        "plate elevation offset out of range: {}",
+        p.elev_offset
+      );
+      for ch in p.land_debug_color.into_iter().chain(p.ocean_debug_color) {
+        assert!(ch.is_finite() && (0.0..=1.0).contains(&ch));
+      }
+    }
+  }
+
+  #[test]
+  fn continental_crust_is_decoupled_from_voronoi_plate_boundaries() {
+    let mut params = TerrainParams::default();
+    params.tectonics.plate_count = 6;
+    params.tectonics.land_ratio = 0.45;
+    let sampler = TerrainSampler::from_params(&params);
+    let template = PreviewSphereTemplate::new(3);
+
+    // Track min/max crustal thickness per plate: at least one plate should span
+    // both continental (> 0) and oceanic (< 0) crust (passive margin inside a plate).
+    let mut min_crust = vec![f32::INFINITY; params.tectonics.plate_count];
+    let mut max_crust = vec![f32::NEG_INFINITY; params.tectonics.plate_count];
+    for &dir in &template.dirs {
+      let tf = sampler.eval_tectonic_field(dir);
+      let c = sampler.crust_at(dir);
+      min_crust[tf.primary_plate] = min_crust[tf.primary_plate].min(c);
+      max_crust[tf.primary_plate] = max_crust[tf.primary_plate].max(c);
+    }
+    let mixed_plates = (0..params.tectonics.plate_count)
+      .filter(|&i| min_crust[i] < -0.05 && max_crust[i] > 0.05)
+      .count();
+    assert!(
+      mixed_plates >= 1,
+      "expected at least one plate to host both continental and oceanic crust (passive margin), min={min_crust:?}, max={max_crust:?}"
+    );
+
+    // Higher `land_ratio` must increase the fraction of continental crust on the sphere.
+    let mut low = params.clone();
+    low.tectonics.land_ratio = 0.15;
+    let mut high = params;
+    high.tectonics.land_ratio = 0.85;
+    let s_low = TerrainSampler::from_params(&low);
+    let s_high = TerrainSampler::from_params(&high);
+    let land_low = template.dirs.iter().filter(|&&d| s_low.crust_at(d) > 0.0).count();
+    let land_high = template.dirs.iter().filter(|&&d| s_high.crust_at(d) > 0.0).count();
+    assert!(
+      land_high > land_low,
+      "higher land_ratio should produce more continental crust ({land_high} vs {land_low})"
+    );
+  }
+
+  fn two_plate_sampler(
+    p0_land: bool,
+    p0_offset: f32,
+    p0_spin: Vector3<f32>,
+    p1_land: bool,
+    p1_offset: f32,
+    p1_spin: Vector3<f32>,
+  ) -> TerrainSampler {
+    let mut params = TerrainParams::default();
+    params.tectonics.warp_strength = 0.0;
+    params.tectonics.interior_amp = 0.0;
+    params.tectonics.boundary_width = 0.25;
+    let plates = vec![
+      Plate {
+        id: 0,
+        center: Vector3::x(),
+        elev_offset: p0_offset,
+        spin_axis: p0_spin,
+        land_debug_color: [0.3, 0.5, 0.2],
+        ocean_debug_color: [0.1, 0.3, 0.5],
+        crust_override: Some(if p0_land { 0.5 } else { -0.5 }),
+      },
+      Plate {
+        id: 1,
+        center: -Vector3::x(),
+        elev_offset: p1_offset,
+        spin_axis: p1_spin,
+        land_debug_color: [0.4, 0.5, 0.25],
+        ocean_debug_color: [0.12, 0.35, 0.55],
+        crust_override: Some(if p1_land { 0.5 } else { -0.5 }),
+      },
+    ];
+    TerrainSampler::from_params_and_plates(&params, plates)
+  }
+
+  #[test]
+  fn tectonic_boundary_matrix_produces_expected_mountains_rifts_and_smooth_subduction() {
+    let seam = Vector3::z();
+    let land_interior = Vector3::x();
+    let ocean_interior = -Vector3::x();
+
+    // 1. Land–Land Convergent: mountain uplift > interior.
+    let conv_ll = two_plate_sampler(
+      true,
+      0.0,
+      Vector3::new(0.0, -0.5, 0.0),
+      true,
+      0.0,
+      Vector3::new(0.0, 0.5, 0.0),
+    );
+    let h_seam = conv_ll.evaluate_height(seam);
+    let h_int = conv_ll.evaluate_height(land_interior);
+    assert!(
+      h_seam > h_int + 0.15,
+      "convergent land-land seam ({h_seam}) should rise above interior ({h_int})"
+    );
+
+    // 2. Land–Land Divergent: continental rift valley < interior.
+    let div_ll = two_plate_sampler(
+      true,
+      0.0,
+      Vector3::new(0.0, 0.5, 0.0),
+      true,
+      0.0,
+      Vector3::new(0.0, -0.5, 0.0),
+    );
+    let h_rift = div_ll.evaluate_height(seam);
+    let h_rift_int = div_ll.evaluate_height(land_interior);
+    assert!(
+      h_rift < h_rift_int - 0.10,
+      "divergent land-land rift ({h_rift}) should drop below interior ({h_rift_int})"
+    );
+
+    // 3. Land–Ocean Convergent (Subduction): ocean trench + coastal volcanic arc,
+    //    strictly finite and continuous across the seam (no step discontinuity).
+    let sub_lo = two_plate_sampler(
+      true,
+      0.0,
+      Vector3::new(0.0, -0.5, 0.0),
+      false,
+      0.0,
+      Vector3::new(0.0, 0.5, 0.0),
+    );
+    let h_ocean_int = sub_lo.evaluate_height(ocean_interior);
+    let h_land_int = sub_lo.evaluate_height(land_interior);
+    let mut min_ocean_side = f32::INFINITY;
+    let mut max_land_side = f32::NEG_INFINITY;
+    let mut prev_h: Option<f32> = None;
+    let mut max_step = 0.0_f32;
+    for k in -60..=60 {
+      let theta = (k as f32) * 0.008;
+      let dir = Vector3::new(theta.sin(), 0.0, theta.cos()).normalize();
+      let h = sub_lo.evaluate_height(dir);
+      assert!(h.is_finite(), "subduction height must be finite");
+      let n = sub_lo.normal(dir, sub_lo.radius(dir));
+      assert!(
+        n.iter().all(|c| c.is_finite()),
+        "subduction normal must be finite"
+      );
+      if theta < 0.0 {
+        min_ocean_side = min_ocean_side.min(h);
+      } else {
+        max_land_side = max_land_side.max(h);
+      }
+      if let Some(p) = prev_h {
+        max_step = max_step.max((h - p).abs());
+      }
+      prev_h = Some(h);
+    }
+    assert!(
+      min_ocean_side < h_ocean_int - 0.08,
+      "land-ocean subduction should carve an ocean trench ({min_ocean_side}) below ocean interior ({h_ocean_int})"
+    );
+    assert!(
+      max_land_side > h_land_int + 0.12,
+      "land-ocean subduction should raise a coastal volcanic arc ({max_land_side}) above land interior ({h_land_int})"
+    );
+    assert!(
+      max_step < 0.08,
+      "subduction profile must cross the seam smoothly without step discontinuity, max_step={max_step}"
+    );
+
+    // 4. Ocean–Ocean Divergent: broad mid-ocean ridge rise with narrow central axial rift.
+    let div_oo = two_plate_sampler(
+      false,
+      0.0,
+      Vector3::new(0.0, 0.5, 0.0),
+      false,
+      0.0,
+      Vector3::new(0.0, -0.5, 0.0),
+    );
+    let h_oo_int = div_oo.evaluate_height(ocean_interior);
+    let h_ridge_flank = div_oo.evaluate_height(Vector3::new(0.14_f32.sin(), 0.0, 0.14_f32.cos()));
+    let h_axial = div_oo.evaluate_height(seam);
+    assert!(
+      h_ridge_flank > h_oo_int + 0.03,
+      "mid-ocean ridge flank ({h_ridge_flank}) should rise above abyssal plain ({h_oo_int})"
+    );
+    assert!(
+      h_axial < h_ridge_flank,
+      "mid-ocean axial rift ({h_axial}) should dip relative to ridge flank ({h_ridge_flank})"
+    );
+  }
+
+  #[test]
+  fn plate_based_flattening_reduces_interior_height_variance() {
+    let mut p_rough = TerrainParams::default();
+    p_rough.tectonics.warp_strength = 0.0;
+    p_rough.tectonics.interior_amp = 0.30;
+    p_rough.tectonics.flatness = 0.0;
+    p_rough.tectonics.boundary_width = 0.10;
+
+    let mut p_flat = p_rough.clone();
+    p_flat.tectonics.flatness = 0.9;
+
+    // Two antipodal plates so the hemisphere cap around +X is pure plate interior.
+    let plates = vec![
+      Plate {
+        id: 0,
+        center: Vector3::x(),
+        elev_offset: 0.0,
+        spin_axis: Vector3::y() * 0.5,
+        land_debug_color: [0.3, 0.5, 0.2],
+        ocean_debug_color: [0.1, 0.3, 0.5],
+        crust_override: Some(0.5),
+      },
+      Plate {
+        id: 1,
+        center: -Vector3::x(),
+        elev_offset: 0.0,
+        spin_axis: -Vector3::y() * 0.5,
+        land_debug_color: [0.4, 0.5, 0.25],
+        ocean_debug_color: [0.12, 0.35, 0.55],
+        crust_override: Some(-0.5),
+      },
+    ];
+    let s_rough = TerrainSampler::from_params_and_plates(&p_rough, plates.clone());
+    let s_flat = TerrainSampler::from_params_and_plates(&p_flat, plates);
+
+    let variance = |sampler: &TerrainSampler| -> f32 {
+      let mut vals = Vec::new();
+      for iy in -6..=6 {
+        for iz in -6..=6 {
+          let dir = Vector3::new(1.0, iy as f32 * 0.06, iz as f32 * 0.06).normalize();
+          vals.push(sampler.evaluate_height(dir));
+        }
+      }
+      let mean = vals.iter().sum::<f32>() / vals.len() as f32;
+      vals.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / vals.len() as f32
+    };
+
+    let var_rough = variance(&s_rough);
+    let var_flat = variance(&s_flat);
+    assert!(
+      var_rough > 1e-4 && var_flat < var_rough * 0.35,
+      "flatness=0.9 variance ({var_flat}) should be much smaller than flatness=0.0 ({var_rough})"
+    );
+  }
+
+  #[test]
+  fn debug_color_returns_finite_rgb_and_highlights_seam_types() {
+    let sampler = TerrainSampler::from_params(&TerrainParams::default());
+    let template = PreviewSphereTemplate::new(2);
+    for &dir in &template.dirs {
+      let c = sampler.debug_color(dir);
+      for ch in c {
+        assert!(
+          ch.is_finite() && (0.0..=1.0).contains(&ch),
+          "debug color channel out of range: {c:?}"
+        );
+      }
+    }
+
+    // Convergent seam highlights red; divergent highlights cyan; transform highlights yellow.
+    let seam = Vector3::z();
+    let conv = two_plate_sampler(
+      true,
+      0.0,
+      Vector3::new(0.0, -0.5, 0.0),
+      true,
+      0.0,
+      Vector3::new(0.0, 0.5, 0.0),
+    );
+    let c_conv = conv.debug_color(seam);
+    assert!(c_conv[0] > 0.8 && c_conv[0] > c_conv[2] + 0.5, "convergent seam should be red: {c_conv:?}");
+
+    let div = two_plate_sampler(
+      true,
+      0.0,
+      Vector3::new(0.0, 0.5, 0.0),
+      true,
+      0.0,
+      Vector3::new(0.0, -0.5, 0.0),
+    );
+    let c_div = div.debug_color(seam);
+    assert!(
+      c_div[2] > 0.8 && c_div[1] > 0.55 && c_div[0] < 0.2,
+      "divergent seam should be cyan: {c_div:?}"
+    );
+
+    let trans = two_plate_sampler(
+      true,
+      0.0,
+      Vector3::new(0.5, 0.0, 0.0),
+      true,
+      0.0,
+      Vector3::new(-0.5, 0.0, 0.0),
+    );
+    let c_trans = trans.debug_color(seam);
+    assert!(
+      c_trans[0] > 0.8 && c_trans[1] > 0.65 && c_trans[2] < 0.2,
+      "transform seam should be yellow: {c_trans:?}"
+    );
+  }
+
+  #[test]
+  fn legacy_terrain_json_without_tectonics_deserializes_with_defaults() {
+    let legacy_json = r#"{"displacement_amp": 0.15, "flat_shading": true}"#;
+    let decoded: TerrainParams = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(decoded.displacement_amp, 0.15);
+    assert!(decoded.flat_shading);
+    assert_eq!(decoded.tectonics, TectonicParams::default());
   }
 }

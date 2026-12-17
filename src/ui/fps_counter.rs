@@ -1,5 +1,5 @@
-//! Live FPS counter HUD built with `fluid` signals and an SVG cubic Bézier
-//! curve graph. See [`FpsCounter`].
+//! Live FPS counter HUD built with `fluid` signals and a native SVG cubic
+//! Bézier curve graph. See [`FpsCounter`].
 
 use std::collections::VecDeque;
 use std::fmt::Write;
@@ -7,12 +7,7 @@ use std::rc::Rc;
 
 use fluid::{Context, Signal};
 use fluid_macro::html;
-use gloo_utils::document;
-use wasm_bindgen::JsValue;
 use web_sys::Element;
-
-/// SVG XML namespace required for `<svg>`, `<path>`, and `<line>` elements.
-const SVG_NS: &str = "http://www.w3.org/2000/svg";
 
 /// Reactive top-right HUD widget showing a rolling SVG cubic Bézier FPS chart
 /// next to the current FPS readout (inverse of true frame-to-frame latency).
@@ -41,70 +36,63 @@ impl FpsCounter {
   /// Minimum Y-axis ceiling in FPS (auto-scales higher on >60 Hz displays).
   const MIN_MAX_FPS: f32 = 60.;
 
-  /// Creates the `fluid`-backed FPS counter DOM subtree (not yet mounted).
-  ///
-  /// # Errors
-  /// If DOM/SVG element creation or attribute mutation fails.
-  pub fn new(ctx: &Context) -> Result<Self, JsValue> {
+  /// Creates the `fluid`-backed FPS counter DOM subtree owned by `ctx`.
+  pub fn new(ctx: &Context) -> Self {
     let label = ctx.create_signal("-- FPS".to_owned());
     let paths = ctx.create_signal((String::new(), String::new()));
 
     let label_sig = label.clone();
-    let root = html! {
-      div class="fps-counter" {
-        div class="fps-chart-slot" {}
-        div class="fps-label" {
-          #{ |label_sig| &label_sig.get() }
+    let area_paths = paths.clone();
+    let line_paths = paths.clone();
+    let view_box = format!("0 0 {} {}", Self::WIDTH, Self::HEIGHT);
+    let mid_y = Self::HEIGHT * 0.5;
+
+    let root = ctx.run(|| {
+      html! {
+        div class="pointer-events-none select-none flex items-center gap-2.5 rounded-[var(--radius-ui)] border border-white/15 bg-black/45 px-2.5 py-1.5 backdrop-blur-[10px]" {
+          svg
+            class="block h-9 w-[140px] overflow-visible"
+            viewBox={ view_box }
+            aria-hidden="true"
+          {
+            line
+              class="stroke-white/15"
+              stroke-width="1"
+              stroke-dasharray="3 3"
+              x1="0"
+              x2={ Self::WIDTH }
+              y1={ mid_y }
+              y2={ mid_y }
+            {}
+            path
+              class="fill-green-400/16 stroke-none"
+              d={ move || area_paths.with(|(_, area)| area.clone()) }
+            {}
+            path
+              class="fill-none stroke-green-400"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              d={ move || line_paths.with(|(line, _)| line.clone()) }
+            {}
+          }
+          div class="min-w-[58px] whitespace-nowrap text-right font-mono text-[13px] font-semibold leading-none tabular-nums text-white/92" {
+            #text{ |label_sig| label_sig.cloned() }
+          }
         }
       }
-    };
-
-    // Mount the namespaced SVG inside `.fps-chart-slot` and drive its paths
-    // reactively through a `fluid` effect.
-    let doc = document();
-    let svg = doc.create_element_ns(Some(SVG_NS), "svg")?;
-    svg.set_attribute("class", "fps-graph")?;
-    svg.set_attribute("viewBox", &format!("0 0 {} {}", Self::WIDTH, Self::HEIGHT))?;
-
-    let mid_y = Self::HEIGHT * 0.5;
-    let guide = doc.create_element_ns(Some(SVG_NS), "line")?;
-    guide.set_attribute("class", "fps-guide")?;
-    guide.set_attribute("x1", "0")?;
-    guide.set_attribute("x2", &Self::WIDTH.to_string())?;
-    guide.set_attribute("y1", &mid_y.to_string())?;
-    guide.set_attribute("y2", &mid_y.to_string())?;
-
-    let area = doc.create_element_ns(Some(SVG_NS), "path")?;
-    area.set_attribute("class", "fps-area")?;
-
-    let line = doc.create_element_ns(Some(SVG_NS), "path")?;
-    line.set_attribute("class", "fps-line")?;
-
-    svg.append_child(&guide)?;
-    svg.append_child(&area)?;
-    svg.append_child(&line)?;
-
-    if let Some(slot) = root.first_element_child() {
-      slot.append_child(&svg)?;
-    }
-
-    let paths_sig = paths.clone();
-    ctx.create_effect(move || {
-      let (line_d, area_d) = paths_sig.get().clone();
-      let _ = line.set_attribute("d", &line_d);
-      let _ = area.set_attribute("d", &area_d);
     });
 
-    Ok(Self {
+    Self {
       root,
       label,
       paths,
       samples: VecDeque::with_capacity(Self::HISTORY),
       last_frame_ms: None,
-    })
+    }
   }
 
-  /// Root DOM element to append to `document.body`.
+  /// Root DOM element to mount in the top bar.
   pub fn element(&self) -> &Element {
     &self.root
   }
@@ -135,7 +123,11 @@ impl FpsCounter {
     let points = Self::sample_points(&self.samples, max_fps);
     let line_d = Self::bezier_path(&points);
     let area_d = if let (Some(&(first_x, _)), Some(&(last_x, _))) = (points.first(), points.last()) {
-      format!("{line_d} L {last_x:.1} {:.1} L {first_x:.1} {:.1} Z", Self::HEIGHT, Self::HEIGHT)
+      format!(
+        "{line_d} L {last_x:.1} {:.1} L {first_x:.1} {:.1} Z",
+        Self::HEIGHT,
+        Self::HEIGHT
+      )
     } else {
       String::new()
     };

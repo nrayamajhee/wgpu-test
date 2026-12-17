@@ -6,7 +6,7 @@ use fluid::{Context, Signal};
 use fluid_macro::html;
 use gloo_utils::window;
 use js_sys::Promise;
-use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::Element;
 
@@ -40,12 +40,12 @@ impl LoadingState {
 
   /// Whether the application is still loading.
   pub fn is_loading(&self) -> bool {
-    self.status.get().is_some()
+    self.status.with(Option::is_some)
   }
 
   /// Current loading status message, if still loading.
   pub fn message(&self) -> Option<String> {
-    self.status.get().clone()
+    self.status.cloned()
   }
 
   /// Updates the status message and yields one animation frame so the browser
@@ -69,21 +69,25 @@ pub async fn yield_frame() {
 pub struct LoadingScreen;
 
 impl LoadingScreen {
-  /// Builds the loading overlay element; append it to the DOM before async
-  /// startup begins.
-  ///
-  /// # Errors
-  /// If DOM element creation fails.
-  pub fn new(ctx: &Context, loading: &Rc<LoadingState>) -> Result<Element, JsValue> {
-    let loading = loading.clone();
-    let ui = html! {
-      div class=#{ |loading| &format!("loading-screen {}", if loading.is_loading() { "shown" } else { "" }) } {
-        p class="loading-text" {
-          #{ |loading| loading.message().unwrap_or_default() }
+  /// Builds the loading overlay element owned by `ctx`; append it to the DOM
+  /// before async startup begins.
+  pub fn new(ctx: &Context, loading: &Rc<LoadingState>) -> Element {
+    let show = loading.clone();
+    let hide = loading.clone();
+    let msg = loading.clone();
+    ctx.run(|| {
+      html! {
+        div
+          class="loading-backdrop fixed inset-0 z-50 place-items-center p-5"
+          class:grid={ move || show.is_loading() }
+          class:hidden={ move || !hide.is_loading() }
+        {
+          p class="select-none text-center text-lg font-medium leading-snug tracking-[0.01em] text-white" {
+            #text{ |msg| msg.message().unwrap_or_default() }
+          }
         }
       }
-    };
-    Ok(ui)
+    })
   }
 }
 

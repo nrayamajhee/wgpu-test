@@ -92,7 +92,7 @@ async fn async_main() -> Result<(), JsValue> {
   // Mount the loading screen immediately before any GPU or asset work.
   let ctx = Context::new();
   let loading = Rc::new(LoadingState::new(&ctx, "Initializing WebGPU renderer..."));
-  let loading_screen = LoadingScreen::new(&ctx, &loading)?;
+  let loading_screen = LoadingScreen::new(&ctx, &loading);
   body().append_child(&loading_screen)?;
 
   // Configure renderer & environment skybox/lights.
@@ -127,10 +127,10 @@ async fn async_main() -> Result<(), JsValue> {
 
   // Mount canvas, top bar (title + FPS), World Generator UI, and PauseMenu (hidden until launch).
   let app_state = Rc::new(AppState::new(&ctx, renderer.canvas().clone()));
-  let fps_counter = FpsCounter::new(&ctx)?;
+  let fps_counter = FpsCounter::new(&ctx);
   let (top_bar, world_gen_ui) =
-    WorldGeneratorUI::new(&ctx, &app_state, &world_gen, fps_counter.element())?;
-  let pause_menu = PauseMenu::new(&ctx, &app_state)?;
+    WorldGeneratorUI::new(&ctx, &app_state, &world_gen, fps_counter.element().clone());
+  let pause_menu = PauseMenu::new(&ctx, &app_state);
   body().append_child(renderer.canvas())?;
   body().append_child(&top_bar)?;
   body().append_child(&world_gen_ui)?;
@@ -311,10 +311,11 @@ fn run_loop(
           if let Some(preview) = preview.as_mut() {
             let mode = app_state.mode();
             let show_water = mode != AppMode::Terrain || !world_gen.hide_water_in_terrain();
+            let show_plates = mode == AppMode::Terrain && world_gen.show_plates_debug();
             preview.set_water_visible(scene, &r, show_water);
             preview.set_terrain_visible(scene, &r, mode == AppMode::Terrain);
             let params = world_gen.params();
-            preview.sync(scene, &r, &params);
+            preview.sync(scene, &r, &params, show_plates);
           }
 
           if world_gen.take_launch_request() {

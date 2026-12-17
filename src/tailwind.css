@@ -1,0 +1,231 @@
+/* Built by Trunk's Tailwind v4 pipeline. Utilities are scanned statically from
+   the Rust sources, so every Tailwind class must appear whole as a literal. */
+@import "tailwindcss";
+@source "./**/*.rs";
+
+@theme {
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display",
+    "SF Pro", "Noto Sans", "Inter", ui-sans-serif, system-ui, sans-serif,
+    "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
+
+  --radius-ui: 5px;
+
+  --color-glass: rgba(255, 255, 255, 0.2);
+  --color-glass-hover: rgba(255, 255, 255, 0.25);
+  --color-glass-active: rgba(255, 255, 255, 0.32);
+  --color-glass-well: rgba(0, 0, 0, 0.28);
+  --color-glass-border: rgba(255, 255, 255, 0.1);
+  --color-glass-border-focus: rgba(255, 255, 255, 0.22);
+  --color-glass-track: rgba(255, 255, 255, 0.22);
+  --color-glass-thumb: rgba(255, 255, 255, 0.85);
+  --color-glass-thumb-hover: rgba(255, 255, 255, 0.95);
+  --color-glass-thumb-border: rgba(255, 255, 255, 0.25);
+}
+
+@layer base {
+  body {
+    overflow: hidden;
+    background: black;
+    color: white;
+    font-family: var(--font-sans);
+    font-size: 16px;
+    line-height: 1.5;
+    margin: 0;
+    color-scheme: dark;
+  }
+
+  p {
+    font-family: var(--font-sans);
+    font-size: 16px;
+    line-height: 1.5;
+    margin: 0;
+  }
+
+  canvas {
+    display: block;
+    z-index: 1;
+    position: fixed;
+  }
+
+  /* Canon frosted-glass button styling shared by <button> and .button links. */
+  button,
+  .button {
+    user-select: none;
+    text-align: center;
+    text-decoration: none;
+    color: white;
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1;
+    font-weight: 600;
+    cursor: pointer;
+    border-radius: var(--radius-ui);
+    padding: 10px;
+    border: 2px solid var(--color-glass-border);
+    background: var(--color-glass);
+    backdrop-filter: blur(10px);
+    transition:
+      background-color 120ms ease,
+      border-color 120ms ease,
+      transform 80ms ease;
+  }
+
+  button:hover,
+  button:focus,
+  .button:hover,
+  .button:focus {
+    background: var(--color-glass-hover);
+  }
+
+  button:focus,
+  .button:focus {
+    border-color: var(--color-glass-border-focus);
+    outline: none;
+  }
+
+  button:active,
+  .button:active {
+    transform: translateY(2px);
+  }
+
+  /* Global cross-browser styling for native range sliders (Chrome & Firefox). */
+  input[type="range"] {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 16px;
+    margin: 4px 0 0;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  input[type="range"]:focus {
+    outline: none;
+  }
+
+  input[type="range"]::-webkit-slider-runnable-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 9999px;
+    background: var(--color-glass-track);
+    border: none;
+    box-shadow: none;
+  }
+
+  input[type="range"]::-moz-range-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 9999px;
+    background: var(--color-glass-track);
+    border: none;
+    box-shadow: none;
+  }
+
+  input[type="range"]::-moz-range-progress {
+    height: 6px;
+    border-radius: 9999px;
+    background: transparent;
+    border: none;
+    box-shadow: none;
+  }
+
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    margin-top: -5px;
+    box-sizing: border-box;
+    border-radius: 9999px;
+    background: var(--color-glass-thumb);
+    background-clip: padding-box;
+    border: 2px solid var(--color-glass-thumb-border);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    transition:
+      background-color 120ms ease,
+      border-color 120ms ease,
+      transform 120ms ease,
+      box-shadow 120ms ease;
+  }
+
+  input[type="range"]::-moz-range-thumb {
+    width: 16px;
+    height: 16px;
+    box-sizing: border-box;
+    border-radius: 9999px;
+    background: var(--color-glass-thumb);
+    background-clip: padding-box;
+    border: 2px solid var(--color-glass-thumb-border);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    transition:
+      background-color 120ms ease,
+      border-color 120ms ease,
+      transform 120ms ease,
+      box-shadow 120ms ease;
+  }
+
+  input[type="range"]:hover::-webkit-slider-thumb {
+    background: var(--color-glass-thumb-hover);
+    border-color: rgba(255, 255, 255, 0.4);
+    transform: scale(1.08);
+  }
+
+  input[type="range"]:hover::-moz-range-thumb {
+    background: var(--color-glass-thumb-hover);
+    border-color: rgba(255, 255, 255, 0.4);
+    transform: scale(1.08);
+  }
+
+  input[type="range"]:active::-webkit-slider-thumb {
+    background: white;
+    transform: scale(0.96);
+  }
+
+  input[type="range"]:active::-moz-range-thumb {
+    background: white;
+    transform: scale(0.96);
+  }
+
+  input[type="range"]:focus-visible::-webkit-slider-thumb {
+    box-shadow:
+      0 0 0 3px rgba(255, 255, 255, 0.25),
+      0 1px 4px rgba(0, 0, 0, 0.45);
+  }
+
+  input[type="range"]:focus-visible::-moz-range-thumb {
+    box-shadow:
+      0 0 0 3px rgba(255, 255, 255, 0.25),
+      0 1px 4px rgba(0, 0, 0, 0.45);
+  }
+
+  input[type="color"] {
+    width: 34px;
+    height: 26px;
+    padding: 2px;
+    border-radius: var(--radius-ui);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    background: var(--color-glass-well);
+    cursor: pointer;
+  }
+}
+
+/* Dark-mode blue-hour gradient backdrop for the startup LoadingScreen. */
+.loading-backdrop {
+  background: linear-gradient(
+    180deg,
+    #080f1e 0%,
+    #111d34 22%,
+    #213552 45%,
+    #374d6a 65%,
+    #52627d 82%,
+    #636c84 90%,
+    #727489 96%,
+    #7c798c 100%
+  );
+}
+
+/* Darken Trunk's dev-server build failure overlay. */
+body > div[style*="z-index: 1000000"] {
+  background-color: rgba(0, 0, 0, 0.78) !important;
+}

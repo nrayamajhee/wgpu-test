@@ -1,6 +1,7 @@
 //! Startup World Generator store ([`WorldGeneratorState`]) and two-stage UI
 //! ([`WorldGeneratorUI`]) for designing water and terrain procedural noise,
-//! normal maps, albedo, and combined roughness on a live 3-subdivision preview.
+//! tectonic plates, normal maps, albedo, and combined roughness on a live
+//! 3-subdivision preview.
 //!
 //! Flow: `Loading -> Water -> Terrain -> Game`.
 //! Saved presets are stored in browser `localStorage` as JSON maps (`id -> config`)
@@ -10,15 +11,14 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use fluid::{add_event_and_forget, Context, Signal};
+use fluid::{create_effect, listen, Context, ListenerOptions, Signal};
 use fluid_macro::html;
 use gloo_utils::window;
 use serde::{de::DeserializeOwned, Serialize};
-use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
-use web_sys::{Element, HtmlCanvasElement, HtmlInputElement, MouseEvent, WheelEvent};
+use web_sys::{Element, Event, HtmlCanvasElement, HtmlInputElement, MouseEvent, WheelEvent};
 
-use crate::ui::{AppMode, AppState};
+use crate::ui::{accordion, button, reactive_button, toggle, AppMode, AppState};
 use crate::world::{NoiseParams, Planet, PlanetParams, TerrainParams, WaterParams};
 
 /// `localStorage` key storing the map of saved [`WaterParams`] (`id -> config`).
@@ -86,13 +86,15 @@ fn generate_id<T>(prefix: &str, existing: &BTreeMap<String, T>, nonce: &Cell<u32
 }
 
 /// Reactive store holding the live [`PlanetParams`], per-layer `localStorage`
-/// save maps (`world.water`, `world.terrain`), launch trigger, and canvas-only
-/// orbit drag state for the World Generator preview.
+/// save maps (`world.water`, `world.terrain`), preview display toggles, launch
+/// trigger, and canvas-only orbit drag state for the World Generator preview.
 pub struct WorldGeneratorState {
+  ctx: Context,
   params: Rc<Signal<PlanetParams>>,
   water_saves: Rc<Signal<BTreeMap<String, WaterParams>>>,
   terrain_saves: Rc<Signal<BTreeMap<String, TerrainParams>>>,
   hide_water_in_terrain: Rc<Signal<bool>>,
+  show_plates_debug: Rc<Signal<bool>>,
   launch_requested: Cell<bool>,
   seed_nonce: Cell<u32>,
   id_nonce: Cell<u32>,
@@ -118,10 +120,12 @@ impl WorldGeneratorState {
     );
 
     Self {
+      ctx: ctx.clone(),
       params: ctx.create_signal(PlanetParams::default()),
       water_saves: ctx.create_signal(water_saves),
       terrain_saves: ctx.create_signal(terrain_saves),
       hide_water_in_terrain: ctx.create_signal(false),
+      show_plates_debug: ctx.create_signal(false),
       launch_requested: Cell::new(false),
       seed_nonce: Cell::new(1),
       id_nonce: Cell::new(0),
@@ -131,41 +135,44 @@ impl WorldGeneratorState {
     }
   }
 
-  /// Registers canvas drag-to-orbit and wheel-to-zoom listeners for the
-  /// 3-subdivision planet preview (ignoring events on the UI overlays).
+  /// Registers canvas drag-to-orbit and wheel-to-zoom listeners owned by the
+  /// UI [`Context`] (ignoring events on the UI overlays).
   pub fn register_preview_controls(&self, canvas: &HtmlCanvasElement) {
-    let dragging = self.dragging.clone();
-    add_event_and_forget(canvas, "mousedown", move |_| {
-      dragging.set(true);
-    });
+    self.ctx.run(|| {
+      let dragging = self.dragging.clone();
+      listen::<Event>(canvas, "mousedown", ListenerOptions::new(), move |_| {
+        dragging.set(true);
+      })
+      .owned();
 
-    let dragging = self.dragging.clone();
-    let delta = self.drag_delta.clone();
-    add_event_and_forget(&window(), "mousemove", move |e| {
-      if !dragging.get() {
-        return;
-      }
-      if let Ok(e) = e.dyn_into::<MouseEvent>() {
+      let dragging = self.dragging.clone();
+      let delta = self.drag_delta.clone();
+      listen::<MouseEvent>(&window(), "mousemove", ListenerOptions::new(), move |e| {
+        if !dragging.get() {
+          return;
+        }
         let (dx, dy) = delta.get();
         delta.set((dx + e.movement_x() as f32, dy + e.movement_y() as f32));
-      }
-    });
+      })
+      .owned();
 
-    let dragging = self.dragging.clone();
-    add_event_and_forget(&window(), "mouseup", move |_| {
-      dragging.set(false);
-    });
+      let dragging = self.dragging.clone();
+      listen::<Event>(&window(), "mouseup", ListenerOptions::new(), move |_| {
+        dragging.set(false);
+      })
+      .owned();
 
-    let dragging = self.dragging.clone();
-    add_event_and_forget(&window(), "blur", move |_| {
-      dragging.set(false);
-    });
+      let dragging = self.dragging.clone();
+      listen::<Event>(&window(), "blur", ListenerOptions::new(), move |_| {
+        dragging.set(false);
+      })
+      .owned();
 
-    let wheel = self.wheel_delta.clone();
-    add_event_and_forget(canvas, "wheel", move |e| {
-      if let Ok(e) = e.dyn_into::<WheelEvent>() {
+      let wheel = self.wheel_delta.clone();
+      listen::<WheelEvent>(canvas, "wheel", ListenerOptions::new(), move |e| {
         wheel.set(wheel.get() + e.delta_y() as f32);
-      }
+      })
+      .owned();
     });
   }
 
@@ -178,34 +185,32 @@ impl WorldGeneratorState {
 
   /// Current [`PlanetParams`] snapshot (subscribes reactive `fluid` effects).
   pub fn params(&self) -> PlanetParams {
-    self.params.get().clone()
+    self.params.cloned()
   }
 
   /// Mutates [`PlanetParams`] in place and notifies reactive subscribers.
   pub fn update(&self, f: impl FnOnce(&mut PlanetParams)) {
-    let mut next = self.params.get().clone();
-    f(&mut next);
-    self.params.set(next);
+    self.params.update(f);
   }
 
   /// Saved water configurations (`id -> WaterParams`).
   pub fn water_saves(&self) -> BTreeMap<String, WaterParams> {
-    self.water_saves.get().clone()
+    self.water_saves.cloned()
   }
 
   /// Saved terrain configurations (`id -> TerrainParams`).
   pub fn terrain_saves(&self) -> BTreeMap<String, TerrainParams> {
-    self.terrain_saves.get().clone()
+    self.terrain_saves.cloned()
   }
 
-  /// Saves the active layer's configuration under a new UUID key in
+  /// Saves the active layer's configuration under a new unique key in
   /// `world.water` or `world.terrain` and returns the generated ID.
   pub fn save_for(&self, mode: AppMode) -> Option<String> {
     match mode {
       AppMode::Water => {
-        let mut map = self.water_saves.get().clone();
+        let mut map = self.water_saves.cloned();
         let id = generate_id("water", &map, &self.id_nonce);
-        map.insert(id.clone(), self.params.get().water.clone());
+        map.insert(id.clone(), self.params.with(|p| p.water.clone()));
         #[cfg(target_arch = "wasm32")]
         write_save_map(WATER_STORAGE_KEY, &map);
         #[cfg(not(target_arch = "wasm32"))]
@@ -214,9 +219,9 @@ impl WorldGeneratorState {
         Some(id)
       }
       AppMode::Terrain => {
-        let mut map = self.terrain_saves.get().clone();
+        let mut map = self.terrain_saves.cloned();
         let id = generate_id("terrain", &map, &self.id_nonce);
-        map.insert(id.clone(), self.params.get().terrain.clone());
+        map.insert(id.clone(), self.params.with(|p| p.terrain.clone()));
         #[cfg(target_arch = "wasm32")]
         write_save_map(TERRAIN_STORAGE_KEY, &map);
         #[cfg(not(target_arch = "wasm32"))]
@@ -230,7 +235,7 @@ impl WorldGeneratorState {
 
   /// Loads a saved water preset by `id` into `params.water`.
   pub fn load_water(&self, id: &str) -> bool {
-    if let Some(cfg) = self.water_saves.get().get(id).cloned() {
+    if let Some(cfg) = self.water_saves.with(|m| m.get(id).cloned()) {
       self.update(|p| p.water = cfg);
       true
     } else {
@@ -240,7 +245,7 @@ impl WorldGeneratorState {
 
   /// Deletes a saved water preset by `id` and persists `world.water`.
   pub fn delete_water(&self, id: &str) -> bool {
-    let mut map = self.water_saves.get().clone();
+    let mut map = self.water_saves.cloned();
     if map.remove(id).is_some() {
       #[cfg(target_arch = "wasm32")]
       write_save_map(WATER_STORAGE_KEY, &map);
@@ -255,7 +260,7 @@ impl WorldGeneratorState {
 
   /// Loads a saved terrain preset by `id` into `params.terrain`.
   pub fn load_terrain(&self, id: &str) -> bool {
-    if let Some(cfg) = self.terrain_saves.get().get(id).cloned() {
+    if let Some(cfg) = self.terrain_saves.with(|m| m.get(id).cloned()) {
       self.update(|p| p.terrain = cfg);
       true
     } else {
@@ -265,7 +270,7 @@ impl WorldGeneratorState {
 
   /// Deletes a saved terrain preset by `id` and persists `world.terrain`.
   pub fn delete_terrain(&self, id: &str) -> bool {
-    let mut map = self.terrain_saves.get().clone();
+    let mut map = self.terrain_saves.cloned();
     if map.remove(id).is_some() {
       #[cfg(target_arch = "wasm32")]
       write_save_map(TERRAIN_STORAGE_KEY, &map);
@@ -296,11 +301,13 @@ impl WorldGeneratorState {
         });
       }
       AppMode::Terrain => {
+        let plate_seed = next_seed();
         let seed = next_seed();
         let albedo = next_seed();
         let norm = next_seed();
         self.seed_nonce.set(n);
         self.update(|p| {
+          p.terrain.tectonics.seed = plate_seed;
           p.terrain.displacement.seed = seed;
           p.terrain.albedo_noise.seed = albedo;
           p.terrain.normal.seed = norm;
@@ -312,13 +319,22 @@ impl WorldGeneratorState {
 
   /// Whether water is currently hidden while editing in [`AppMode::Terrain`].
   pub fn hide_water_in_terrain(&self) -> bool {
-    *self.hide_water_in_terrain.get()
+    self.hide_water_in_terrain.value()
   }
 
   /// Toggles whether the water sphere is hidden in [`AppMode::Terrain`].
   pub fn toggle_hide_water(&self) {
-    let cur = *self.hide_water_in_terrain.get();
-    self.hide_water_in_terrain.set(!cur);
+    self.hide_water_in_terrain.update(|hidden| *hidden = !*hidden);
+  }
+
+  /// Whether the tectonic plates debug overlay is enabled in [`AppMode::Terrain`].
+  pub fn show_plates_debug(&self) -> bool {
+    self.show_plates_debug.value()
+  }
+
+  /// Toggles the tectonic plates debug overlay in [`AppMode::Terrain`].
+  pub fn toggle_plates_debug(&self) {
+    self.show_plates_debug.update(|shown| *shown = !*shown);
   }
 
   /// Restores default parameters for the active layer (`Water` or `Terrain`).
@@ -334,15 +350,16 @@ impl WorldGeneratorState {
   /// (`world.water` and `world.terrain`, skipping exact duplicates) and marks
   /// that the user clicked **Launch** to transition into full gameplay.
   pub fn request_launch(&self) {
-    let cur = self.params.get().clone();
-    if !self.water_saves.get().values().any(|saved| saved == &cur.water) {
+    let cur = self.params.cloned();
+    if !self
+      .water_saves
+      .with(|saves| saves.values().any(|saved| saved == &cur.water))
+    {
       self.save_for(AppMode::Water);
     }
     if !self
       .terrain_saves
-      .get()
-      .values()
-      .any(|saved| saved == &cur.terrain)
+      .with(|saves| saves.values().any(|saved| saved == &cur.terrain))
     {
       self.save_for(AppMode::Terrain);
     }
@@ -366,7 +383,8 @@ struct SliderSpec {
   set: fn(&mut PlanetParams, f64),
 }
 
-/// Bounds and label for one inline `<input type="number">` row in [`WorldGeneratorUI`].
+/// Bounds and label for one inline `<input type="number">` or slider row in
+/// [`WorldGeneratorUI`].
 struct NumberSpec {
   label: &'static str,
   min: f64,
@@ -381,387 +399,533 @@ pub struct WorldGeneratorUI;
 impl WorldGeneratorUI {
   /// Builds the top bar (title left, FPS right) and the World Generator overlay
   /// (accordions below the top bar, saved preset list on bottom left, actions
-  /// along the bottom bar). Append both elements to `document.body`.
-  ///
-  /// # Errors
-  /// If DOM element creation fails.
+  /// along the bottom bar), all owned by `ctx`. Append both elements to
+  /// `document.body`.
   pub fn new(
     ctx: &Context,
     app_state: &Rc<AppState>,
     state: &Rc<WorldGeneratorState>,
-    fps_element: &Element,
-  ) -> Result<(Element, Element), JsValue> {
-    // --- Top Panel (mode title on left, FPS counter on right) ---
-    let title_app = app_state.clone();
-    let top_bar = html! {
-      header class="top-bar" {
-        h1 class="top-title" {
-          #{ |title_app| match title_app.mode() {
-            AppMode::Water => "Water",
-            AppMode::Terrain => "Terrain",
-            AppMode::Game => "",
-          } }
+    fps_element: Element,
+  ) -> (Element, Element) {
+    ctx.run(|| {
+      // --- Top Panel (mode title on left, FPS counter on right) ---
+      let title_app = app_state.clone();
+      let top_bar = html! {
+        header class="pointer-events-none fixed inset-x-0 top-0 z-30 flex h-16 items-center justify-between px-5" {
+          h1 class="select-none text-3xl font-bold tracking-tight text-white" {
+            #text{ |title_app| match title_app.mode() {
+              AppMode::Water => "Water",
+              AppMode::Terrain => "Terrain",
+              AppMode::Game => "",
+            } }
+          }
+          div { { fps_element } }
         }
-        div class="top-fps" {}
-      }
-    };
-    if let Some(fps_slot) = top_bar.query_selector(".top-fps")? {
-      fps_slot.append_child(fps_element)?;
-    }
+      };
 
-    // --- Water Mode Accordions ---
-    let mut water_disp_controls =
-      Self::noise_controls(ctx, state, |p| &p.water.displacement, |p| &mut p.water.displacement)?;
-    water_disp_controls.push(Self::slider(
-      ctx,
-      state,
-      SliderSpec {
-        label: "Strength",
-        min: 0.,
-        max: 1000.,
-        step: 5.,
-        decimals: 0,
-        get: |p| p.water.displacement_amp * Planet::RADIUS as f64,
-        set: |p, v| p.water.displacement_amp = v.clamp(0., 1000.) / Planet::RADIUS as f64,
-      },
-    )?);
-    water_disp_controls.push(Self::shading_toggle(
-      ctx,
-      state,
-      "water-shading",
-      |p| p.water.flat_shading,
-      |p, flat| p.water.flat_shading = flat,
-    )?);
-    let water_disp = Self::section("Displacement", water_disp_controls)?;
+      // --- Water Mode Accordions ---
+      let mut water_disp_controls =
+        Self::noise_controls(state, |p| &p.water.displacement, |p| &mut p.water.displacement);
+      water_disp_controls.push(Self::slider(
+        state,
+        SliderSpec {
+          label: "Strength",
+          min: 0.,
+          max: 1000.,
+          step: 5.,
+          decimals: 0,
+          get: |p| p.water.displacement_amp * Planet::RADIUS as f64,
+          set: |p, v| p.water.displacement_amp = v.clamp(0., 1000.) / Planet::RADIUS as f64,
+        },
+      ));
+      water_disp_controls.push(Self::shading_toggle(
+        state,
+        "Water shading mode",
+        |p| p.water.flat_shading,
+        |p, flat| p.water.flat_shading = flat,
+      ));
+      let water_disp = accordion("Displacement", water_disp_controls);
 
-    let mut water_normal_controls =
-      Self::noise_controls(ctx, state, |p| &p.water.normal, |p| &mut p.water.normal)?;
-    water_normal_controls.push(Self::slider(
-      ctx,
-      state,
-      SliderSpec {
-        label: "Strength",
-        min: 0.,
-        max: 1.5,
-        step: 0.05,
-        decimals: 2,
-        get: |p| p.water.normal_scale as f64,
-        set: |p, v| p.water.normal_scale = v.clamp(0., 1.5) as f32,
-      },
-    )?);
-    let water_normal = Self::section("Normal", water_normal_controls)?;
+      let mut water_normal_controls =
+        Self::noise_controls(state, |p| &p.water.normal, |p| &mut p.water.normal);
+      water_normal_controls.push(Self::slider(
+        state,
+        SliderSpec {
+          label: "Strength",
+          min: 0.,
+          max: 1.5,
+          step: 0.05,
+          decimals: 2,
+          get: |p| p.water.normal_scale as f64,
+          set: |p, v| p.water.normal_scale = v.clamp(0., 1.5) as f32,
+        },
+      ));
+      let water_normal = accordion("Normal", water_normal_controls);
 
-    let water_material = Self::section(
-      "Material",
-      vec![
-        Self::slider(
-          ctx,
-          state,
-          SliderSpec {
-            label: "Roughness",
-            min: 0.04,
-            max: 0.6,
-            step: 0.01,
-            decimals: 2,
-            get: |p| p.water.roughness as f64,
-            set: |p, v| p.water.roughness = v as f32,
-          },
-        )?,
-        Self::slider(
-          ctx,
-          state,
-          SliderSpec {
-            label: "Alpha",
-            min: 0.25,
-            max: 1.0,
-            step: 0.02,
-            decimals: 2,
-            get: |p| p.water.alpha as f64,
-            set: |p, v| p.water.alpha = v as f32,
-          },
-        )?,
-      ],
-    )?;
+      let water_material = accordion(
+        "Material",
+        vec![
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Roughness",
+              min: 0.04,
+              max: 0.6,
+              step: 0.01,
+              decimals: 2,
+              get: |p| p.water.roughness as f64,
+              set: |p, v| p.water.roughness = v as f32,
+            },
+          ),
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Alpha",
+              min: 0.25,
+              max: 1.0,
+              step: 0.02,
+              decimals: 2,
+              get: |p| p.water.alpha as f64,
+              set: |p, v| p.water.alpha = v as f32,
+            },
+          ),
+        ],
+      );
 
-    // --- Terrain Mode Accordions ---
-    let mut terrain_disp_controls = Self::noise_controls(
-      ctx,
-      state,
-      |p| &p.terrain.displacement,
-      |p| &mut p.terrain.displacement,
-    )?;
-    terrain_disp_controls.push(Self::slider(
-      ctx,
-      state,
-      SliderSpec {
-        label: "Strength",
-        min: 0.,
-        max: 2000.,
-        step: 10.,
-        decimals: 0,
-        get: |p| p.terrain.displacement_amp * Planet::RADIUS as f64,
-        set: |p, v| p.terrain.displacement_amp = v.clamp(0., 2000.) / Planet::RADIUS as f64,
-      },
-    )?);
-    terrain_disp_controls.push(Self::shading_toggle(
-      ctx,
-      state,
-      "terrain-shading",
-      |p| p.terrain.flat_shading,
-      |p, flat| p.terrain.flat_shading = flat,
-    )?);
-    let terrain_disp = Self::section("Displacement", terrain_disp_controls)?;
+      // --- Terrain Mode Accordions ---
+      let terrain_tectonics = accordion(
+        "Tectonics",
+        vec![
+          Self::number_field(
+            state,
+            NumberSpec {
+              label: "Plate Seed",
+              min: 0.,
+              max: 999_999.,
+              step: 1.,
+            },
+            |p| p.terrain.tectonics.seed as f64,
+            |p, v| p.terrain.tectonics.seed = v.round().max(0.) as u32,
+          ),
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Plates",
+              min: 4.,
+              max: 48.,
+              step: 1.,
+              decimals: 0,
+              get: |p| p.terrain.tectonics.plate_count as f64,
+              set: |p, v| p.terrain.tectonics.plate_count = v.round().clamp(4., 48.) as usize,
+            },
+          ),
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Land Ratio",
+              min: 0.0,
+              max: 1.0,
+              step: 0.02,
+              decimals: 2,
+              get: |p| p.terrain.tectonics.land_ratio as f64,
+              set: |p, v| p.terrain.tectonics.land_ratio = v.clamp(0.0, 1.0) as f32,
+            },
+          ),
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Coast Warp",
+              min: 0.0,
+              max: 0.5,
+              step: 0.01,
+              decimals: 2,
+              get: |p| p.terrain.tectonics.warp_strength as f64,
+              set: |p, v| p.terrain.tectonics.warp_strength = v.clamp(0.0, 0.5) as f32,
+            },
+          ),
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Warp Size",
+              min: 4.0,
+              max: 64.0,
+              step: 1.0,
+              decimals: 0,
+              get: |p| p.terrain.tectonics.warp_size,
+              set: |p, v| p.terrain.tectonics.warp_size = v.clamp(4.0, 64.0),
+            },
+          ),
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Boundary Width",
+              min: 0.04,
+              max: 0.45,
+              step: 0.01,
+              decimals: 2,
+              get: |p| p.terrain.tectonics.boundary_width as f64,
+              set: |p, v| p.terrain.tectonics.boundary_width = v.clamp(0.04, 0.45) as f32,
+            },
+          ),
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Mountain Height",
+              min: 0.0,
+              max: 1.2,
+              step: 0.05,
+              decimals: 2,
+              get: |p| p.terrain.tectonics.mountain_height as f64,
+              set: |p, v| p.terrain.tectonics.mountain_height = v.clamp(0.0, 1.2) as f32,
+            },
+          ),
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Rift Depth",
+              min: 0.0,
+              max: 1.0,
+              step: 0.05,
+              decimals: 2,
+              get: |p| p.terrain.tectonics.rift_depth as f64,
+              set: |p, v| p.terrain.tectonics.rift_depth = v.clamp(0.0, 1.0) as f32,
+            },
+          ),
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Flatness",
+              min: 0.0,
+              max: 1.0,
+              step: 0.02,
+              decimals: 2,
+              get: |p| p.terrain.tectonics.flatness as f64,
+              set: |p, v| p.terrain.tectonics.flatness = v.clamp(0.0, 1.0) as f32,
+            },
+          ),
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Interior Noise",
+              min: 0.0,
+              max: 0.4,
+              step: 0.01,
+              decimals: 2,
+              get: |p| p.terrain.tectonics.interior_amp as f64,
+              set: |p, v| p.terrain.tectonics.interior_amp = v.clamp(0.0, 0.4) as f32,
+            },
+          ),
+        ],
+      );
 
-    let mut terrain_normal_controls =
-      Self::noise_controls(ctx, state, |p| &p.terrain.normal, |p| &mut p.terrain.normal)?;
-    terrain_normal_controls.push(Self::slider(
-      ctx,
-      state,
-      SliderSpec {
-        label: "Strength",
-        min: 0.,
-        max: 2.,
-        step: 0.05,
-        decimals: 2,
-        get: |p| p.terrain.normal_scale as f64,
-        set: |p, v| p.terrain.normal_scale = v.clamp(0., 2.) as f32,
-      },
-    )?);
-    let terrain_normal = Self::section("Normal", terrain_normal_controls)?;
+      let mut terrain_disp_controls = Self::noise_controls(
+        state,
+        |p| &p.terrain.displacement,
+        |p| &mut p.terrain.displacement,
+      );
+      terrain_disp_controls.push(Self::slider(
+        state,
+        SliderSpec {
+          label: "Strength",
+          min: 0.,
+          max: 2000.,
+          step: 10.,
+          decimals: 0,
+          get: |p| p.terrain.displacement_amp * Planet::RADIUS as f64,
+          set: |p, v| p.terrain.displacement_amp = v.clamp(0., 2000.) / Planet::RADIUS as f64,
+        },
+      ));
+      terrain_disp_controls.push(Self::shading_toggle(
+        state,
+        "Terrain shading mode",
+        |p| p.terrain.flat_shading,
+        |p, flat| p.terrain.flat_shading = flat,
+      ));
+      let terrain_disp = accordion("Displacement", terrain_disp_controls);
 
-    let mut terrain_albedo_noise_controls = Self::noise_controls(
-      ctx,
-      state,
-      |p| &p.terrain.albedo_noise,
-      |p| &mut p.terrain.albedo_noise,
-    )?;
-    terrain_albedo_noise_controls.push(Self::slider(
-      ctx,
-      state,
-      SliderSpec {
-        label: "Lighten/Darken",
-        min: 0.,
-        max: 1.,
-        step: 0.05,
-        decimals: 2,
-        get: |p| p.terrain.albedo_strength as f64,
-        set: |p, v| p.terrain.albedo_strength = v.clamp(0., 1.) as f32,
-      },
-    )?);
-    let terrain_albedo_noise = Self::section("Albedo Noise", terrain_albedo_noise_controls)?;
+      let mut terrain_normal_controls =
+        Self::noise_controls(state, |p| &p.terrain.normal, |p| &mut p.terrain.normal);
+      terrain_normal_controls.push(Self::slider(
+        state,
+        SliderSpec {
+          label: "Strength",
+          min: 0.,
+          max: 2.,
+          step: 0.05,
+          decimals: 2,
+          get: |p| p.terrain.normal_scale as f64,
+          set: |p, v| p.terrain.normal_scale = v.clamp(0., 2.) as f32,
+        },
+      ));
+      let terrain_normal = accordion("Normal", terrain_normal_controls);
 
-    let terrain_albedo = Self::section("Albedo", Self::terrain_palette_controls(ctx, state)?)?;
+      let mut terrain_albedo_noise_controls = Self::noise_controls(
+        state,
+        |p| &p.terrain.albedo_noise,
+        |p| &mut p.terrain.albedo_noise,
+      );
+      terrain_albedo_noise_controls.push(Self::slider(
+        state,
+        SliderSpec {
+          label: "Lighten/Darken",
+          min: 0.,
+          max: 1.,
+          step: 0.05,
+          decimals: 2,
+          get: |p| p.terrain.albedo_strength as f64,
+          set: |p, v| p.terrain.albedo_strength = v.clamp(0., 1.) as f32,
+        },
+      ));
+      let terrain_albedo_noise = accordion("Albedo Noise", terrain_albedo_noise_controls);
 
-    let mut terrain_rough_controls = Self::biome_pbr_sliders(
-      ctx,
-      state,
-      0.04,
-      1.0,
-      |s| s.roughness as f64,
-      |s, v| s.roughness = v.clamp(0.04, 1.0) as f32,
-    )?;
-    terrain_rough_controls.push(Self::slider(
-      ctx,
-      state,
-      SliderSpec {
-        label: "Blend",
-        min: 0.0,
-        max: 1.0,
-        step: 0.02,
-        decimals: 2,
-        get: |p| p.terrain.roughness_blend as f64,
-        set: |p, v| p.terrain.roughness_blend = v.clamp(0.0, 1.0) as f32,
-      },
-    )?);
-    let terrain_roughness = Self::section("Roughness", terrain_rough_controls)?;
+      let terrain_albedo = accordion("Albedo", Self::terrain_palette_controls(state));
 
-    let mut terrain_metallic_controls = Self::biome_pbr_sliders(
-      ctx,
-      state,
-      0.0,
-      1.0,
-      |s| s.metallic as f64,
-      |s, v| s.metallic = v.clamp(0.0, 1.0) as f32,
-    )?;
-    terrain_metallic_controls.push(Self::slider(
-      ctx,
-      state,
-      SliderSpec {
-        label: "Blend",
-        min: 0.0,
-        max: 1.0,
-        step: 0.02,
-        decimals: 2,
-        get: |p| p.terrain.metallic_blend as f64,
-        set: |p, v| p.terrain.metallic_blend = v.clamp(0.0, 1.0) as f32,
-      },
-    )?);
-    let terrain_metallic = Self::section("Metallic", terrain_metallic_controls)?;
+      let mut terrain_rough_controls = Self::biome_pbr_sliders(
+        state,
+        0.04,
+        1.0,
+        |s| s.roughness as f64,
+        |s, v| s.roughness = v.clamp(0.04, 1.0) as f32,
+      );
+      terrain_rough_controls.push(Self::slider(
+        state,
+        SliderSpec {
+          label: "Blend",
+          min: 0.0,
+          max: 1.0,
+          step: 0.02,
+          decimals: 2,
+          get: |p| p.terrain.roughness_blend as f64,
+          set: |p, v| p.terrain.roughness_blend = v.clamp(0.0, 1.0) as f32,
+        },
+      ));
+      let terrain_roughness = accordion("Roughness", terrain_rough_controls);
 
-    // --- Reactive bindings for overlay visibility, mode groups & bottom actions ---
-    let overlay_app = app_state.clone();
-    let wl_app = app_state.clone();
-    let tl_app = app_state.clone();
-    let wr_app = app_state.clone();
-    let tr_app = app_state.clone();
-    let back_vis_app = app_state.clone();
-    let back_click_app = app_state.clone();
-    let hide_water_vis_app = app_state.clone();
-    let hide_water_label_state = state.clone();
-    let hide_water_click_state = state.clone();
-    let save_app = app_state.clone();
-    let save_state = state.clone();
-    let rand_app = app_state.clone();
-    let rand_state = state.clone();
-    let reset_app = app_state.clone();
-    let reset_state = state.clone();
-    let primary_label_app = app_state.clone();
-    let primary_click_app = app_state.clone();
-    let primary_click_state = state.clone();
+      let mut terrain_metallic_controls = Self::biome_pbr_sliders(
+        state,
+        0.0,
+        1.0,
+        |s| s.metallic as f64,
+        |s, v| s.metallic = v.clamp(0.0, 1.0) as f32,
+      );
+      terrain_metallic_controls.push(Self::slider(
+        state,
+        SliderSpec {
+          label: "Blend",
+          min: 0.0,
+          max: 1.0,
+          step: 0.02,
+          decimals: 2,
+          get: |p| p.terrain.metallic_blend as f64,
+          set: |p, v| p.terrain.metallic_blend = v.clamp(0.0, 1.0) as f32,
+        },
+      ));
+      let terrain_metallic = accordion("Metallic", terrain_metallic_controls);
 
-    let ui = html! {
-      div class=#{ |overlay_app| &format!("world-gen {}", if overlay_app.generating() { "shown" } else { "" }) } {
-        div class="wg-col wg-left" {
-          div class="wg-accordions" {
-            div class=#{ |wl_app| if wl_app.mode() == AppMode::Water { "wg-group wg-water-left" } else { "wg-group wg-water-left hidden" } } {}
-            div class=#{ |tl_app| if tl_app.mode() == AppMode::Terrain { "wg-group wg-terrain-left" } else { "wg-group wg-terrain-left hidden" } } {}
-          }
-          div class="wg-saves" {}
-        }
-        div class="wg-col wg-right" {
-          div class="wg-accordions" {
-            div class=#{ |wr_app| if wr_app.mode() == AppMode::Water { "wg-group wg-water-right" } else { "wg-group wg-water-right hidden" } } {}
-            div class=#{ |tr_app| if tr_app.mode() == AppMode::Terrain { "wg-group wg-terrain-right" } else { "wg-group wg-terrain-right hidden" } } {}
-          }
-        }
-        div class="wg-bottom" {
-          div class="wg-bottom-left" {
-            button @click={ move |_| { save_state.save_for(save_app.mode()); } } { "Save" }
-            button
-              class=#{ |back_vis_app| if back_vis_app.mode() == AppMode::Terrain { "" } else { "hidden" } }
-              @click={ move |_| back_click_app.set_mode(AppMode::Water) }
-            {
-              "Back"
-            }
-          }
-          div class="wg-bottom-center" {
-            button @click={ move |_| rand_state.randomize_for(rand_app.mode()) } { "Randomize" }
-            button @click={ move |_| reset_state.reset_for(reset_app.mode()) } { "Reset" }
-            button
-              class=#{ |hide_water_vis_app| if hide_water_vis_app.mode() == AppMode::Terrain { "" } else { "hidden" } }
-              @click={ move |_| hide_water_click_state.toggle_hide_water() }
-            {
-              #{ |hide_water_label_state| if hide_water_label_state.hide_water_in_terrain() { "Show Water" } else { "Hide Water" } }
-            }
-          }
-          div class="wg-bottom-right" {
-            button
-              @click={ move |_| match primary_click_app.mode() {
-                AppMode::Water => primary_click_app.set_mode(AppMode::Terrain),
-                AppMode::Terrain => primary_click_state.request_launch(),
-                AppMode::Game => {}
-              } }
-            {
-              #{ |primary_label_app| match primary_label_app.mode() {
-                AppMode::Water => "Next",
-                AppMode::Terrain => "Launch",
-                AppMode::Game => "",
-              } }
-            }
-          }
-        }
-      }
-    };
-
-    // Mount accordions into their mode containers.
-    if let Some(slot) = ui.query_selector(".wg-water-left")? {
-      slot.append_child(&water_disp)?;
-      slot.append_child(&water_normal)?;
-    }
-    if let Some(slot) = ui.query_selector(".wg-water-right")? {
-      slot.append_child(&water_material)?;
-    }
-    if let Some(slot) = ui.query_selector(".wg-terrain-left")? {
-      slot.append_child(&terrain_disp)?;
-      slot.append_child(&terrain_normal)?;
-      slot.append_child(&terrain_albedo_noise)?;
-    }
-    if let Some(slot) = ui.query_selector(".wg-terrain-right")? {
-      slot.append_child(&terrain_albedo)?;
-      slot.append_child(&terrain_roughness)?;
-      slot.append_child(&terrain_metallic)?;
-    }
-
-    // Reactively render the bottom-left saved presets list for the active mode.
-    if let Some(saves_el) = ui.query_selector(".wg-saves")? {
+      // --- Reactive bindings for overlay visibility, mode groups, saves & bottom actions ---
+      let overlay_show = app_state.clone();
+      let overlay_hide = app_state.clone();
+      let wl_show = app_state.clone();
+      let wl_hide = app_state.clone();
+      let tl_show = app_state.clone();
+      let tl_hide = app_state.clone();
+      let wr_show = app_state.clone();
+      let wr_hide = app_state.clone();
+      let tr_show = app_state.clone();
+      let tr_hide = app_state.clone();
       let saves_app = app_state.clone();
       let saves_state = state.clone();
-      ctx.create_effect(move || {
-        saves_el.set_inner_html("");
-        let mode = saves_app.mode();
-        let ids: Vec<String> = match mode {
-          AppMode::Water => saves_state.water_saves().into_keys().collect(),
-          AppMode::Terrain => saves_state.terrain_saves().into_keys().collect(),
-          AppMode::Game => Vec::new(),
-        };
-        for id in ids {
-          if let Ok(row) = Self::save_row(mode, &id, &saves_state) {
-            let _ = saves_el.append_child(&row);
+      let save_row_state = state.clone();
+
+      let save_app = app_state.clone();
+      let save_state = state.clone();
+      let back_app = app_state.clone();
+      let rand_app = app_state.clone();
+      let rand_state = state.clone();
+      let reset_app = app_state.clone();
+      let reset_state = state.clone();
+      let terrain_bar_app = app_state.clone();
+      let terrain_bar_state = state.clone();
+      let legend_app = app_state.clone();
+      let legend_state = state.clone();
+      let primary_label_app = app_state.clone();
+      let primary_click_app = app_state.clone();
+      let primary_click_state = state.clone();
+
+      let ui = html! {
+        div
+          class="pointer-events-none fixed inset-0 z-20"
+          class:block={ move || overlay_show.generating() }
+          class:hidden={ move || !overlay_hide.generating() }
+        {
+          if |legend_app, legend_state| legend_app.mode() == AppMode::Terrain && legend_state.show_plates_debug() {
+            { Self::plates_color_guide() }
+          }
+          div class="fixed left-5 top-[72px] bottom-[72px] flex w-[280px] flex-col justify-between gap-2.5" {
+            div class="flex flex-col gap-2.5 overflow-y-auto" {
+              div
+                class="flex-col gap-2.5 overflow-y-auto"
+                class:flex={ move || wl_show.mode() == AppMode::Water }
+                class:hidden={ move || wl_hide.mode() != AppMode::Water }
+              {
+                { water_disp }
+                { water_normal }
+              }
+              div
+                class="flex-col gap-2.5 overflow-y-auto"
+                class:flex={ move || tl_show.mode() == AppMode::Terrain }
+                class:hidden={ move || tl_hide.mode() != AppMode::Terrain }
+              {
+                { terrain_tectonics }
+                { terrain_disp }
+                { terrain_normal }
+              }
+            }
+            div class="flex max-h-[220px] flex-col gap-2 overflow-y-auto" {
+              for |saves_app, saves_state, save_row_state| (mode, id) in {
+                let mode = saves_app.mode();
+                let ids: Vec<String> = match mode {
+                  AppMode::Water => saves_state.water_saves().into_keys().collect(),
+                  AppMode::Terrain => saves_state.terrain_saves().into_keys().collect(),
+                  AppMode::Game => Vec::new(),
+                };
+                ids.into_iter().map(move |id| (mode, id))
+              }, key = (*mode, id.clone()) {
+                { Self::save_row(mode, &id, &save_row_state) }
+              }
+            }
+          }
+          div class="fixed right-5 top-[72px] bottom-[72px] flex w-[280px] flex-col justify-between gap-2.5" {
+            div class="flex flex-col gap-2.5 overflow-y-auto" {
+              div
+                class="flex-col gap-2.5 overflow-y-auto"
+                class:flex={ move || wr_show.mode() == AppMode::Water }
+                class:hidden={ move || wr_hide.mode() != AppMode::Water }
+              {
+                { water_material }
+              }
+              div
+                class="flex-col gap-2.5 overflow-y-auto"
+                class:flex={ move || tr_show.mode() == AppMode::Terrain }
+                class:hidden={ move || tr_hide.mode() != AppMode::Terrain }
+              {
+                { terrain_albedo }
+                { terrain_albedo_noise }
+                { terrain_roughness }
+                { terrain_metallic }
+              }
+            }
+          }
+          div class="fixed inset-x-5 bottom-5 grid grid-cols-[1fr_auto_1fr] items-center gap-2.5 [&_button]:pointer-events-auto" {
+            div class="flex justify-start gap-2.5" {
+              { button("Save", move |_| { save_state.save_for(save_app.mode()); }) }
+              if |back_app| back_app.mode() == AppMode::Terrain {
+                { button("Back", move |_| back_app.set_mode(AppMode::Water)) }
+              }
+            }
+            div class="flex justify-center gap-2.5" {
+              { button("Randomize", move |_| rand_state.randomize_for(rand_app.mode())) }
+              { button("Reset", move |_| reset_state.reset_for(reset_app.mode())) }
+              if |terrain_bar_app, terrain_bar_state| terrain_bar_app.mode() == AppMode::Terrain {
+                {
+                  let label_state = terrain_bar_state.clone();
+                  let click_state = terrain_bar_state.clone();
+                  reactive_button(
+                    move || {
+                      if label_state.hide_water_in_terrain() {
+                        "Show Water".to_owned()
+                      } else {
+                        "Hide Water".to_owned()
+                      }
+                    },
+                    move |_| click_state.toggle_hide_water(),
+                  )
+                }
+                {
+                  let label_state = terrain_bar_state.clone();
+                  let click_state = terrain_bar_state.clone();
+                  reactive_button(
+                    move || {
+                      if label_state.show_plates_debug() {
+                        "Plates: On".to_owned()
+                      } else {
+                        "Plates: Off".to_owned()
+                      }
+                    },
+                    move |_| click_state.toggle_plates_debug(),
+                  )
+                }
+              }
+            }
+            div class="flex justify-end gap-2.5" {
+              { reactive_button(
+                move || match primary_label_app.mode() {
+                  AppMode::Water => "Next".to_owned(),
+                  AppMode::Terrain => "Launch".to_owned(),
+                  AppMode::Game => String::new(),
+                },
+                move |_| match primary_click_app.mode() {
+                  AppMode::Water => primary_click_app.set_mode(AppMode::Terrain),
+                  AppMode::Terrain => primary_click_state.request_launch(),
+                  AppMode::Game => {}
+                },
+              ) }
+            }
           }
         }
-      });
-    }
+      };
 
-    Ok((top_bar, ui))
+      (top_bar, ui)
+    })
+  }
+
+  /// Renders the on-screen color guide explaining plate interiors and tectonic
+  /// seam colors whenever the Terrain **Plates: On** debug overlay is active.
+  fn plates_color_guide() -> Element {
+    let swatch = |swatch_class: &'static str, title: &'static str, hint: &'static str| -> Element {
+      html! {
+        div class="flex items-center gap-1.5 whitespace-nowrap" {
+          span class={ swatch_class } {}
+          span class="text-xs font-semibold text-white" { { title } }
+          span class="text-xs text-white/70" { { hint } }
+        }
+      }
+    };
+
+    html! {
+      div class="fixed left-1/2 top-[72px] z-20 flex max-w-[calc(100vw-600px)] -translate-x-1/2 flex-wrap items-center justify-center gap-x-4 gap-y-1.5 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/55 px-3.5 py-2 backdrop-blur-[10px]" {
+        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#688656]", "Green/Tan", "Continental crust") }
+        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#346080]", "Blue/Teal", "Oceanic crust") }
+        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#f43f3e]", "Red", "Convergent (mountains / subduction)") }
+        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#22d3ee]", "Cyan", "Divergent (rifts / ridges)") }
+        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#facc15]", "Yellow", "Transform (shear fault)") }
+      }
+    }
   }
 
   /// Renders one bottom-left saved preset row: `<id> | Load | Delete`.
-  fn save_row(
-    mode: AppMode,
-    id: &str,
-    state: &Rc<WorldGeneratorState>,
-  ) -> Result<Element, JsValue> {
+  fn save_row(mode: AppMode, id: &str, state: &Rc<WorldGeneratorState>) -> Element {
     let load_state = state.clone();
     let load_id = id.to_owned();
     let del_state = state.clone();
     let del_id = id.to_owned();
+    let label = id.to_owned();
 
-    let row = html! {
-      div class="wg-save-row" {
-        span class="wg-save-id" {}
-        button @click={ move |_| match mode {
+    html! {
+      div class="pointer-events-auto flex items-center gap-2 rounded-[var(--radius-ui)] border-2 border-white/10 bg-white/20 p-2.5 backdrop-blur-[10px]" {
+        span class="flex-1 truncate text-sm text-white" { { label } }
+        { button("Load", move |_| match mode {
           AppMode::Water => { load_state.load_water(&load_id); }
           AppMode::Terrain => { load_state.load_terrain(&load_id); }
           AppMode::Game => {}
-        } } { "Load" }
-        button @click={ move |_| match mode {
+        }) }
+        { button("Delete", move |_| match mode {
           AppMode::Water => { del_state.delete_water(&del_id); }
           AppMode::Terrain => { del_state.delete_terrain(&del_id); }
           AppMode::Game => {}
-        } } { "Delete" }
+        }) }
       }
-    };
-    if let Some(label) = row.query_selector(".wg-save-id")? {
-      label.set_text_content(Some(id));
     }
-    Ok(row)
-  }
-
-  /// Wraps a group of control rows in a raw HTML `<details open>` card.
-  fn section(title: &str, controls: Vec<Element>) -> Result<Element, JsValue> {
-    let details = html! {
-      details {
-        summary {}
-      }
-    };
-    details.set_attribute("open", "")?;
-    if let Some(summary) = details.query_selector("summary")? {
-      summary.set_text_content(Some(title));
-    }
-    for control in controls {
-      details.append_child(&control)?;
-    }
-    Ok(details)
   }
 
   /// Display names for the 6 elevation-band biome stops.
@@ -776,32 +940,56 @@ impl WorldGeneratorUI {
 
   /// Six elevation-band biome palette rows (`Label`, altitude `<input type="number">`,
   /// and `<input type="color">`).
-  fn terrain_palette_controls(
-    ctx: &Context,
-    state: &Rc<WorldGeneratorState>,
-  ) -> Result<Vec<Element>, JsValue> {
+  fn terrain_palette_controls(state: &Rc<WorldGeneratorState>) -> Vec<Element> {
     let mut rows = Vec::with_capacity(Self::BIOME_LABELS.len());
     for (idx, title) in Self::BIOME_LABELS.into_iter().enumerate() {
       let st_alt = state.clone();
+      let st_alt_sync = state.clone();
       let st_col = state.clone();
-      let row = html! {
-        div class="wg-palette-row" {
-          span class="wg-palette-label" {}
-          input
-            class="wg-palette-alt"
-            @input={ move |e: web_sys::Event| {
-              let Some(target) = e.target() else { return };
-              let Ok(input) = target.dyn_into::<HtmlInputElement>() else { return };
-              if let Ok(val) = input.value().parse::<f32>() {
-                if val.is_finite() {
-                  st_alt.update(|p| p.terrain.palette[idx].altitude = val.clamp(-100., 100.));
-                }
+      let st_col_sync = state.clone();
+
+      let alt_input = html! {
+        input
+          type="number"
+          min="-100"
+          max="100"
+          step="1"
+          title="Elevation (% of displacement strength: -100 to 100)"
+          class="w-16 rounded-[var(--radius-ui)] border border-white/15 bg-black/30 px-2 py-1 text-sm text-white focus:border-white/30 focus:outline-none"
+          @input={ move |e: Event| {
+            let Some(target) = e.target() else { return };
+            let Ok(input) = target.dyn_into::<HtmlInputElement>() else { return };
+            if let Ok(val) = input.value().parse::<f32>() {
+              if val.is_finite() {
+                st_alt.update(|p| p.terrain.palette[idx].altitude = val.clamp(-100., 100.));
               }
-            } }
-          {}
+            }
+          } }
+        {}
+      };
+      if let Ok(alt) = alt_input.clone().dyn_into::<HtmlInputElement>() {
+        create_effect(move || {
+          let val = ((st_alt_sync.params().terrain.palette[idx].altitude as f64) * 1e4).round()
+            / 1e4;
+          let matches = alt
+            .value()
+            .parse::<f64>()
+            .map(|cur| (cur - val).abs() <= 1e-4)
+            .unwrap_or(false);
+          if !matches {
+            alt.set_value(&format!("{val}"));
+          }
+        });
+      }
+
+      let row = html! {
+        div class="mt-2 flex items-center gap-1.5 text-sm" {
+          span class="flex-1 text-white/90" { { title } }
+          { alt_input }
           input
-            class="wg-palette-color"
-            @input={ move |e: web_sys::Event| {
+            type="color"
+            prop:value={ move || rgb_to_hex(st_col_sync.params().terrain.palette[idx].color) }
+            @input={ move |e: Event| {
               let Some(target) = e.target() else { return };
               let Ok(input) = target.dyn_into::<HtmlInputElement>() else { return };
               if let Some(rgb) = hex_to_rgb(&input.value()) {
@@ -812,62 +1000,23 @@ impl WorldGeneratorUI {
         }
       };
 
-      if let Some(el) = row.query_selector(".wg-palette-label")? {
-        el.set_text_content(Some(title));
-      }
-      if let Some(el) = row.query_selector(".wg-palette-alt")? {
-        if let Ok(alt) = el.dyn_into::<HtmlInputElement>() {
-          alt.set_type("number");
-          alt.set_min("-100");
-          alt.set_max("100");
-          alt.set_step("1");
-          alt.set_title("Elevation (% of displacement strength: -100 to 100)");
-          let st = state.clone();
-          ctx.create_effect(move || {
-            let val = ((st.params().terrain.palette[idx].altitude as f64) * 1e4).round() / 1e4;
-            let matches = alt
-              .value()
-              .parse::<f64>()
-              .map(|cur| (cur - val).abs() <= 1e-4)
-              .unwrap_or(false);
-            if !matches {
-              alt.set_value(&format!("{val}"));
-            }
-          });
-        }
-      }
-      if let Some(el) = row.query_selector(".wg-palette-color")? {
-        if let Ok(picker) = el.dyn_into::<HtmlInputElement>() {
-          picker.set_type("color");
-          let st = state.clone();
-          ctx.create_effect(move || {
-            let hex = rgb_to_hex(st.params().terrain.palette[idx].color);
-            if picker.value() != hex {
-              picker.set_value(&hex);
-            }
-          });
-        }
-      }
-
       rows.push(row);
     }
-    Ok(rows)
+    rows
   }
 
   /// Six per-biome range sliders editing one PBR channel (`roughness` or
   /// `metallic`) on each [`BiomeStop`](crate::world::BiomeStop).
   fn biome_pbr_sliders(
-    ctx: &Context,
     state: &Rc<WorldGeneratorState>,
     min: f64,
     max: f64,
     get: fn(&crate::world::BiomeStop) -> f64,
     set: fn(&mut crate::world::BiomeStop, f64),
-  ) -> Result<Vec<Element>, JsValue> {
+  ) -> Vec<Element> {
     let mut rows = Vec::with_capacity(Self::BIOME_LABELS.len());
     for (idx, label) in Self::BIOME_LABELS.into_iter().enumerate() {
       rows.push(Self::slider_field(
-        ctx,
         state,
         NumberSpec {
           label,
@@ -878,75 +1027,43 @@ impl WorldGeneratorUI {
         2,
         move |p| get(&p.terrain.palette[idx]),
         move |p, v| set(&mut p.terrain.palette[idx], v),
-      )?);
+      ));
     }
-    Ok(rows)
+    rows
   }
 
-  /// Inline `Smooth | Flat` shading radio control for water or terrain.
+  /// Segmented `[Smooth] [Flat]` shading toggle row built with [`toggle`].
   fn shading_toggle(
-    ctx: &Context,
     state: &Rc<WorldGeneratorState>,
-    group_name: &'static str,
+    aria_label: &'static str,
     get: fn(&PlanetParams) -> bool,
     set: fn(&mut PlanetParams, bool),
-  ) -> Result<Element, JsValue> {
-    let st_smooth = state.clone();
-    let st_flat = state.clone();
-    let row = html! {
-      div class="wg-radios" {
-        span { "Shading:" }
-        label {
-          input
-            class="wg-shade-smooth"
-            @change={ move |_| st_smooth.update(|p| set(p, false)) }
-          {}
-          span { "Smooth" }
-        }
-        label {
-          input
-            class="wg-shade-flat"
-            @change={ move |_| st_flat.update(|p| set(p, true)) }
-          {}
-          span { "Flat" }
-        }
-      }
-    };
-
-    if let Some(el) = row.query_selector(".wg-shade-smooth")? {
-      if let Ok(radio) = el.dyn_into::<HtmlInputElement>() {
-        radio.set_type("radio");
-        radio.set_name(group_name);
-        let st = state.clone();
-        ctx.create_effect(move || {
-          radio.set_checked(!get(&st.params()));
-        });
+  ) -> Element {
+    let st_get = state.clone();
+    let st_set = state.clone();
+    html! {
+      div class="mt-2.5 flex items-center justify-between gap-2 text-sm" {
+        span class="text-white/90" { "Shading" }
+        { toggle(
+          aria_label,
+          "Smooth",
+          "Flat",
+          move || get(&st_get.params()),
+          move |flat| st_set.update(|p| set(p, flat)),
+        ) }
       }
     }
-    if let Some(el) = row.query_selector(".wg-shade-flat")? {
-      if let Ok(radio) = el.dyn_into::<HtmlInputElement>() {
-        radio.set_type("radio");
-        radio.set_name(group_name);
-        let st = state.clone();
-        ctx.create_effect(move || {
-          radio.set_checked(get(&st.params()));
-        });
-      }
-    }
-    Ok(row)
   }
 
   /// Reusable [`NoiseParams`] control group (`Random Seed`, `Size`, `Details`,
   /// `Persistence`) shared by displacement and normal-map accordions.
   fn noise_controls(
-    ctx: &Context,
     state: &Rc<WorldGeneratorState>,
     get: fn(&PlanetParams) -> &NoiseParams,
     get_mut: fn(&mut PlanetParams) -> &mut NoiseParams,
-  ) -> Result<Vec<Element>, JsValue> {
-    Ok(vec![
+  ) -> Vec<Element> {
+    vec![
       Self::number_field(
-        ctx,
         state,
         NumberSpec {
           label: "Random Seed",
@@ -956,9 +1073,8 @@ impl WorldGeneratorUI {
         },
         move |p| get(p).seed as f64,
         move |p, v| get_mut(p).seed = v.round().max(0.) as u32,
-      )?,
+      ),
       Self::slider_field(
-        ctx,
         state,
         NumberSpec {
           label: "Size",
@@ -969,9 +1085,8 @@ impl WorldGeneratorUI {
         0,
         move |p| get(p).size,
         move |p, v| get_mut(p).size = v.clamp(1., 128.),
-      )?,
+      ),
       Self::slider_field(
-        ctx,
         state,
         NumberSpec {
           label: "Details",
@@ -982,9 +1097,8 @@ impl WorldGeneratorUI {
         0,
         move |p| get(p).details as f64,
         move |p, v| get_mut(p).details = v.round().clamp(1., 6.) as usize,
-      )?,
+      ),
       Self::number_field(
-        ctx,
         state,
         NumberSpec {
           label: "Persistence",
@@ -994,74 +1108,70 @@ impl WorldGeneratorUI {
         },
         move |p| get(p).persistence,
         move |p, v| get_mut(p).persistence = v.clamp(0., 1.),
-      )?,
-    ])
+      ),
+    ]
   }
 
-  /// Builds one reactive inline labeled `<input type="number">` row using
-  /// default browser styles.
+  /// Builds one reactive inline labeled `<input type="number">` row.
   fn number_field(
-    ctx: &Context,
     state: &Rc<WorldGeneratorState>,
     spec: NumberSpec,
     get: impl Fn(&PlanetParams) -> f64 + 'static,
     set: impl Fn(&mut PlanetParams, f64) + 'static,
-  ) -> Result<Element, JsValue> {
+  ) -> Element {
     let state_input = state.clone();
     let state_sync = state.clone();
 
-    let row = html! {
-      label class="wg-field" {
-        span {}
-        input
-          @input={ move |e: web_sys::Event| {
-            let Some(target) = e.target() else { return };
-            let Ok(input) = target.dyn_into::<HtmlInputElement>() else { return };
-            if let Ok(val) = input.value().parse::<f64>() {
-              if val.is_finite() {
-                state_input.update(|p| set(p, val));
-              }
+    let input_el = html! {
+      input
+        type="number"
+        min={ spec.min }
+        max={ spec.max }
+        step={ spec.step }
+        class="w-24 rounded-[var(--radius-ui)] border border-white/15 bg-black/30 px-2 py-1 text-sm text-white focus:border-white/30 focus:outline-none"
+        @input={ move |e: Event| {
+          let Some(target) = e.target() else { return };
+          let Ok(input) = target.dyn_into::<HtmlInputElement>() else { return };
+          if let Ok(val) = input.value().parse::<f64>() {
+            if val.is_finite() {
+              state_input.update(|p| set(p, val));
             }
-          } }
-        {}
-      }
+          }
+        } }
+      {}
     };
 
-    if let Some(span) = row.query_selector("span")? {
-      span.set_text_content(Some(&format!("{}:", spec.label)));
+    if let Ok(input) = input_el.clone().dyn_into::<HtmlInputElement>() {
+      create_effect(move || {
+        let val = (get(&state_sync.params()) * 1e6).round() / 1e6;
+        let matches = input
+          .value()
+          .parse::<f64>()
+          .map(|cur| (cur - val).abs() <= 1e-6)
+          .unwrap_or(false);
+        if !matches {
+          input.set_value(&format!("{val}"));
+        }
+      });
     }
-    if let Some(input_el) = row.query_selector("input")? {
-      if let Ok(input) = input_el.dyn_into::<HtmlInputElement>() {
-        input.set_type("number");
-        input.set_min(&spec.min.to_string());
-        input.set_max(&spec.max.to_string());
-        input.set_step(&spec.step.to_string());
-        ctx.create_effect(move || {
-          let val = (get(&state_sync.params()) * 1e6).round() / 1e6;
-          let matches = input
-            .value()
-            .parse::<f64>()
-            .map(|cur| (cur - val).abs() <= 1e-6)
-            .unwrap_or(false);
-          if !matches {
-            input.set_value(&format!("{val}"));
-          }
-        });
+
+    html! {
+      label class="mt-2.5 flex items-center justify-between gap-2 text-sm" {
+        span class="text-white/90" { { format!("{}:", spec.label) } }
+        { input_el }
       }
     }
-
-    Ok(row)
   }
 
-  /// Builds one reactive labeled range `<input>` row from arbitrary getter/setter closures.
+  /// Builds one reactive labeled native `<input type="range">` row styled by
+  /// global cross-browser CSS in `src/tailwind.css`.
   fn slider_field(
-    ctx: &Context,
     state: &Rc<WorldGeneratorState>,
     spec: NumberSpec,
     decimals: usize,
     get: impl Fn(&PlanetParams) -> f64 + 'static,
     set: impl Fn(&mut PlanetParams, f64) + 'static,
-  ) -> Result<Element, JsValue> {
+  ) -> Element {
     let get = Rc::new(get);
     let get_label = get.clone();
     let get_sync = get;
@@ -1070,13 +1180,18 @@ impl WorldGeneratorUI {
     let state_sync = state.clone();
     let label = spec.label;
 
-    let row = html! {
-      label {
-        span {
-          #{ |state_label| format!("{label}: {:.prec$}", get_label(&state_label.params()), prec = decimals) }
+    html! {
+      label class="mt-2.5 flex flex-col gap-1 text-sm" {
+        span class="text-white/90" {
+          { move || format!("{label}: {:.prec$}", get_label(&state_label.params()), prec = decimals) }
         }
         input
-          @input={ move |e: web_sys::Event| {
+          type="range"
+          min={ spec.min }
+          max={ spec.max }
+          step={ spec.step }
+          prop:value={ move || format!("{}", get_sync(&state_sync.params())) }
+          @input={ move |e: Event| {
             let Some(target) = e.target() else { return };
             let Ok(input) = target.dyn_into::<HtmlInputElement>() else { return };
             if let Ok(val) = input.value().parse::<f64>() {
@@ -1085,69 +1200,23 @@ impl WorldGeneratorUI {
           } }
         {}
       }
-    };
-
-    if let Some(input_el) = row.query_selector("input")? {
-      if let Ok(input) = input_el.dyn_into::<HtmlInputElement>() {
-        input.set_type("range");
-        input.set_min(&spec.min.to_string());
-        input.set_max(&spec.max.to_string());
-        input.set_step(&spec.step.to_string());
-        ctx.create_effect(move || {
-          let val = get_sync(&state_sync.params());
-          input.set_value(&format!("{val}"));
-        });
-      }
     }
-
-    Ok(row)
   }
 
-  /// Builds one reactive labeled range `<input>` row using default browser styles.
-  fn slider(
-    ctx: &Context,
-    state: &Rc<WorldGeneratorState>,
-    spec: SliderSpec,
-  ) -> Result<Element, JsValue> {
-    let get = spec.get;
-    let set = spec.set;
-    let state_label = state.clone();
-    let state_input = state.clone();
-    let state_sync = state.clone();
-    let decimals = spec.decimals;
-    let label = spec.label;
-
-    let row = html! {
-      label {
-        span {
-          #{ |state_label| format!("{label}: {:.prec$}", get(&state_label.params()), prec = decimals) }
-        }
-        input
-          @input={ move |e: web_sys::Event| {
-            let Some(target) = e.target() else { return };
-            let Ok(input) = target.dyn_into::<HtmlInputElement>() else { return };
-            if let Ok(val) = input.value().parse::<f64>() {
-              state_input.update(|p| set(p, val));
-            }
-          } }
-        {}
-      }
-    };
-
-    if let Some(input_el) = row.query_selector("input")? {
-      if let Ok(input) = input_el.dyn_into::<HtmlInputElement>() {
-        input.set_type("range");
-        input.set_min(&spec.min.to_string());
-        input.set_max(&spec.max.to_string());
-        input.set_step(&spec.step.to_string());
-        ctx.create_effect(move || {
-          let val = get(&state_sync.params());
-          input.set_value(&format!("{val}"));
-        });
-      }
-    }
-
-    Ok(row)
+  /// Builds one reactive labeled range `<input>` row from a [`SliderSpec`].
+  fn slider(state: &Rc<WorldGeneratorState>, spec: SliderSpec) -> Element {
+    Self::slider_field(
+      state,
+      NumberSpec {
+        label: spec.label,
+        min: spec.min,
+        max: spec.max,
+        step: spec.step,
+      },
+      spec.decimals,
+      spec.get,
+      spec.set,
+    )
   }
 }
 
@@ -1220,9 +1289,19 @@ mod tests {
 
     state.randomize_for(AppMode::Terrain);
     assert_ne!(
+      state.params().terrain.tectonics.seed,
+      defaults.terrain.tectonics.seed
+    );
+    assert_ne!(
       state.params().terrain.displacement.seed,
       defaults.terrain.displacement.seed
     );
+
+    assert!(!state.show_plates_debug());
+    state.toggle_plates_debug();
+    assert!(state.show_plates_debug());
+    state.toggle_plates_debug();
+    assert!(!state.show_plates_debug());
 
     state.reset_for(AppMode::Terrain);
     assert_eq!(state.params().terrain, defaults.terrain);

@@ -1,15 +1,15 @@
 //! UI-owned application state, applied to the renderer by the frame loop.
 
-use fluid::{Context, Signal};
-use gloo_utils::window;
 use std::rc::Rc;
-use wasm_bindgen::JsCast;
-use web_sys::{HtmlCanvasElement, KeyboardEvent};
+
+use fluid::{listen, Context, ListenerOptions, Signal};
+use gloo_utils::window;
+use web_sys::{Event, HtmlCanvasElement, KeyboardEvent};
 
 use crate::renderer::get_window_dimension;
 
 /// Active application flow stage (`Loading -> Water -> Terrain -> Game`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AppMode {
   /// Designing ocean displacement, normal map, and material parameters.
   Water,
@@ -49,7 +49,7 @@ pub struct AppState {
 
 impl AppState {
   /// Creates the signals in `context` and registers the window/document
-  /// listeners. `canvas` is the element pointer lock targets.
+  /// listeners owned by `context`. `canvas` is the element pointer lock targets.
   pub fn new(context: &Context, canvas: HtmlCanvasElement) -> Self {
     let window = window();
     let document = Rc::new(window.document().expect("should have a document"));
@@ -57,47 +57,52 @@ impl AppState {
     let paused = context.create_signal(true);
     let mode = context.create_signal(AppMode::Water);
     let size = context.create_signal(get_window_dimension());
-    {
-      let paused = paused.clone();
-      let document = document.clone();
-      fluid::add_event_and_forget(&document.clone(), "pointerlockchange", move |_| {
-        paused.set(document.pointer_lock_element().is_none());
-      });
-    }
-    {
-      let fullscreen = fullscreen.clone();
-      let document = document.clone();
-      fluid::add_event_and_forget(&window, "fullscreenchange", move |_| {
-        fullscreen.set(document.fullscreen());
-      });
-    }
-    {
-      let size = size.clone();
-      fluid::add_event_and_forget(&window, "resize", move |_| {
-        size.set(get_window_dimension());
-      });
-    }
-    {
-      let paused = paused.clone();
-      let mode = mode.clone();
-      let document = document.clone();
-      let canvas = canvas.clone();
-      fluid::add_event_and_forget(&window, "keydown", move |e| {
-        if *mode.get() != AppMode::Game {
-          return;
-        }
-        let Ok(e) = e.dyn_into::<KeyboardEvent>() else {
-          return;
-        };
-        if !e.repeat() && e.code() == "KeyP" {
-          if *paused.get() {
-            canvas.request_pointer_lock();
-          } else {
-            document.exit_pointer_lock();
+
+    context.run(|| {
+      {
+        let paused = paused.clone();
+        let doc = document.clone();
+        listen::<Event>(&document, "pointerlockchange", ListenerOptions::new(), move |_| {
+          paused.set_if_changed(doc.pointer_lock_element().is_none());
+        })
+        .owned();
+      }
+      {
+        let fullscreen = fullscreen.clone();
+        let document = document.clone();
+        listen::<Event>(&window, "fullscreenchange", ListenerOptions::new(), move |_| {
+          fullscreen.set_if_changed(document.fullscreen());
+        })
+        .owned();
+      }
+      {
+        let size = size.clone();
+        listen::<Event>(&window, "resize", ListenerOptions::new(), move |_| {
+          size.set_if_changed(get_window_dimension());
+        })
+        .owned();
+      }
+      {
+        let paused = paused.clone();
+        let mode = mode.clone();
+        let document = document.clone();
+        let canvas = canvas.clone();
+        listen::<KeyboardEvent>(&window, "keydown", ListenerOptions::new(), move |e| {
+          if mode.value() != AppMode::Game {
+            return;
           }
-        }
-      });
-    }
+          if !e.repeat() && e.code() == "KeyP" {
+            if paused.value() {
+              canvas.request_pointer_lock();
+            } else {
+              document.exit_pointer_lock();
+            }
+          }
+        })
+        .owned();
+      }
+    });
+
     Self {
       fullscreen,
       paused,
@@ -106,39 +111,48 @@ impl AppState {
       canvas,
     }
   }
+
   /// Whether the document is fullscreen.
   pub fn fullscreen(&self) -> bool {
-    *self.fullscreen.get()
+    self.fullscreen.value()
   }
+
   /// Whether the game is paused.
   pub fn paused(&self) -> bool {
-    *self.paused.get()
+    self.paused.value()
   }
+
   /// Active flow stage (`Water`, `Terrain`, or `Game`).
   pub fn mode(&self) -> AppMode {
-    *self.mode.get()
+    self.mode.value()
   }
+
   /// Transitions to `mode`.
   pub fn set_mode(&self, mode: AppMode) {
-    self.mode.set(mode);
+    self.mode.set_if_changed(mode);
   }
+
   /// Whether the startup World Generator UI (`Water` or `Terrain`) is active.
   pub fn generating(&self) -> bool {
     self.mode() != AppMode::Game
   }
+
   /// Exits the World Generator UI and hands over to [`AppMode::Game`] / PauseMenu.
   pub fn finish_generating(&self) {
-    self.mode.set(AppMode::Game);
+    self.mode.set_if_changed(AppMode::Game);
   }
+
   /// Target canvas size `(width, height)` in pixels.
   pub fn size(&self) -> (u32, u32) {
-    *self.size.get()
+    self.size.value()
   }
+
   /// Requests pointer lock on the canvas. Must run inside a user gesture
   /// (click handler); once granted, `pointerlockchange` unpauses.
   pub fn resume(&self) {
     self.canvas.request_pointer_lock();
   }
+
   /// Enters or exits document fullscreen and updates the signal. Must run
   /// inside a user gesture. The resulting window `resize` updates
   /// [`size`](AppState::size).
@@ -146,14 +160,14 @@ impl AppState {
     let document = window().document().expect("should have a document");
     if self.fullscreen() {
       document.exit_fullscreen();
-      self.fullscreen.set(false);
+      self.fullscreen.set_if_changed(false);
     } else {
       document
         .document_element()
         .expect("document should have document element")
         .request_fullscreen()
         .unwrap();
-      self.fullscreen.set(true);
+      self.fullscreen.set_if_changed(true);
     }
   }
 }
