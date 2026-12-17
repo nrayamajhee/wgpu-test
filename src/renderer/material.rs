@@ -56,6 +56,9 @@ pub struct Material {
   /// Per-vertex RGB multiplied into the base color (glTF `COLOR_0`).
   /// Empty = white.
   pub vertex_colors: Vec<[f32; 3]>,
+  /// Per-vertex `[roughness, metallic]` multipliers blended with `roughness`,
+  /// `metallic`, and `metallic_roughness_texture`. Empty = `[1.0, 1.0]`.
+  pub vertex_pbr: Vec<[f32; 2]>,
   /// Per-vertex UVs shared by all textures. Empty = zeros.
   pub texture_coordinates: Vec<[f32; 2]>,
   /// Base color (albedo) texture, sRGB.
@@ -75,6 +78,10 @@ pub struct Material {
   pub emissive: Color,
   /// Disables back-face culling so both sides of triangles are rendered.
   pub double_sided: bool,
+  /// When `> 0.0`, samples albedo, normal, and roughness via 3-axis triplanar
+  /// projection from local 3D vertex position at `triplanar_scale` tiles per
+  /// world unit (eliminating UV seams across spheres/planets).
+  pub triplanar_scale: f32,
   /// Six face URLs (+x −x +y −y +z −z), for [`MaterialType::CubeMap`] only.
   pub cubemap_faces: Vec<String>,
 }
@@ -89,6 +96,7 @@ impl Material {
       roughness: 0.5,
       normal_scale: 1.,
       vertex_colors: vec![],
+      vertex_pbr: vec![],
       texture_coordinates: vec![],
       base_color_texture: None,
       normal_texture: None,
@@ -98,6 +106,7 @@ impl Material {
       emissive_texture: None,
       emissive: Color::rgb(0., 0., 0.),
       double_sided: false,
+      triplanar_scale: 0.,
       cubemap_faces: vec![],
     }
   }
@@ -155,6 +164,12 @@ impl Material {
     self
   }
 
+  /// Sets per-vertex `[roughness, metallic]` multipliers (must match vertex count).
+  pub fn with_vertex_pbr(mut self, pbr: Vec<[f32; 2]>) -> Self {
+    self.vertex_pbr = pbr;
+    self
+  }
+
   /// Sets per-vertex UV coordinates shared by all textures on this material.
   pub fn with_uvs(mut self, coordinates: Vec<[f32; 2]>) -> Self {
     self.texture_coordinates = coordinates;
@@ -197,6 +212,13 @@ impl Material {
   /// Renders both front and back faces when `double_sided` is `true`.
   pub fn with_double_sided(mut self, double_sided: bool) -> Self {
     self.double_sided = double_sided;
+    self
+  }
+
+  /// Enables seamless 3-axis triplanar texture projection at `scale` tiles per
+  /// local world unit (ignoring per-vertex UVs).
+  pub fn with_triplanar(mut self, scale: f32) -> Self {
+    self.triplanar_scale = scale;
     self
   }
 

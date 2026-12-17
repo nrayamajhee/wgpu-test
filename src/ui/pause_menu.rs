@@ -32,7 +32,7 @@ impl PauseMenu {
     let on_resume = app_state.clone();
     let on_fullscreen = app_state.clone();
     let ui = html! {
-        div class=#{ |app_state| &format!("overlay {}", if app_state.paused() { "shown" } else { "" }) } {
+        div class=#{ |app_state| &format!("overlay {}", if app_state.paused() && !app_state.generating() { "shown" } else { "" }) } {
             div class="pause-menu" {
              h1 { "Pause Menu" }
              div class="buttons" {

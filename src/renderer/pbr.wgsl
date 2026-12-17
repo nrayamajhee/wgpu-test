@@ -34,7 +34,7 @@ struct Object {
   model: mat4x4<f32>,     // uniform scale only
   base_color: vec4<f32>,
   params: vec4<f32>,      // metallic, roughness, normal_scale, occlusion_strength
-  emissive: vec4<f32>,    // rgb: emissive factor
+  emissive: vec4<f32>,    // rgb: emissive factor, w: triplanar_scale (> 0 enables triplanar)
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -55,6 +55,7 @@ struct VertexInput {
   @location(2) tangent: vec4<f32>,  // w: bitangent sign; zero = no normal mapping
   @location(3) uv: vec2<f32>,
   @location(4) color: vec3<f32>,
+  @location(5) surface: vec2<f32>,  // x: roughness multiplier, y: metallic multiplier
 };
 
 struct VertexOutput {
@@ -64,6 +65,9 @@ struct VertexOutput {
   @location(2) tangent: vec4<f32>,
   @location(3) uv: vec2<f32>,
   @location(4) color: vec3<f32>,
+  @location(5) local_position: vec3<f32>,
+  @location(6) local_normal: vec3<f32>,
+  @location(7) surface: vec2<f32>,
 };
 
 @vertex
@@ -77,6 +81,9 @@ fn vs_main(in: VertexInput) -> VertexOutput {
   out.tangent = vec4((object.model * vec4(in.tangent.xyz, 0.0)).xyz, in.tangent.w);
   out.uv = in.uv;
   out.color = in.color;
+  out.local_position = in.position;
+  out.local_normal = in.normal;
+  out.surface = in.surface;
   return out;
 }
 
@@ -143,30 +150,71 @@ fn tone_map(x: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-  // Sample every map up front: textureSample needs uniform control flow.
-  let base_sample = textureSample(base_color_texture, tex_sampler, in.uv);
-  let normal_sample = textureSample(normal_texture, tex_sampler, in.uv).xyz;
-  let mr_sample = textureSample(metallic_roughness_texture, tex_sampler, in.uv);
+  // Sample occlusion and emissive maps up front in uniform control flow.
   let occlusion_sample = textureSample(occlusion_texture, tex_sampler, in.uv).r;
   let emissive_sample = textureSample(emissive_texture, tex_sampler, in.uv).rgb;
 
+  let tri_scale = object.emissive.w;
+  var base_sample: vec4<f32>;
+  var mr_sample: vec4<f32>;
+  var n: vec3<f32>;
+
+  // Uniform branch: triplanar projection for seamless planetary surfaces vs standard mesh UVs.
+  if tri_scale > 0.0 {
+    let tri_n = normalize(in.local_normal);
+    let tri_n_ff = select(-tri_n, tri_n, front_facing);
+    let w_raw = pow(abs(tri_n_ff), vec3(4.0));
+    let blend = w_raw / max(w_raw.x + w_raw.y + w_raw.z, 1e-5);
+
+    let p = in.local_position * tri_scale;
+    let uv_x = p.zy;
+    let uv_y = p.xz;
+    let uv_z = p.xy;
+
+    base_sample =
+        textureSample(base_color_texture, tex_sampler, uv_x) * blend.x
+      + textureSample(base_color_texture, tex_sampler, uv_y) * blend.y
+      + textureSample(base_color_texture, tex_sampler, uv_z) * blend.z;
+
+    mr_sample =
+        textureSample(metallic_roughness_texture, tex_sampler, uv_x) * blend.x
+      + textureSample(metallic_roughness_texture, tex_sampler, uv_y) * blend.y
+      + textureSample(metallic_roughness_texture, tex_sampler, uv_z) * blend.z;
+
+    let s = object.params.z;
+    let tnx = (textureSample(normal_texture, tex_sampler, uv_x).xyz * 2.0 - 1.0) * vec3(s, s, 1.0);
+    let tny = (textureSample(normal_texture, tex_sampler, uv_y).xyz * 2.0 - 1.0) * vec3(s, s, 1.0);
+    let tnz = (textureSample(normal_texture, tex_sampler, uv_z).xyz * 2.0 - 1.0) * vec3(s, s, 1.0);
+
+    // Whiteout triplanar normal blending (C1-continuous across all 20 faces and +/- hemispheres).
+    let nx = vec3(tnx.z * tri_n_ff.x, tnx.y + tri_n_ff.y, tnx.x + tri_n_ff.z);
+    let ny = vec3(tny.x + tri_n_ff.x, tny.z * tri_n_ff.y, tny.y + tri_n_ff.z);
+    let nz = vec3(tnz.x + tri_n_ff.x, tnz.y + tri_n_ff.y, tnz.z * tri_n_ff.z);
+    let tri_local_n = normalize(nx * blend.x + ny * blend.y + nz * blend.z);
+    n = normalize((object.model * vec4(tri_local_n, 0.0)).xyz);
+  } else {
+    base_sample = textureSample(base_color_texture, tex_sampler, in.uv);
+    let normal_sample = textureSample(normal_texture, tex_sampler, in.uv).xyz;
+    mr_sample = textureSample(metallic_roughness_texture, tex_sampler, in.uv);
+
+    // Smooth shading using interpolated vertex normals, flipped on back faces so
+    // double-sided surfaces (e.g. water from below) shade and reflect properly.
+    let smooth_n = normalize(in.normal);
+    let geometric_n = select(-smooth_n, smooth_n, front_facing);
+    let t = in.tangent.xyz - geometric_n * dot(geometric_n, in.tangent.xyz);
+    let has_tangent = dot(t, t) > 1e-12;
+    let tangent = normalize(select(vec3(1.0, 0.0, 0.0), t, has_tangent));
+    let bitangent = cross(geometric_n, tangent) * select(1.0, in.tangent.w, has_tangent);
+    let local = (normal_sample * 2.0 - 1.0) * vec3(object.params.z, object.params.z, 1.0);
+    let mapped_n = normalize(mat3x3(tangent, bitangent, geometric_n) * local);
+    n = select(geometric_n, mapped_n, has_tangent);
+  }
+
   let base = base_sample * object.base_color * vec4(in.color, 1.0);
   let albedo = base.rgb;
-  let metallic = clamp(object.params.x * mr_sample.b, 0.0, 1.0);
-  let roughness = clamp(object.params.y * mr_sample.g, 0.04, 1.0);
+  let metallic = clamp(object.params.x * mr_sample.b * in.surface.y, 0.0, 1.0);
+  let roughness = clamp(object.params.y * mr_sample.g * in.surface.x, 0.04, 1.0);
   let occlusion = mix(1.0, occlusion_sample, object.params.w);
-
-  // Smooth shading using interpolated vertex normals, flipped on back faces so
-  // double-sided surfaces (e.g. water from below) shade and reflect properly.
-  let smooth_n = normalize(in.normal);
-  let geometric_n = select(-smooth_n, smooth_n, front_facing);
-  let t = in.tangent.xyz - geometric_n * dot(geometric_n, in.tangent.xyz);
-  let has_tangent = dot(t, t) > 1e-12;
-  let tangent = normalize(select(vec3(1.0, 0.0, 0.0), t, has_tangent));
-  let bitangent = cross(geometric_n, tangent) * select(1.0, in.tangent.w, has_tangent);
-  let local = (normal_sample * 2.0 - 1.0) * vec3(object.params.z, object.params.z, 1.0);
-  let mapped_n = normalize(mat3x3(tangent, bitangent, geometric_n) * local);
-  let n = select(geometric_n, mapped_n, has_tangent);
 
   let v = normalize(frame.camera_position.xyz - in.world_position);
   let n_dot_v = max(dot(n, v), 1e-4);

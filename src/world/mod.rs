@@ -7,4 +7,6 @@ mod backdrop;
 mod planet;
 
 pub use backdrop::Backdrop;
-pub use planet::Planet;
+pub use planet::{
+  BiomeStop, NoiseParams, Planet, PlanetParams, PlanetPreview, TerrainParams, WaterParams,
+};

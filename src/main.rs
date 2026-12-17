@@ -9,38 +9,16 @@
 //!   textures, glTF loading and the orbit camera ([`Viewport`]).
 //! - [`scene`] — [`Scene`] node graph, [`Group`](scene::Group) builders and
 //!   Rapier physics.
-//! - [`input`] — [`EventQueue`] and [`InputState`] carrying scene input
-//!   (see [Data flow](#data-flow)).
+//! - [`input`] — [`EventQueue`] and [`InputState`] carrying scene input.
 //! - [`lights`] — sun, point and ambient lights, attached to scene nodes.
-//! - [`world`] — world environment builders ([`Planet`], [`Backdrop`](world::Backdrop)).
+//! - [`world`] — world environment builders ([`Planet`], [`PlanetPreview`],
+//!   [`PlanetParams`](world::PlanetParams), [`Backdrop`](world::Backdrop)).
 //! - [`game`] — [`Player`] capsule and [`Shuttle`].
-//! - [`ui`] — DOM overlays ([`PauseMenu`]) and shared [`AppState`].
+//! - [`ui`] — DOM overlays ([`WorldGeneratorUI`], [`PauseMenu`], [`LoadingScreen`],
+//!   [`FpsCounter`]) and shared reactive stores.
 //! - [`utils`] — small helpers.
-//!
-//! ## Data flow
-//!
-//! ```text
-//! browser events ──► EventQueue ──(drained per frame)──► InputState
-//!                                                           │
-//!   run_loop: Viewport::update, Player::update, physics ◄───┘ ──► render
-//!
-//! UI (fluid) / browser ──► AppState (paused, fullscreen, size)
-//!                              │ read every frame
-//!   run_loop: Renderer::fit, Viewport::fit, pause gating ◄──┘
-//! ```
-//!
-//! [`async_main`] fully configures the renderer, viewport and scene first.
-//! The UI only writes to [`AppState`] and never touches the renderer; the
-//! frame loop owns the renderer, scene, viewport and input state.
-//!
-//! ## Frame loop
-//!
-//! See [`run_loop`]: apply queued events → apply [`AppState`] (resize the
-//! renderer and camera) →
-//! (if not paused) orbit/zoom, update the [`Player`], step physics, follow
-//! the player → render.
 
-// Content constructors like `Planet::new` intentionally return a `Group`.
+// Content constructors like `Planet::new_environment` intentionally return a `Group`.
 #![allow(clippy::new_ret_no_self)]
 
 mod game;
@@ -54,18 +32,46 @@ mod world;
 
 use game::{Player, Shuttle};
 use input::{EventQueue, InputState};
-use nalgebra::Vector3;
+use nalgebra::{Isometry3, Vector3};
 use renderer::{Renderer, Viewport};
 use scene::Scene;
-use ui::{AppState, FpsCounter, LoadingScreen, LoadingState, PauseMenu};
-use world::Planet;
+use ui::{
+  AppMode, AppState, FpsCounter, LoadingScreen, LoadingState, PauseMenu, WorldGeneratorState,
+  WorldGeneratorUI,
+};
+use world::{Planet, PlanetPreview};
 
 use fluid::{on_animation_frame, Context};
 use gloo_console::log;
 use gloo_utils::body;
 use wasm_bindgen::prelude::*;
 
+use std::cell::RefCell;
 use std::rc::Rc;
+
+/// Active runtime phase owned by [`run_loop`].
+enum WorldPhase {
+  /// Startup World Builder (`Water` -> `Terrain`) rendered with `S=5 × 2`
+  /// icospheres ([`PlanetPreview`]).
+  Builder {
+    preview: Option<PlanetPreview>,
+    launching: bool,
+  },
+  /// Full gameplay simulation with quadtree [`Planet`], shuttle, and player.
+  Playing {
+    planet: Planet,
+    player: Player,
+    accumulator: f32,
+  },
+}
+
+/// Mutable scene, camera, and phase state shared between [`run_loop`] and the
+/// async World Builder → Play transition task.
+struct WorldRuntime {
+  scene: Scene,
+  viewport: Viewport,
+  phase: WorldPhase,
+}
 
 /// Wasm entry point: spawns [`async_main`] on the browser event loop and logs any error.
 fn main() {
@@ -76,8 +82,9 @@ fn main() {
   })
 }
 
-/// Builds and configures everything, mounts the canvas and UI, then starts
-/// [`run_loop`].
+/// Builds the renderer, skybox, and `S=5` [`PlanetPreview`] (starting with
+/// only the water icosphere visible for [`AppMode::Water`]), mounts the World
+/// Builder UI, then starts [`run_loop`].
 ///
 /// # Errors
 /// Fails if WebGPU is unavailable, an asset fails to load, or DOM insertion fails.
@@ -88,57 +95,59 @@ async fn async_main() -> Result<(), JsValue> {
   let loading_screen = LoadingScreen::new(&ctx, &loading)?;
   body().append_child(&loading_screen)?;
 
-  // Configure
+  // Configure renderer & environment skybox/lights.
   loading.step("Initializing WebGPU renderer...").await;
   let renderer = Renderer::new().await?;
 
   let mut viewport = Viewport::new(renderer.canvas());
-  viewport.set_min_distance(0.5);
-  viewport.set_max_distance(Planet::RADIUS);
-  viewport.set_distance(Player::SHUTTLE_CAMERA_DISTANCE);
-  viewport.set_collision_min_distance(Player::SHUTTLE_COLLISION_MIN_DISTANCE);
+  viewport.set_min_distance(Planet::RADIUS * 1.18);
+  viewport.set_max_distance(Planet::RADIUS * 3.0);
+  viewport.set_distance(Planet::RADIUS * 2.55);
+  viewport.follow(Isometry3::translation(
+    Planet::CENTER[0],
+    Planet::CENTER[1],
+    Planet::CENTER[2],
+  ));
 
   let mut scene = Scene::new();
+  loading.step("Loading planet skybox...").await;
+  scene.add_group(Planet::new_environment(&renderer).await?)?;
+  Planet::set_builder_ambient(&mut scene, true);
+
+  let world_gen = Rc::new(WorldGeneratorState::new(&ctx));
+  world_gen.register_preview_controls(renderer.canvas());
+
   loading
-    .step("Loading planet skybox & generating textures...")
+    .step("Building S=5 water sphere preview...")
     .await;
-  let (planet_group, mut planet) = Planet::new(&renderer).await?;
-  scene.add_group(planet_group)?;
-
-  loading.step("Loading shuttle...").await;
-  scene.add_group(Shuttle::new(&renderer).await?)?;
-
-  loading.step("Loading player...").await;
-  let player_group = Player::group(&renderer).await?;
-  let player = Player::new(Player::NODE, Planet::CENTER.into()).with_shuttle_start(player_group);
-
-  // Frame the active camera target before the first render (even while initially paused).
-  if let Some(target) = scene.world_transform(player.camera_target_node()) {
-    viewport.follow(target.isometry);
-  }
-
-  // Preload high-detail sectors around the initial shuttle position.
-  let initial_focus = focus_points(&scene, &viewport);
-  loading.step("Generating planet land mesh...").await;
-  planet.preload_terrain(&mut scene, &renderer, &initial_focus);
-
-  loading.step("Generating planet water mesh...").await;
-  planet.preload_water(&mut scene, &renderer, &initial_focus);
+  let preview = PlanetPreview::new(&mut scene, &renderer, &world_gen.params());
 
   let events = EventQueue::new();
   events.register();
 
-  // Mount game canvas & UI, then hide the loading screen to reveal the pause menu.
+  // Mount canvas, top bar (title + FPS), World Generator UI, and PauseMenu (hidden until launch).
   let app_state = Rc::new(AppState::new(&ctx, renderer.canvas().clone()));
-  let pause_menu = PauseMenu::new(&ctx, &app_state)?;
   let fps_counter = FpsCounter::new(&ctx)?;
+  let (top_bar, world_gen_ui) =
+    WorldGeneratorUI::new(&ctx, &app_state, &world_gen, fps_counter.element())?;
+  let pause_menu = PauseMenu::new(&ctx, &app_state)?;
   body().append_child(renderer.canvas())?;
+  body().append_child(&top_bar)?;
+  body().append_child(&world_gen_ui)?;
   body().append_child(&pause_menu)?;
-  body().append_child(fps_counter.element())?;
   loading.finish();
 
-  // Run
-  run_loop(scene, planet, player, viewport, events, renderer, app_state, fps_counter);
+  let renderer = Rc::new(RefCell::new(renderer));
+  let runtime = Rc::new(RefCell::new(WorldRuntime {
+    scene,
+    viewport,
+    phase: WorldPhase::Builder {
+      preview: Some(preview),
+      launching: false,
+    },
+  }));
+
+  run_loop(runtime, events, renderer, app_state, loading, world_gen, fps_counter);
   Ok(())
 }
 
@@ -156,23 +165,96 @@ fn focus_points(scene: &Scene, viewport: &Viewport) -> Vec<Vector3<f32>> {
   pts
 }
 
-/// Starts the per-frame loop, which owns the `renderer`, `scene`, `planet`,
-/// `player`, `viewport` and input.
-///
-/// Each frame: drain `events` into [`InputState`], apply [`AppState`] (the
-/// renderer and camera resize when its size changed), and render. While not paused, also orbit/zoom the camera, stream
-/// nearby [`Planet`] LOD sectors, update the [`Player`], step physics and follow the active target.
-///
-/// Input is applied even while paused, so keys released during the pause
-/// aren't stuck down afterwards.
-fn run_loop(
-  mut scene: Scene,
-  mut planet: Planet,
-  mut player: Player,
-  mut viewport: Viewport,
-  events: EventQueue,
-  mut renderer: Renderer,
+/// Async transition from the `S=5 × 2` World Builder preview into the full
+/// gameplay quadtree [`Planet`], shuttle, and player simulation.
+async fn launch_world(
+  runtime: Rc<RefCell<WorldRuntime>>,
+  renderer: Rc<RefCell<Renderer>>,
   app_state: Rc<AppState>,
+  loading: Rc<LoadingState>,
+) -> Result<(), JsValue> {
+  loading.step("Preparing quadtree planet...").await;
+  let mut planet = {
+    let mut rt = runtime.borrow_mut();
+    let WorldRuntime { scene, phase, .. } = &mut *rt;
+    let WorldPhase::Builder { preview, .. } = phase else {
+      return Ok(());
+    };
+    let Some(preview) = preview.take() else {
+      return Ok(());
+    };
+    preview.into_planet(scene)
+  };
+
+  let (shuttle_group, player_group) = {
+    let r = renderer.borrow();
+    loading.step("Loading shuttle...").await;
+    let shuttle_group = Shuttle::new(&r).await?;
+
+    loading.step("Loading player...").await;
+    let player_group = Player::group(&r).await?;
+    (shuttle_group, player_group)
+  };
+
+  let player = Player::new(Player::NODE, Planet::CENTER.into()).with_shuttle_start(player_group);
+
+  let initial_focus = {
+    let mut rt = runtime.borrow_mut();
+    let WorldRuntime {
+      scene, viewport, ..
+    } = &mut *rt;
+    Planet::set_builder_ambient(scene, false);
+    scene.add_group(shuttle_group)?;
+    let spawn_r = planet.surface_radius(Vector3::y()).max(Planet::RADIUS) + Shuttle::RADIUS + 15.;
+    let spawn_pos = Vector3::from(Planet::CENTER) + Vector3::y() * spawn_r;
+    if let Some(body) = scene.get_body_mut(Shuttle::NODE) {
+      body.set_translation(spawn_pos, true);
+    }
+    scene.sync_transforms();
+    viewport.set_min_distance(0.5);
+    viewport.set_max_distance(Planet::RADIUS);
+    viewport.set_distance(Player::SHUTTLE_CAMERA_DISTANCE);
+    viewport.set_collision_min_distance(Player::SHUTTLE_COLLISION_MIN_DISTANCE);
+    if let Some(target) = scene.world_transform(player.camera_target_node()) {
+      viewport.follow(target.isometry);
+    }
+    focus_points(scene, viewport)
+  };
+
+  loading.step("Generating planet land mesh...").await;
+  {
+    let r = renderer.borrow();
+    let mut rt = runtime.borrow_mut();
+    planet.preload_terrain(&mut rt.scene, &r, &initial_focus);
+  }
+
+  loading.step("Generating planet water mesh...").await;
+  {
+    let r = renderer.borrow();
+    let mut rt = runtime.borrow_mut();
+    planet.preload_water(&mut rt.scene, &r, &initial_focus);
+    rt.phase = WorldPhase::Playing {
+      planet,
+      player,
+      accumulator: 0.,
+    };
+  }
+
+  app_state.finish_generating();
+  loading.finish();
+  Ok(())
+}
+
+/// Starts the per-frame animation loop driving either the `S=5 × 2` World
+/// Builder preview (`Water` -> `Terrain`) or the 60 Hz fixed-timestep gameplay
+/// simulation.
+fn run_loop(
+  runtime: Rc<RefCell<WorldRuntime>>,
+  events: EventQueue,
+  renderer: Rc<RefCell<Renderer>>,
+  app_state: Rc<AppState>,
+  loading: Rc<LoadingState>,
+  world_gen: Rc<WorldGeneratorState>,
   mut fps_counter: FpsCounter,
 ) {
   /// Fixed simulation step (60 Hz), matching Rapier's default `IntegrationParameters::dt`.
@@ -184,7 +266,6 @@ fn run_loop(
 
   let mut input = InputState::default();
   let mut last_time_ms = fluid::now();
-  let mut accumulator = 0f32;
 
   on_animation_frame(
     move |_| {
@@ -193,41 +274,109 @@ fn run_loop(
       last_time_ms = now_ms;
 
       input.apply(events.drain());
-      let paused = app_state.paused();
       let size = app_state.size();
-      renderer.fit(size);
-      viewport.fit(size);
-      viewport.update(&input, paused);
-      if paused {
-        accumulator = 0.;
-      } else {
-        let focus = focus_points(&scene, &viewport);
-        planet.update(&mut scene, &renderer, &focus);
 
-        accumulator = (accumulator + frame_dt.clamp(0., MAX_FRAME_DT))
-          .min(FIXED_DT * MAX_STEPS_PER_FRAME as f32);
-        let mut stepped = false;
-        while accumulator >= FIXED_DT {
-          player.update(&mut scene, &mut viewport, &input, FIXED_DT);
-          scene.physics();
-          planet.rescue_underground(&mut scene, Player::NODE, 1.);
-          planet.rescue_underground(&mut scene, Shuttle::NODE, Shuttle::RADIUS + 1.);
-          // Edge events (F, Space) should fire at most once per render frame.
-          input.clear_edge_events();
-          accumulator -= FIXED_DT;
-          stepped = true;
+      // Skip frame ticks while the async world launch holds renderer/runtime borrows.
+      let Ok(mut r) = renderer.try_borrow_mut() else {
+        return;
+      };
+      let Ok(mut rt) = runtime.try_borrow_mut() else {
+        return;
+      };
+
+      r.fit(size);
+      rt.viewport.fit(size);
+
+      let mut trigger_launch = false;
+      let WorldRuntime {
+        scene,
+        viewport,
+        phase,
+      } = &mut *rt;
+
+      match phase {
+        WorldPhase::Builder { preview, launching } => {
+          if *launching {
+            return;
+          }
+
+          let ((dx, dy), wheel) = world_gen.take_preview_orbit();
+          if dx != 0. || dy != 0. {
+            viewport.orbit_by(dx, dy);
+          }
+          if wheel != 0. {
+            viewport.zoom_by(wheel);
+          }
+
+          if let Some(preview) = preview.as_mut() {
+            let mode = app_state.mode();
+            let show_water = mode != AppMode::Terrain || !world_gen.hide_water_in_terrain();
+            preview.set_water_visible(scene, &r, show_water);
+            preview.set_terrain_visible(scene, &r, mode == AppMode::Terrain);
+            let params = world_gen.params();
+            preview.sync(scene, &r, &params);
+          }
+
+          if world_gen.take_launch_request() {
+            *launching = true;
+            trigger_launch = true;
+          }
         }
-        if stepped {
-          scene.sync_transforms();
+        WorldPhase::Playing {
+          planet,
+          player,
+          accumulator,
+        } => {
+          let paused = app_state.paused();
+          viewport.update(&input, paused);
+          if paused {
+            *accumulator = 0.;
+          } else {
+            let focus = focus_points(scene, viewport);
+            planet.update(scene, &r, &focus);
+
+            *accumulator = (*accumulator + frame_dt.clamp(0., MAX_FRAME_DT))
+              .min(FIXED_DT * MAX_STEPS_PER_FRAME as f32);
+            let mut stepped = false;
+            while *accumulator >= FIXED_DT {
+              player.update(scene, viewport, &input, FIXED_DT);
+              scene.physics();
+              planet.rescue_underground(scene, Player::NODE, 1.);
+              planet.rescue_underground(scene, Shuttle::NODE, Shuttle::RADIUS + 1.);
+              // Edge events (F, Space) should fire at most once per render frame.
+              input.clear_edge_events();
+              *accumulator -= FIXED_DT;
+              stepped = true;
+            }
+            if stepped {
+              scene.sync_transforms();
+            }
+            let active = player.active_node();
+            if let Some(target) = scene.world_transform(player.camera_target_node()) {
+              viewport.follow(target.isometry);
+            }
+            viewport.resolve_collision(scene, Some(active));
+          }
         }
-        let active = player.active_node();
-        if let Some(target) = scene.world_transform(player.camera_target_node()) {
-          viewport.follow(target.isometry);
-        }
-        viewport.resolve_collision(&scene, Some(active));
       }
-      renderer.render(&scene, &viewport);
+
+      r.render(scene, viewport);
       fps_counter.tick();
+
+      drop(rt);
+      drop(r);
+
+      if trigger_launch {
+        let runtime = runtime.clone();
+        let renderer = renderer.clone();
+        let app_state = app_state.clone();
+        let loading = loading.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+          if let Err(err) = launch_world(runtime, renderer, app_state, loading).await {
+            log!("Failed to launch world", err);
+          }
+        });
+      }
     },
     None,
   );

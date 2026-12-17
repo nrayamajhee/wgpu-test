@@ -57,8 +57,8 @@ use web_sys::{
 /// [`MAX_POINT_LIGHTS`] point lights (two `vec4`s each).
 const FRAME_UNIFORM_SIZE: usize = 4 * (16 + 4 * 3 + 8 * (MAX_SUNS + MAX_POINT_LIGHTS));
 
-/// Depth buffer format shared by all pipelines.
-const DEPTH_FORMAT: GpuTextureFormat = GpuTextureFormat::Depth24plusStencil8;
+/// Depth buffer format shared by all pipelines (32-bit float for Reversed-Z precision).
+const DEPTH_FORMAT: GpuTextureFormat = GpuTextureFormat::Depth32float;
 
 /// Vertex buffer layout: `(stride in bytes, [(format, shader location)])`.
 type BufferLayout<'a> = (f64, &'a [(GpuVertexFormat, u32)]);
@@ -77,8 +77,10 @@ pub struct Renderer {
   pipeline_pbr: GpuRenderPipeline,
   /// PBR mesh pipeline with culling disabled (for opaque double-sided surfaces).
   pipeline_pbr_double_sided: GpuRenderPipeline,
-  /// PBR mesh pipeline with alpha blending, no culling, and depth writes disabled (for water).
+  /// PBR mesh pipeline with alpha blending, back-face culling, and depth writes disabled (front faces).
   pipeline_pbr_transparent: GpuRenderPipeline,
+  /// PBR mesh pipeline with alpha blending, front-face culling, and depth writes disabled (back faces of double-sided transparent meshes).
+  pipeline_pbr_transparent_back: GpuRenderPipeline,
   /// Skybox (cube map) pipeline.
   pipeline_cubemap: GpuRenderPipeline,
   /// Depth/stencil target sized to the canvas. Kept alive for `depth_attachment`.
@@ -99,6 +101,8 @@ pub struct Renderer {
   frame_bind_group_double_sided: GpuBindGroup,
   /// PBR group 0 for `pipeline_pbr_transparent`.
   frame_bind_group_transparent: GpuBindGroup,
+  /// PBR group 0 for `pipeline_pbr_transparent_back`.
+  frame_bind_group_transparent_back: GpuBindGroup,
   /// Cube texture reflected by PBR surfaces: the scene's skybox once
   /// loaded, a black 1×1 cube until then.
   environment: GpuTexture,
@@ -109,7 +113,7 @@ pub struct Renderer {
 }
 
 impl Renderer {
-  /// Creates a `Depth24plusStencil8` texture and a clearing attachment for it.
+  /// Creates a `Depth32float` texture and a Reversed-Z clearing attachment (`0.0` = far).
   fn create_depth_texture(
     device: &GpuDevice,
     width: u32,
@@ -123,12 +127,9 @@ impl Renderer {
     let mut depth_attachment =
       GpuRenderPassDepthStencilAttachment::new(&depth_texture.create_view());
     depth_attachment
-      .depth_clear_value(1.)
+      .depth_clear_value(0.)
       .depth_load_op(GpuLoadOp::Clear)
-      .depth_store_op(GpuStoreOp::Store)
-      .stencil_clear_value(0)
-      .stencil_load_op(GpuLoadOp::Clear)
-      .stencil_store_op(GpuStoreOp::Store);
+      .depth_store_op(GpuStoreOp::Store);
     (depth_texture, depth_attachment)
   }
 
@@ -252,6 +253,7 @@ impl Renderer {
       (16., &[(Float32x4, 2)]), // tangent
       (8., &[(Float32x2, 3)]),  // uv
       (12., &[(Float32x3, 4)]), // color
+      (8., &[(Float32x2, 5)]),  // surface (roughness, metallic)
     ];
     let pipeline_pbr = Self::create_pipeline(
       &device,
@@ -260,7 +262,7 @@ impl Renderer {
       pbr_buffers,
       surface_format,
       GpuCullMode::Back,
-      Some((GpuCompareFunction::Less, true)),
+      Some((GpuCompareFunction::Greater, true)),
       false,
     );
     let pipeline_pbr_double_sided = Self::create_pipeline(
@@ -270,20 +272,30 @@ impl Renderer {
       pbr_buffers,
       surface_format,
       GpuCullMode::None,
-      Some((GpuCompareFunction::Less, true)),
+      Some((GpuCompareFunction::Greater, true)),
       false,
     );
     let pipeline_pbr_transparent = Self::create_pipeline(
       &device,
-      "PBR transparent pipeline",
+      "PBR transparent front pipeline",
       include_str!("pbr.wgsl"),
       pbr_buffers,
       surface_format,
-      GpuCullMode::None,
-      Some((GpuCompareFunction::Less, false)),
+      GpuCullMode::Back,
+      Some((GpuCompareFunction::Greater, false)),
       true,
     );
-    // Skybox sits at depth 1 (the far plane): drawn wherever nothing else
+    let pipeline_pbr_transparent_back = Self::create_pipeline(
+      &device,
+      "PBR transparent back pipeline",
+      include_str!("pbr.wgsl"),
+      pbr_buffers,
+      surface_format,
+      GpuCullMode::Front,
+      Some((GpuCompareFunction::Greater, false)),
+      true,
+    );
+    // Skybox sits at depth 0 (Reversed-Z far plane): drawn wherever nothing else
     // is, in any order, without writing depth.
     let pipeline_cubemap = Self::create_pipeline(
       &device,
@@ -292,7 +304,7 @@ impl Renderer {
       &[(12., &[(Float32x3, 0)])],
       surface_format,
       GpuCullMode::Front,
-      Some((GpuCompareFunction::LessEqual, false)),
+      Some((GpuCompareFunction::GreaterEqual, false)),
       false,
     );
 
@@ -328,6 +340,13 @@ impl Renderer {
       &sampler,
       &environment,
     );
+    let frame_bind_group_transparent_back = Self::frame_bind_group(
+      &device,
+      &pipeline_pbr_transparent_back,
+      &frame_buffer,
+      &sampler,
+      &environment,
+    );
 
     Ok(Self {
       canvas,
@@ -337,6 +356,7 @@ impl Renderer {
       pipeline_pbr,
       pipeline_pbr_double_sided,
       pipeline_pbr_transparent,
+      pipeline_pbr_transparent_back,
       pipeline_cubemap,
       depth_texture,
       color_attachment,
@@ -347,6 +367,7 @@ impl Renderer {
       frame_bind_group,
       frame_bind_group_double_sided,
       frame_bind_group_transparent,
+      frame_bind_group_transparent_back,
       environment,
       textures: RefCell::new(TextureCache::default()),
       mipmapper,
@@ -397,6 +418,13 @@ impl Renderer {
       &self.sampler,
       &environment,
     );
+    self.frame_bind_group_transparent_back = Self::frame_bind_group(
+      &self.device,
+      &self.pipeline_pbr_transparent_back,
+      &self.frame_buffer,
+      &self.sampler,
+      &environment,
+    );
     self.environment = environment;
   }
 
@@ -421,6 +449,11 @@ impl Renderer {
     } else {
       &self.pipeline_pbr
     }
+  }
+  /// Front-face culled PBR pipeline used for the back-face pass of
+  /// double-sided transparent meshes (drawn before front faces).
+  pub fn pipeline_pbr_transparent_back(&self) -> &GpuRenderPipeline {
+    &self.pipeline_pbr_transparent_back
   }
   /// PBR frame bind group matching `pipeline_pbr_for(double_sided, transparent)`.
   fn frame_bind_group_for(&self, double_sided: bool, transparent: bool) -> &GpuBindGroup {
@@ -477,34 +510,23 @@ impl Renderer {
     pass.set_viewport(0., 0., width as f32, height as f32, 0., 1.);
     pass.set_scissor_rect(0, 0, width, height);
 
-    // Draw opaque meshes (and skybox) first, then alpha-blended transparent meshes.
-    let ordered = meshes
-      .iter()
-      .filter(|(m, _)| !m.transparent)
-      .chain(meshes.iter().filter(|(m, _)| m.transparent));
-
-    for (mesh, transform) in ordered {
+    // Upload every mesh's per-object uniform buffer once, then draw in three
+    // passes so double-sided transparent surfaces (e.g. ocean) never blend
+    // back faces on top of front faces:
+    //   1. Opaque meshes + skybox
+    //   2. Back faces of double-sided transparent meshes (CullMode::Front)
+    //   3. Front faces of all transparent meshes (CullMode::Back)
+    for (mesh, transform) in &meshes {
       let uniforms: Vec<f32> = match mesh.material_type {
-        MaterialType::CubeMap => {
-          pass.set_pipeline(&self.pipeline_cubemap);
-          pass.set_bind_group(0, Some(&mesh.bind_groups[0]));
-          pass.set_bind_group(1, Some(&mesh.bind_groups[1]));
-          (viewport.view_cube() * transform.to_homogeneous())
-            .as_slice()
-            .to_vec()
-        }
+        MaterialType::CubeMap => (viewport.view_cube() * transform.to_homogeneous())
+          .as_slice()
+          .to_vec(),
         MaterialType::Pbr => {
-          pass.set_pipeline(self.pipeline_pbr_for(mesh.double_sided, mesh.transparent));
-          pass.set_bind_group(
-            0,
-            Some(self.frame_bind_group_for(mesh.double_sided, mesh.transparent)),
-          );
-          pass.set_bind_group(1, Some(&mesh.bind_groups[0]));
           let (c, e) = (mesh.color, mesh.emissive);
           let mut data = transform.to_homogeneous().as_slice().to_vec();
           data.extend([c.r, c.g, c.b, c.a]);
           data.extend([mesh.metallic, mesh.roughness, mesh.normal_scale, mesh.occlusion_strength]);
-          data.extend([e.r, e.g, e.b, 0.]);
+          data.extend([e.r, e.g, e.b, mesh.triplanar_scale]);
           data
         }
       };
@@ -513,12 +535,52 @@ impl Renderer {
         0,
         &Float32Array::from(&uniforms[..]),
       );
+    }
+
+    let draw_mesh = |mesh: &Mesh| {
       for (slot, buffer) in mesh.vertex_buffers.iter().enumerate() {
         pass.set_vertex_buffer(slot as u32, Some(buffer));
       }
       pass.set_index_buffer(&mesh.index_buffer, GpuIndexFormat::Uint32);
       pass.draw_indexed(mesh.index_count);
+    };
+
+    // Pass 1: Opaque meshes and skybox.
+    for (mesh, _) in meshes.iter().filter(|(m, _)| !m.transparent) {
+      match mesh.material_type {
+        MaterialType::CubeMap => {
+          pass.set_pipeline(&self.pipeline_cubemap);
+          pass.set_bind_group(0, Some(&mesh.bind_groups[0]));
+          pass.set_bind_group(1, Some(&mesh.bind_groups[1]));
+        }
+        MaterialType::Pbr => {
+          pass.set_pipeline(self.pipeline_pbr_for(mesh.double_sided, false));
+          pass.set_bind_group(0, Some(self.frame_bind_group_for(mesh.double_sided, false)));
+          pass.set_bind_group(1, Some(&mesh.bind_groups[0]));
+        }
+      }
+      draw_mesh(mesh);
     }
+
+    // Pass 2: Back faces of double-sided transparent meshes.
+    for (mesh, _) in meshes
+      .iter()
+      .filter(|(m, _)| m.transparent && m.double_sided && m.bind_groups.len() > 1)
+    {
+      pass.set_pipeline(&self.pipeline_pbr_transparent_back);
+      pass.set_bind_group(0, Some(&self.frame_bind_group_transparent_back));
+      pass.set_bind_group(1, Some(&mesh.bind_groups[1]));
+      draw_mesh(mesh);
+    }
+
+    // Pass 3: Front faces of all transparent meshes.
+    for (mesh, _) in meshes.iter().filter(|(m, _)| m.transparent) {
+      pass.set_pipeline(&self.pipeline_pbr_transparent);
+      pass.set_bind_group(0, Some(&self.frame_bind_group_transparent));
+      pass.set_bind_group(1, Some(&mesh.bind_groups[0]));
+      draw_mesh(mesh);
+    }
+
     pass.end();
     queue.submit(&iter_to_array([command_encoder.finish()]));
   }

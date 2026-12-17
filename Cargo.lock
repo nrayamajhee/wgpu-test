@@ -1040,6 +1040,7 @@ dependencies = [
  "rapier3d",
  "serde",
  "serde-wasm-bindgen",
+ "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

@@ -29,7 +29,7 @@ const FLAT_NORMAL: [u8; 4] = [128, 128, 255, 255];
 /// # Buffers and bind groups by pipeline
 /// | | PBR | Cube map |
 /// |---|---|---|
-/// | `vertex_buffers` | position, normal, tangent, UV, color (slots 0–4) | position (slot 0) |
+/// | `vertex_buffers` | position, normal, tangent, UV, color, surface PBR (slots 0–5) | position (slot 0) |
 /// | `bind_groups` | `[group 1]`: uniforms, sampler, base color, normal, metallic-roughness, occlusion, emissive | `[group 0, group 1]`: uniforms; sampler + cube |
 ///
 /// PBR group 0 (camera, lights, environment) is owned by the [`Renderer`].
@@ -57,6 +57,8 @@ pub struct Mesh {
   pub double_sided: bool,
   /// Whether this mesh uses the alpha-blended PBR pipeline and transparent pass.
   pub transparent: bool,
+  /// Triplanar texture tiling density (`> 0.0` enables seamless 3-axis projection).
+  pub triplanar_scale: f32,
   /// Vertex buffers in slot order (see table above).
   pub vertex_buffers: Vec<GpuBuffer>,
   /// `u32` triangle indices.
@@ -130,6 +132,7 @@ impl Mesh {
           renderer.create_buffer(&filled(&geometry.tangents, count, [0.; 4])),
           renderer.create_buffer(&filled(&material.texture_coordinates, count, [0.; 2])),
           renderer.create_buffer(&filled(&material.vertex_colors, count, [1.; 3])),
+          renderer.create_buffer(&filled(&material.vertex_pbr, count, [1.; 2])),
         ];
 
         let texture = |source, srgb, default| async move {
@@ -145,7 +148,7 @@ impl Mesh {
         let occlusion = texture(material.occlusion_texture.as_ref(), false, WHITE).await?;
         let emissive = texture(material.emissive_texture.as_ref(), true, WHITE).await?;
 
-        let (uniform_buffer, bind_group) = Self::pbr_bind_group(
+        let (uniform_buffer, bind_groups) = Self::pbr_bind_groups(
           renderer,
           material.double_sided,
           material.is_transparent(),
@@ -155,7 +158,7 @@ impl Mesh {
           &occlusion,
           &emissive,
         );
-        (vertex_buffers, uniform_buffer, vec![bind_group], None)
+        (vertex_buffers, uniform_buffer, bind_groups, None)
       }
     };
 
@@ -171,6 +174,7 @@ impl Mesh {
       emissive: material.emissive,
       double_sided: material.double_sided,
       transparent: material.is_transparent(),
+      triplanar_scale: material.triplanar_scale,
       vertex_buffers,
       index_buffer,
       uniform_buffer,
@@ -204,6 +208,7 @@ impl Mesh {
       renderer.create_buffer(&filled(&geometry.tangents, count, [0.; 4])),
       renderer.create_buffer(&filled(&material.texture_coordinates, count, [0.; 2])),
       renderer.create_buffer(&filled(&material.vertex_colors, count, [1.; 3])),
+      renderer.create_buffer(&filled(&material.vertex_pbr, count, [1.; 2])),
     ];
     let white_srgb = renderer.solid_texture(WHITE, true);
     let white_lin = renderer.solid_texture(WHITE, false);
@@ -223,13 +228,21 @@ impl Mesh {
       }) => renderer.rgba_texture(*width, *height, pixels, false),
       _ => renderer.solid_texture(FLAT_NORMAL, false),
     };
-    let (uniform_buffer, bind_group) = Self::pbr_bind_group(
+    let metallic_roughness = match &material.metallic_roughness_texture {
+      Some(TextureSource::Rgba {
+        width,
+        height,
+        pixels,
+      }) => renderer.rgba_texture(*width, *height, pixels, false),
+      _ => white_lin.clone(),
+    };
+    let (uniform_buffer, bind_groups) = Self::pbr_bind_groups(
       renderer,
       material.double_sided,
       material.is_transparent(),
       &base_color,
       &normal,
-      &white_lin,
+      &metallic_roughness,
       &white_lin,
       &white_srgb,
     );
@@ -245,16 +258,21 @@ impl Mesh {
       emissive: material.emissive,
       double_sided: material.double_sided,
       transparent: material.is_transparent(),
+      triplanar_scale: material.triplanar_scale,
       vertex_buffers,
       index_buffer,
       uniform_buffer,
-      bind_groups: vec![bind_group],
+      bind_groups,
       environment: None,
     }
   }
 
-  /// Creates the per-mesh PBR uniform buffer and bind group 1.
-  fn pbr_bind_group(
+  /// Creates the per-mesh PBR uniform buffer and bind group(s) for group 1.
+  /// Double-sided transparent meshes allocate two bind groups: `[0]` for the
+  /// front-face pass (`CullMode::Back`) and `[1]` for the back-face pass
+  /// (`CullMode::Front`).
+  #[allow(clippy::too_many_arguments)]
+  fn pbr_bind_groups(
     renderer: &Renderer,
     double_sided: bool,
     transparent: bool,
@@ -263,23 +281,27 @@ impl Mesh {
     metallic_roughness: &GpuTexture,
     occlusion: &GpuTexture,
     emissive: &GpuTexture,
-  ) -> (GpuBuffer, GpuBindGroup) {
+  ) -> (GpuBuffer, Vec<GpuBindGroup>) {
     let uniform_buffer = renderer.create_uniform_buffer(PBR_UNIFORM_SIZE);
-    let bind_group = renderer.create_bind_group(
-      &renderer
-        .pipeline_pbr_for(double_sided, transparent)
-        .get_bind_group_layout(1),
-      &[
-        GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&uniform_buffer)),
-        GpuBindGroupEntry::new(1, renderer.texture_sampler()),
-        GpuBindGroupEntry::new(2, &base_color.create_view()),
-        GpuBindGroupEntry::new(3, &normal.create_view()),
-        GpuBindGroupEntry::new(4, &metallic_roughness.create_view()),
-        GpuBindGroupEntry::new(5, &occlusion.create_view()),
-        GpuBindGroupEntry::new(6, &emissive.create_view()),
-      ],
-    );
-    (uniform_buffer, bind_group)
+    let make_group = |pipeline: &web_sys::GpuRenderPipeline| {
+      renderer.create_bind_group(
+        &pipeline.get_bind_group_layout(1),
+        &[
+          GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&uniform_buffer)),
+          GpuBindGroupEntry::new(1, renderer.texture_sampler()),
+          GpuBindGroupEntry::new(2, &base_color.create_view()),
+          GpuBindGroupEntry::new(3, &normal.create_view()),
+          GpuBindGroupEntry::new(4, &metallic_roughness.create_view()),
+          GpuBindGroupEntry::new(5, &occlusion.create_view()),
+          GpuBindGroupEntry::new(6, &emissive.create_view()),
+        ],
+      )
+    };
+    let mut groups = vec![make_group(renderer.pipeline_pbr_for(double_sided, transparent))];
+    if transparent && double_sided {
+      groups.push(make_group(renderer.pipeline_pbr_transparent_back()));
+    }
+    (uniform_buffer, groups)
   }
 }
 

@@ -1,6 +1,6 @@
 //! Orbit camera. See [`Viewport`].
 
-use nalgebra::{Isometry3, Matrix4, Perspective3, Point3, Unit, UnitQuaternion, Vector2, Vector3};
+use nalgebra::{Isometry3, Matrix4, Point3, Unit, UnitQuaternion, Vector2, Vector3};
 use std::f32::consts::PI;
 use web_sys::HtmlCanvasElement;
 
@@ -11,14 +11,17 @@ use crate::scene::Scene;
 ///
 /// The final view is `proj * view * target⁻¹`: `target` places the orbit
 /// center in the world and `view` is the eye's offset/orientation around it.
+/// Uses an infinite-far **Reversed-Z** projection (`near = 0.1 m → z = 1.0`,
+/// `∞ → z = 0.0`) paired with a `Depth32Float` depth buffer so millimeter-scale
+/// precision holds from `0.1 m` out past planetary orbit distances.
 /// Owned by the frame loop and driven by [`Viewport::update`].
 pub struct Viewport {
   /// Eye transform relative to the target; its translation length is the effective orbit distance.
   view: Isometry3<f32>,
   /// World-space orbit center, updated by [`Viewport::follow`].
   target: Isometry3<f32>,
-  /// Perspective projection.
-  proj: Perspective3<f32>,
+  /// Reversed-Z infinite perspective projection (`[0, 1]` WebGPU NDC).
+  proj: Matrix4<f32>,
   /// User's chosen orbit distance before terrain-collision zoom-in.
   desired_distance: f32,
   /// Closest allowed manual zoom distance.
@@ -35,10 +38,8 @@ pub struct Viewport {
 impl Viewport {
   /// Vertical field of view: 72°.
   const FOV: f32 = PI * 0.4;
-  /// Near clip plane distance.
+  /// Near clip plane distance in metres (far plane is at infinity via Reversed-Z).
   const NEAR: f32 = 0.1;
-  /// Far clip plane distance (the skybox is drawn at infinity regardless).
-  const FAR: f32 = 100000.;
   /// Radius of the sphere swept for camera terrain-collision avoidance,
   /// keeping the near plane well clear of the ground surface.
   const COLLISION_RADIUS: f32 = 0.45;
@@ -48,10 +49,17 @@ impl Viewport {
   /// Default closest distance terrain-collision avoidance will zoom in to.
   const DEFAULT_COLLISION_MIN_DISTANCE: f32 = 1.5;
 
-  /// Perspective projection for a `(width, height)` viewport.
-  fn projection((width, height): (u32, u32)) -> Perspective3<f32> {
+  /// Right-handed infinite-far Reversed-Z perspective projection for WebGPU
+  /// `[0, 1]` NDC (`z_ndc = NEAR / (-z_view)`): maps `NEAR → 1.0` and `∞ → 0.0`.
+  fn projection((width, height): (u32, u32)) -> Matrix4<f32> {
     let aspect = width.max(1) as f32 / height.max(1) as f32;
-    Perspective3::new(aspect, Self::FOV, Self::NEAR, Self::FAR)
+    let f = 1.0 / (Self::FOV * 0.5).tan();
+    Matrix4::new(
+      f / aspect, 0., 0., 0.,
+      0.,         f,  0., 0.,
+      0.,         0., 0., Self::NEAR,
+      0.,         0., -1., 0.,
+    )
   }
 
   /// Camera positioned slightly above and behind the origin, with no distance limits.
@@ -96,7 +104,7 @@ impl Viewport {
 
   /// Projection × camera rotation only, for the skybox (no translation).
   pub fn view_cube(&self) -> Matrix4<f32> {
-    self.proj.to_homogeneous() * self.camera_rotation().to_homogeneous()
+    self.proj * self.camera_rotation().to_homogeneous()
   }
 
   /// Camera position in world space (for view-dependent shading).
@@ -106,7 +114,7 @@ impl Viewport {
 
   /// Full world → clip-space matrix.
   pub fn view_proj(&self) -> Matrix4<f32> {
-    self.proj.to_homogeneous() * self.view.to_homogeneous() * self.target.inverse().to_homogeneous()
+    self.proj * self.view.to_homogeneous() * self.target.inverse().to_homogeneous()
   }
 
   /// Rebuilds the projection if `size` differs from the last one. Call every
@@ -152,6 +160,23 @@ impl Viewport {
       self.orbit(dx, dy);
     }
     let wheel = input.wheel();
+    if wheel != 0. {
+      self.zoom(wheel);
+    }
+  }
+
+  /// Directly orbits by pixel-equivalent deltas `(dx, dy)` (e.g. preview drag or auto-spin).
+  pub fn orbit_by(&mut self, dx: f32, dy: f32) {
+    let pitch = dy * 0.002;
+    let yaw = dx * 0.002;
+    let axis = Unit::new_normalize(self.view.rotation.conjugate() * Vector3::x());
+    let q_ver = UnitQuaternion::from_axis_angle(&axis, pitch);
+    let q_hor = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), yaw);
+    self.view.rotation *= q_ver * q_hor;
+  }
+
+  /// Directly zooms by a scroll delta (`wheel > 0` out, `< 0` in).
+  pub fn zoom_by(&mut self, wheel: f32) {
     if wheel != 0. {
       self.zoom(wheel);
     }
@@ -261,6 +286,32 @@ mod tests {
       collision_min_distance: Viewport::DEFAULT_COLLISION_MIN_DISTANCE,
       size,
     }
+  }
+
+  #[test]
+  fn reversed_z_projection_maps_near_to_one_and_far_toward_zero() {
+    use nalgebra::Vector4;
+
+    let proj = Viewport::projection((800, 600));
+    let ndc_z = |dist: f32| {
+      let clip = proj * Vector4::new(0., 0., -dist, 1.);
+      clip.z / clip.w
+    };
+
+    let z_near = ndc_z(Viewport::NEAR);
+    let z_mid = ndc_z(100.);
+    let z_planet = ndc_z(10_000.);
+    let z_far = ndc_z(100_000.);
+
+    assert!((z_near - 1.0).abs() < 1e-6, "expected near → 1.0, got {z_near}");
+    assert!(
+      (z_planet - Viewport::NEAR / 10_000.).abs() < 1e-8,
+      "expected 10km → NEAR/10000, got {z_planet}"
+    );
+    assert!(
+      z_near > z_mid && z_mid > z_planet && z_planet > z_far && z_far > 0.,
+      "expected monotonic reversed-Z ordering: {z_near} > {z_mid} > {z_planet} > {z_far} > 0"
+    );
   }
 
   #[test]
