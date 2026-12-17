@@ -50,31 +50,36 @@ and split-sum cubemap image-based lighting (IBL).
 |---|---|---|---|---|
 | Base color | `base_color_texture × base_color × vertex_color` | RGBA | sRGB | White |
 | Normal | `normal_texture`, XY scaled by `normal_scale` | RGB (tangent) | Linear | Flat `(128, 128, 255)` |
-| Roughness | `metallic_roughness_texture × roughness` (clamped `≥ 0.04`) | G | Linear | White |
-| Metallic | `metallic_roughness_texture × metallic` | B | Linear | White |
+| Roughness | `metallic_roughness_texture.g × roughness × surface.x` (clamped `≥ 0.04`) | G | Linear | White |
+| Metallic | `metallic_roughness_texture.b × metallic × surface.y` | B | Linear | White |
 | Occlusion | `occlusion_texture`, mixed by `occlusion_strength` | R | Linear | White |
-| Emissive | `emissive_texture × emissive` | RGB | sRGB | White (black factor) |
+| Emissive | `emissive_texture × emissive.rgb` (`emissive.w = triplanar_scale`) | RGB | sRGB | White (black factor) |
 
-Every PBR mesh binds five full-length vertex buffers (`0: position`,
-`1: normal`, `2: tangent` with `w = bitangent sign`, `3: uv`, `4: color`) and
-two bind groups:
+Every PBR mesh binds six full-length vertex buffers (`0: position`, `1: normal`,
+`2: tangent` with `w = bitangent sign`, `3: uv`, `4: color`, `5: surface` for
+per-vertex `[roughness, metallic]`) and two bind groups:
 
 - **Group 0 (per-frame, owned by `Renderer`):** `Frame` uniform (`496` bytes:
   `view_proj`, `camera_position`, `ambient`, counts & `max_mip`, up to 4 suns
   and 8 point lights), `env_sampler`, and `environment` (`texture_cube`).
 - **Group 1 (per-mesh, owned by `Mesh`):** `Object` uniform (`112` bytes:
   uniform-scale `model` matrix, `base_color`, `[metallic, roughness,
-  normal_scale, occlusion_strength]`, `emissive`), `tex_sampler`, and the five
-  material textures.
+  normal_scale, occlusion_strength]`, `[emissive.rgb, triplanar_scale]`),
+  `tex_sampler`, and the five material textures.
 
 ### Fragment Shading Stages
 
-1. **Up-front sampling:** All five textures are sampled in uniform control flow
-   and combined with their material factors and vertex colors.
-2. **Double-sided smooth normal & TBN:** Interpolated `in.normal` is flipped
-   when `!front_facing` so double-sided translucent water shades and reflects
-   properly from underwater. When a non-zero tangent is present, Gram-Schmidt
-   orthogonalization builds a TBN basis to apply the tangent-space normal map.
+1. **Up-front sampling & Triplanar branch:** `occlusion_texture` and
+   `emissive_texture` are sampled up front in uniform control flow. When
+   `triplanar_scale > 0.0` (used by both planet Terrain and Water; see
+   [World Builder & Procedural Terrain](world-builder.md)),
+   `base_color_texture`, `metallic_roughness_texture`, and `normal_texture` are
+   sampled across three orthogonal local planes (`p.zy`, `p.xz`, `p.xy`) blended
+   by `|local_normal|⁴` with **Whiteout triplanar normal blending**—eliminating
+   UV seams across all 20 icosahedron faces.
+2. **Standard UV smooth normal & TBN (`triplanar_scale == 0`):** Interpolated
+   `in.normal` is flipped when `!front_facing`, and Gram-Schmidt
+   orthogonalization builds a TBN basis whenever a non-zero tangent is present.
 3. **Direct lighting (Cook-Torrance):** Loops over active `Sun` and `PointLight`
    entries using **GGX** (`D`), **Smith–Schlick-GGX** (`G`), and **Schlick
    Fresnel** (`F`) with `F0 = mix(0.04, albedo, metallic)`. Point lights use
