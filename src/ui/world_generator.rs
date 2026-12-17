@@ -534,7 +534,7 @@ impl WorldGeneratorUI {
           Self::slider(
             state,
             SliderSpec {
-              label: "Coast Warp",
+              label: "Boundary Warp",
               min: 0.0,
               max: 0.5,
               step: 0.01,
@@ -608,11 +608,11 @@ impl WorldGeneratorUI {
             SliderSpec {
               label: "Interior Noise",
               min: 0.0,
-              max: 0.4,
-              step: 0.01,
+              max: 1.0,
+              step: 0.02,
               decimals: 2,
               get: |p| p.terrain.tectonics.interior_amp as f64,
-              set: |p, v| p.terrain.tectonics.interior_amp = v.clamp(0.0, 0.4) as f32,
+              set: |p, v| p.terrain.tectonics.interior_amp = v.clamp(0.0, 1.0) as f32,
             },
           ),
         ],

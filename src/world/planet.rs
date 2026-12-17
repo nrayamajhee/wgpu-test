@@ -149,7 +149,7 @@ pub const DEFAULT_BIOME_PALETTE: [BiomeStop; 6] = [
   },
 ];
 
-/// Spherical tectonic plate layout, coastline domain warp, 3-pair boundary
+/// Spherical tectonic plate layout, boundary domain warp, 3-pair boundary
 /// relief, and plate-interior flatness parameters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -158,9 +158,9 @@ pub struct TectonicParams {
   pub seed: u32,
   /// Number of spherical Voronoi tectonic plates (`4..=48`).
   pub plate_count: usize,
-  /// Target fraction of continental (land) plates (`0.0..=1.0`).
+  /// Target fraction of continental crust (`0.0..=1.0`).
   pub land_ratio: f32,
-  /// Tangent-plane coastline domain warp amplitude (`0.0..=0.5`).
+  /// Tangent-plane boundary domain warp amplitude (`0.0..=0.5`).
   pub warp_strength: f32,
   /// Coarse domain warp cell size (`4.0..=64.0`); larger values yield broader continent bends.
   pub warp_size: f64,
@@ -172,23 +172,23 @@ pub struct TectonicParams {
   pub rift_depth: f32,
   /// Plate-interior flatness exponent (`0.0` rolling hills .. `1.0` flat plains & abyssal beds).
   pub flatness: f32,
-  /// Background interior OpenSimplex relief amplitude away from plate seams (`0.0..=0.4`).
+  /// Background interior OpenSimplex relief amplitude away from plate seams (`0.0..=1.0`).
   pub interior_amp: f32,
 }
 
 impl Default for TectonicParams {
   fn default() -> Self {
     Self {
-      seed: 42,
+      seed: 34,
       plate_count: 16,
-      land_ratio: 0.38,
-      warp_strength: 0.18,
-      warp_size: 24.0,
-      boundary_width: 0.18,
-      mountain_height: 0.75,
-      rift_depth: 0.45,
-      flatness: 0.55,
-      interior_amp: 0.15,
+      land_ratio: 0.54,
+      warp_strength: 0.27,
+      warp_size: 18.0,
+      boundary_width: 0.08,
+      mountain_height: 0.85,
+      rift_depth: 0.7,
+      flatness: 0.74,
+      interior_amp: 0.8,
     }
   }
 }
@@ -243,11 +243,11 @@ impl Default for TerrainParams {
 
       displacement: NoiseParams {
         seed: 1,
-        size: 37.0,
+        size: 23.0,
         details: 4,
         persistence: 0.55,
       },
-      displacement_amp: 0.2,
+      displacement_amp: 0.074,
       flat_shading: false,
 
       normal: NoiseParams {
@@ -745,7 +745,7 @@ impl TerrainSampler {
       mountain_height: t.mountain_height.clamp(0.0, 1.2),
       rift_depth: t.rift_depth.clamp(0.0, 1.0),
       flatness: t.flatness.clamp(0.0, 1.0),
-      interior_amp: t.interior_amp.clamp(0.0, 0.4),
+      interior_amp: t.interior_amp.clamp(0.0, 1.0),
       ridged,
       interior_noise,
       interior_norm,
@@ -764,12 +764,17 @@ impl TerrainSampler {
       + self.crust_bias
   }
 
-  /// Maps a signed crustal thickness value to a smooth passive-margin base elevation
-  /// (`-0.52` abyssal ocean basin .. `+0.22` continental plain).
+  /// Maps a signed crustal thickness value to a passive-margin base elevation.
+  ///
+  /// Higher `flatness` locks continental interiors onto a flat plain (`+0.18`)
+  /// and ocean basins onto a flat abyssal floor (`-0.46`) with a crisper shelf;
+  /// lower `flatness` produces broad domed continents and gradual slopes.
   #[inline]
-  fn crust_base_elevation(crust: f32) -> (f32, f32) {
-    let land_mask = smoothstep(-0.28, 0.28, crust);
-    let base = -0.46 + 0.64 * land_mask + 0.06 * crust.clamp(-1.0, 1.0);
+  fn crust_base_elevation(crust: f32, flatness: f32) -> (f32, f32) {
+    let shelf_half = 0.36 - 0.24 * flatness;
+    let land_mask = smoothstep(-shelf_half, shelf_half, crust);
+    let dome_slope = 0.24 * (1.0 - flatness);
+    let base = -0.46 + 0.64 * land_mask + dome_slope * crust.clamp(-1.0, 1.0);
     (land_mask, base)
   }
 
@@ -828,7 +833,7 @@ impl TerrainSampler {
       offset_sum += w * plate.elev_offset;
       if let Some(c_ov) = plate.crust_override {
         has_override = true;
-        let (lm, cb) = Self::crust_base_elevation(c_ov);
+        let (lm, cb) = Self::crust_base_elevation(c_ov, self.flatness);
         override_land_sum += w * lm;
         override_base_sum += w * cb;
       }
@@ -846,9 +851,9 @@ impl TerrainSampler {
     let (land_mask, crust_base) = if has_override {
       (override_land_sum * inv_w, override_base_sum * inv_w)
     } else {
-      Self::crust_base_elevation(self.crust_at(dir))
+      Self::crust_base_elevation(self.crust_at(dir), self.flatness)
     };
-    let base_elev = crust_base + plate_offset;
+    let base_elev = crust_base + plate_offset * (1.0 - 0.9 * self.flatness);
 
     // 3. Continuous local-crust 3-pair tectonic boundary matrix over active unordered pairs `(i, j)`.
     // Each seam samples local crustal thickness on side `i` vs side `j` and blends the
@@ -1030,16 +1035,18 @@ impl TerrainSampler {
       - ts.rift_carve * (0.55 + 0.45 * ridged)
       + ts.transform_weight * 0.12 * self.mountain_height * (ridged - 0.45);
 
-    let interior_mask = (1.0 - ts.boundary_mask) * self.interior_amp;
+    let interior_mask = (1.0 - 0.65 * ts.boundary_mask) * self.interior_amp;
     let interior_delta = if interior_mask > 1e-5 {
       let raw = (self
         .interior_noise
         .get([dir.x as f64, dir.y as f64, dir.z as f64])
         / self.interior_norm) as f32;
-      let delta = raw.clamp(-1.0, 1.0);
-      let flat_exp = 1.0 + 3.0 * self.flatness;
+      // Boost typical OpenSimplex range (~0.35) into [-1, 1] so interior relief
+      // stays clearly visible even at high flatness, while low areas flatten out.
+      let delta = (raw * 1.65).clamp(-1.0, 1.0);
+      let flat_exp = 1.0 + 2.2 * self.flatness;
       let delta_flat = delta.signum() * delta.abs().powf(flat_exp);
-      delta_flat * interior_mask
+      delta_flat * interior_mask * 0.65
     } else {
       0.0
     };
@@ -2983,6 +2990,10 @@ mod tests {
     params.tectonics.warp_strength = 0.0;
     params.tectonics.interior_amp = 0.0;
     params.tectonics.boundary_width = 0.25;
+    params.tectonics.mountain_height = 0.75;
+    params.tectonics.rift_depth = 0.45;
+    params.tectonics.flatness = 0.55;
+    params.displacement.size = 37.0;
     let plates = vec![
       Plate {
         id: 0,
