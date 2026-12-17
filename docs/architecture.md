@@ -37,10 +37,10 @@ flowchart LR
 
 | Module | Key Types | Responsibility |
 |---|---|---|
-| `src/main.rs` | `WorldPhase`, `WorldRuntime`, `async_main`, `launch_world`, `run_loop` | Initializes WebGPU, drives the `Preview` → `Playing` transition, and runs the 60 Hz fixed-timestep loop |
+| `src/main.rs` | `WorldPhase`, `WorldRuntime`, `async_main`, `launch_world`, `run_loop` | Initializes WebGPU, drives the `Builder` → `Playing` transition, and runs the 60 Hz fixed-timestep loop |
 | `src/input.rs` | `Event`, `EventQueue`, `InputState` | Captures `keydown`, `keyup`, `mousemove`, `wheel`, and `blur` into a per-frame ordered snapshot |
-| `src/ui/` | `AppState`, `WorldGeneratorState`, `WorldGeneratorUI`, `PauseMenu`, `LoadingScreen`, `FpsCounter` | Reactive `fluid` DOM overlays; writes only to state signals and never touches `Renderer` directly |
-| `src/world/` | `Planet`, `PlanetPreview`, `PlanetParams`, `Backdrop` | 3-subdivision preview globe, dual-layer terrain & water geodesic quadtrees, procedural PBR maps, lights, and Milky Way skybox |
+| `src/ui/` | `AppState`, `AppMode`, `WorldGeneratorState`, `WorldGeneratorUI`, `PauseMenu`, `LoadingScreen`, `FpsCounter` | Reactive `fluid` DOM overlays; writes only to state signals and never touches `Renderer` directly |
+| `src/world/` | `Planet`, `PlanetPreview`, `PlanetParams`, `TectonicParams`, `Backdrop` | `S=5` dual-icosphere preview globe, spherical tectonics, dual-layer terrain & water geodesic quadtrees, 4D-torus procedural maps, lights, and Milky Way skybox |
 | `src/game/` | `Player`, `Shuttle`, `MovementSpeed` | Radial planetary gravity, 2.0 m capsule character, glTF Space Shuttle, and `F` boarding/exiting |
 | `src/scene/` | `Scene`, `Group` | ID-keyed component side tables, atomic subtree insertion/extraction, and Rapier3D physics + spatial queries |
 | `src/lights/` | `Light`, `Ambient`, `Sun`, `PointLight` | Scene lights gathered each frame into the PBR `Frame` uniform block |
@@ -48,20 +48,25 @@ flowchart LR
 
 ---
 
-## Runtime Phases (`WorldPhase`)
+## Runtime Phases (`WorldPhase` & `AppMode`)
 
 `async_main` mounts `LoadingScreen`, initializes WebGPU and the static
-`"planet"` environment group (`Backdrop`, `Sun`, `Ambient`), builds a fast
-3-subdivision `PlanetPreview`, and starts `run_loop` in `WorldPhase::Preview`.
-Clicking **Launch World** spawns `launch_world` asynchronously to bake full
-`256 × 256` textures, load the shuttle and player, preload terrain and water
-quadtrees, and enter `WorldPhase::Playing`.
+`"planet"` environment group (`Backdrop`, `Sun`, `Ambient` with elevated World
+Builder fill light), builds an `S = 5` `PlanetPreview` starting in
+`AppMode::Water`, and starts `run_loop` in `WorldPhase::Builder`. Stepping to
+`AppMode::Terrain` lazily builds the terrain sphere and textures, and clicking
+**Launch** spawns `launch_world` asynchronously to hand the baked `128 × 128`
+textures to `Planet` (`PlanetPreview::into_planet`), load the shuttle and
+player, preload terrain and water quadtrees, and enter `WorldPhase::Playing`
+(`AppMode::Game`).
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Preview: Startup builds 3-subdiv<br/>PlanetPreview and sidebar UI
-    Preview --> Launching: Click Launch World<br/>save PlanetParams
-    Launching --> PlayingPaused: Bake textures, load Shuttle<br/>preload terrain and water
+    [*] --> WaterStage: Startup builds S=5 water<br/>PlanetPreview and Water UI
+    WaterStage --> TerrainStage: Click Next<br/>lazily build S=5 terrain
+    TerrainStage --> WaterStage: Click Back<br/>stash terrain Group
+    TerrainStage --> Launching: Click Launch<br/>auto-save water & terrain presets
+    Launching --> PlayingPaused: Reuse 128×128 textures, load Shuttle<br/>preload terrain and water quadtrees
     PlayingPaused --> PlayingActive: Click Resume or press P<br/>pointer lock acquired
     PlayingActive --> PlayingPaused: Press Esc or P<br/>pointer lock exited
 ```
@@ -80,12 +85,15 @@ stateDiagram-v2
   - `InputState::clear_edge_events()` runs after each physics sub-step so
     one-shot triggers (`Space`, `F`) fire at most once per rendered frame.
 - **Reactive UI (`src/ui/`):**
-  - `AppState` owns `fluid` signals for `generating` (starts `true`), `paused`
-    (starts `true`, synced to `pointerlockchange`), `fullscreen`, and window
-    `size`. Pressing `P` toggles pointer lock once `!generating`.
-  - `WorldGeneratorUI` binds 35 sliders to `WorldGeneratorState` with
-    `localStorage` save/load (`wgpu_test.planet_params.v1`) and canvas-only drag
-    orbit + scroll zoom.
+  - `AppState` owns `fluid` signals for `mode` (`AppMode::Water` →
+    `AppMode::Terrain` → `AppMode::Game`; `generating()` is `mode != Game`),
+    `paused` (starts `true`, synced to `pointerlockchange`), `fullscreen`, and
+    window `size`. Pressing `P` toggles pointer lock once in `AppMode::Game`.
+  - `WorldGeneratorUI` binds the two-stage **Water** and **Terrain** accordions
+    to `WorldGeneratorState` with independent `localStorage` JSON preset maps
+    (`world.water` and `world.terrain`), `Hide Water` / `Plates: On` toggles,
+    and canvas-only drag orbit + scroll zoom. See
+    [World Builder & Procedural Terrain](world-builder.md).
   - `PauseMenu` shows while `paused && !generating` with **Resume**,
     **Fullscreen**, **Docs** (`docs/`), and **API Docs** (`docs/api/`).
   - `FpsCounter` displays instantaneous display-synced FPS (capped at `240`)
@@ -155,7 +163,7 @@ flowchart TD
     Frame([on_animation_frame]) --> Prep["1. Drain EventQueue to InputState<br/>2. Fit Renderer and Viewport to AppState.size"]
     Prep --> Phase{"WorldPhase?"}
 
-    Phase -- "Preview" --> PrevSync["3a. PlanetPreview.sync(params)<br/>3b. Orbit drag or gentle turntable + zoom<br/>3c. Check launch request"]
+    Phase -- "Builder" --> PrevSync["3a. PlanetPreview visibility + sync(params, plates)<br/>3b. Canvas orbit drag &amp; scroll zoom<br/>3c. Check Launch request"]
     PrevSync --> Render
 
     Phase -- "Playing" --> Cam["3. Viewport.update(input, paused)"]
@@ -172,5 +180,6 @@ flowchart TD
 
 Updating `Planet` LOD **before** physics guarantees that rendered terrain
 patches and Rapier `trimesh` colliders always match on the same frame. See
-[Planet LOD & Procedural Generation](planet-lod.md) for the quadtree and
-procedural texture pipeline.
+[World Builder & Procedural Terrain](world-builder.md) for the tectonic and
+noise generation studio, and [Planet LOD & Quadtree Streaming](planet-lod.md)
+for the geodesic quadtree engine.
