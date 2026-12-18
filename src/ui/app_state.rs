@@ -8,15 +8,28 @@ use web_sys::{Event, HtmlCanvasElement, KeyboardEvent};
 
 use crate::renderer::get_window_dimension;
 
-/// Active application flow stage (`Loading -> Water -> Terrain -> Game`).
+/// Active application flow stage (`Menu -> Create (Water -> Terrain) -> Game`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AppMode {
+  /// Main menu (Create, Docs, fullscreen, and Resume once a world exists).
+  Menu,
   /// Designing ocean displacement, normal map, and material parameters.
   Water,
   /// Designing terrain displacement, normal map, albedo, and combined roughness.
   Terrain,
-  /// Full-resolution geodesic quadtree planet gameplay (with PauseMenu).
+  /// Full-resolution geodesic quadtree planet gameplay (paused shows the [`MainMenu`](crate::ui::MainMenu)).
   Game,
+}
+
+impl AppMode {
+  /// Breadcrumb label of the World Builder stage (`Water` or `Land`), if this is one.
+  pub fn create_stage_label(self) -> Option<&'static str> {
+    match self {
+      AppMode::Water => Some("Water"),
+      AppMode::Terrain => Some("Land"),
+      AppMode::Menu | AppMode::Game => None,
+    }
+  }
 }
 
 /// Reactive UI state: active [`AppMode`], pause, fullscreen and canvas size.
@@ -26,7 +39,7 @@ pub enum AppMode {
 /// changes: the [`Renderer`](crate::renderer::Renderer) and
 /// [`Viewport`](crate::renderer::Viewport) resize when [`size`](AppState::size)
 /// changes, and simulation stops while [`paused`](AppState::paused).
-/// Signals also drive the [`PauseMenu`](crate::ui::PauseMenu) and
+/// Signals also drive the [`MainMenu`](crate::ui::MainMenu), breadcrumb, and
 /// [`WorldGeneratorUI`](crate::ui::WorldGeneratorUI) markup via fluid effects.
 ///
 /// # Events handled
@@ -39,8 +52,10 @@ pub struct AppState {
   fullscreen: Rc<Signal<bool>>,
   /// Whether the game is paused. Starts `true`.
   paused: Rc<Signal<bool>>,
-  /// Current flow mode (`Water -> Terrain -> Game`). Starts in `Water`.
+  /// Current flow mode (`Menu -> Water -> Terrain -> Game`). Starts in `Menu`.
   mode: Rc<Signal<AppMode>>,
+  /// Whether a launched gameplay world exists (enables **Resume**).
+  world_ready: Rc<Signal<bool>>,
   /// Target canvas size in pixels (the window's inner size).
   size: Rc<Signal<(u32, u32)>>,
   /// Canvas to lock the pointer to on resume (a DOM element, not the renderer).
@@ -55,7 +70,8 @@ impl AppState {
     let document = Rc::new(window.document().expect("should have a document"));
     let fullscreen = context.create_signal(document.fullscreen());
     let paused = context.create_signal(true);
-    let mode = context.create_signal(AppMode::Water);
+    let mode = context.create_signal(AppMode::Menu);
+    let world_ready = context.create_signal(false);
     let size = context.create_signal(get_window_dimension());
 
     context.run(|| {
@@ -107,6 +123,7 @@ impl AppState {
       fullscreen,
       paused,
       mode,
+      world_ready,
       size,
       canvas,
     }
@@ -122,7 +139,7 @@ impl AppState {
     self.paused.value()
   }
 
-  /// Active flow stage (`Water`, `Terrain`, or `Game`).
+  /// Active flow stage (`Menu`, `Water`, `Terrain`, or `Game`).
   pub fn mode(&self) -> AppMode {
     self.mode.value()
   }
@@ -132,14 +149,48 @@ impl AppState {
     self.mode.set_if_changed(mode);
   }
 
-  /// Whether the startup World Generator UI (`Water` or `Terrain`) is active.
+  /// Whether the World Builder UI (`Water` or `Terrain`) is active.
   pub fn generating(&self) -> bool {
-    self.mode() != AppMode::Game
+    matches!(self.mode(), AppMode::Water | AppMode::Terrain)
   }
 
-  /// Exits the World Generator UI and hands over to [`AppMode::Game`] / PauseMenu.
+  /// Whether a launched gameplay world exists (it may be paused behind the menu).
+  pub fn world_ready(&self) -> bool {
+    self.world_ready.value()
+  }
+
+  /// Whether gameplay is paused (pointer unlocked) while in [`AppMode::Game`].
+  pub fn game_paused(&self) -> bool {
+    self.mode() == AppMode::Game && self.paused()
+  }
+
+  /// Whether the [`MainMenu`](crate::ui::MainMenu) overlay is visible: on the main
+  /// menu itself, or while gameplay is paused.
+  pub fn show_menu(&self) -> bool {
+    self.mode() == AppMode::Menu || self.game_paused()
+  }
+
+  /// Opens the main menu (a running world stays paused behind it).
+  pub fn open_menu(&self) {
+    self.set_mode(AppMode::Menu);
+  }
+
+  /// Opens the World Builder at its first stage (`Create / Water`). When a world
+  /// is running, the frame loop tears it down and rebuilds the preview from the
+  /// current parameters so it can be edited and relaunched.
+  pub fn create(&self) {
+    self.set_mode(AppMode::Water);
+  }
+
+  /// Exits the World Builder into [`AppMode::Game`] (paused until **Resume**).
   pub fn finish_generating(&self) {
+    self.world_ready.set_if_changed(true);
     self.mode.set_if_changed(AppMode::Game);
+  }
+
+  /// Marks the gameplay world as discarded (e.g. when re-entering the World Builder).
+  pub fn discard_world(&self) {
+    self.world_ready.set_if_changed(false);
   }
 
   /// Target canvas size `(width, height)` in pixels.
@@ -147,9 +198,14 @@ impl AppState {
     self.size.value()
   }
 
-  /// Requests pointer lock on the canvas. Must run inside a user gesture
-  /// (click handler); once granted, `pointerlockchange` unpauses.
+  /// Returns to the running world and requests pointer lock on the canvas. Must
+  /// run inside a user gesture (click handler); once granted, `pointerlockchange`
+  /// unpauses. Does nothing if no world has been launched.
   pub fn resume(&self) {
+    if !self.world_ready() {
+      return;
+    }
+    self.set_mode(AppMode::Game);
     self.canvas.request_pointer_lock();
   }
 

@@ -18,7 +18,7 @@ mod textures;
 mod viewport;
 
 pub use geometry::Geometry;
-pub use material::{Material, MaterialType, TextureSource};
+pub use material::{Material, MaterialType, ProceduralBump, TextureSource};
 #[allow(unused_imports)]
 pub use mesh::{Mesh, CUBEMAP_UNIFORM_SIZE, PBR_UNIFORM_SIZE};
 pub use textures::{Mipmapper, TextureCache};
@@ -527,6 +527,9 @@ impl Renderer {
           data.extend([c.r, c.g, c.b, c.a]);
           data.extend([mesh.metallic, mesh.roughness, mesh.normal_scale, mesh.occlusion_strength]);
           data.extend([e.r, e.g, e.b, mesh.triplanar_scale]);
+          let mut bump = mesh.bump.uniforms();
+          bump[7] = if mesh.flat_normals { 1.0 } else { 0.0 };
+          data.extend(bump);
           data
         }
       };

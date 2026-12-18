@@ -149,6 +149,18 @@ impl Viewport {
     self.collision_min_distance = distance;
   }
 
+  /// Re-centers the orbit on `center` with a world-up frame and the default
+  /// viewing angle, restoring default terrain-collision behavior (used when
+  /// returning from gameplay to the World Builder). Keeps the current distance
+  /// limits; set them afterwards as needed.
+  pub fn reset_orbit(&mut self, center: Point3<f32>) {
+    self.target = Isometry3::translation(center.x, center.y, center.z);
+    let eye: Point3<f32> = [0., 1.8, 5.].into();
+    self.view = Isometry3::look_at_rh(&eye, &Point3::origin(), &Vector3::y());
+    self.collision_min_distance = Self::DEFAULT_COLLISION_MIN_DISTANCE;
+    self.clamp_distance();
+  }
+
   /// Applies this frame's mouse input: movement orbits, wheel zooms.
   /// Ignored while `paused`.
   pub fn update(&mut self, input: &InputState, paused: bool) {
@@ -191,9 +203,10 @@ impl Viewport {
   }
 
   /// Clamps `desired_distance` into `min_distance..=max_distance` and updates
-  /// the rendered eye distance.
+  /// the rendered eye distance. Never panics while the limits are being changed
+  /// one at a time and briefly cross (`min > max`): the minimum then wins.
   fn clamp_distance(&mut self) {
-    self.desired_distance = self.desired_distance.clamp(self.min_distance, self.max_distance);
+    self.desired_distance = self.desired_distance.min(self.max_distance).max(self.min_distance);
     self.set_effective_distance(self.desired_distance);
   }
 
@@ -286,6 +299,20 @@ mod tests {
       collision_min_distance: Viewport::DEFAULT_COLLISION_MIN_DISTANCE,
       size,
     }
+  }
+
+  #[test]
+  fn crossing_distance_limits_do_not_panic() {
+    // Gameplay leaves max at 10 km; the builder then raises min above it before
+    // raising max (or in either order): clamping must not panic.
+    let mut v = test_viewport();
+    v.set_max_distance(10_000.);
+    v.set_distance(4.);
+    v.set_min_distance(11_800.);
+    assert_eq!(v.desired_distance, 11_800.);
+    v.set_max_distance(30_000.);
+    v.set_distance(25_500.);
+    assert_eq!(v.desired_distance, 25_500.);
   }
 
   #[test]

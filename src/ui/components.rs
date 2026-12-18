@@ -6,10 +6,109 @@
 //! `.rs` files statically (`@source "./**/*.rs"`), all utility class names are
 //! written out whole as string literals.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
+use fluid::{listen, ListenerOptions};
 use fluid_macro::html;
+use gloo_utils::{body, document};
 use web_sys::{Element, Event};
+
+/// Inline SVG icon markup (24×24 stroke icons drawn in `currentColor`).
+pub mod icons {
+  /// Folder-open icon used for **Load**.
+  pub const LOAD: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M3 7.5V6a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v1.5"/><path d="M3 9.5h18l-2 8.5a2 2 0 0 1-2 1.5H6a2 2 0 0 1-2-1.5z"/></svg>"#;
+  /// Trash-can icon used for **Delete**.
+  pub const DELETE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V4.5h6V7"/><path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12"/><path d="M10 11v6M14 11v6"/></svg>"#;
+  /// Check-mark icon used to confirm.
+  pub const CONFIRM: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>"#;
+  /// Cross icon used to cancel.
+  pub const CANCEL: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>"#;
+}
+
+thread_local! {
+  /// Shared floating popup element appended to `document.body` on first use.
+  static POPUP: RefCell<Option<Element>> = const { RefCell::new(None) };
+}
+
+/// Returns the shared body-level popup element, creating it on first use.
+fn popup_element() -> Option<Element> {
+  POPUP.with(|cell| {
+    if let Some(el) = cell.borrow().as_ref() {
+      return Some(el.clone());
+    }
+    let el = document().create_element("div").ok()?;
+    el.set_class_name(
+      "pointer-events-none fixed z-[60] hidden -translate-x-1/2 -translate-y-full whitespace-nowrap rounded-[var(--radius-ui)] border border-white/15 bg-black/80 px-2 py-1 text-xs font-semibold text-white shadow-lg backdrop-blur-[10px]",
+    );
+    let _ = el.set_attribute("role", "tooltip");
+    body().append_child(&el).ok()?;
+    *cell.borrow_mut() = Some(el.clone());
+    Some(el)
+  })
+}
+
+/// Shows the shared popup with `text`, centered just above `target`.
+fn show_popup(target: &Element, text: &str) {
+  let Some(el) = popup_element() else { return };
+  let rect = target.get_bounding_client_rect();
+  el.set_text_content(Some(text));
+  let _ = el.set_attribute(
+    "style",
+    &format!(
+      "left: {}px; top: {}px;",
+      rect.left() + rect.width() * 0.5,
+      rect.top() - 6.0
+    ),
+  );
+  let _ = el.class_list().remove_1("hidden");
+}
+
+/// Hides the shared popup.
+fn hide_popup() {
+  POPUP.with(|cell| {
+    if let Some(el) = cell.borrow().as_ref() {
+      let _ = el.class_list().add_1("hidden");
+    }
+  });
+}
+
+/// Attaches a floating text popup (tooltip) to `target`: shown above it on hover
+/// or keyboard focus, hidden on leave, blur, or click.
+///
+/// The popup lives on `document.body` with fixed positioning, so scrolling
+/// panels and frosted (`backdrop-filter`) ancestors never clip it. Listeners are
+/// owned by the current `fluid` owner and drop with the component.
+pub fn popup(target: &Element, text: &str) {
+  for name in ["mouseenter", "focus"] {
+    let anchor = target.clone();
+    let text = text.to_owned();
+    listen::<Event>(target, name, ListenerOptions::new(), move |_| {
+      show_popup(&anchor, &text)
+    })
+    .owned();
+  }
+  for name in ["mouseleave", "blur", "click"] {
+    listen::<Event>(target, name, ListenerOptions::new(), |_| hide_popup()).owned();
+  }
+}
+
+/// Square icon-only frosted button rendering inline SVG `icon` markup (see
+/// [`icons`]), labelled by `label` for assistive tech and in a hover [`popup`].
+pub fn icon_button(icon: &str, label: &str, on_click: impl FnMut(Event) + 'static) -> Element {
+  let aria = label.to_owned();
+  let el = html! {
+    button
+      type="button"
+      aria-label={ aria }
+      class="grid h-8 w-8 shrink-0 place-items-center p-0"
+      @click={ on_click }
+    {}
+  };
+  el.set_inner_html(icon);
+  popup(&el, label);
+  el
+}
 
 /// Frosted-glass action button with a static label.
 ///
@@ -114,16 +213,31 @@ pub fn toggle(
   }
 }
 
-/// Collapsible frosted-glass `<details open>` card with a clickable `<summary>`
-/// heading and composable child elements.
-pub fn accordion(title: &str, children: Vec<Element>) -> Element {
+/// Frosted-glass side panel grouping several [`section`]s in one card, scrolling
+/// vertically (styled `.panel-scroll` scrollbar in `src/tailwind.css`) once its
+/// content outgrows the available height. Shown only while `is_visible()` is `true`.
+pub fn panel(is_visible: impl Fn() -> bool + 'static, children: Vec<Element>) -> Element {
+  let is_visible = Rc::new(is_visible);
+  let show = is_visible.clone();
+  let hide = is_visible;
+  html! {
+    div
+      class="panel-scroll pointer-events-auto min-h-0 flex-col divide-y divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-white/20 px-3 backdrop-blur-[10px]"
+      class:flex={ move || show() }
+      class:hidden={ move || !hide() }
+    {
+      { children }
+    }
+  }
+}
+
+/// Non-collapsible titled group of controls inside a [`panel`], headed by a
+/// static label and separated from neighboring sections by a divider.
+pub fn section(title: &str, children: Vec<Element>) -> Element {
   let title = title.to_owned();
   html! {
-    details
-      open={ true }
-      class="pointer-events-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-white/20 p-2.5 backdrop-blur-[10px]"
-    {
-      summary class="cursor-pointer select-none text-sm font-semibold text-white" {
+    div class="py-3" {
+      h2 class="select-none text-xs font-semibold uppercase tracking-wider text-white/60" {
         { title }
       }
       { children }

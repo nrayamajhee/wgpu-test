@@ -3,9 +3,9 @@
 //! tectonic plates, normal maps, albedo, and combined roughness on a live
 //! 3-subdivision preview.
 //!
-//! Flow: `Loading -> Water -> Terrain -> Game`.
-//! Saved presets are stored in browser `localStorage` as JSON maps (`id -> config`)
-//! under `world.water` and `world.terrain`.
+//! Flow: `Menu -> Create (Water -> Land) -> Game`.
+//! Worlds are saved whole (water and land together) under a name, in browser
+//! `localStorage` as one JSON map (`name -> PlanetParams`) under `world.saves`.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -16,52 +16,57 @@ use fluid_macro::html;
 use gloo_utils::window;
 use serde::{de::DeserializeOwned, Serialize};
 use wasm_bindgen::JsCast;
-use web_sys::{Element, Event, HtmlCanvasElement, HtmlInputElement, MouseEvent, WheelEvent};
+use web_sys::{
+  Element, Event, HtmlCanvasElement, HtmlInputElement, KeyboardEvent, MouseEvent, WheelEvent,
+};
 
-use crate::ui::{accordion, button, reactive_button, toggle, AppMode, AppState};
-use crate::world::{NoiseParams, Planet, PlanetParams, TerrainParams, WaterParams};
+use crate::ui::{
+  breadcrumb, button, icon_button, icons, panel, reactive_button, section, toggle, AppMode,
+  AppState,
+};
+use crate::world::{BumpParams, NoiseParams, Planet, PlanetParams, TerrainParams, WaterParams};
 
-/// `localStorage` key storing the map of saved [`WaterParams`] (`id -> config`).
+/// `localStorage` key storing the map of saved worlds (`name -> PlanetParams`).
+const WORLDS_STORAGE_KEY: &str = "world.saves";
+
+/// `localStorage` key storing the name of the last launched world.
+const LAST_WORLD_NAME_STORAGE_KEY: &str = "world.last_name";
+
+/// Legacy `localStorage` key holding the full [`PlanetParams`] of the last
+/// launched world, from before worlds were saved by name.
+const LEGACY_LAST_WORLD_STORAGE_KEY: &str = "world.last";
+
+/// Name given to the world migrated from [`LEGACY_LAST_WORLD_STORAGE_KEY`].
+const LEGACY_WORLD_NAME: &str = "Last World";
+
+/// Reads one JSON value from browser `localStorage`, or `None` if absent or invalid.
 #[cfg(target_arch = "wasm32")]
-const WATER_STORAGE_KEY: &str = "world.water";
-
-/// `localStorage` key storing the map of saved [`TerrainParams`] (`id -> config`).
-#[cfg(target_arch = "wasm32")]
-const TERRAIN_STORAGE_KEY: &str = "world.terrain";
-
-/// Reads a JSON map (`id -> T`) from browser `localStorage`, returning an empty
-/// map if the key is absent or invalid.
-#[cfg(target_arch = "wasm32")]
-fn read_save_map<T: DeserializeOwned>(key: &str) -> BTreeMap<String, T> {
-  let Some(Ok(Some(storage))) = Some(window().local_storage()) else {
-    return BTreeMap::new();
-  };
-  let Ok(Some(raw)) = storage.get_item(key) else {
-    return BTreeMap::new();
-  };
-  serde_json::from_str(&raw).unwrap_or_default()
+fn read_json<T: DeserializeOwned>(key: &str) -> Option<T> {
+  let storage = window().local_storage().ok()??;
+  let raw = storage.get_item(key).ok()??;
+  serde_json::from_str(&raw).ok()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read_save_map<T: DeserializeOwned>(_key: &str) -> BTreeMap<String, T> {
-  BTreeMap::new()
+fn read_json<T: DeserializeOwned>(_key: &str) -> Option<T> {
+  None
 }
 
-/// Persists a JSON map (`id -> T`) to browser `localStorage`.
+/// Persists one JSON value to browser `localStorage`.
 #[cfg(target_arch = "wasm32")]
-fn write_save_map<T: Serialize>(key: &str, map: &BTreeMap<String, T>) {
+fn write_json<T: Serialize>(key: &str, value: &T) {
   let Ok(Some(storage)) = window().local_storage() else {
     return;
   };
-  if let Ok(json) = serde_json::to_string(map) {
+  if let Ok(json) = serde_json::to_string(value) {
     let _ = storage.set_item(key, &json);
   }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn write_save_map<T: Serialize>(_key: &str, _map: &BTreeMap<String, T>) {}
+fn write_json<T: Serialize>(_key: &str, _value: &T) {}
 
-/// Generates a short unique preset identifier such as `water-3f9a1c0b` or `terrain-7e2b4d11`.
+/// Generates a short unique world name such as `world-3f9a1c0b`.
 #[cfg(target_arch = "wasm32")]
 fn generate_id<T>(prefix: &str, existing: &BTreeMap<String, T>, _nonce: &Cell<u32>) -> String {
   loop {
@@ -85,14 +90,20 @@ fn generate_id<T>(prefix: &str, existing: &BTreeMap<String, T>, nonce: &Cell<u32
   }
 }
 
-/// Reactive store holding the live [`PlanetParams`], per-layer `localStorage`
-/// save maps (`world.water`, `world.terrain`), preview display toggles, launch
-/// trigger, and canvas-only orbit drag state for the World Generator preview.
+/// Reactive store holding the live [`PlanetParams`], the named saved worlds
+/// (`world.saves`), preview display toggles, launch trigger, and canvas-only
+/// orbit drag state for the World Generator preview.
 pub struct WorldGeneratorState {
   ctx: Context,
   params: Rc<Signal<PlanetParams>>,
-  water_saves: Rc<Signal<BTreeMap<String, WaterParams>>>,
-  terrain_saves: Rc<Signal<BTreeMap<String, TerrainParams>>>,
+  /// Saved worlds (`name -> PlanetParams`, water and land together).
+  worlds: Rc<Signal<BTreeMap<String, PlanetParams>>>,
+  /// Name of the world last loaded or saved (the "current world").
+  active_world: Rc<Signal<Option<String>>>,
+  /// Open save form's default world name, if the form is open.
+  save_draft: Rc<Signal<Option<String>>>,
+  /// Name of the last launched world, whose settings the menu backdrop shows.
+  last_world: Rc<Signal<Option<String>>>,
   hide_water_in_terrain: Rc<Signal<bool>>,
   show_plates_debug: Rc<Signal<bool>>,
   launch_requested: Cell<bool>,
@@ -104,26 +115,39 @@ pub struct WorldGeneratorState {
 }
 
 impl WorldGeneratorState {
-  /// Creates the generator state initialized with [`PlanetParams::default`]
-  /// and loads any existing `world.water` and `world.terrain` save maps from
-  /// `localStorage`.
+  /// Creates the generator state from the saved worlds in `localStorage`,
+  /// starting from the last launched world when there is one (else defaults).
+  ///
+  /// On first run after the switch to named worlds, the legacy last launched
+  /// world (`world.last`) is kept as a world named `Last World`. The old
+  /// per-layer `world.water` / `world.terrain` presets are left untouched.
   pub fn new(ctx: &Context) -> Self {
-    #[cfg(target_arch = "wasm32")]
-    let (water_saves, terrain_saves) = (
-      read_save_map::<WaterParams>(WATER_STORAGE_KEY),
-      read_save_map::<TerrainParams>(TERRAIN_STORAGE_KEY),
-    );
-    #[cfg(not(target_arch = "wasm32"))]
-    let (water_saves, terrain_saves) = (
-      read_save_map::<WaterParams>("world.water"),
-      read_save_map::<TerrainParams>("world.terrain"),
-    );
+    let (worlds, last_name) = match read_json::<BTreeMap<String, PlanetParams>>(WORLDS_STORAGE_KEY) {
+      Some(worlds) => (worlds, read_json::<String>(LAST_WORLD_NAME_STORAGE_KEY)),
+      None => {
+        let mut worlds = BTreeMap::new();
+        let mut last = None;
+        if let Some(legacy) = read_json::<PlanetParams>(LEGACY_LAST_WORLD_STORAGE_KEY) {
+          worlds.insert(LEGACY_WORLD_NAME.to_owned(), legacy);
+          last = Some(LEGACY_WORLD_NAME.to_owned());
+          write_json(WORLDS_STORAGE_KEY, &worlds);
+          write_json(LAST_WORLD_NAME_STORAGE_KEY, &last);
+        }
+        (worlds, last)
+      }
+    };
+    let last_name = last_name.filter(|name| worlds.contains_key(name));
+    let initial = last_name.as_ref().and_then(|name| worlds.get(name).cloned());
 
     Self {
       ctx: ctx.clone(),
-      params: ctx.create_signal(PlanetParams::default()),
-      water_saves: ctx.create_signal(water_saves),
-      terrain_saves: ctx.create_signal(terrain_saves),
+      // Start from the last launched world when there is one, so the menu backdrop
+      // and the World Builder both show its full water and land configuration.
+      params: ctx.create_signal(initial.unwrap_or_default()),
+      worlds: ctx.create_signal(worlds),
+      active_world: ctx.create_signal(last_name.clone()),
+      save_draft: ctx.create_signal(None),
+      last_world: ctx.create_signal(last_name),
       hide_water_in_terrain: ctx.create_signal(false),
       show_plates_debug: ctx.create_signal(false),
       launch_requested: Cell::new(false),
@@ -193,94 +217,106 @@ impl WorldGeneratorState {
     self.params.update(f);
   }
 
-  /// Saved water configurations (`id -> WaterParams`).
-  pub fn water_saves(&self) -> BTreeMap<String, WaterParams> {
-    self.water_saves.cloned()
+  /// Saved worlds (`name -> PlanetParams`).
+  #[cfg(test)]
+  pub fn worlds(&self) -> BTreeMap<String, PlanetParams> {
+    self.worlds.cloned()
   }
 
-  /// Saved terrain configurations (`id -> TerrainParams`).
-  pub fn terrain_saves(&self) -> BTreeMap<String, TerrainParams> {
-    self.terrain_saves.cloned()
+  /// Saved world names, sorted.
+  pub fn world_names(&self) -> Vec<String> {
+    self.worlds.with(|w| w.keys().cloned().collect())
   }
 
-  /// Saves the active layer's configuration under a new unique key in
-  /// `world.water` or `world.terrain` and returns the generated ID.
-  pub fn save_for(&self, mode: AppMode) -> Option<String> {
-    match mode {
-      AppMode::Water => {
-        let mut map = self.water_saves.cloned();
-        let id = generate_id("water", &map, &self.id_nonce);
-        map.insert(id.clone(), self.params.with(|p| p.water.clone()));
-        #[cfg(target_arch = "wasm32")]
-        write_save_map(WATER_STORAGE_KEY, &map);
-        #[cfg(not(target_arch = "wasm32"))]
-        write_save_map("world.water", &map);
-        self.water_saves.set(map);
-        Some(id)
-      }
-      AppMode::Terrain => {
-        let mut map = self.terrain_saves.cloned();
-        let id = generate_id("terrain", &map, &self.id_nonce);
-        map.insert(id.clone(), self.params.with(|p| p.terrain.clone()));
-        #[cfg(target_arch = "wasm32")]
-        write_save_map(TERRAIN_STORAGE_KEY, &map);
-        #[cfg(not(target_arch = "wasm32"))]
-        write_save_map("world.terrain", &map);
-        self.terrain_saves.set(map);
-        Some(id)
-      }
-      AppMode::Game => None,
-    }
+  /// Whether any world is saved.
+  pub fn has_worlds(&self) -> bool {
+    self.worlds.with(|w| !w.is_empty())
   }
 
-  /// Loads a saved water preset by `id` into `params.water`.
-  pub fn load_water(&self, id: &str) -> bool {
-    if let Some(cfg) = self.water_saves.with(|m| m.get(id).cloned()) {
-      self.update(|p| p.water = cfg);
-      true
+  /// Name of the world last loaded or saved, if any.
+  pub fn active_world(&self) -> Option<String> {
+    self.active_world.cloned()
+  }
+
+  /// Name of the last launched world, if it is still saved.
+  pub fn last_world(&self) -> Option<String> {
+    self.last_world.cloned()
+  }
+
+  /// Default name offered when saving: the current world's name (so saving
+  /// updates it), or a fresh unique name such as `world-3f9a1c0b`.
+  pub fn default_save_name(&self) -> String {
+    self.active_world().unwrap_or_else(|| self.fresh_save_name())
+  }
+
+  fn fresh_save_name(&self) -> String {
+    self.worlds.with(|w| generate_id("world", w, &self.id_nonce))
+  }
+
+  fn persist_worlds(&self, worlds: BTreeMap<String, PlanetParams>) {
+    write_json(WORLDS_STORAGE_KEY, &worlds);
+    self.worlds.set(worlds);
+  }
+
+  /// Opens the save form, prefilled with [`Self::default_save_name`].
+  pub fn begin_save(&self) {
+    self.save_draft.set(Some(self.default_save_name()));
+  }
+
+  /// Closes the save form without saving.
+  pub fn cancel_save(&self) {
+    self.save_draft.set_if_changed(None);
+  }
+
+  /// The open save form's default name, if the form is open.
+  pub fn save_draft(&self) -> Option<String> {
+    self.save_draft.cloned()
+  }
+
+  /// Saves the whole world (water and land) as `name` (trimmed; blank falls
+  /// back to [`Self::default_save_name`]), overwriting a world of the same
+  /// name. Marks it as the current world, closes the save form, and returns
+  /// the saved name.
+  pub fn save_named(&self, name: &str) -> String {
+    let trimmed = name.trim();
+    let name = if trimmed.is_empty() {
+      self.default_save_name()
     } else {
-      false
-    }
+      trimmed.to_owned()
+    };
+    let mut worlds = self.worlds.cloned();
+    worlds.insert(name.clone(), self.params.cloned());
+    self.persist_worlds(worlds);
+    self.active_world.set(Some(name.clone()));
+    self.cancel_save();
+    name
   }
 
-  /// Deletes a saved water preset by `id` and persists `world.water`.
-  pub fn delete_water(&self, id: &str) -> bool {
-    let mut map = self.water_saves.cloned();
-    if map.remove(id).is_some() {
-      #[cfg(target_arch = "wasm32")]
-      write_save_map(WATER_STORAGE_KEY, &map);
-      #[cfg(not(target_arch = "wasm32"))]
-      write_save_map("world.water", &map);
-      self.water_saves.set(map);
-      true
-    } else {
-      false
-    }
+  /// Loads the saved world `name` (water and land) into the builder.
+  pub fn load_world(&self, name: &str) -> bool {
+    let Some(world) = self.worlds.with(|w| w.get(name).cloned()) else {
+      return false;
+    };
+    self.update(|p| *p = world);
+    self.active_world.set(Some(name.to_owned()));
+    true
   }
 
-  /// Loads a saved terrain preset by `id` into `params.terrain`.
-  pub fn load_terrain(&self, id: &str) -> bool {
-    if let Some(cfg) = self.terrain_saves.with(|m| m.get(id).cloned()) {
-      self.update(|p| p.terrain = cfg);
-      true
-    } else {
-      false
+  /// Deletes the saved world `name`.
+  pub fn delete_world(&self, name: &str) -> bool {
+    let mut worlds = self.worlds.cloned();
+    if worlds.remove(name).is_none() {
+      return false;
     }
-  }
-
-  /// Deletes a saved terrain preset by `id` and persists `world.terrain`.
-  pub fn delete_terrain(&self, id: &str) -> bool {
-    let mut map = self.terrain_saves.cloned();
-    if map.remove(id).is_some() {
-      #[cfg(target_arch = "wasm32")]
-      write_save_map(TERRAIN_STORAGE_KEY, &map);
-      #[cfg(not(target_arch = "wasm32"))]
-      write_save_map("world.terrain", &map);
-      self.terrain_saves.set(map);
-      true
-    } else {
-      false
+    self.persist_worlds(worlds);
+    if self.active_world.with(|a| a.as_deref() == Some(name)) {
+      self.active_world.set(None);
     }
+    if self.last_world.with(|l| l.as_deref() == Some(name)) {
+      self.last_world.set(None);
+      write_json(LAST_WORLD_NAME_STORAGE_KEY, &None::<String>);
+    }
+    true
   }
 
   /// Rolls fresh deterministic-hash seeds for the active layer (`Water` or `Terrain`).
@@ -297,7 +333,7 @@ impl WorldGeneratorState {
         self.seed_nonce.set(n);
         self.update(|p| {
           p.water.displacement.seed = seed;
-          p.water.normal.seed = norm;
+          p.water.bump.noise.seed = norm;
         });
       }
       AppMode::Terrain => {
@@ -308,12 +344,12 @@ impl WorldGeneratorState {
         self.seed_nonce.set(n);
         self.update(|p| {
           p.terrain.tectonics.seed = plate_seed;
-          p.terrain.displacement.seed = seed;
+          p.terrain.tectonics.ridge.seed = seed;
           p.terrain.albedo_noise.seed = albedo;
-          p.terrain.normal.seed = norm;
+          p.terrain.bump.noise.seed = norm;
         });
       }
-      AppMode::Game => {}
+      AppMode::Menu | AppMode::Game => {}
     }
   }
 
@@ -342,28 +378,48 @@ impl WorldGeneratorState {
     match mode {
       AppMode::Water => self.update(|p| p.water = WaterParams::default()),
       AppMode::Terrain => self.update(|p| p.terrain = TerrainParams::default()),
-      AppMode::Game => {}
+      AppMode::Menu | AppMode::Game => {}
     }
   }
 
-  /// Saves both the current water and terrain configs to `localStorage`
-  /// (`world.water` and `world.terrain`, skipping exact duplicates) and marks
-  /// that the user clicked **Launch** to transition into full gameplay.
+  /// Requests a launch into full gameplay with the current settings, saving
+  /// them first: as the current world when it is unchanged, else as a new
+  /// world under a fresh name (never silently overwriting a named world).
+  /// Remembers it as the last launched world.
   pub fn request_launch(&self) {
     let cur = self.params.cloned();
-    if !self
-      .water_saves
-      .with(|saves| saves.values().any(|saved| saved == &cur.water))
-    {
-      self.save_for(AppMode::Water);
-    }
-    if !self
-      .terrain_saves
-      .with(|saves| saves.values().any(|saved| saved == &cur.terrain))
-    {
-      self.save_for(AppMode::Terrain);
-    }
+    let unchanged = self
+      .active_world()
+      .filter(|name| self.worlds.with(|w| w.get(name) == Some(&cur)));
+    let name = match unchanged.or_else(|| {
+      self.worlds.with(|w| w.iter().find(|(_, world)| **world == cur).map(|(n, _)| n.clone()))
+    }) {
+      Some(name) => {
+        self.active_world.set(Some(name.clone()));
+        name
+      }
+      None => self.save_named(&self.fresh_save_name()),
+    };
+    self.cancel_save();
+    write_json(LAST_WORLD_NAME_STORAGE_KEY, &Some(&name));
+    self.last_world.set(Some(name));
     self.launch_requested.set(true);
+  }
+
+  /// Whether a previously launched world is remembered (the menu backdrop then
+  /// shows it with land).
+  pub fn has_saved_world(&self) -> bool {
+    self.last_world.with(Option::is_some)
+  }
+
+  /// Loads the saved world `name` and launches it, skipping the World Builder.
+  /// Returns `false` if no such world is saved.
+  pub fn launch_world(&self, name: &str) -> bool {
+    if !self.load_world(name) {
+      return false;
+    }
+    self.request_launch();
+    true
   }
 
   /// Consumes and returns any pending launch request.
@@ -398,8 +454,8 @@ pub struct WorldGeneratorUI;
 
 impl WorldGeneratorUI {
   /// Builds the top bar (title left, FPS right) and the World Generator overlay
-  /// (accordions below the top bar, saved preset list on bottom left, actions
-  /// along the bottom bar), all owned by `ctx`. Append both elements to
+  /// (one scrollable section panel per side below the top bar, saved preset list
+  /// on bottom left, actions along the bottom bar), all owned by `ctx`. Append both elements to
   /// `document.body`.
   pub fn new(
     ctx: &Context,
@@ -408,24 +464,22 @@ impl WorldGeneratorUI {
     fps_element: Element,
   ) -> (Element, Element) {
     ctx.run(|| {
-      // --- Top Panel (mode title on left, FPS counter on right) ---
-      let title_app = app_state.clone();
+      // --- Top Panel (navigation breadcrumb on left, FPS counter on right) ---
       let top_bar = html! {
         header class="pointer-events-none fixed inset-x-0 top-0 z-30 flex h-16 items-center justify-between px-5" {
-          h1 class="select-none text-3xl font-bold tracking-tight text-white" {
-            #text{ |title_app| match title_app.mode() {
-              AppMode::Water => "Water",
-              AppMode::Terrain => "Terrain",
-              AppMode::Game => "",
-            } }
-          }
-          div { { fps_element } }
+          { breadcrumb(app_state) }
+          div class="ml-auto" { { fps_element } }
         }
       };
 
-      // --- Water Mode Accordions ---
+      // --- Water Mode Sections ---
       let mut water_disp_controls =
-        Self::noise_controls(state, |p| &p.water.displacement, |p| &mut p.water.displacement);
+        Self::noise_controls(
+          state,
+          NoiseDomain::Planet,
+          |p| &p.water.displacement,
+          |p| &mut p.water.displacement,
+        );
       water_disp_controls.push(Self::slider(
         state,
         SliderSpec {
@@ -444,25 +498,27 @@ impl WorldGeneratorUI {
         |p| p.water.flat_shading,
         |p, flat| p.water.flat_shading = flat,
       ));
-      let water_disp = accordion("Displacement", water_disp_controls);
+      let water_disp = section("Displacement", water_disp_controls);
 
-      let mut water_normal_controls =
-        Self::noise_controls(state, |p| &p.water.normal, |p| &mut p.water.normal);
-      water_normal_controls.push(Self::slider(
+      let water_normal_controls = Self::bump_controls(
         state,
-        SliderSpec {
-          label: "Strength",
-          min: 0.,
-          max: 1.5,
-          step: 0.05,
-          decimals: 2,
-          get: |p| p.water.normal_scale as f64,
-          set: |p, v| p.water.normal_scale = v.clamp(0., 1.5) as f32,
-        },
-      ));
-      let water_normal = accordion("Normal", water_normal_controls);
+        |p| &p.water.bump,
+        |p| &mut p.water.bump,
+        |p| &p.water.bump.noise,
+        |p| &mut p.water.bump.noise,
+      );
+      let water_normal = section(
+        "Normal",
+        Self::enable_toggle(
+          state,
+          "Water normal map",
+          |p| p.water.normal_enabled,
+          |p, on| p.water.normal_enabled = on,
+          water_normal_controls,
+        ),
+      );
 
-      let water_material = accordion(
+      let water_material = section(
         "Material",
         vec![
           Self::slider(
@@ -492,9 +548,10 @@ impl WorldGeneratorUI {
         ],
       );
 
-      // --- Terrain Mode Accordions ---
-      let terrain_tectonics = accordion(
-        "Tectonics",
+      // --- Terrain Mode Sections ---
+      // Tier 1: Voronoi plate boundary mask (where ridges, rifts, and trenches form).
+      let terrain_boundaries = section(
+        "Plate Boundaries",
         vec![
           Self::number_field(
             state,
@@ -506,6 +563,42 @@ impl WorldGeneratorUI {
             },
             |p| p.terrain.tectonics.seed as f64,
             |p, v| p.terrain.tectonics.seed = v.round().max(0.) as u32,
+          ),
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Edge Twist",
+              min: 0.0,
+              max: 1.0,
+              step: 0.01,
+              decimals: 2,
+              get: |p| p.terrain.tectonics.edge_twist as f64,
+              set: |p, v| p.terrain.tectonics.edge_twist = v.clamp(0.0, 1.0) as f32,
+            },
+          ),
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Boundary Size",
+              min: 0.04,
+              max: 0.45,
+              step: 0.01,
+              decimals: 2,
+              get: |p| p.terrain.tectonics.boundary_width as f64,
+              set: |p, v| p.terrain.tectonics.boundary_width = v.clamp(0.04, 0.45) as f32,
+            },
+          ),
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Tilt",
+              min: 0.0,
+              max: 1.0,
+              step: 0.01,
+              decimals: 2,
+              get: |p| p.terrain.tectonics.tilt as f64,
+              set: |p, v| p.terrain.tectonics.tilt = v.clamp(0.0, 1.0) as f32,
+            },
           ),
           Self::slider(
             state,
@@ -531,136 +624,83 @@ impl WorldGeneratorUI {
               set: |p, v| p.terrain.tectonics.land_ratio = v.clamp(0.0, 1.0) as f32,
             },
           ),
-          Self::slider(
+        ],
+      );
+
+      // Tier 2: ridged noise inside the boundary mask (bumps and holes).
+      let mut terrain_ridge_controls = Self::noise_controls(
+        state,
+        NoiseDomain::Planet,
+        |p| &p.terrain.tectonics.ridge,
+        |p| &mut p.terrain.tectonics.ridge,
+      );
+      terrain_ridge_controls.push(Self::slider(
+        state,
+        SliderSpec {
+          label: "Mountain Height",
+          min: 0.0,
+          max: 1.0,
+          step: 0.05,
+          decimals: 2,
+          get: |p| p.terrain.tectonics.mountain_height as f64,
+          set: |p, v| p.terrain.tectonics.mountain_height = v.clamp(0.0, 1.0) as f32,
+        },
+      ));
+      terrain_ridge_controls.push(Self::slider(
+        state,
+        SliderSpec {
+          label: "Rift Depth",
+          min: 0.0,
+          max: 1.0,
+          step: 0.05,
+          decimals: 2,
+          get: |p| p.terrain.tectonics.rift_depth as f64,
+          set: |p, v| p.terrain.tectonics.rift_depth = v.clamp(0.0, 1.0) as f32,
+        },
+      ));
+      let terrain_ridges = section("Boundary Ridges", terrain_ridge_controls);
+
+      let terrain_disp = section(
+        "Displacement",
+        vec![
+          Self::size_slider(
             state,
-            SliderSpec {
-              label: "Boundary Warp",
-              min: 0.0,
-              max: 0.5,
-              step: 0.01,
-              decimals: 2,
-              get: |p| p.terrain.tectonics.warp_strength as f64,
-              set: |p, v| p.terrain.tectonics.warp_strength = v.clamp(0.0, 0.5) as f32,
-            },
+            "Strength",
+            (10.0, 5000.0),
+            |p| p.terrain.displacement_amp * Planet::RADIUS as f64,
+            |p, v| p.terrain.displacement_amp = v / Planet::RADIUS as f64,
+            |_, m| format_distance(m),
           ),
-          Self::slider(
+          Self::shading_toggle(
             state,
-            SliderSpec {
-              label: "Warp Size",
-              min: 4.0,
-              max: 64.0,
-              step: 1.0,
-              decimals: 0,
-              get: |p| p.terrain.tectonics.warp_size,
-              set: |p, v| p.terrain.tectonics.warp_size = v.clamp(4.0, 64.0),
-            },
-          ),
-          Self::slider(
-            state,
-            SliderSpec {
-              label: "Boundary Width",
-              min: 0.04,
-              max: 0.45,
-              step: 0.01,
-              decimals: 2,
-              get: |p| p.terrain.tectonics.boundary_width as f64,
-              set: |p, v| p.terrain.tectonics.boundary_width = v.clamp(0.04, 0.45) as f32,
-            },
-          ),
-          Self::slider(
-            state,
-            SliderSpec {
-              label: "Mountain Height",
-              min: 0.0,
-              max: 1.2,
-              step: 0.05,
-              decimals: 2,
-              get: |p| p.terrain.tectonics.mountain_height as f64,
-              set: |p, v| p.terrain.tectonics.mountain_height = v.clamp(0.0, 1.2) as f32,
-            },
-          ),
-          Self::slider(
-            state,
-            SliderSpec {
-              label: "Rift Depth",
-              min: 0.0,
-              max: 1.0,
-              step: 0.05,
-              decimals: 2,
-              get: |p| p.terrain.tectonics.rift_depth as f64,
-              set: |p, v| p.terrain.tectonics.rift_depth = v.clamp(0.0, 1.0) as f32,
-            },
-          ),
-          Self::slider(
-            state,
-            SliderSpec {
-              label: "Flatness",
-              min: 0.0,
-              max: 1.0,
-              step: 0.02,
-              decimals: 2,
-              get: |p| p.terrain.tectonics.flatness as f64,
-              set: |p, v| p.terrain.tectonics.flatness = v.clamp(0.0, 1.0) as f32,
-            },
-          ),
-          Self::slider(
-            state,
-            SliderSpec {
-              label: "Interior Noise",
-              min: 0.0,
-              max: 1.0,
-              step: 0.02,
-              decimals: 2,
-              get: |p| p.terrain.tectonics.interior_amp as f64,
-              set: |p, v| p.terrain.tectonics.interior_amp = v.clamp(0.0, 1.0) as f32,
-            },
+            "Terrain shading mode",
+            |p| p.terrain.flat_shading,
+            |p, flat| p.terrain.flat_shading = flat,
           ),
         ],
       );
 
-      let mut terrain_disp_controls = Self::noise_controls(
+      let terrain_normal_controls = Self::bump_controls(
         state,
-        |p| &p.terrain.displacement,
-        |p| &mut p.terrain.displacement,
+        |p| &p.terrain.bump,
+        |p| &mut p.terrain.bump,
+        |p| &p.terrain.bump.noise,
+        |p| &mut p.terrain.bump.noise,
       );
-      terrain_disp_controls.push(Self::slider(
-        state,
-        SliderSpec {
-          label: "Strength",
-          min: 0.,
-          max: 2000.,
-          step: 10.,
-          decimals: 0,
-          get: |p| p.terrain.displacement_amp * Planet::RADIUS as f64,
-          set: |p, v| p.terrain.displacement_amp = v.clamp(0., 2000.) / Planet::RADIUS as f64,
-        },
-      ));
-      terrain_disp_controls.push(Self::shading_toggle(
-        state,
-        "Terrain shading mode",
-        |p| p.terrain.flat_shading,
-        |p, flat| p.terrain.flat_shading = flat,
-      ));
-      let terrain_disp = accordion("Displacement", terrain_disp_controls);
-
-      let mut terrain_normal_controls =
-        Self::noise_controls(state, |p| &p.terrain.normal, |p| &mut p.terrain.normal);
-      terrain_normal_controls.push(Self::slider(
-        state,
-        SliderSpec {
-          label: "Strength",
-          min: 0.,
-          max: 2.,
-          step: 0.05,
-          decimals: 2,
-          get: |p| p.terrain.normal_scale as f64,
-          set: |p, v| p.terrain.normal_scale = v.clamp(0., 2.) as f32,
-        },
-      ));
-      let terrain_normal = accordion("Normal", terrain_normal_controls);
+      let terrain_normal = section(
+        "Normal",
+        Self::enable_toggle(
+          state,
+          "Terrain normal map",
+          |p| p.terrain.normal_enabled,
+          |p, on| p.terrain.normal_enabled = on,
+          terrain_normal_controls,
+        ),
+      );
 
       let mut terrain_albedo_noise_controls = Self::noise_controls(
         state,
+        NoiseDomain::Texture(terrain_tile_m),
         |p| &p.terrain.albedo_noise,
         |p| &mut p.terrain.albedo_noise,
       );
@@ -676,18 +716,27 @@ impl WorldGeneratorUI {
           set: |p, v| p.terrain.albedo_strength = v.clamp(0., 1.) as f32,
         },
       ));
-      let terrain_albedo_noise = accordion("Albedo Noise", terrain_albedo_noise_controls);
+      let terrain_albedo_noise = section(
+        "Albedo Texture",
+        Self::enable_toggle(
+          state,
+          "Terrain albedo texture",
+          |p| p.terrain.albedo_enabled,
+          |p, on| p.terrain.albedo_enabled = on,
+          terrain_albedo_noise_controls,
+        ),
+      );
 
-      let terrain_albedo = accordion("Albedo", Self::terrain_palette_controls(state));
+      let terrain_albedo = section("Albedo", Self::terrain_palette_controls(state));
 
-      let mut terrain_rough_controls = Self::biome_pbr_sliders(
+      let mut terrain_rough_layered = Self::biome_pbr_sliders(
         state,
         0.04,
         1.0,
         |s| s.roughness as f64,
         |s, v| s.roughness = v.clamp(0.04, 1.0) as f32,
       );
-      terrain_rough_controls.push(Self::slider(
+      terrain_rough_layered.push(Self::slider(
         state,
         SliderSpec {
           label: "Blend",
@@ -699,16 +748,39 @@ impl WorldGeneratorUI {
           set: |p, v| p.terrain.roughness_blend = v.clamp(0.0, 1.0) as f32,
         },
       ));
-      let terrain_roughness = accordion("Roughness", terrain_rough_controls);
+      let terrain_roughness = section(
+        "Roughness",
+        Self::mode_toggle(
+          state,
+          "Mode",
+          "Terrain roughness mode",
+          ("Single", "Layered"),
+          |p| p.terrain.roughness_layered,
+          |p, layered| p.terrain.roughness_layered = layered,
+          vec![Self::slider(
+            state,
+            SliderSpec {
+              label: "Roughness",
+              min: 0.04,
+              max: 1.0,
+              step: 0.02,
+              decimals: 2,
+              get: |p| p.terrain.roughness as f64,
+              set: |p, v| p.terrain.roughness = v.clamp(0.04, 1.0) as f32,
+            },
+          )],
+          terrain_rough_layered,
+        ),
+      );
 
-      let mut terrain_metallic_controls = Self::biome_pbr_sliders(
+      let mut terrain_metallic_layered = Self::biome_pbr_sliders(
         state,
         0.0,
         1.0,
         |s| s.metallic as f64,
         |s, v| s.metallic = v.clamp(0.0, 1.0) as f32,
       );
-      terrain_metallic_controls.push(Self::slider(
+      terrain_metallic_layered.push(Self::slider(
         state,
         SliderSpec {
           label: "Blend",
@@ -720,26 +792,45 @@ impl WorldGeneratorUI {
           set: |p, v| p.terrain.metallic_blend = v.clamp(0.0, 1.0) as f32,
         },
       ));
-      let terrain_metallic = accordion("Metallic", terrain_metallic_controls);
+      let terrain_metallic = section(
+        "Metallic",
+        Self::mode_toggle(
+          state,
+          "Mode",
+          "Terrain metallic mode",
+          ("Single", "Layered"),
+          |p| p.terrain.metallic_layered,
+          |p, layered| p.terrain.metallic_layered = layered,
+          vec![Self::slider(
+            state,
+            SliderSpec {
+              label: "Metallic",
+              min: 0.0,
+              max: 1.0,
+              step: 0.02,
+              decimals: 2,
+              get: |p| p.terrain.metallic as f64,
+              set: |p, v| p.terrain.metallic = v.clamp(0.0, 1.0) as f32,
+            },
+          )],
+          terrain_metallic_layered,
+        ),
+      );
 
       // --- Reactive bindings for overlay visibility, mode groups, saves & bottom actions ---
       let overlay_show = app_state.clone();
       let overlay_hide = app_state.clone();
-      let wl_show = app_state.clone();
-      let wl_hide = app_state.clone();
-      let tl_show = app_state.clone();
-      let tl_hide = app_state.clone();
-      let wr_show = app_state.clone();
-      let wr_hide = app_state.clone();
-      let tr_show = app_state.clone();
-      let tr_hide = app_state.clone();
-      let saves_app = app_state.clone();
+      let water_left_app = app_state.clone();
+      let terrain_left_app = app_state.clone();
+      let water_right_app = app_state.clone();
+      let terrain_right_app = app_state.clone();
       let saves_state = state.clone();
       let save_row_state = state.clone();
+      let card_show_state = state.clone();
+      let card_hide_state = state.clone();
+      let form_state = state.clone();
 
-      let save_app = app_state.clone();
       let save_state = state.clone();
-      let back_app = app_state.clone();
       let rand_app = app_state.clone();
       let rand_state = state.clone();
       let reset_app = app_state.clone();
@@ -762,66 +853,41 @@ impl WorldGeneratorUI {
             { Self::plates_color_guide() }
           }
           div class="fixed left-5 top-[72px] bottom-[72px] flex w-[280px] flex-col justify-between gap-2.5" {
-            div class="flex flex-col gap-2.5 overflow-y-auto" {
-              div
-                class="flex-col gap-2.5 overflow-y-auto"
-                class:flex={ move || wl_show.mode() == AppMode::Water }
-                class:hidden={ move || wl_hide.mode() != AppMode::Water }
-              {
-                { water_disp }
-                { water_normal }
+            { panel(
+              move || water_left_app.mode() == AppMode::Water,
+              vec![water_disp, water_normal],
+            ) }
+            { panel(
+              move || terrain_left_app.mode() == AppMode::Terrain,
+              vec![terrain_boundaries, terrain_ridges, terrain_disp, terrain_normal],
+            ) }
+            // Saved presets (and the save-name form) share one scrollable card.
+            div
+              class="panel-scroll pointer-events-auto max-h-[240px] shrink-0 flex-col divide-y divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-white/20 px-3 backdrop-blur-[10px]"
+              class:flex={ move || card_show_state.has_worlds() || card_show_state.save_draft().is_some() }
+              class:hidden={ move || !card_hide_state.has_worlds() && card_hide_state.save_draft().is_none() }
+            {
+              if |form_state| form_state.save_draft().is_some() {
+                { Self::save_form(&form_state) }
               }
-              div
-                class="flex-col gap-2.5 overflow-y-auto"
-                class:flex={ move || tl_show.mode() == AppMode::Terrain }
-                class:hidden={ move || tl_hide.mode() != AppMode::Terrain }
-              {
-                { terrain_tectonics }
-                { terrain_disp }
-                { terrain_normal }
-              }
-            }
-            div class="flex max-h-[220px] flex-col gap-2 overflow-y-auto" {
-              for |saves_app, saves_state, save_row_state| (mode, id) in {
-                let mode = saves_app.mode();
-                let ids: Vec<String> = match mode {
-                  AppMode::Water => saves_state.water_saves().into_keys().collect(),
-                  AppMode::Terrain => saves_state.terrain_saves().into_keys().collect(),
-                  AppMode::Game => Vec::new(),
-                };
-                ids.into_iter().map(move |id| (mode, id))
-              }, key = (*mode, id.clone()) {
-                { Self::save_row(mode, &id, &save_row_state) }
+              for |saves_state, save_row_state| name in saves_state.world_names(), key = name.clone() {
+                { Self::save_row(&name, &save_row_state) }
               }
             }
           }
-          div class="fixed right-5 top-[72px] bottom-[72px] flex w-[280px] flex-col justify-between gap-2.5" {
-            div class="flex flex-col gap-2.5 overflow-y-auto" {
-              div
-                class="flex-col gap-2.5 overflow-y-auto"
-                class:flex={ move || wr_show.mode() == AppMode::Water }
-                class:hidden={ move || wr_hide.mode() != AppMode::Water }
-              {
-                { water_material }
-              }
-              div
-                class="flex-col gap-2.5 overflow-y-auto"
-                class:flex={ move || tr_show.mode() == AppMode::Terrain }
-                class:hidden={ move || tr_hide.mode() != AppMode::Terrain }
-              {
-                { terrain_albedo }
-                { terrain_albedo_noise }
-                { terrain_roughness }
-                { terrain_metallic }
-              }
-            }
+          div class="fixed right-5 top-[72px] bottom-[72px] flex w-[280px] flex-col gap-2.5" {
+            { panel(
+              move || water_right_app.mode() == AppMode::Water,
+              vec![water_material],
+            ) }
+            { panel(
+              move || terrain_right_app.mode() == AppMode::Terrain,
+              vec![terrain_albedo, terrain_albedo_noise, terrain_roughness, terrain_metallic],
+            ) }
           }
           div class="fixed inset-x-5 bottom-5 grid grid-cols-[1fr_auto_1fr] items-center gap-2.5 [&_button]:pointer-events-auto" {
             div class="flex justify-start gap-2.5" {
-              { button("Save", move |_| { save_state.save_for(save_app.mode()); }) }
-              if |back_app| back_app.mode() == AppMode::Terrain {
-                { button("Back", move |_| back_app.set_mode(AppMode::Water)) }
-              }
+              { button("Save", move |_| save_state.begin_save()) }
             }
             div class="flex justify-center gap-2.5" {
               { button("Randomize", move |_| rand_state.randomize_for(rand_app.mode())) }
@@ -862,12 +928,12 @@ impl WorldGeneratorUI {
                 move || match primary_label_app.mode() {
                   AppMode::Water => "Next".to_owned(),
                   AppMode::Terrain => "Launch".to_owned(),
-                  AppMode::Game => String::new(),
+                  AppMode::Menu | AppMode::Game => String::new(),
                 },
                 move |_| match primary_click_app.mode() {
                   AppMode::Water => primary_click_app.set_mode(AppMode::Terrain),
                   AppMode::Terrain => primary_click_state.request_launch(),
-                  AppMode::Game => {}
+                  AppMode::Menu | AppMode::Game => {}
                 },
               ) }
             }
@@ -894,36 +960,98 @@ impl WorldGeneratorUI {
 
     html! {
       div class="fixed left-1/2 top-[72px] z-20 flex max-w-[calc(100vw-600px)] -translate-x-1/2 flex-wrap items-center justify-center gap-x-4 gap-y-1.5 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/55 px-3.5 py-2 backdrop-blur-[10px]" {
-        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#688656]", "Green/Tan", "Continental crust") }
-        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#346080]", "Blue/Teal", "Oceanic crust") }
-        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#f43f3e]", "Red", "Convergent (mountains / subduction)") }
-        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#22d3ee]", "Cyan", "Divergent (rifts / ridges)") }
-        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#facc15]", "Yellow", "Transform (shear fault)") }
+        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#5f8a52]", "Green", "Continental crust") }
+        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#3a6290]", "Blue", "Oceanic crust") }
+        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#f4f4f5]", "White", "Convergent (mountains / subduction)") }
+        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#14b8a6]", "Teal", "Divergent (rifts / ridges)") }
+        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#ef4444]", "Red", "Transform (shear fault)") }
       }
     }
   }
 
-  /// Renders one bottom-left saved preset row: `<id> | Load | Delete`.
-  fn save_row(mode: AppMode, id: &str, state: &Rc<WorldGeneratorState>) -> Element {
+  /// Save-name form row at the top of the saves card: a text input prefilled with
+  /// the default name (the current world's name, or a fresh one) plus confirm and
+  /// cancel icon buttons. `Enter` saves and `Escape` cancels.
+  fn save_form(state: &Rc<WorldGeneratorState>) -> Element {
+    let Some(default_name) = state.save_draft() else {
+      return html! { div {} };
+    };
+    let key_state = state.clone();
+    let input_el = html! {
+      input
+        type="text"
+        value={ default_name }
+        placeholder="World name"
+        aria-label="World name"
+        spellcheck="false"
+        class="min-w-0 flex-1 rounded-[var(--radius-ui)] border border-white/15 bg-black/30 px-2 py-1 text-sm text-white focus:border-white/30 focus:outline-none"
+      {}
+    };
+    let Ok(input) = input_el.clone().dyn_into::<HtmlInputElement>() else {
+      return input_el;
+    };
+    {
+      let input = input.clone();
+      listen::<KeyboardEvent>(&input_el, "keydown", ListenerOptions::new(), move |e| {
+        match e.key().as_str() {
+          "Enter" => {
+            key_state.save_named(&input.value());
+          }
+          "Escape" => key_state.cancel_save(),
+          _ => {}
+        }
+      })
+      .owned();
+    }
+    // Focus and select the default name once the row is attached to the DOM.
+    {
+      let input = input.clone();
+      gloo_timers::callback::Timeout::new(0, move || {
+        let _ = input.focus();
+        input.select();
+      })
+      .forget();
+    }
+
+    let confirm_state = state.clone();
+    let cancel_state = state.clone();
+    let confirm_input = input;
+    html! {
+      div class="flex items-center gap-2 py-2" {
+        { input_el }
+        { icon_button(icons::CONFIRM, "Save", move |_| {
+          confirm_state.save_named(&confirm_input.value());
+        }) }
+        { icon_button(icons::CANCEL, "Cancel", move |_| cancel_state.cancel_save()) }
+      }
+    }
+  }
+
+  /// Renders one saved world row in the saves card: `<name>` with **Load** and
+  /// **Delete** icon buttons (labelled by hover popups). The current world is
+  /// highlighted.
+  fn save_row(name: &str, state: &Rc<WorldGeneratorState>) -> Element {
     let load_state = state.clone();
-    let load_id = id.to_owned();
+    let load_name = name.to_owned();
     let del_state = state.clone();
-    let del_id = id.to_owned();
-    let label = id.to_owned();
+    let del_name = name.to_owned();
+    let active_state = state.clone();
+    let inactive_state = state.clone();
+    let active_name = name.to_owned();
+    let inactive_name = name.to_owned();
+    let label = name.to_owned();
 
     html! {
-      div class="pointer-events-auto flex items-center gap-2 rounded-[var(--radius-ui)] border-2 border-white/10 bg-white/20 p-2.5 backdrop-blur-[10px]" {
-        span class="flex-1 truncate text-sm text-white" { { label } }
-        { button("Load", move |_| match mode {
-          AppMode::Water => { load_state.load_water(&load_id); }
-          AppMode::Terrain => { load_state.load_terrain(&load_id); }
-          AppMode::Game => {}
-        }) }
-        { button("Delete", move |_| match mode {
-          AppMode::Water => { del_state.delete_water(&del_id); }
-          AppMode::Terrain => { del_state.delete_terrain(&del_id); }
-          AppMode::Game => {}
-        }) }
+      div class="flex items-center gap-2 py-2" {
+        span
+          class="flex-1 truncate text-sm"
+          class:"font-semibold text-white"={ move || active_state.active_world().as_deref() == Some(active_name.as_str()) }
+          class:"text-white/80"={ move || inactive_state.active_world().as_deref() != Some(inactive_name.as_str()) }
+        {
+          { label }
+        }
+        { icon_button(icons::LOAD, "Load", move |_| { load_state.load_world(&load_name); }) }
+        { icon_button(icons::DELETE, "Delete", move |_| { del_state.delete_world(&del_name); }) }
       }
     }
   }
@@ -955,7 +1083,7 @@ impl WorldGeneratorUI {
           max="100"
           step="1"
           title="Elevation (% of displacement strength: -100 to 100)"
-          class="w-16 rounded-[var(--radius-ui)] border border-white/15 bg-black/30 px-2 py-1 text-sm text-white focus:border-white/30 focus:outline-none"
+          class="w-20 rounded-[var(--radius-ui)] border border-white/15 bg-black/30 px-2 py-1 text-sm text-white focus:border-white/30 focus:outline-none"
           @input={ move |e: Event| {
             let Some(target) = e.target() else { return };
             let Ok(input) = target.dyn_into::<HtmlInputElement>() else { return };
@@ -1032,6 +1160,81 @@ impl WorldGeneratorUI {
     rows
   }
 
+  /// `Enabled: [Off] [On]` toggle row followed by `controls`, which are shown only
+  /// while the feature (for example a normal map or albedo texture) is enabled.
+  fn enable_toggle(
+    state: &Rc<WorldGeneratorState>,
+    aria_label: &'static str,
+    get: fn(&PlanetParams) -> bool,
+    set: fn(&mut PlanetParams, bool),
+    controls: Vec<Element>,
+  ) -> Vec<Element> {
+    Self::mode_toggle(
+      state,
+      "Enabled",
+      aria_label,
+      ("Off", "On"),
+      get,
+      set,
+      Vec::new(),
+      controls,
+    )
+  }
+
+  /// `label: [off] [on]` segmented toggle row followed by two control groups:
+  /// `off_controls` shown while `get` is `false`, `on_controls` while it is `true`.
+  #[allow(clippy::too_many_arguments)]
+  fn mode_toggle(
+    state: &Rc<WorldGeneratorState>,
+    label: &'static str,
+    aria_label: &'static str,
+    (off_label, on_label): (&'static str, &'static str),
+    get: fn(&PlanetParams) -> bool,
+    set: fn(&mut PlanetParams, bool),
+    off_controls: Vec<Element>,
+    on_controls: Vec<Element>,
+  ) -> Vec<Element> {
+    let st_get = state.clone();
+    let st_set = state.clone();
+    let st_off_show = state.clone();
+    let st_off_hide = state.clone();
+    let st_on_show = state.clone();
+    let st_on_hide = state.clone();
+    let mut rows = vec![html! {
+      div class="mt-2.5 flex items-center justify-between gap-2 text-sm" {
+        span class="text-white/90" { { label } }
+        { toggle(
+          aria_label,
+          off_label,
+          on_label,
+          move || get(&st_get.params()),
+          move |on| st_set.update(|p| set(p, on)),
+        ) }
+      }
+    }];
+    if !off_controls.is_empty() {
+      rows.push(html! {
+        div
+          class="flex-col"
+          class:flex={ move || !get(&st_off_show.params()) }
+          class:hidden={ move || get(&st_off_hide.params()) }
+        {
+          { off_controls }
+        }
+      });
+    }
+    rows.push(html! {
+      div
+        class="flex-col"
+        class:flex={ move || get(&st_on_show.params()) }
+        class:hidden={ move || !get(&st_on_hide.params()) }
+      {
+        { on_controls }
+      }
+    });
+    rows
+  }
+
   /// Segmented `[Smooth] [Flat]` shading toggle row built with [`toggle`].
   fn shading_toggle(
     state: &Rc<WorldGeneratorState>,
@@ -1056,12 +1259,30 @@ impl WorldGeneratorUI {
   }
 
   /// Reusable [`NoiseParams`] control group (`Random Seed`, `Size`, `Details`,
-  /// `Persistence`) shared by displacement and normal-map accordions.
+  /// `Persistence`, `Lacunarity`) shared by the boundary ridge, displacement, normal-map, and albedo sections.
   fn noise_controls(
     state: &Rc<WorldGeneratorState>,
+    domain: NoiseDomain,
     get: fn(&PlanetParams) -> &NoiseParams,
     get_mut: fn(&mut PlanetParams) -> &mut NoiseParams,
   ) -> Vec<Element> {
+    let (size_range, size_label): ((f64, f64), Box<dyn Fn(&PlanetParams, f64) -> String>) =
+      match domain {
+        NoiseDomain::Planet => (
+          (1.0, NoiseParams::MAX_PLANET_SIZE),
+          Box::new(|_, size| format_distance(NoiseParams::planet_feature_m(size))),
+        ),
+        NoiseDomain::Bump => (
+          (BumpParams::MIN_SIZE, NoiseParams::MAX_PLANET_SIZE),
+          Box::new(|_, size| format_distance(NoiseParams::planet_feature_m(size))),
+        ),
+        NoiseDomain::Texture(tile_m) => (
+          (1.0, Planet::NORMAL_MAP_SIZE as f64),
+          Box::new(move |p, size| {
+            format_distance(size / Planet::NORMAL_MAP_SIZE as f64 * tile_m(p))
+          }),
+        ),
+      };
     vec![
       Self::number_field(
         state,
@@ -1074,29 +1295,27 @@ impl WorldGeneratorUI {
         move |p| get(p).seed as f64,
         move |p, v| get_mut(p).seed = v.round().max(0.) as u32,
       ),
-      Self::slider_field(
+      Self::size_slider(
         state,
-        NumberSpec {
-          label: "Size",
-          min: 1.,
-          max: 128.,
-          step: 1.,
-        },
-        0,
+        "Size",
+        size_range,
         move |p| get(p).size,
-        move |p, v| get_mut(p).size = v.clamp(1., 128.),
+        move |p, v| get_mut(p).size = v,
+        size_label,
       ),
       Self::slider_field(
         state,
         NumberSpec {
           label: "Details",
           min: 1.,
-          max: 6.,
+          max: NoiseParams::MAX_DETAILS as f64,
           step: 1.,
         },
         0,
         move |p| get(p).details as f64,
-        move |p, v| get_mut(p).details = v.round().clamp(1., 6.) as usize,
+        move |p, v| {
+          get_mut(p).details = v.round().clamp(1., NoiseParams::MAX_DETAILS as f64) as usize
+        },
       ),
       Self::number_field(
         state,
@@ -1109,7 +1328,97 @@ impl WorldGeneratorUI {
         move |p| get(p).persistence,
         move |p, v| get_mut(p).persistence = v.clamp(0., 1.),
       ),
+      Self::number_field(
+        state,
+        NumberSpec {
+          label: "Lacunarity",
+          min: NoiseParams::LACUNARITY_RANGE.0,
+          max: NoiseParams::LACUNARITY_RANGE.1,
+          step: 0.05,
+        },
+        move |p| get(p).lacunarity,
+        move |p, v| {
+          get_mut(p).lacunarity = v.clamp(NoiseParams::LACUNARITY_RANGE.0, NoiseParams::LACUNARITY_RANGE.1)
+        },
+      ),
     ]
+  }
+
+  /// Normal map controls: the shared noise group ([`Self::noise_controls`]:
+  /// `Random Seed`, `Size`, `Details`, `Persistence`, `Lacunarity`) followed by
+  /// `Strength` (bump depth relative to `Size`), like displacement.
+  fn bump_controls(
+    state: &Rc<WorldGeneratorState>,
+    get: fn(&PlanetParams) -> &BumpParams,
+    get_mut: fn(&mut PlanetParams) -> &mut BumpParams,
+    get_noise: fn(&PlanetParams) -> &NoiseParams,
+    get_noise_mut: fn(&mut PlanetParams) -> &mut NoiseParams,
+  ) -> Vec<Element> {
+    let mut controls = Self::noise_controls(state, NoiseDomain::Bump, get_noise, get_noise_mut);
+    let max = BumpParams::MAX_STRENGTH as f64;
+    controls.push(Self::slider_field(
+      state,
+      NumberSpec {
+        label: "Strength",
+        min: 0.,
+        max,
+        step: 0.01,
+      },
+      2,
+      move |p| get(p).strength as f64,
+      move |p, v| get_mut(p).strength = v.clamp(0., max) as f32,
+    ));
+    controls
+  }
+
+  /// Logarithmic range slider for a value in `min..=max`, labelled by `describe`
+  /// (e.g. `Size: 12.3 km` or `Scale: 94 (≈ 213 m)`). The log scale keeps both
+  /// fine detail and planet-scale features easy to dial in.
+  fn size_slider(
+    state: &Rc<WorldGeneratorState>,
+    label: &'static str,
+    (min, max): (f64, f64),
+    get: impl Fn(&PlanetParams) -> f64 + 'static,
+    set: impl Fn(&mut PlanetParams, f64) + 'static,
+    describe: impl Fn(&PlanetParams, f64) -> String + 'static,
+  ) -> Element {
+    let get = Rc::new(get);
+    let get_label = get.clone();
+    let get_sync = get;
+    let state_label = state.clone();
+    let state_input = state.clone();
+    let state_sync = state.clone();
+    let (lo, hi) = (min.ln(), max.ln());
+    let step = (hi - lo) / 500.0;
+
+    html! {
+      label class="mt-2.5 flex flex-col gap-1 text-sm" {
+        span class="text-white/90" {
+          { move || {
+            let p = state_label.params();
+            format!("{label}: {}", describe(&p, get_label(&p)))
+          } }
+        }
+        input
+          type="range"
+          min={ lo }
+          max={ hi }
+          step={ step }
+          prop:value={ move || format!("{}", get_sync(&state_sync.params()).clamp(min, max).ln()) }
+          @input={ move |e: Event| {
+            let Some(target) = e.target() else { return };
+            let Ok(input) = target.dyn_into::<HtmlInputElement>() else { return };
+            if let Ok(v) = input.value().parse::<f64>() {
+              // Keep 3 significant digits so tiny (cm) and huge (km) values both round sensibly.
+              let raw = v.exp();
+              let unit = 10f64.powf(raw.log10().floor() - 2.0);
+              let size = ((raw / unit).round() * unit).clamp(min, max);
+              state_input.update(|p| set(p, size));
+            }
+          } }
+        {}
+      }
+    }
   }
 
   /// Builds one reactive inline labeled `<input type="number">` row.
@@ -1220,6 +1529,37 @@ impl WorldGeneratorUI {
   }
 }
 
+/// How a [`NoiseParams::size`] maps onto the planet surface, which sets its slider
+/// range and the real-world units it is labelled with.
+#[derive(Clone, Copy)]
+enum NoiseDomain {
+  /// Evaluated directly on the planet sphere: sizes reach planet scale (~67 km).
+  Planet,
+  /// Per-pixel normal map bump on the planet surface: from ~10 cm to planet scale.
+  Bump,
+  /// Baked into a tileable texture repeating every `tile_m(params)` metres on the
+  /// surface: sizes stay within one tile.
+  Texture(fn(&PlanetParams) -> f64),
+}
+
+/// Surface length in metres of one terrain normal/albedo texture tile.
+fn terrain_tile_m(p: &PlanetParams) -> f64 {
+  Planet::RADIUS as f64 / p.terrain.uv_scale.max(1e-3) as f64
+}
+
+/// Formats a surface distance in metres as `4.5 cm`, `3.2 m`, `850 m` or `12.3 km`.
+fn format_distance(m: f64) -> String {
+  if m >= 1000.0 {
+    format!("{:.1} km", m / 1000.0)
+  } else if m >= 10.0 {
+    format!("{:.0} m", m)
+  } else if m >= 1.0 {
+    format!("{:.1} m", m)
+  } else {
+    format!("{:.1} cm", m * 100.0)
+  }
+}
+
 /// Formats an sRGB `[r, g, b]` triple as a `#rrggbb` hex string for `<input type="color">`.
 fn rgb_to_hex([r, g, b]: [u8; 3]) -> String {
   format!("#{r:02x}{g:02x}{b:02x}")
@@ -1251,79 +1591,96 @@ mod tests {
   }
 
   #[test]
-  fn world_generator_state_water_and_terrain_saves_randomize_reset_launch() {
+  fn world_saves_hold_water_and_land_together_and_launch_by_name() {
     let ctx = Context::new();
     let state = WorldGeneratorState::new(&ctx);
     let defaults = PlanetParams::default();
     assert_eq!(state.params(), defaults);
+    assert!(!state.has_worlds());
     assert!(!state.take_launch_request());
 
-    // Edit & save water preset independently of terrain.
-    state.update(|p| p.water.roughness = 0.25);
-    let water_id = state.save_for(AppMode::Water).expect("water save id");
-    assert!(water_id.starts_with("water-"));
-    assert_eq!(state.water_saves().len(), 1);
-    assert!(state.terrain_saves().is_empty());
+    // One save stores both layers under one name.
+    state.update(|p| {
+      p.water.roughness = 0.25;
+      p.terrain.tectonics.ridge.size = 32.0;
+    });
+    let name = state.save_named("Earth");
+    assert_eq!(name, "Earth");
+    assert_eq!(state.world_names(), vec!["Earth".to_owned()]);
+    assert_eq!(state.active_world().as_deref(), Some("Earth"));
 
-    // Randomize only water, leaving terrain untouched.
+    // Randomize / reset affect one layer; loading restores both.
     state.randomize_for(AppMode::Water);
-    assert_ne!(
-      state.params().water.displacement.seed,
-      defaults.water.displacement.seed
-    );
-    assert_eq!(state.params().terrain, defaults.terrain);
-
-    // Reset water, then reload saved water preset.
+    assert_ne!(state.params().water.displacement.seed, defaults.water.displacement.seed);
+    assert_eq!(state.params().terrain.tectonics.ridge.size, 32.0);
     state.reset_for(AppMode::Water);
-    assert_eq!(state.params().water, defaults.water);
-    assert!(state.load_water(&water_id));
+    state.reset_for(AppMode::Terrain);
+    assert_eq!(state.params(), defaults);
+    assert!(state.load_world("Earth"));
     assert_eq!(state.params().water.roughness, 0.25);
-    assert!(state.delete_water(&water_id));
-    assert!(state.water_saves().is_empty());
-
-    // Edit & save terrain preset independently of water.
-    state.update(|p| p.terrain.displacement.size = 32.0);
-    let terrain_id = state.save_for(AppMode::Terrain).expect("terrain save id");
-    assert!(terrain_id.starts_with("terrain-"));
-    assert_eq!(state.terrain_saves().len(), 1);
-
-    state.randomize_for(AppMode::Terrain);
-    assert_ne!(
-      state.params().terrain.tectonics.seed,
-      defaults.terrain.tectonics.seed
-    );
-    assert_ne!(
-      state.params().terrain.displacement.seed,
-      defaults.terrain.displacement.seed
-    );
+    assert_eq!(state.params().terrain.tectonics.ridge.size, 32.0);
+    assert!(!state.load_world("Mars"));
 
     assert!(!state.show_plates_debug());
     state.toggle_plates_debug();
     assert!(state.show_plates_debug());
-    state.toggle_plates_debug();
-    assert!(!state.show_plates_debug());
 
-    state.reset_for(AppMode::Terrain);
-    assert_eq!(state.params().terrain, defaults.terrain);
-    assert_eq!(state.params().water.roughness, 0.25);
-
-    assert!(state.load_terrain(&terrain_id));
-    assert_eq!(state.params().terrain.displacement.size, 32.0);
-    assert!(state.delete_terrain(&terrain_id));
-    assert!(state.terrain_saves().is_empty());
-
+    // Launching an unchanged world reuses it; a changed one is saved fresh.
+    assert!(!state.has_saved_world());
     state.request_launch();
     assert!(state.take_launch_request());
     assert!(!state.take_launch_request());
-    assert_eq!(state.water_saves().len(), 1);
-    assert_eq!(state.terrain_saves().len(), 1);
-    assert_eq!(
-      state.water_saves().values().next().unwrap().roughness,
-      0.25
-    );
-    assert_eq!(
-      state.terrain_saves().values().next().unwrap().displacement.size,
-      32.0
-    );
+    assert_eq!(state.last_world().as_deref(), Some("Earth"));
+    assert_eq!(state.world_names().len(), 1);
+    state.update(|p| p.water.alpha = 0.5);
+    state.request_launch();
+    assert_eq!(state.world_names().len(), 2, "edits launch as a new world");
+    let fresh = state.last_world().unwrap();
+    assert!(fresh.starts_with("world-"));
+    assert_eq!(state.worlds()["Earth"].water.alpha, defaults.water.alpha, "Earth untouched");
+
+    // The menu launches a world by name.
+    state.reset_for(AppMode::Water);
+    assert!(state.launch_world("Earth"));
+    assert!(state.take_launch_request());
+    assert_eq!(state.params().water.roughness, 0.25);
+    assert!(!state.launch_world("Mars"));
+
+    // Deleting forgets it as current and last launched.
+    assert!(state.delete_world("Earth"));
+    assert_eq!(state.active_world(), None);
+    assert!(!state.has_saved_world());
+    assert!(!state.delete_world("Earth"));
+  }
+
+  #[test]
+  fn named_saves_default_to_current_world_and_overwrite_it() {
+    let ctx = Context::new();
+    let state = WorldGeneratorState::new(&ctx);
+
+    // With no current world, the form defaults to a fresh generated name.
+    state.begin_save();
+    let default_name = state.save_draft().expect("save form open");
+    assert!(default_name.starts_with("world-"));
+    state.cancel_save();
+    assert!(state.save_draft().is_none());
+
+    // A user-chosen (trimmed) name becomes the current world and closes the form.
+    state.begin_save();
+    state.update(|p| p.water.alpha = 0.5);
+    assert_eq!(state.save_named("  Calm Sea  "), "Calm Sea");
+    assert!(state.save_draft().is_none());
+
+    // Saving again defaults to the current world's name and overwrites it in place.
+    state.begin_save();
+    assert_eq!(state.save_draft().unwrap(), "Calm Sea");
+    state.update(|p| p.water.alpha = 0.8);
+    state.save_named("Calm Sea");
+    assert_eq!(state.worlds().len(), 1);
+    assert_eq!(state.worlds()["Calm Sea"].water.alpha, 0.8);
+
+    // A blank name falls back to the default (the current world).
+    assert_eq!(state.save_named("   "), "Calm Sea");
+    assert_eq!(state.worlds().len(), 1);
   }
 }

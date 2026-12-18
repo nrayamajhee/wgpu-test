@@ -33,6 +33,7 @@ features = [
   "HtmlCanvasElement",
   "HtmlImageElement",
   "HtmlElement",
+  "DomRect",
   "DomTokenList",
   "GpuDevice",
   "GpuQueue",

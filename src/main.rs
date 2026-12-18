@@ -14,7 +14,7 @@
 //! - [`world`] — world environment builders ([`Planet`], [`PlanetPreview`],
 //!   [`PlanetParams`](world::PlanetParams), [`Backdrop`](world::Backdrop)).
 //! - [`game`] — [`Player`] capsule and [`Shuttle`].
-//! - [`ui`] — DOM overlays ([`WorldGeneratorUI`], [`PauseMenu`], [`LoadingScreen`],
+//! - [`ui`] — DOM overlays ([`WorldGeneratorUI`], [`MainMenu`], [`LoadingScreen`],
 //!   [`FpsCounter`]) and shared reactive stores.
 //! - [`utils`] — small helpers.
 
@@ -32,11 +32,11 @@ mod world;
 
 use game::{Player, Shuttle};
 use input::{EventQueue, InputState};
-use nalgebra::{Isometry3, Vector3};
+use nalgebra::{Point3, Vector3};
 use renderer::{Renderer, Viewport};
 use scene::Scene;
 use ui::{
-  AppMode, AppState, FpsCounter, LoadingScreen, LoadingState, PauseMenu, WorldGeneratorState,
+  AppMode, AppState, FpsCounter, LoadingScreen, LoadingState, MainMenu, WorldGeneratorState,
   WorldGeneratorUI,
 };
 use world::{Planet, PlanetPreview};
@@ -51,8 +51,8 @@ use std::rc::Rc;
 
 /// Active runtime phase owned by [`run_loop`].
 enum WorldPhase {
-  /// Startup World Builder (`Water` -> `Terrain`) rendered with `S=5 × 2`
-  /// icospheres ([`PlanetPreview`]).
+  /// Main menu and World Builder (`Water` -> `Terrain`) rendered with fixed
+  /// icospheres ([`PlanetPreview`]: `S=4` water, `S=6` land).
   Builder {
     preview: Option<PlanetPreview>,
     launching: bool,
@@ -82,9 +82,9 @@ fn main() {
   })
 }
 
-/// Builds the renderer, skybox, and `S=5` [`PlanetPreview`] (starting with
-/// only the water icosphere visible for [`AppMode::Water`]), mounts the World
-/// Builder UI, then starts [`run_loop`].
+/// Builds the renderer, skybox, and icosphere [`PlanetPreview`] (starting with
+/// only the water sphere visible behind the [`MainMenu`]), mounts the
+/// breadcrumb, World Builder UI, and menu, then starts [`run_loop`].
 ///
 /// # Errors
 /// Fails if WebGPU is unavailable, an asset fails to load, or DOM insertion fails.
@@ -100,14 +100,7 @@ async fn async_main() -> Result<(), JsValue> {
   let renderer = Renderer::new().await?;
 
   let mut viewport = Viewport::new(renderer.canvas());
-  viewport.set_min_distance(Planet::RADIUS * 1.18);
-  viewport.set_max_distance(Planet::RADIUS * 3.0);
-  viewport.set_distance(Planet::RADIUS * 2.55);
-  viewport.follow(Isometry3::translation(
-    Planet::CENTER[0],
-    Planet::CENTER[1],
-    Planet::CENTER[2],
-  ));
+  configure_builder_camera(&mut viewport);
 
   let mut scene = Scene::new();
   loading.step("Loading planet skybox...").await;
@@ -117,24 +110,22 @@ async fn async_main() -> Result<(), JsValue> {
   let world_gen = Rc::new(WorldGeneratorState::new(&ctx));
   world_gen.register_preview_controls(renderer.canvas());
 
-  loading
-    .step("Building S=5 water sphere preview...")
-    .await;
+  loading.step("Building water sphere preview...").await;
   let preview = PlanetPreview::new(&mut scene, &renderer, &world_gen.params());
 
   let events = EventQueue::new();
   events.register();
 
-  // Mount canvas, top bar (title + FPS), World Generator UI, and PauseMenu (hidden until launch).
+  // Mount canvas, top bar (breadcrumb + FPS), World Generator UI, and the main/pause menu.
   let app_state = Rc::new(AppState::new(&ctx, renderer.canvas().clone()));
   let fps_counter = FpsCounter::new(&ctx);
   let (top_bar, world_gen_ui) =
     WorldGeneratorUI::new(&ctx, &app_state, &world_gen, fps_counter.element().clone());
-  let pause_menu = PauseMenu::new(&ctx, &app_state);
+  let main_menu = MainMenu::new(&ctx, &app_state, &world_gen);
   body().append_child(renderer.canvas())?;
   body().append_child(&top_bar)?;
   body().append_child(&world_gen_ui)?;
-  body().append_child(&pause_menu)?;
+  body().append_child(&main_menu)?;
   loading.finish();
 
   let renderer = Rc::new(RefCell::new(renderer));
@@ -151,6 +142,45 @@ async fn async_main() -> Result<(), JsValue> {
   Ok(())
 }
 
+/// Orbits the camera around the planet at World Builder distances.
+fn configure_builder_camera(viewport: &mut Viewport) {
+  viewport.reset_orbit(Point3::from(Planet::CENTER));
+  // Raise the limit first: gameplay leaves `max_distance` at `RADIUS`, below the builder minimum.
+  viewport.set_max_distance(Planet::RADIUS * 3.0);
+  viewport.set_min_distance(Planet::RADIUS * 1.18);
+  viewport.set_distance(Planet::RADIUS * 2.55);
+}
+
+/// Tears down the gameplay world (quadtree planet, shuttle, and player) and
+/// rebuilds the icosphere [`PlanetPreview`] from `params`, so **Create** from a paused
+/// game reopens the World Builder on the current world for editing and relaunch.
+fn return_to_builder(
+  scene: &mut Scene,
+  viewport: &mut Viewport,
+  phase: &mut WorldPhase,
+  renderer: &Renderer,
+  params: &world::PlanetParams,
+) {
+  let previous = std::mem::replace(
+    phase,
+    WorldPhase::Builder {
+      preview: None,
+      launching: false,
+    },
+  );
+  if let WorldPhase::Playing { planet, .. } = previous {
+    planet.remove_from_scene(scene);
+  }
+  let _ = scene.take_group(Shuttle::NODE);
+  let _ = scene.take_group(Player::NODE);
+  Planet::set_builder_ambient(scene, true);
+  configure_builder_camera(viewport);
+  *phase = WorldPhase::Builder {
+    preview: Some(PlanetPreview::new(scene, renderer, params)),
+    launching: false,
+  };
+}
+
 /// Collects world-space positions that require high-detail terrain sectors
 /// (player, shuttle and camera).
 fn focus_points(scene: &Scene, viewport: &Viewport) -> Vec<Vector3<f32>> {
@@ -165,7 +195,7 @@ fn focus_points(scene: &Scene, viewport: &Viewport) -> Vec<Vector3<f32>> {
   pts
 }
 
-/// Async transition from the `S=5 × 2` World Builder preview into the full
+/// Async transition from the World Builder preview into the full
 /// gameplay quadtree [`Planet`], shuttle, and player simulation.
 async fn launch_world(
   runtime: Rc<RefCell<WorldRuntime>>,
@@ -245,7 +275,7 @@ async fn launch_world(
   Ok(())
 }
 
-/// Starts the per-frame animation loop driving either the `S=5 × 2` World
+/// Starts the per-frame animation loop driving either the icosphere World
 /// Builder preview (`Water` -> `Terrain`) or the 60 Hz fixed-timestep gameplay
 /// simulation.
 fn run_loop(
@@ -294,6 +324,12 @@ fn run_loop(
         phase,
       } = &mut *rt;
 
+      // **Create** from a paused game: discard the running world and reopen the builder.
+      if matches!(phase, WorldPhase::Playing { .. }) && app_state.generating() {
+        return_to_builder(scene, viewport, phase, &r, &world_gen.params());
+        app_state.discard_world();
+      }
+
       match phase {
         WorldPhase::Builder { preview, launching } => {
           if *launching {
@@ -312,8 +348,11 @@ fn run_loop(
             let mode = app_state.mode();
             let show_water = mode != AppMode::Terrain || !world_gen.hide_water_in_terrain();
             let show_plates = mode == AppMode::Terrain && world_gen.show_plates_debug();
+            // Behind the menu, a saved world renders in full (land and water).
+            let show_land =
+              mode == AppMode::Terrain || (mode == AppMode::Menu && world_gen.has_saved_world());
             preview.set_water_visible(scene, &r, show_water);
-            preview.set_terrain_visible(scene, &r, mode == AppMode::Terrain);
+            preview.set_terrain_visible(scene, &r, show_land);
             let params = world_gen.params();
             preview.sync(scene, &r, &params, show_plates);
           }
@@ -328,7 +367,8 @@ fn run_loop(
           player,
           accumulator,
         } => {
-          let paused = app_state.paused();
+          // The menu (main or paused) halts simulation while the world stays rendered behind it.
+          let paused = app_state.paused() || app_state.mode() != AppMode::Game;
           viewport.update(&input, paused);
           if paused {
             *accumulator = 0.;

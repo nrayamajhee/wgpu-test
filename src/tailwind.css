@@ -210,6 +210,30 @@
   }
 }
 
+/* Slim frosted-glass scrollbar for World Builder side panels (Chrome & Firefox). */
+.panel-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.35) transparent;
+  scrollbar-gutter: stable;
+}
+
+.panel-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.panel-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.panel-scroll::-webkit-scrollbar-thumb {
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.35);
+}
+
+.panel-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.55);
+}
+
 /* Dark-mode blue-hour gradient backdrop for the startup LoadingScreen. */
 .loading-backdrop {
   background: linear-gradient(

@@ -35,6 +35,8 @@ struct Object {
   base_color: vec4<f32>,
   params: vec4<f32>,      // metallic, roughness, normal_scale, occlusion_strength
   emissive: vec4<f32>,    // rgb: emissive factor, w: triplanar_scale (> 0 enables triplanar)
+  bump_noise: vec4<f32>,  // procedural bump fBM: 1/size, octaves, persistence, lacunarity
+  bump_shape: vec4<f32>,  // procedural bump: strength (0 = off), distance, seed; w: flat normals
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -143,6 +145,117 @@ fn attenuation(distance: f32, range: f32) -> f32 {
   return window * window / max(distance * distance, 1e-4);
 }
 
+// --- Procedural bump (fBM height -> bumped normal) ---
+
+// Octaves whose wavelength drops below this (local units) fade out: f32 planet
+// coordinates (~1 mm precision at a 10 km radius) cannot resolve finer noise.
+const BUMP_MIN_WAVELENGTH: f32 = 0.02;
+const BUMP_MAX_OCTAVES: i32 = 16;
+
+fn pcg3d(v_in: vec3<u32>) -> vec3<u32> {
+  var v = v_in * 1664525u + 1013904223u;
+  v.x += v.y * v.z;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  v ^= v >> vec3(16u);
+  v.x += v.y * v.z;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  return v;
+}
+
+// Pseudo-random lattice gradient in [-1, 1]^3.
+fn lattice_gradient(cell: vec3<i32>, seed: u32) -> vec3<f32> {
+  let h = pcg3d(bitcast<vec3<u32>>(cell) ^ vec3(seed * 0x9E3779B9u, seed * 0x85EBCA6Bu, seed * 0xC2B2AE35u));
+  return vec3<f32>(h >> vec3(8u)) * (2.0 / 16777215.0) - 1.0;
+}
+
+// 3D gradient noise (quintic) with analytic derivatives (Quilez):
+// returns (value, d/dx, d/dy, d/dz), value roughly in [-0.8, 0.8].
+fn gradient_noise_d(x: vec3<f32>, seed: u32) -> vec4<f32> {
+  let i = floor(x);
+  let f = x - i;
+  let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  let du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+  let c = vec3<i32>(i);
+
+  let ga = lattice_gradient(c, seed);
+  let gb = lattice_gradient(c + vec3(1, 0, 0), seed);
+  let gc = lattice_gradient(c + vec3(0, 1, 0), seed);
+  let gd = lattice_gradient(c + vec3(1, 1, 0), seed);
+  let ge = lattice_gradient(c + vec3(0, 0, 1), seed);
+  let gf = lattice_gradient(c + vec3(1, 0, 1), seed);
+  let gg = lattice_gradient(c + vec3(0, 1, 1), seed);
+  let gh = lattice_gradient(c + vec3(1, 1, 1), seed);
+
+  let va = dot(ga, f);
+  let vb = dot(gb, f - vec3(1.0, 0.0, 0.0));
+  let vc = dot(gc, f - vec3(0.0, 1.0, 0.0));
+  let vd = dot(gd, f - vec3(1.0, 1.0, 0.0));
+  let ve = dot(ge, f - vec3(0.0, 0.0, 1.0));
+  let vf = dot(gf, f - vec3(1.0, 0.0, 1.0));
+  let vg = dot(gg, f - vec3(0.0, 1.0, 1.0));
+  let vh = dot(gh, f - vec3(1.0, 1.0, 1.0));
+
+  let k_xy = va - vb - vc + vd;
+  let k_yz = va - vc - ve + vg;
+  let k_zx = va - vb - ve + vf;
+  let k_xyz = -va + vb + vc - vd + ve - vf - vg + vh;
+
+  let value = va + u.x * (vb - va) + u.y * (vc - va) + u.z * (ve - va)
+    + u.x * u.y * k_xy + u.y * u.z * k_yz + u.z * u.x * k_zx + u.x * u.y * u.z * k_xyz;
+  let gradient = ga + u.x * (gb - ga) + u.y * (gc - ga) + u.z * (ge - ga)
+    + u.x * u.y * (ga - gb - gc + gd) + u.y * u.z * (ga - gc - ge + gg)
+    + u.z * u.x * (ga - gb - ge + gf) + u.x * u.y * u.z * (-ga + gb + gc - gd + ge - gf - gg + gh)
+    + du * (vec3(vb - va, vc - va, ve - va)
+      + u.yzx * vec3(k_xy, k_yz, k_zx)
+      + u.zxy * vec3(k_zx, k_xy, k_yz)
+      + u.yzx * u.zxy * k_xyz);
+  return vec4(value, gradient);
+}
+
+// Gradient (per local unit) of normalized fBM height in [0, 1]: `octaves`
+// whole octaves, each `lacunarity` times finer and `persistence` times weaker.
+// Octaves under ~2 pixels (`footprint` = local units per pixel) fade out, so
+// detail appears as the camera approaches without aliasing.
+fn bump_height_gradient(p: vec3<f32>, footprint: f32) -> vec3<f32> {
+  let inv_size = object.bump_noise.x;
+  let octaves = min(i32(object.bump_noise.y), BUMP_MAX_OCTAVES);
+  let persistence = object.bump_noise.z;
+  let lacunarity = object.bump_noise.w;
+  let seed = u32(object.bump_shape.z);
+  let min_wavelength = max(footprint * 2.0, BUMP_MIN_WAVELENGTH);
+
+  var freq = inv_size;
+  var amp = 1.0;
+  var max_amp = 0.0;
+  var sum = vec3(0.0);
+  for (var k = 0; k < octaves; k++) {
+    max_amp += amp;
+    // Fully visible above two minimum wavelengths, gone below one.
+    let fade = clamp(1.0 / (freq * min_wavelength) - 1.0, 0.0, 1.0);
+    if fade > 0.0 {
+      let n = gradient_noise_d(p * freq, seed + u32(k) * 1013u);
+      sum += n.yzw * freq * fade * amp;
+    }
+    amp *= persistence;
+    freq *= lacunarity;
+  }
+  return 0.5 * sum / max(max_amp, 1e-6);
+}
+
+// Blender Bump node: tilts `n` against the height gradient scaled by `distance`
+// (displacement along `n` is `distance * height`), then blends back to `n` by
+// `strength`. `side` is -1 for back faces so undersides tilt consistently.
+fn apply_bump(n: vec3<f32>, p: vec3<f32>, footprint: f32, side: f32) -> vec3<f32> {
+  let strength = object.bump_shape.x;
+  let distance = object.bump_shape.y;
+  let g = bump_height_gradient(p, footprint) * distance;
+  let surface_g = g - n * dot(g, n);
+  let bumped = normalize(n - side * surface_g);
+  return normalize(mix(n, bumped, strength));
+}
+
 // ACES filmic tone mapping (Narkowicz fit): HDR -> [0, 1].
 fn tone_map(x: vec3<f32>) -> vec3<f32> {
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3(0.0), vec3(1.0));
@@ -153,6 +266,14 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
   // Sample occlusion and emissive maps up front in uniform control flow.
   let occlusion_sample = textureSample(occlusion_texture, tex_sampler, in.uv).r;
   let emissive_sample = textureSample(emissive_texture, tex_sampler, in.uv).rgb;
+  // Local units per pixel, for filtering procedural bump octaves.
+  let local_dx = dpdx(in.local_position);
+  let local_dy = dpdy(in.local_position);
+  let footprint = max(length(local_dx), length(local_dy));
+  // Triangle plane normal (local space), oriented like the vertex normal: faceted
+  // shading without duplicating vertices per face.
+  let face_raw = cross(local_dx, local_dy);
+  let face_n = normalize(select(-face_raw, face_raw, dot(face_raw, in.local_normal) >= 0.0));
 
   let tri_scale = object.emissive.w;
   var base_sample: vec4<f32>;
@@ -161,7 +282,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
 
   // Uniform branch: triplanar projection for seamless planetary surfaces vs standard mesh UVs.
   if tri_scale > 0.0 {
-    let tri_n = normalize(in.local_normal);
+    let tri_n = select(normalize(in.local_normal), face_n, object.bump_shape.w > 0.5);
     let tri_n_ff = select(-tri_n, tri_n, front_facing);
     let w_raw = pow(abs(tri_n_ff), vec3(4.0));
     let blend = w_raw / max(w_raw.x + w_raw.y + w_raw.z, 1e-5);
@@ -181,16 +302,11 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
       + textureSample(metallic_roughness_texture, tex_sampler, uv_y) * blend.y
       + textureSample(metallic_roughness_texture, tex_sampler, uv_z) * blend.z;
 
-    let s = object.params.z;
-    let tnx = (textureSample(normal_texture, tex_sampler, uv_x).xyz * 2.0 - 1.0) * vec3(s, s, 1.0);
-    let tny = (textureSample(normal_texture, tex_sampler, uv_y).xyz * 2.0 - 1.0) * vec3(s, s, 1.0);
-    let tnz = (textureSample(normal_texture, tex_sampler, uv_z).xyz * 2.0 - 1.0) * vec3(s, s, 1.0);
-
-    // Whiteout triplanar normal blending (C1-continuous across all 20 faces and +/- hemispheres).
-    let nx = vec3(tnx.z * tri_n_ff.x, tnx.y + tri_n_ff.y, tnx.x + tri_n_ff.z);
-    let ny = vec3(tny.x + tri_n_ff.x, tny.z * tri_n_ff.y, tny.y + tri_n_ff.z);
-    let nz = vec3(tnz.x + tri_n_ff.x, tnz.y + tri_n_ff.y, tnz.z * tri_n_ff.z);
-    let tri_local_n = normalize(nx * blend.x + ny * blend.y + nz * blend.z);
+    // Procedural 3D bump in local space: seamless, no tiling, no projection blend.
+    var tri_local_n = tri_n_ff;
+    if object.bump_shape.x > 0.0 {
+      tri_local_n = apply_bump(tri_n_ff, in.local_position, footprint, select(-1.0, 1.0, front_facing));
+    }
     n = normalize((object.model * vec4(tri_local_n, 0.0)).xyz);
   } else {
     base_sample = textureSample(base_color_texture, tex_sampler, in.uv);

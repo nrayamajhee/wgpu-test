@@ -42,6 +42,75 @@ pub enum TextureSource {
 /// texture, and missing textures act as white (flat for normals). The
 /// emissive factor defaults to black, so nothing glows unless set.
 /// Colors are linear.
+/// Procedural bump mapping evaluated per pixel in the PBR shader (fBM height →
+/// bumped normal, like Blender's *Noise Texture → Bump*). Applies to triplanar
+/// meshes (the planet layers), in mesh-local units (metres for the planet).
+///
+/// The height is normalized fBM gradient noise in `0..=1`; the bumped normal
+/// tilts against its gradient scaled by `distance`, then blends back toward the
+/// geometric normal by `strength`. Octaves finer than about two screen pixels
+/// fade out, so detail grows as the camera approaches without sparkling.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProceduralBump {
+  /// Feature size of the base octave in local units (`> 0`).
+  pub size: f32,
+  /// Number of fBM octaves (`1..=16`).
+  pub octaves: u32,
+  /// Amplitude multiplier per octave (`0.0..=1.0`).
+  pub persistence: f32,
+  /// Frequency multiplier per octave (`> 1.0`).
+  pub lacunarity: f32,
+  /// Height of the full `0..=1` noise range in local units: how deep the bumps are.
+  pub distance: f32,
+  /// Blend from the geometric normal (`0.0`) to the fully bumped normal (`1.0`).
+  pub strength: f32,
+  /// Noise seed.
+  pub seed: u32,
+}
+
+impl ProceduralBump {
+  /// No bump: leaves the geometric normal untouched.
+  pub const NONE: Self = Self {
+    size: 1.0,
+    octaves: 1,
+    persistence: 0.5,
+    lacunarity: 2.0,
+    distance: 0.0,
+    strength: 0.0,
+    seed: 0,
+  };
+
+  /// Whether this bump perturbs normals at all.
+  pub fn is_active(&self) -> bool {
+    self.strength > 0.0 && self.distance > 0.0 && self.size > 0.0
+  }
+
+  /// Packs the bump into the shader's two `vec4` uniforms:
+  /// `[1 / size, octaves, persistence, lacunarity]` and `[strength, distance, seed, 0]`
+  /// (the renderer fills the last lane with the material's flat-normals flag).
+  pub fn uniforms(&self) -> [f32; 8] {
+    if !self.is_active() {
+      return [1.0, 1.0, 0.5, 2.0, 0.0, 0.0, 0.0, 0.0];
+    }
+    [
+      1.0 / self.size,
+      self.octaves.clamp(1, 16) as f32,
+      self.persistence.clamp(0.0, 1.0),
+      self.lacunarity.max(1.0),
+      self.strength.clamp(0.0, 1.0),
+      self.distance,
+      (self.seed % 65_536) as f32,
+      0.0,
+    ]
+  }
+}
+
+impl Default for ProceduralBump {
+  fn default() -> Self {
+    Self::NONE
+  }
+}
+
 pub struct Material {
   /// Pipeline selection.
   pub material_type: MaterialType,
@@ -82,6 +151,11 @@ pub struct Material {
   /// projection from local 3D vertex position at `triplanar_scale` tiles per
   /// world unit (eliminating UV seams across spheres/planets).
   pub triplanar_scale: f32,
+  /// Per-pixel procedural bump (triplanar meshes only); [`ProceduralBump::NONE`] by default.
+  pub bump: ProceduralBump,
+  /// Faceted shading from each triangle's screen-space plane instead of vertex
+  /// normals (triplanar meshes only), without duplicating vertices per face.
+  pub flat_normals: bool,
   /// Six face URLs (+x −x +y −y +z −z), for [`MaterialType::CubeMap`] only.
   pub cubemap_faces: Vec<String>,
 }
@@ -107,6 +181,8 @@ impl Material {
       emissive: Color::rgb(0., 0., 0.),
       double_sided: false,
       triplanar_scale: 0.,
+      bump: ProceduralBump::NONE,
+      flat_normals: false,
       cubemap_faces: vec![],
     }
   }
@@ -224,6 +300,18 @@ impl Material {
 
   /// Sets the base color alpha (`0.0` fully transparent, `1.0` opaque).
   /// Values below `1.0` automatically select the alpha-blended PBR pipeline.
+  /// Sets the per-pixel [`ProceduralBump`] (used by triplanar meshes).
+  pub fn with_bump(mut self, bump: ProceduralBump) -> Self {
+    self.bump = bump;
+    self
+  }
+
+  /// Enables shader-derived per-triangle (faceted) normals (triplanar meshes only).
+  pub fn with_flat_normals(mut self, flat: bool) -> Self {
+    self.flat_normals = flat;
+    self
+  }
+
   pub fn with_alpha(mut self, alpha: f32) -> Self {
     self.color.a = alpha;
     self

@@ -9,12 +9,14 @@ use web_sys::{
   GpuTextureViewDescriptor, GpuTextureViewDimension,
 };
 
-use crate::renderer::{Color, Geometry, Material, MaterialType, Renderer, TextureSource};
+use crate::renderer::{
+  Color, Geometry, Material, MaterialType, ProceduralBump, Renderer, TextureSource,
+};
 
 /// Size of a PBR mesh's uniform block (`Object` in `pbr.wgsl`): model
-/// matrix, base color, `[metallic, roughness, normal_scale, occlusion_strength]`
-/// and emissive.
-pub const PBR_UNIFORM_SIZE: f64 = 112.;
+/// matrix, base color, `[metallic, roughness, normal_scale, occlusion_strength]`,
+/// emissive and the two [`ProceduralBump`] vectors (the last lane flags flat normals).
+pub const PBR_UNIFORM_SIZE: f64 = 144.;
 /// Size of a cube map mesh's uniform block: one `mat4x4<f32>`.
 pub const CUBEMAP_UNIFORM_SIZE: f64 = 64.;
 
@@ -59,6 +61,10 @@ pub struct Mesh {
   pub transparent: bool,
   /// Triplanar texture tiling density (`> 0.0` enables seamless 3-axis projection).
   pub triplanar_scale: f32,
+  /// Per-pixel procedural bump, written to uniforms every frame.
+  pub bump: ProceduralBump,
+  /// Shader-derived faceted normals, written to uniforms every frame.
+  pub flat_normals: bool,
   /// Vertex buffers in slot order (see table above).
   pub vertex_buffers: Vec<GpuBuffer>,
   /// `u32` triangle indices.
@@ -175,6 +181,8 @@ impl Mesh {
       double_sided: material.double_sided,
       transparent: material.is_transparent(),
       triplanar_scale: material.triplanar_scale,
+      bump: material.bump,
+      flat_normals: material.flat_normals,
       vertex_buffers,
       index_buffer,
       uniform_buffer,
@@ -259,6 +267,8 @@ impl Mesh {
       double_sided: material.double_sided,
       transparent: material.is_transparent(),
       triplanar_scale: material.triplanar_scale,
+      bump: material.bump,
+      flat_normals: material.flat_normals,
       vertex_buffers,
       index_buffer,
       uniform_buffer,
