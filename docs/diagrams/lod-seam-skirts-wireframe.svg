@@ -147,7 +147,7 @@
   <text x="253" y="520" class="label-sm">Fine edge (depth d+1)</text>
   <rect x="488" y="316" width="444" height="220" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
   <text x="502" y="340" class="heading" fill="#4ade80">2b. With Visual Skirts — Crack Completely Hidden</text>
-  <text x="502" y="357" class="label-sm">skirt_drop = (edge_length × 0.04).clamp(1.0, 20.0)</text>
+  <text x="502" y="357" class="label-sm">skirt_drop = (edge_length × 0.04).clamp(1.0, 200.0)</text>
   <polygon points="530,424 530,470 620,410" fill="rgba(56,189,248,0.16)" stroke="#38bdf8" stroke-width="1.1"/>
   <polygon points="620,410 530,470 620,456" fill="rgba(56,189,248,0.10)" stroke="#38bdf8" stroke-width="1.1"/>
   <polygon points="620,410 620,456 710,428" fill="rgba(56,189,248,0.16)" stroke="#38bdf8" stroke-width="1.1"/>

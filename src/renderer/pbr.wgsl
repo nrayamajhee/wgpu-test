@@ -1,4 +1,4 @@
-// glTF metallic-roughness PBR. See docs/renderer/pbr-shader.md.
+// glTF metallic-roughness PBR. See docs/rendering.md.
 //
 // Direct light: Cook-Torrance (GGX, Smith-Schlick, Schlick Fresnel) from
 // suns and point lights. Indirect light: ambient + environment cube map

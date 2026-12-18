@@ -1,7 +1,7 @@
 [book]
-title = "wgpu-test Documentation"
+title = "Moksha"
 authors = ["nrayamajhee"]
-description = "Architecture, World Builder tectonic terrain & procedural maps, geodesic quadtree planet LOD, and rendering documentation for wgpu-test."
+description = "How Moksha works: architecture, tectonic terrain generation, geodesic quadtree planet LOD, the World Builder, and rendering."
 language = "en"
 src = "."
 

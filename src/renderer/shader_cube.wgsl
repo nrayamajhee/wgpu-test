@@ -1,4 +1,4 @@
-// Skybox. See docs/renderer/cubemap-shader.md.
+// Skybox. See docs/rendering.md.
 //
 // The matrix has no camera translation, so the mesh stays centred on the eye.
 // Depth is forced to 0 (Reversed-Z far plane): the sky is drawn only where nothing else is.

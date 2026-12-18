@@ -1,7 +1,7 @@
 //! Startup World Generator store ([`WorldGeneratorState`]) and two-stage UI
 //! ([`WorldGeneratorUI`]) for designing water and terrain procedural noise,
-//! tectonic plates, normal maps, albedo, and combined roughness on a live
-//! 3-subdivision preview.
+//! tectonic plates, normal maps, albedo, and combined roughness on the live
+//! [`PlanetPreview`](crate::world::PlanetPreview) (`S=4` water, `S=6` land).
 //!
 //! Flow: `Menu -> Create (Water -> Land) -> Game`.
 //! Worlds are saved whole (water and land together) under a name, in browser

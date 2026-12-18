@@ -138,13 +138,13 @@ fn srgb_u8_to_linear(rgb: [u8; 3]) -> [f32; 3] {
 /// green → highland → snowcap), expressed as `-100..=100`% of displacement strength.
 pub const DEFAULT_BIOME_PALETTE: [BiomeStop; 6] = [
   BiomeStop {
-    altitude: -50.0,
+    altitude: -40.0,
     color: [14, 72, 78],
     roughness: 0.6,
     metallic: 0.0,
   },
   BiomeStop {
-    altitude: -10.0,
+    altitude: -3.0,
     color: [122, 110, 84],
     roughness: 0.3,
     metallic: 0.0,
@@ -156,19 +156,19 @@ pub const DEFAULT_BIOME_PALETTE: [BiomeStop; 6] = [
     metallic: 0.1,
   },
   BiomeStop {
-    altitude: 10.0,
+    altitude: 4.0,
     color: [42, 92, 46],
     roughness: 0.5,
     metallic: 0.0,
   },
   BiomeStop {
-    altitude: 35.0,
+    altitude: 20.0,
     color: [118, 108, 98],
     roughness: 0.65,
     metallic: 0.36,
   },
   BiomeStop {
-    altitude: 50.0,
+    altitude: 40.0,
     color: [235, 240, 245],
     roughness: 0.04,
     metallic: 0.12,
@@ -235,14 +235,18 @@ impl TectonicParams {
 }
 
 impl Default for TectonicParams {
+  /// Earth-like defaults, fitted to Earth's hypsometric curve (see the
+  /// `default_terrain_matches_earth_hypsometry` test): 16 plates, ~45%
+  /// continental crust of which tilt drowns shelves to leave ~29% land,
+  /// narrow mountain belts, and shallow-relief trenches.
   fn default() -> Self {
     Self {
       seed: 34,
       plate_count: 16,
-      land_ratio: 0.54,
+      land_ratio: 0.45,
       edge_twist: 0.54,
-      tilt: 1.0,
-      boundary_width: 0.08,
+      tilt: 0.75,
+      boundary_width: 0.04,
 
       ridge: NoiseParams {
         seed: 1,
@@ -251,14 +255,12 @@ impl Default for TectonicParams {
         persistence: 0.55,
         lacunarity: 2.0,
       },
-      mountain_height: 0.85,
-      rift_depth: 0.7,
+      mountain_height: 0.5,
+      rift_depth: 0.2,
     }
   }
 }
 
-/// User-tunable terrain procedural noise and PBR material parameters,
-/// persisted as `world.terrain` in `localStorage`.
 /// Normal map settings: a per-pixel procedural bump evaluated in the PBR
 /// shader from planet-local position (see [`ProceduralBump`]).
 ///
@@ -457,7 +459,7 @@ impl Default for TerrainParams {
 }
 
 /// User-tunable water procedural wave, normal map, and PBR material parameters,
-/// persisted as `world.water` in `localStorage`.
+/// saved with the rest of the world's [`PlanetParams`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WaterParams {
@@ -640,8 +642,10 @@ fn smooth_fade(t: f32) -> f32 {
   }
 }
 
-/// Flat base elevation of continental plates (before boundary ridges).
-const LAND_BASE: f32 = 0.18;
+/// Flat base elevation of continental plates (before boundary ridges and tilt).
+/// With [`OCEAN_BASE`] it sets Earth's bimodal hypsometry: low continents
+/// (mean ~0.8 km) over a deep ocean floor (~4–5 km) at a ~11 km relief scale.
+const LAND_BASE: f32 = 0.12;
 
 /// Flat base elevation of oceanic plates (abyssal floor, before boundary ridges).
 const OCEAN_BASE: f32 = -0.46;
@@ -1884,7 +1888,7 @@ impl PlanetPreview {
   }
 
   /// Removes both preview spheres from `scene` and converts this preview
-  /// into a gameplay quadtree [`Planet`], reusing all already-baked textures.
+  /// into a gameplay quadtree [`Planet`], reusing the already-generated albedo texture.
   pub fn into_planet(mut self, scene: &mut Scene) -> Planet {
     let _ = scene.take_group(Self::LAND_NODE);
     let _ = scene.take_group(Self::WATER_NODE);
@@ -2468,7 +2472,7 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
 
 /// Manages the planet during gameplay via two 20-root **Icosphere Triangle Quadtrees**:
 /// - **Terrain**: opaque, coupled with Rapier `trimesh` colliders and downward
-///   seam skirts, refining down to ~4.1 m triangles near the camera/player/shuttle.
+///   seam skirts, refining down to ~5 m triangles near the camera/player/shuttle.
 /// - **Water**: render-only (no collision), smooth-shaded, double-sided,
 ///   subtly transparent PBR dielectric with high-frequency wave displacement.
 pub struct Planet {
@@ -3035,9 +3039,9 @@ mod tests {
   #[test]
   fn biome_pbr_blend_shapes_smooth_vs_sharp_transitions() {
     let stops = TerrainSampler::build_stops(&DEFAULT_BIOME_PALETTE);
-    // Mid-band point 25% of the way from Highland (35%, rough 0.65, metal 0.36)
-    // toward Snowcap (50%, rough 0.04, metal 0.12): altitude = 35 + 0.25 * 15 = 38.75%.
-    let alt = 38.75;
+    // Mid-band point 25% of the way from Highland (20%, rough 0.65, metal 0.36)
+    // toward Snowcap (40%, rough 0.04, metal 0.12): altitude = 20 + 0.25 * 20 = 25%.
+    let alt = 25.0;
     let (_, [r_smooth, m_smooth]) = TerrainSampler::biome_surface(&stops, alt, 0.0, 0.0);
     let (_, [r_sharp, m_sharp]) = TerrainSampler::biome_surface(&stops, alt, 1.0, 1.0);
 
@@ -3519,8 +3523,9 @@ mod tests {
     assert_eq!(migrated.tectonics.mountain_height, TectonicParams::default().mountain_height);
     assert_eq!(migrated.tectonics.rift_depth, TectonicParams::default().rift_depth);
     assert!((migrated.tectonics.edge_twist - 0.54).abs() < 1e-6);
-    for (m, d) in migrated.palette.iter().zip(DEFAULT_BIOME_PALETTE.iter()) {
-      assert!((m.altitude - d.altitude).abs() < 1e-3, "{} vs {}", m.altitude, d.altitude);
+    // 740 m metre stops become percentages of the 740 m strength.
+    for (m, pct) in migrated.palette.iter().zip([-50.0, -10.0, 0.0, 10.0, 35.0, 50.0]) {
+      assert!((m.altitude - pct).abs() < 1e-3, "{} vs {pct}", m.altitude);
     }
 
     // Current presets round-trip untouched.
@@ -3594,3 +3599,61 @@ mod tests {
   }
 }
 
+
+#[cfg(test)]
+mod earth_fit {
+  use super::*;
+
+  /// Earth hypsometry: % of total surface per 1 km elevation band (approx., ETOPO).
+  const EDGES_KM: [f32; 13] = [-7., -6., -5., -4., -3., -2., -1., 0., 1., 2., 3., 4., 5.];
+  const EARTH_PCT: [f32; 14] =
+    [0.1, 1.0, 15.0, 24.7, 14.0, 4.5, 3.0, 8.5, 20.9, 4.5, 2.2, 1.1, 0.4, 0.1];
+
+  /// Normalized heights of `p` over several seeds on a Fibonacci sphere.
+  fn heights(p: &TerrainParams, seeds: &[u32], count: usize) -> Vec<f32> {
+    let golden = std::f32::consts::PI * (3.0 - 5.0_f32.sqrt());
+    let mut out = Vec::with_capacity(seeds.len() * count);
+    for &seed in seeds {
+      let mut q = p.clone();
+      q.tectonics.seed = seed;
+      let s = TerrainSampler::from_params(&q);
+      for k in 0..count {
+        let y = 1.0 - 2.0 * (k as f32 + 0.5) / count as f32;
+        let r = (1.0 - y * y).sqrt();
+        let th = golden * k as f32;
+        out.push(s.evaluate_height(Vector3::new(r * th.cos(), y, r * th.sin())));
+      }
+    }
+    out
+  }
+
+  /// Smallest total band error (percentage points) against Earth over the
+  /// vertical scale `S` (km per unit of normalized height).
+  fn earth_error(h: &[f32]) -> f32 {
+    let mut best = f32::INFINITY;
+    let mut s_km = 5.0;
+    while s_km <= 25.0 {
+      let mut bins = [0usize; 14];
+      for &v in h {
+        bins[EDGES_KM.iter().position(|&e| v * s_km < e).unwrap_or(13)] += 1;
+      }
+      let err: f32 = bins
+        .iter()
+        .zip(EARTH_PCT)
+        .map(|(&b, e)| (100.0 * b as f32 / h.len() as f32 - e).abs())
+        .sum();
+      best = best.min(err);
+      s_km += 0.25;
+    }
+    best
+  }
+
+  #[test]
+  fn default_terrain_matches_earth_hypsometry() {
+    let h = heights(&TerrainParams::default(), &[1, 7, 42, 99, 1234, 2024], 6_000);
+    let land = h.iter().filter(|&&v| v > 0.0).count() as f32 / h.len() as f32;
+    assert!((0.25..0.33).contains(&land), "Earth is ~29% land, got {land}");
+    let err = earth_error(&h);
+    assert!(err < 30.0, "elevation bands should track Earth's hypsometry, error {err}");
+  }
+}
