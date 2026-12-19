@@ -253,8 +253,8 @@ Two detail layers sit on top, both evaluated on the GPU (see
 
 ## Water
 
-The ocean is a second, separate shell with optional noise displacement (long
-swell, flat by default) and a single color, a dark open-water blue by default.
+The ocean is a second, separate shell with noise displacement (a long swell)
+and a single color, a dark open-water blue by default.
 Most of its brightness is reflected sky. It's translucent, so the seabed shows
 through: shallow shelves show darkened sand, and the deep seabed matches the
 water color so deep basins blend into the water.
@@ -309,11 +309,10 @@ The shader's GGX uses α = roughness². Roughness stands for the slopes too fine
 for the normal map, so for water α ≈ √(unresolved mean-square slope).
 That is √(0.0286 · 2.3/10.3) = 0.08, so roughness 0.28 up close. About 500 m
 away, where only four octaves survive the distance fade, it rises to 0.36.
-So about **0.3** is the physical value. The default is sharper, **0.15**:
-this scene's sky is the dark Milky Way, and at 0.3 the sun glint spreads so
-wide it looks dim. The highlight's peak scales with 1/roughness⁴, so 0.15 is
-about 16× brighter than 0.3, while still softer than the near-mirror 0.11 the
-water had before.
+So about **0.3** is the physical value. The default is much sharper,
+**0.06**: this scene's sky is the dark Milky Way, and at 0.3 the sun glint
+spreads so wide it looks dim. The highlight's peak scales with 1/roughness⁴,
+so 0.06 makes a small, very bright glint.
 
 Natural ground is a rough dielectric: **metallic is 0 everywhere**, since
 metallic tints reflections by the albedo and removes diffuse light, which reads
@@ -366,11 +365,28 @@ reflected sky. This sky is dark, so the default is a little brighter than
 measured: sRGB **[24, 52, 72]**, linear about (0.006, 0.030, 0.062), a dark
 blue. The old color had a 48 % blue albedo, like a lit swimming pool.
 
-**Water displacement defaults to 0 m.** Wind waves (8–20 m) are far finer than
-the 41 m water triangles, so geometry can't carry them. A long swell is
-possible, but even ±5 m would move the shoreline hundreds of metres across
-ground that slopes about 1°, flooding beaches and exposing seabed. The
-displacement noise is set to 400 m swell cells in case you dial some in.
+**The swell is 75 m by default**: 1.1 km cells over 4 octaves (lacunarity
+2.75), big enough to read from orbit. Wind waves (8–20 m) are far finer than
+the 41 m water triangles, so the normal map carries those instead. The water
+roughness is 0.06, for a bright sun glint.
+
+#### Shore mask
+
+The default sea is shallow, a median of about 40 m under ±100 m of relief,
+so a 75 m swell is taller than the sea is deep. Unmasked, its crests rose
+through low land as patches of water, and its troughs bared the seabed. The
+water sampler reads the land height under every water vertex and masks the
+waves by ocean depth:
+
+- **On land**, the water stays at sea level, hidden under the ground.
+- **Toward the coast** the waves fade (a smoothstep over the first **20 m**
+  of depth), so the coastline stays where the land meets sea level.
+- **Troughs** sink at most 80 % of the depth, so the seabed stays covered.
+
+Most of the ocean is deeper than 20 m and gets the full swell. The mask
+costs a land lookup per water vertex: a water patch takes about 180 µs to
+build instead of 13 µs, on the workers. It's skipped when the swell
+strength is 0, and a land change rebuilds the water too while it's on.
 
 ### Not derived analytically
 
@@ -406,7 +422,7 @@ Every noise layer uses the same five controls:
 
 ## Plate debug view
 
-**Plates: On** in the Land stage replaces biome colors with the plate
+**Show Plates** in the World Builder replaces biome colors with the plate
 structure:
 
 - Green: continental plates.

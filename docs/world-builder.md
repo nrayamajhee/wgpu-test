@@ -1,22 +1,39 @@
 # World Builder
 
-The World Builder is where a planet is designed. It runs in two stages,
-**Water** then **Land**, shown in the breadcrumb as
-`Main Menu / Create / Water | Land` (**Main Menu** goes back to the menu). Every change
-appears on the globe as you make it.
+The World Builder is where a planet is designed: one screen with land and
+water side by side, shown in the breadcrumb as `Main Menu / Create`
+(**Main Menu** goes back to the menu). Every change appears on the globe as
+you make it.
 
 ## Panels
 
-| Stage | Left | Right |
-|---|---|---|
-| Water | Displacement (wave noise, strength, smooth or flat shading), Normal | Material (color, roughness, transparency) |
-| Land | Displacement (mountain height, rift depth, strength, shading), Plate Boundaries (seed, edge twist, boundary size, tilt, plate count, land ratio), Boundary Noise (seed, size, details, persistence, lacunarity), Erosion (strength, gully noise, detail, ridge and crease rounding) | Albedo (biome palette), Albedo Texture (noise), Normal, Roughness, Metallic (Single, 0 by default) |
+Each side has a **Land** card above a **Water** card. Shape is on the left,
+surface on the right:
 
-The bottom bar has **Save**, which stores the whole world, and **Randomize**
-and **Reset**, which apply to the current stage only. In the Land stage it
-also has **Hide Water** (water shows by default; the button then reads
-**Show Water**) and the **Plates** debug toggle. The rightmost button is **Next** in the Water stage
-and **Launch** in the Land stage. [Terrain Generation](terrain.md) explains
+| Card | Left | Right |
+|---|---|---|
+| Land | Displacement (strength, mountain height, rift depth, shading), Plate Boundaries (seed, edge twist, boundary size, tilt, plate count, land ratio), Boundary Noise (seed, size, details, persistence, lacunarity), Erosion (strength, gully noise, detail, ridge and crease rounding) | Albedo (biome palette), Albedo Texture (noise), Normal, Roughness, Metallic (Single, 0 by default) |
+| Water | Displacement (strength, wave noise, smooth or flat shading) | Normal, Material (color, roughness, transparency) |
+
+Each card is an accordion: click its heading to fold it away. Open cards
+show in full; when a side's cards don't fit, that side scrolls as one.
+
+Every seed field (Plate Seed, and each noise group's Random Seed) has a die
+button beside it that rolls a new seed for that setting alone.
+
+The bottom bar has **Save**, which stores the whole world, **Reset**, which
+restores every land and water setting, and:
+
+- **Hide Water** (water shows by default; the button then reads **Show Water**),
+  to see the seabed.
+- **Show Plates**, a debug toggle that colours the tectonic plates (the button then reads **Hide Plates**).
+
+The top bar's wireframe button (next to the frame rate) draws the land's
+triangle edges in white, in any mode, to show the level of detail (the
+water, player and shuttle stay shaded): small triangles near the camera, large ones far away, and the skirts
+along patch seams.
+
+The rightmost button is **Launch**. [Terrain Generation](terrain.md) explains
 what each land control does.
 
 ## One planet, two tunings
@@ -35,8 +52,8 @@ orbit view:
 - **No colliders,** since nothing walks on the planet yet. Launching keeps
   every patch (see [Launch and return](#launch-and-return)).
 
-Hiding water or land (stages, **Hide Water**) stashes their patches, so
-switching back is instant.
+Hiding the water (**Hide Water**) stashes its patches, so showing it again
+is instant.
 
 ## Smooth frames first
 
@@ -48,7 +65,8 @@ resampled at most every 250 ms: each resample throws away the patches still
 being built for the previous one, so resampling on every frame of a drag
 would keep the surface from ever updating, which was most visible with
 erosion, whose patches take 3–4× as long to build. An albedo noise change first regenerates the
-albedo texture a few rows per frame, then swaps the land over.
+albedo texture on a worker (without workers, a few rows per frame), then swaps
+the land over.
 
 ## Saving worlds
 
@@ -76,20 +94,22 @@ short status lines show over the globe:
 1. **Loading Player**, then **Loading Shuttle.** The shuttle is placed
    straight into the screen, on the line from the camera to the planet's
    centre, clear of the highest terrain the Strength allows.
-2. **The camera moves straight in** (1.5 s) to the spawn view, 150 m above
+2. **The camera moves straight in** (1.5 s) to the spawn view, 300 m above
    the shuttle, looking down through it, so the shuttle stays at the centre of
    the screen.
-3. **Choose the spawn point.** The camera holds still while dragging turns the
+3. **Choose the spawn point.** A hint at the top of the screen says what to
+   do. The camera holds still while dragging turns the
    planet itself like a trackball: the ground under the shuttle follows the
    cursor. Two-finger scrolling turns it too; Cmd + scroll (Ctrl + scroll off
    macOS) or a pinch zooms, from 40 m above the shuttle out to orbit. Press
    **Return** or **Confirm Spawn Point** to land there. The button is there
    because the mouse isn't captured by the player controls yet; confirming
    captures it.
-4. **The camera moves in** to the gameplay camera behind the shuttle, and the
-   game runs straight away: the buttons come back and the shuttle is in
-   orbit, moving along its nose at exactly the speed that keeps it circling
-   just above the highest peaks (see [Movement](movement.md)).
+4. **The shuttle lands** on the chosen spot, at rest, and the player steps
+   out on foot beside it, facing it. **The camera moves in** to the gameplay
+   camera behind the player, and the game runs straight away: the buttons
+   come back. Walk up to the shuttle and press `F` to fly it (see
+   [Movement](movement.md)).
 
 The planet really turns (the sky and sun stay put): every land and water patch
 hangs under one scene node rotated about the planet's centre, and the game

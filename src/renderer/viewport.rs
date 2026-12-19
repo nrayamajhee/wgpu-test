@@ -287,6 +287,16 @@ impl Viewport {
     self.desired_distance = (eye - look_at).norm();
   }
 
+  /// The view frustum's shape and placement, for fitting shadow cascades.
+  pub(crate) fn frustum(&self) -> super::shadows::CameraFrustum {
+    super::shadows::CameraFrustum {
+      eye: self.eye_position(),
+      forward: self.forward(),
+      tan_half_fov: (Self::FOV * 0.5).tan(),
+      aspect: self.size.0.max(1) as f32 / self.size.1.max(1) as f32,
+    }
+  }
+
   /// Camera forward direction in world space (unit vector).
   pub fn forward(&self) -> Vector3<f32> {
     self.camera_rotation().inverse() * (-Vector3::z())

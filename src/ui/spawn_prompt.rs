@@ -8,9 +8,9 @@ use web_sys::Element;
 
 use crate::ui::{button, AppState};
 
-/// Bottom-center prompt shown while choosing where the shuttle spawns
-/// ([`AppState::choosing_spawn`]): drag to turn the planet under the shuttle,
-/// then press Return or **Confirm Spawn Point**. The button is there because
+/// Prompt shown while choosing where the shuttle spawns
+/// ([`AppState::choosing_spawn`]): a hint at the top (drag to turn the planet
+/// under the shuttle), and **Confirm Spawn Point** at the bottom (or Return). The button is there because
 /// the mouse isn't captured by the player controls yet.
 pub struct SpawnPrompt;
 
@@ -24,7 +24,7 @@ impl SpawnPrompt {
       let confirm = button("Confirm Spawn Point", move |_| on_confirm.confirm_spawn());
       html! {
         div
-          class="pointer-events-none fixed inset-x-0 bottom-12 z-20 flex-col items-center gap-4"
+          class="pointer-events-none fixed inset-x-0 top-20 bottom-12 z-20 flex-col items-center justify-between"
           class:flex={ move || show.choosing_spawn() }
           class:hidden={ move || !hide.choosing_spawn() }
         {

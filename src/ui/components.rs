@@ -27,6 +27,14 @@ pub mod icons {
   /// Inward-corners icon used to exit fullscreen.
   pub const EXIT_FULLSCREEN: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"/></svg>"#;
   /// Cross icon used to cancel.
+  /// A die: rolls a random value.
+  pub const DICE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="9" r="0.6" fill="currentColor"/><circle cx="15" cy="15" r="0.6" fill="currentColor"/><circle cx="15" cy="9" r="0.6" fill="currentColor"/><circle cx="9" cy="15" r="0.6" fill="currentColor"/><circle cx="12" cy="12" r="0.6" fill="currentColor"/></svg>"#;
+  /// A triangle mesh: wireframe view off (outline only).
+  pub const WIREFRAME: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M12 3.5L21 19.5H3z"/><path d="M7.5 11.5h9M12 19.5L7.5 11.5M12 19.5l4.5-8"/></svg>"#;
+  /// The same mesh, filled: wireframe view on.
+  pub const WIREFRAME_ON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M12 3.5L21 19.5H3z" fill="currentColor" fill-opacity="0.35"/><path d="M7.5 11.5h9M12 19.5L7.5 11.5M12 19.5l4.5-8"/></svg>"#;
+  /// Downward chevron (an open accordion; turned to point right when closed).
+  pub const CHEVRON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>"#;
   pub const CANCEL: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>"#;
 }
 
@@ -78,7 +86,12 @@ fn hide_popup() {
 }
 
 /// Attaches a floating text popup (tooltip) to `target`: shown above it on hover
-/// or keyboard focus, hidden on leave, blur, or click.
+/// or keyboard focus, hidden on leave, blur, press, or click.
+///
+/// Register it before `target`'s own click action (see [`icon_button`]): an
+/// action that removes `target` (deleting a save row) also drops its later
+/// listeners, and a removed element never gets `mouseleave` or `blur`, so a
+/// hide registered after the action would never run and the popup would stay.
 ///
 /// The popup lives on `document.body` with fixed positioning, so scrolling
 /// panels and frosted (`backdrop-filter`) ancestors never clip it. Listeners are
@@ -92,7 +105,7 @@ pub fn popup(target: &Element, text: &str) {
     })
     .owned();
   }
-  for name in ["mouseleave", "blur", "click"] {
+  for name in ["mouseleave", "blur", "pointerdown", "click"] {
     listen::<Event>(target, name, ListenerOptions::new(), |_| hide_popup()).owned();
   }
 }
@@ -106,11 +119,12 @@ pub fn icon_button(icon: &str, label: &str, on_click: impl FnMut(Event) + 'stati
       type="button"
       aria-label={ aria }
       class="grid h-8 w-8 shrink-0 place-items-center p-0"
-      @click={ on_click }
     {}
   };
   el.set_inner_html(icon);
+  // Popup first: its hide-on-click must run before an action that removes the button.
   popup(&el, label);
+  listen::<Event>(&el, "click", ListenerOptions::new(), on_click).owned();
   el
 }
 
@@ -141,13 +155,14 @@ pub fn toggle_icon_button(
       type="button"
       aria-label={ aria }
       class="grid h-8 w-8 shrink-0 place-items-center p-0"
-      @click={ on_click }
     {
       { off }
       { on }
     }
   };
+  // Popup first: its hide-on-click must run before the action.
   popup(&el, label);
+  listen::<Event>(&el, "click", ListenerOptions::new(), on_click).owned();
   el
 }
 
@@ -164,15 +179,22 @@ pub fn button(label: impl Into<String>, on_click: impl FnMut(Event) + 'static) -
   }
 }
 
-/// Frosted-glass action button whose label updates reactively whenever any
-/// `fluid` signal read by `label` changes.
-pub fn reactive_button(
-  mut label: impl FnMut() -> String + 'static,
+/// Frosted-glass action button labelled `on_label` while `is_on()` is true and
+/// `off_label` otherwise. Both labels share one grid cell, the other one
+/// invisible, so the button keeps the wider label's width when it switches.
+pub fn two_state_button(
+  off_label: &str,
+  on_label: &str,
+  is_on: impl Fn() -> bool + 'static,
   on_click: impl FnMut(Event) + 'static,
 ) -> Element {
+  let is_on = Rc::new(is_on);
+  let (show_on, show_off) = (is_on.clone(), is_on);
+  let (off_label, on_label) = (off_label.to_owned(), on_label.to_owned());
   html! {
-    button type="button" @click={ on_click } {
-      { move || label() }
+    button type="button" class="grid" @click={ on_click } {
+      span class="[grid-area:1/1]" class:invisible={ move || show_off() } { { off_label } }
+      span class="[grid-area:1/1]" class:invisible={ move || !show_on() } { { on_label } }
     }
   }
 }
@@ -254,25 +276,43 @@ pub fn toggle(
   }
 }
 
-/// Frosted-glass side panel grouping several [`section`]s in one card, scrolling
-/// vertically (styled `.panel-scroll` scrollbar in `src/tailwind.css`) once its
-/// content outgrows the available height. Shown only while `is_visible()` is `true`.
-pub fn panel(is_visible: impl Fn() -> bool + 'static, children: Vec<Element>) -> Element {
-  let is_visible = Rc::new(is_visible);
-  let show = is_visible.clone();
-  let hide = is_visible;
+/// Collapsible frosted-glass card: a native `<details open>` whose
+/// `<summary>` heading (`title` and a chevron) folds its [`section`]s away.
+/// Always at its full height: put cards in a [`card_stack`] to scroll them
+/// together.
+pub fn accordion(title: &str, children: Vec<Element>) -> Element {
+  let title = title.to_owned();
+  let chevron = html! {
+    span class="grid place-items-center text-white/60 transition-transform -rotate-90 group-open:rotate-0" {}
+  };
+  chevron.set_inner_html(icons::CHEVRON);
   html! {
-    div
-      class="panel-scroll pointer-events-auto min-h-0 flex-col divide-y divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-white/20 px-3 backdrop-blur-[10px]"
-      class:flex={ move || show() }
-      class:hidden={ move || !hide() }
+    details
+      open={ true }
+      class="group pointer-events-auto shrink-0 divide-y divide-white/10 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]"
     {
+      summary class="flex cursor-pointer list-none select-none items-center justify-between py-3 text-sm font-bold tracking-wide text-white [&::-webkit-details-marker]:hidden" {
+        span { { title } }
+        { chevron }
+      }
       { children }
     }
   }
 }
 
-/// Non-collapsible titled group of controls inside a [`panel`], headed by a
+/// Invisible column holding [`accordion`] cards at full height, scrolling them
+/// together (styled `.panel-scroll` scrollbar in `src/tailwind.css`) once they
+/// outgrow the space. As tall as its cards, so the space below stays free for
+/// dragging the globe.
+pub fn card_stack(cards: Vec<Element>) -> Element {
+  html! {
+    div class="panel-scroll pointer-events-auto flex min-h-0 flex-col gap-2.5 overflow-y-auto" {
+      { cards }
+    }
+  }
+}
+
+/// Non-collapsible titled group of controls inside an [`accordion`], headed by a
 /// static label and separated from neighboring sections by a divider.
 pub fn section(title: &str, children: Vec<Element>) -> Element {
   let title = title.to_owned();

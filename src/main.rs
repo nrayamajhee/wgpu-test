@@ -37,10 +37,10 @@ use nalgebra::{Point3, UnitQuaternion, Vector3};
 use renderer::{Renderer, Viewport, ViewportFlight};
 use scene::Scene;
 use ui::{
-  yield_frame, AppMode, AppState, FpsCounter, LoadingScreen, LoadingState, MainMenu, SpawnPrompt,
+  yield_frame, AppMode, AppState, FpsCounter, FrameSample, LoadingScreen, LoadingState, MainMenu, PerfOverlay, SpawnPrompt,
   WorldGeneratorState, WorldGeneratorUI,
 };
-use world::{Planet, PlanetMode, PlanetPreview};
+use world::{take_upload_stats, Planet, PlanetMode, PlanetPreview};
 
 use fluid::{on_animation_frame, Context};
 use gloo_console::log;
@@ -78,15 +78,16 @@ enum LaunchStage {
   /// while the player turns the planet under it like a trackball, until
   /// confirming the spawn point.
   ChoosingSpawn,
-  /// The camera flies down to the gameplay camera on the shuttle; the game runs
-  /// when it lands.
+  /// The shuttle is set down on the chosen spot with the player beside it,
+  /// and the camera flies down to the gameplay camera behind the player; the
+  /// game runs when it lands.
   Landing(ViewportFlight),
 }
 
 /// Height (m) of the spawn view above the shuttle: farther out than the
-/// gameplay camera ([`Player::SHUTTLE_CAMERA_DISTANCE`]) so the ground turning
+/// gameplay camera so the ground turning
 /// below stays in view.
-const SPAWN_VIEW_HEIGHT: f32 = 150.0;
+const SPAWN_VIEW_HEIGHT: f32 = 300.0;
 /// Closest the spawn view zooms to the shuttle (m).
 const SPAWN_VIEW_MIN_HEIGHT: f32 = 40.0;
 /// Length (s) of the camera move in to the spawn view.
@@ -154,14 +155,11 @@ fn spawn_view(viewport: &Viewport, scene: &Scene) -> Viewport {
   view
 }
 
-/// The gameplay camera behind `player`'s camera target (the shuttle), with
-/// gameplay zoom limits: the end of the launch camera flight.
+/// The gameplay camera behind `player`'s camera target (their head, or the
+/// shuttle when piloting), at that target's distance, with gameplay zoom limits: the end of the launch camera flight.
 fn gameplay_camera(viewport: &Viewport, scene: &Scene, player: &Player) -> Viewport {
   let mut camera = viewport.clone();
-  camera.set_min_distance(0.5);
-  camera.set_max_distance(Planet::RADIUS);
-  camera.set_distance(Player::SHUTTLE_CAMERA_DISTANCE);
-  camera.set_collision_min_distance(Player::SHUTTLE_COLLISION_MIN_DISTANCE);
+  player.fit_camera(&mut camera);
   if let Some(target) = scene.world_transform(player.camera_target_node()) {
     camera.follow(target.isometry);
   }
@@ -242,6 +240,7 @@ async fn async_main() -> Result<(), JsValue> {
 
   // Mount the top bar (breadcrumb + FPS), World Generator UI, and the main/pause menu.
   let fps_counter = FpsCounter::new(&ctx);
+  let perf = PerfOverlay::new(&ctx);
   let (top_bar, world_gen_ui) =
     WorldGeneratorUI::new(&ctx, &app_state, &world_gen, fps_counter.element().clone());
   let main_menu = MainMenu::new(&ctx, &app_state, &world_gen);
@@ -262,7 +261,7 @@ async fn async_main() -> Result<(), JsValue> {
     },
   }));
 
-  run_loop(runtime, events, renderer, app_state, loading, world_gen, fps_counter);
+  run_loop(runtime, events, renderer, app_state, loading, world_gen, fps_counter, perf);
   Ok(())
 }
 
@@ -406,6 +405,7 @@ fn run_loop(
   loading: Rc<LoadingState>,
   world_gen: Rc<WorldGeneratorState>,
   mut fps_counter: FpsCounter,
+  mut perf: PerfOverlay,
 ) {
   /// Fixed simulation step (60 Hz), matching Rapier's default `IntegrationParameters::dt`.
   const FIXED_DT: f32 = 1. / 60.;
@@ -421,7 +421,14 @@ fn run_loop(
     move |_| {
       let now_ms = fluid::now();
       let frame_dt = ((now_ms - last_time_ms) / 1000.) as f32;
+      let mut sample = FrameSample {
+        interval_ms: now_ms - last_time_ms,
+        ..Default::default()
+      };
       last_time_ms = now_ms;
+      // What the camera can't see past (the planet), and the patch build
+      // queue, from whichever planet is showing.
+      let mut occluder = None;
 
       input.apply(events.drain());
       let size = app_state.size();
@@ -450,6 +457,8 @@ fn run_loop(
         app_state.discard_world();
       }
 
+      // Debug wireframe overlay (top bar), in any mode.
+      let wireframe = world_gen.show_wireframe();
       match phase {
         // While launching, the builder scene keeps rendering but stops updating.
         WorldPhase::Builder { launching: true, .. } => {}
@@ -463,18 +472,21 @@ fn run_loop(
           }
 
           if let Some(preview) = preview.as_mut() {
-            let mode = app_state.mode();
-            let show_water = mode != AppMode::Terrain || !world_gen.hide_water_in_terrain();
-            let show_plates = mode == AppMode::Terrain && world_gen.show_plates_debug();
-            // Behind the menu, the current world (last launched, else defaults)
-            // renders in full: land and water.
-            let show_land = matches!(mode, AppMode::Terrain | AppMode::Menu);
+            // The builder shows land and water together (water can be
+            // hidden); behind the menu, the current world renders in full.
+            let creating = app_state.mode() == AppMode::Create;
+            let show_water = !creating || !world_gen.hide_water_in_terrain();
+            let show_plates = creating && world_gen.show_plates_debug();
             preview.set_water_visible(scene, show_water);
-            preview.set_terrain_visible(scene, show_land);
+            preview.set_terrain_visible(scene, true);
             let params = world_gen.params();
             preview.sync(&params, show_plates);
             // Land detail follows the orbit camera.
+            let started = fluid::now();
             preview.update(scene, &r, &[viewport.eye_position().coords]);
+            sample.lod_ms = fluid::now() - started;
+            occluder = Some(preview.occluder());
+            (sample.in_flight, sample.ready, sample.workers) = preview.build_queue();
           }
 
           if world_gen.take_launch_request() {
@@ -513,8 +525,9 @@ fn run_loop(
                 // shuttle during the move down rather than after it.
                 scene.sync_static_colliders();
                 planet.set_mode(PlanetMode::Game);
-                // Physics starts once the camera lands; the shuttle starts in orbit.
-                player.enter_orbit(scene);
+                // Set the shuttle down on the chosen spot and the player on
+                // foot beside it; physics starts once the camera lands.
+                player.spawn_beside_shuttle(scene, |dir| planet.surface_radius(dir));
                 let end = gameplay_camera(viewport, scene, player);
                 let flight = ViewportFlight::new(
                   viewport.clone(),
@@ -541,7 +554,11 @@ fn run_loop(
           if matches!(launch, Some(LaunchStage::Landing(_))) {
             focus = focus_points(scene, viewport);
           }
+          let started = fluid::now();
           planet.update(scene, &r, &focus);
+          sample.lod_ms = fluid::now() - started;
+          occluder = Some(planet.occluder());
+          (sample.in_flight, sample.ready, sample.workers) = planet.build_queue();
           if let Some(stage) = next {
             match launch.take() {
               Some(LaunchStage::ToSpawnView(flight)) => {
@@ -572,15 +589,23 @@ fn run_loop(
             *accumulator = 0.;
           } else {
             let focus = focus_points(scene, viewport);
+            let started = fluid::now();
             planet.update(scene, &r, &focus);
+            sample.lod_ms = fluid::now() - started;
+            let sim_started = fluid::now();
 
             *accumulator = (*accumulator + frame_dt.clamp(0., MAX_FRAME_DT))
               .min(FIXED_DT * MAX_STEPS_PER_FRAME as f32);
             let mut stepped = false;
             while *accumulator >= FIXED_DT {
               player.update(scene, viewport, &input, FIXED_DT);
+              // Nothing on foot (or parked) falls through ground still loading.
+              if !player.in_shuttle() {
+                planet.hold_until_ground_loaded(scene, Player::NODE);
+                planet.hold_until_ground_loaded(scene, Shuttle::NODE);
+              }
               scene.physics();
-              planet.rescue_underground(scene, Player::NODE, 1.);
+              planet.rescue_underground(scene, Player::NODE, Player::HEIGHT / 2. + 0.1);
               planet.rescue_underground(scene, Shuttle::NODE, Shuttle::RADIUS + 1.);
               // Edge events (F, Space) should fire at most once per render frame.
               input.clear_edge_events();
@@ -590,6 +615,7 @@ fn run_loop(
             if stepped {
               scene.sync_transforms();
             }
+            sample.sim_ms = fluid::now() - sim_started;
             let active = player.active_node();
             if let Some(target) = scene.world_transform(player.camera_target_node()) {
               viewport.follow(target.isometry);
@@ -602,8 +628,30 @@ fn run_loop(
       // The ocean's back faces only matter from below the sea surface.
       let eye_radius = (viewport.eye_position() - Point3::from(Planet::CENTER)).norm();
       r.set_transparent_back_faces(eye_radius < Planet::RADIUS + 1.0);
+      r.set_wireframe(wireframe);
+      // Playing: the planet's occluder and queue (set in the match arms above
+      // for the builder and launch).
+      if let WorldPhase::Playing { planet, .. } = &*phase {
+        occluder = Some(planet.occluder());
+        (sample.in_flight, sample.ready, sample.workers) = planet.build_queue();
+      }
+      r.set_occluder(occluder);
+      // Shadows reach farther the higher the camera: 1.5 km on the ground, the
+      // whole visible disc from orbit (where the nearest ground is far away).
+      let altitude = (eye_radius - Planet::RADIUS).max(0.0);
+      r.set_shadow_range((0.6 * altitude - 100.0).max(0.1), (1500.0 + 2.0 * altitude).min(40_000.0));
       r.render(scene, viewport);
       fps_counter.tick();
+      let stats = r.stats();
+      (sample.uploads, sample.upload_ms) = take_upload_stats();
+      sample.render_ms = stats.encode_ms;
+      sample.meshes = stats.meshes;
+      sample.drawn = stats.drawn;
+      sample.culled = stats.culled;
+      sample.shadow_draws = stats.shadow_draws;
+      sample.uniform_writes = stats.uniform_writes;
+      sample.main_ms = fluid::now() - now_ms;
+      perf.record(sample, fluid::now());
 
       drop(rt);
       drop(r);

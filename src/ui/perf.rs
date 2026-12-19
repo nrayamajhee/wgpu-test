@@ -1,0 +1,142 @@
+//! Performance overlay: where each frame's main-thread time goes, toggled
+//! with the backtick key (`` ` ``). See the book's *Performance* chapter.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use fluid::{Context, Signal};
+use fluid_macro::html;
+use gloo_utils::{document, window};
+use wasm_bindgen::prelude::*;
+use web_sys::{Element, KeyboardEvent};
+
+/// One frame's measurements (milliseconds and counts).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameSample {
+  /// Since the previous frame started (the frame interval).
+  pub interval_ms: f64,
+  /// Main-thread time inside this frame's callback.
+  pub main_ms: f64,
+  /// Planet detail: applying worker results, uploading patches, refining.
+  pub lod_ms: f64,
+  /// Patches uploaded (meshes + colliders built) this frame, and their time.
+  pub uploads: u32,
+  pub upload_ms: f64,
+  /// Player, shuttle and physics steps.
+  pub sim_ms: f64,
+  /// Recording and submitting GPU work.
+  pub render_ms: f64,
+  pub meshes: u32,
+  pub drawn: u32,
+  pub culled: u32,
+  pub shadow_draws: u32,
+  pub uniform_writes: u32,
+  /// Patch builds sent to workers and not yet back, and built ones waiting.
+  pub in_flight: u32,
+  pub ready: u32,
+  /// Leaf workers running.
+  pub workers: u32,
+}
+
+/// The overlay: a text panel, hidden until the backtick key toggles it.
+pub struct PerfOverlay {
+  _root: Element,
+  text: Rc<Signal<String>>,
+  shown: Rc<Cell<bool>>,
+  /// Samples since the text last refreshed.
+  window: Vec<FrameSample>,
+  last_refresh_ms: f64,
+  _on_key: Closure<dyn FnMut(KeyboardEvent)>,
+}
+
+impl PerfOverlay {
+  /// How often the text refreshes (ms): readable, and averaged over this window.
+  const REFRESH_MS: f64 = 250.;
+
+  /// Builds the overlay and mounts it on the page.
+  pub fn new(ctx: &Context) -> Self {
+    let text = ctx.create_signal(String::new());
+    let shown_text = text.clone();
+    let root = ctx.run(|| {
+      html! {
+        pre class="pointer-events-none fixed bottom-5 left-5 z-50 hidden select-none rounded-[8px] bg-black/60 p-3 font-mono text-[12px] leading-[1.45] text-white backdrop-blur-[10px]" {
+          #text{ |shown_text| shown_text.cloned() }
+        }
+      }
+    });
+    if let Some(body) = document().body() {
+      let _ = body.append_child(&root);
+    }
+    let shown = Rc::new(Cell::new(false));
+    let (toggle_root, toggle_shown) = (root.clone(), shown.clone());
+    let on_key = Closure::<dyn FnMut(KeyboardEvent)>::new(move |e: KeyboardEvent| {
+      if e.code() != "Backquote" || e.repeat() {
+        return;
+      }
+      let on = !toggle_shown.get();
+      toggle_shown.set(on);
+      let _ = toggle_root.class_list().toggle_with_force("hidden", !on);
+    });
+    let _ = window().add_event_listener_with_callback("keydown", on_key.as_ref().unchecked_ref());
+    Self {
+      _root: root,
+      text,
+      shown,
+      window: Vec::new(),
+      last_refresh_ms: 0.,
+      _on_key: on_key,
+    }
+  }
+
+  /// Records a frame; refreshes the text a few times a second while shown.
+  pub fn record(&mut self, sample: FrameSample, now_ms: f64) {
+    if !self.shown.get() {
+      self.window.clear();
+      return;
+    }
+    self.window.push(sample);
+    if now_ms - self.last_refresh_ms < Self::REFRESH_MS {
+      return;
+    }
+    self.last_refresh_ms = now_ms;
+    self.text.set(Self::report(&self.window));
+    self.window.clear();
+  }
+
+  /// Means over `samples` (worst frame interval too), as the overlay's text.
+  fn report(samples: &[FrameSample]) -> String {
+    let n = samples.len().max(1) as f64;
+    let mean = |f: fn(&FrameSample) -> f64| samples.iter().map(f).sum::<f64>() / n;
+    let worst = samples.iter().map(|s| s.interval_ms).fold(0., f64::max);
+    let last = samples.last().copied().unwrap_or_default();
+    let interval = mean(|s| s.interval_ms);
+    format!(
+      "frame  {:5.1} ms ({:.0} fps, worst {:.1})\n\
+       main   {:5.1} ms\n\
+       · lod     {:5.2}  uploads {:.1}/frame, {:.2} ms\n\
+       · sim     {:5.2}\n\
+       · render  {:5.2}\n\
+       draws  {} of {} meshes ({} culled) · shadow {}\n\
+       uniform writes {:.1}/frame\n\
+       workers {} · building {} · ready {}",
+      interval,
+      1000. / interval.max(0.001),
+      worst,
+      mean(|s| s.main_ms),
+      mean(|s| s.lod_ms),
+      mean(|s| s.uploads as f64),
+      mean(|s| s.upload_ms),
+      mean(|s| s.sim_ms),
+      mean(|s| s.render_ms),
+      last.drawn,
+      last.meshes,
+      last.culled,
+      last.shadow_draws,
+      mean(|s| s.uniform_writes as f64),
+      last.workers,
+      last.in_flight,
+      last.ready,
+    )
+  }
+
+}

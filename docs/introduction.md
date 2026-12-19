@@ -7,11 +7,10 @@ WebGPU and simulated with Rapier.
 
 ```mermaid
 flowchart LR
-    Menu["Main menu<br/>saved worlds"] -- Create --> Water["Builder: Water"]
-    Water --> Land["Builder: Land"]
-    Land -- Launch --> Game["Game<br/>quadtree planet + physics"]
+    Menu["Main menu<br/>saved worlds"] -- Create --> Builder["World Builder<br/>land + water"]
+    Builder -- Launch --> Game["Game<br/>quadtree planet + physics"]
     Menu -- Load --> Game
-    Game -- "Esc, then Create" --> Water
+    Game -- "Esc, then Create" --> Builder
 ```
 
 This book explains how the pieces work and why they're built this way. For
@@ -24,7 +23,7 @@ types, fields and functions, see the [API reference](api/wgpu_test/index.html).
 | [Planet LOD](planet-lod.md) | Streaming a whole planet at 5 m detail with a geodesic quadtree |
 | [World Builder](world-builder.md) | The live preview, saving worlds, and the handoff to gameplay |
 | [Rendering](rendering.md) | Reversed-Z, transparency ordering, and per-pixel planetary shading |
-| [Movement](movement.md) | Shared walking and flight physics: gravity, resistance, orbits |
+| [Movement](movement.md) | Shared walking and flight physics, orbits, and terrain collisions |
 
 ## Controls
 
@@ -39,6 +38,7 @@ types, fields and functions, see the [API reference](api/wgpu_test/index.html).
 | `F` | Board the shuttle when nearby | Exit beside it |
 | Mouse / wheel | Orbit / zoom the camera | Orbit / zoom the camera |
 | `Esc` or `P` | Pause (opens the menu) | Pause (opens the menu) |
+| `` ` `` | Performance overlay (anywhere) | Performance overlay |
 
 In the World Builder:
 

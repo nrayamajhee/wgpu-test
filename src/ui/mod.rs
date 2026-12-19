@@ -8,17 +8,19 @@ pub mod components;
 mod fps_counter;
 mod loading;
 mod menu;
+mod perf;
 mod spawn_prompt;
 mod world_generator;
 
 pub use app_state::{AppMode, AppState};
 pub use breadcrumb::breadcrumb;
 pub use components::{
-  button, icon_button, icons, link_button, panel, reactive_button, section, toggle,
-  toggle_icon_button,
+  accordion, button, card_stack, icon_button, icons, link_button, section, toggle,
+  toggle_icon_button, two_state_button,
 };
 pub use fps_counter::FpsCounter;
 pub use loading::{yield_frame, LoadingScreen, LoadingState};
 pub use menu::MainMenu;
+pub use perf::{FrameSample, PerfOverlay};
 pub use spawn_prompt::SpawnPrompt;
 pub use world_generator::{WorldGeneratorState, WorldGeneratorUI};

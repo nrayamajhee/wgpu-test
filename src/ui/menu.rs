@@ -78,7 +78,7 @@ impl MainMenu {
               { button("Resume", move |_| on_resume.resume()) }
             }
             div
-              class="panel-scroll pointer-events-auto mb-2.5 max-h-[240px] w-60 flex-col divide-y divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-white/20 px-3 backdrop-blur-[10px]"
+              class="panel-scroll pointer-events-auto mb-2.5 max-h-[240px] w-60 flex-col divide-y divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]"
               class:flex={ move || !saved_show_app.world_ready() && saved_show_gen.has_worlds() }
               class:hidden={ move || saved_hide_app.world_ready() || !saved_hide_gen.has_worlds() }
             {

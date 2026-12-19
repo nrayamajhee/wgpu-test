@@ -51,19 +51,20 @@ change from the next step.
 
 ## Orbit
 
-When the camera lands after the spawn choice, the shuttle is sent along its
-nose at the speed of a circular orbit at its height, √(g·R²/r): about 500 m/s
-just above the peaks. That's about two minutes per orbit. It starts above the
-air, so nothing slows it, and it circles the planet on gravity alone.
+The game starts on the ground: the shuttle is set down at rest on the chosen
+spawn point, and the player is on foot beside it, facing it. Press `F` within
+25 m to board.
+
+Nothing stops a body in space, so a shuttle going fast enough sideways never
+lands: a circular orbit at distance *r* from the centre needs √(g·R²/r),
+about 500 m/s just above the peaks, or about two minutes per orbit. The air
+ends at the highest possible peak, so a shuttle above it coasts round on
+gravity alone. Climb out of the air and thrust along the horizon to about
+500 m/s to orbit; hold `S` to slow down and drop back into the air.
 
 The shuttle's attitude is held relative to the horizon: as it moves over the
 curved planet, its orientation turns with the local up, so a nose pointed
 along the orbit stays along it.
-
-To come down, hold `S`. That thrusts against the motion, so the orbit dips
-into the air. Drag then bleeds off speed, lift lets the wings fly, and `W`
-and the arrows fly it like a plane. Thrust back up to about
-500 m/s above the air to orbit again.
 
 ## Controls
 
@@ -83,3 +84,33 @@ the air the wings then swing the path after it (at up to 1.2 rad/s in
 sea-level air, so a hard turn skids), but in space the shuttle keeps going the
 way it was, and only thrust changes that. Its collider sweeps between
 steps, so orbital speed can't carry it through the ground.
+
+## The body
+
+The player is a character model, `gltf/woman_01.glb`, scaled to 2 m from
+soles to crown and turned to face forward. It's a static mesh in a T-pose:
+the file has no skeleton or animations yet, so the whole body turns to face
+where it walks. Its material is textured: base color, a combined
+metallic-roughness map and a normal map, each 2048 px. The camera follows an
+empty `player_head` node at eye level.
+
+The model is dense, about 940,000 triangles, and it's drawn in the main pass
+and into each shadow cascade that holds it. A decimated export (Blender's
+Decimate modifier, to around 30,000 triangles) would render and load much
+faster with no visible loss at gameplay distances.
+
+## Collisions with the terrain
+
+The player's physics shape is a single capsule over the whole 2 m. Terrain
+patches near the player and shuttle carry triangle-mesh colliders (see
+[Planet LOD](planet-lod.md)). Three things keep bodies on top of them:
+
+- **Swept motion.** The player and shuttle use continuous collision detection
+  (CCD), so a fast fall, up to about a metre per step, can't skip through the
+  thin mesh between physics steps.
+- **Waiting for ground.** A patch's collider can arrive a few frames after a
+  body does, e.g. right after spawning, while the camera lands. A body on
+  foot or parked, within 50 m of the ground with no collider below it, is
+  held still until one loads.
+- **Rescue.** A body that still ends up more than 4 m under the exact
+  surface is lifted back on top of it.

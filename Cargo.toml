@@ -127,6 +127,8 @@ features = [
   "Worker",
   "DedicatedWorkerGlobalScope",
   "MessageEvent",
+  "MessageChannel",
+  "MessagePort",
   "Event",
   "HtmlInputElement",
   "EventTarget",

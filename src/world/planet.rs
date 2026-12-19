@@ -4,6 +4,7 @@
 //! terrain and translucent PBR water — for gameplay. See [`Planet`] and
 //! [`PlanetParams`].
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
@@ -16,7 +17,10 @@ use wasm_bindgen::JsValue;
 
 use super::Backdrop;
 use crate::lights::{Ambient, Sun};
-use crate::renderer::{Color, Geometry, Material, Mesh, ProceduralBump, Renderer, TextureSource};
+use crate::renderer::{
+  bounding_sphere, interleave_pbr, Color, Floats, Geometry, Indices, Material, Mesh, ProceduralBump, Renderer,
+  TextureSource,
+};
 use crate::scene::{Group, Scene};
 
 mod jobs;
@@ -611,17 +615,17 @@ impl WaterParams {
 impl Default for WaterParams {
   fn default() -> Self {
     Self {
-      // Long swell cells (400 m → 100 m) a 41 m water triangle can carry, but
-      // flat by default: wind waves (8-20 m) are far finer than the mesh, and
-      // any geometric swell moves the shoreline across the 4 m beach band.
+      // A long 1.1 km swell over 4 octaves, 75 m tall: big enough to read from
+      // orbit, faded out toward the coast by the shore mask (see
+      // [`WaterSampler`]) so it never rises through the land.
       displacement: NoiseParams {
         seed: 10,
-        size: 3.84,
-        details: 3,
+        size: 11.0,
+        details: 4,
         persistence: 0.5,
-        lacunarity: 2.0,
+        lacunarity: 2.75,
       },
-      displacement_amp: 0.0,
+      displacement_amp: 75.0 / Planet::RADIUS as f64,
       flat_shading: false,
 
       normal_enabled: true,
@@ -643,8 +647,8 @@ impl Default for WaterParams {
       color: WaterParams::DEFAULT_COLOR,
       // Sharper than the physical ~0.3 for the unresolved slopes (GGX alpha =
       // roughness²) so the sun glint stays bright against the dark sky: the
-      // highlight peak scales with 1/roughness⁴, so 0.15 is ~16× brighter.
-      roughness: 0.15,
+      // highlight peak scales with 1/roughness⁴.
+      roughness: 0.06,
       alpha: 0.9,
     }
   }
@@ -1862,32 +1866,60 @@ impl SurfaceSampler for TerrainSampler {
   }
 }
 
-/// High-frequency, low-depth ocean wave sampler on the unit sphere driven by
-/// [`Fbm<OpenSimplex>`] with a uniform [`WaterParams::color`] albedo.
+/// Ocean wave sampler on the unit sphere driven by [`Fbm<OpenSimplex>`] with
+/// a uniform [`WaterParams::color`] albedo.
+///
+/// **Shore mask:** waves fade with ocean depth, from none at the coastline
+/// to full strength [`Self::SHORE_DEPTH`] down, so the water never rises
+/// through the land and the coastline stays where the land meets sea level.
+/// Troughs stop short of the seabed, so they never bare it as fake islands.
 struct WaterSampler {
   noise: Fbm<OpenSimplex>,
   amp_norm: f64,
   amp: f64,
   color: [f32; 3],
+  /// Land heights for the shore mask; `None` when there are no waves to mask.
+  land: Option<TerrainSampler>,
 }
 
 impl WaterSampler {
-  fn from_params(p: &WaterParams) -> Self {
+  /// Ocean depth (m) at which waves reach full strength. The default sea is
+  /// shallow (median depth about 40 m under ±100 m of relief), so this
+  /// leaves most of it at full strength and fades the shelves.
+  const SHORE_DEPTH: f32 = 20.0;
+  /// Share of the depth a trough may sink to, keeping the seabed covered.
+  const TROUGH_LIMIT: f32 = 0.8;
+
+  /// Waves from `p`, masked by the land of `land`.
+  fn from_params(p: &WaterParams, land: &TerrainParams) -> Self {
     let (noise, amp_norm) = p.displacement.build_fbm(SPHERE_NOISE_SPAN);
     Self {
       noise,
       amp_norm,
       amp: p.displacement_amp,
       color: p.linear_color(),
+      land: (p.displacement_amp > 0.).then(|| TerrainSampler::from_params(land)),
     }
+  }
+
+  /// Wave displacement `disp` (m) masked at ocean `depth` (m, negative on
+  /// land): faded toward the coast, troughs kept above the seabed.
+  fn shore_mask(disp: f32, depth: f32) -> f32 {
+    let depth = depth.max(0.);
+    let x = (depth / Self::SHORE_DEPTH).min(1.);
+    (disp * x * x * (3. - 2. * x)).max(-Self::TROUGH_LIMIT * depth)
   }
 }
 
 impl SurfaceSampler for WaterSampler {
   fn sample(&self, dir: Vector3<f32>) -> (f32, [f32; 3], [f32; 2]) {
     let n = self.noise.get([dir.x as f64, dir.y as f64, dir.z as f64]) / self.amp_norm;
-    let disp = (self.amp * n) as f32;
-    let radius = (Planet::RADIUS * (1. + disp)).max(1.0);
+    let wave = (self.amp * Planet::RADIUS as f64) as f32;
+    let mut disp = wave * n as f32;
+    if let Some(land) = &self.land {
+      disp = Self::shore_mask(disp, Planet::RADIUS - land.radius(dir));
+    }
+    let radius = (Planet::RADIUS + disp).max(1.0);
     (radius, self.color, [1.0, 1.0])
   }
 }
@@ -1902,6 +1934,23 @@ fn generate_albedo_map(size: u32, params: &NoiseParams, strength: f32) -> Textur
   let mut job = AlbedoJob::new(size, params, strength);
   job.advance(f64::INFINITY);
   job.finish()
+}
+
+/// An albedo map being made: by a worker, or here a few rows per frame.
+enum AlbedoBuild {
+  Frames(AlbedoJob),
+  /// Asked of a worker as request `id`; the inputs are kept in case it has
+  /// to be made here after all.
+  Worker { id: u32, noise: NoiseParams, strength: f32 },
+}
+
+/// The RGBA pixels of [`generate_albedo_map`], for a worker to post back.
+// Used by the worker binary only.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn albedo_pixels(size: u32, params: &NoiseParams, strength: f32) -> Vec<u8> {
+  let mut job = AlbedoJob::new(size, params, strength);
+  job.advance(f64::INFINITY);
+  job.pixels
 }
 
 /// Albedo map generation that can be spread across frames, a row at a time
@@ -1989,10 +2038,11 @@ pub enum PlanetMode {
 /// gameplay ([`Planet`] in builder mode), built at startup and refined
 /// around the orbit camera.
 ///
-/// Showing or hiding a layer stashes its patches, so stage switches are
+/// Showing or hiding a layer stashes its patches, so toggling it (Hide Water) is
 /// instant. A settings change resamples the affected layer in place within the
 /// frame budget (the old surface stays until replaced); albedo noise changes
-/// regenerate the albedo texture a few rows per frame first. Smooth frames
+/// regenerate the albedo texture first, on a worker (or, without workers, a
+/// few rows per frame). Smooth frames
 /// take priority over how fast a change appears.
 pub struct PlanetPreview {
   params: PlanetParams,
@@ -2000,7 +2050,9 @@ pub struct PlanetPreview {
   planet: Planet,
   land_albedo: TextureSource,
   /// Albedo texture being generated across frames.
-  albedo_job: Option<AlbedoJob>,
+  albedo_job: Option<AlbedoBuild>,
+  /// Id of the latest albedo map asked of a worker.
+  albedo_request_id: u32,
   /// Land settings changed and not yet resampled (waiting for the albedo
   /// texture, or for the last resample's patches to land).
   terrain_pending: bool,
@@ -2032,6 +2084,7 @@ impl PlanetPreview {
       planet,
       land_albedo,
       albedo_job: None,
+      albedo_request_id: 0,
       terrain_pending: false,
       water_pending: false,
       last_resample_ms: [f64::NEG_INFINITY; 2],
@@ -2075,7 +2128,10 @@ impl PlanetPreview {
     if next == &self.params && show_plates_debug == self.show_plates_debug {
       return;
     }
-    let water_changed = next.water != self.params.water;
+    // Waves are masked by the land (see `WaterSampler`), so a land change
+    // moves them too.
+    let water_changed = next.water != self.params.water
+      || (next.water.displacement_amp > 0. && next.terrain != self.params.terrain);
     let land_changed =
       next.terrain != self.params.terrain || show_plates_debug != self.show_plates_debug;
     let albedo_dirty = next.terrain.albedo_noise != self.params.terrain.albedo_noise
@@ -2088,7 +2144,20 @@ impl PlanetPreview {
     }
     if albedo_dirty {
       let t = &self.params.terrain;
-      self.albedo_job = Some(AlbedoJob::new(Planet::NORMAL_MAP_SIZE, &t.albedo_noise, t.albedo_strength));
+      let (noise, strength) = (t.albedo_noise.clone(), t.albedo_strength);
+      self.albedo_job = Some(match self.workers() {
+        // A worker makes the map; the frames stay smooth.
+        Some(workers) => {
+          self.albedo_request_id += 1;
+          workers.send_albedo(self.albedo_request_id, Planet::NORMAL_MAP_SIZE, &noise, strength);
+          AlbedoBuild::Worker {
+            id: self.albedo_request_id,
+            noise,
+            strength,
+          }
+        }
+        None => AlbedoBuild::Frames(AlbedoJob::new(Planet::NORMAL_MAP_SIZE, &noise, strength)),
+      });
     }
     if land_changed {
       self.terrain_pending = true;
@@ -2098,22 +2167,43 @@ impl PlanetPreview {
   /// Advances any albedo regeneration, starts a land resample once its inputs
   /// are ready, and refines both layers around `focus_points` within the frame budget.
   pub fn update(&mut self, scene: &mut Scene, renderer: &Renderer, focus_points: &[Vector3<f32>]) {
-    if let Some(job) = self.albedo_job.as_mut() {
-      if job.advance(now_ms() + Self::ALBEDO_BUDGET_MS) {
-        if let Some(job) = self.albedo_job.take() {
+    let workers = self.workers();
+    match self.albedo_job.take() {
+      Some(AlbedoBuild::Frames(mut job)) => {
+        if job.advance(now_ms() + Self::ALBEDO_BUDGET_MS) {
           self.land_albedo = job.finish();
+        } else {
+          self.albedo_job = Some(AlbedoBuild::Frames(job));
         }
       }
+      Some(AlbedoBuild::Worker { id, noise, strength }) => match &workers {
+        Some(workers) => match workers.take_albedo(id) {
+          Some(pixels) => {
+            let size = Planet::NORMAL_MAP_SIZE;
+            self.land_albedo = TextureSource::Rgba {
+              width: size,
+              height: size,
+              pixels: Rc::from(pixels),
+            };
+          }
+          None => self.albedo_job = Some(AlbedoBuild::Worker { id, noise, strength }),
+        },
+        // The workers died: make it here instead.
+        None => {
+          self.albedo_job = Some(AlbedoBuild::Frames(AlbedoJob::new(Planet::NORMAL_MAP_SIZE, &noise, strength)));
+        }
+      },
+      None => {}
     }
     let now = now_ms();
     let due = |last: f64| now - last >= Self::RESAMPLE_INTERVAL_MS;
     if self.water_pending && due(self.last_resample_ms[1]) {
       self.water_pending = false;
       self.last_resample_ms[1] = now;
-      let w = &self.params.water;
+      let (w, t) = (&self.params.water, &self.params.terrain);
       self.planet.water.resample(
-        WaterSampler::from_params(w),
-        Planet::water_spec(w),
+        WaterSampler::from_params(w, t),
+        Planet::water_spec(w, t),
         Planet::water_config(w, PlanetMode::Builder),
       );
     }
@@ -2131,14 +2221,33 @@ impl PlanetPreview {
     self.planet.update(scene, renderer, focus_points);
   }
 
+  /// The worker pool, if it's running.
+  fn workers(&self) -> Option<Rc<LeafWorkers>> {
+    self.planet.terrain.builds.workers.clone().filter(|w| w.alive())
+  }
+
+  /// See [`Planet::occluder`].
+  pub fn occluder(&self) -> (Point3<f32>, f32) {
+    self.planet.occluder()
+  }
+
+  /// See [`Planet::build_queue`].
+  pub fn build_queue(&self) -> (u32, u32, u32) {
+    self.planet.build_queue()
+  }
+
   /// Hands the planet over for the launch camera flight ([`PlanetMode::Arrival`]):
   /// both layers become visible and keep their patches. Only land still
   /// showing the plate debug view or awaiting a settings change is resampled.
   /// Switch to [`PlanetMode::Game`] with [`Planet::set_mode`] once the flight lands.
   pub fn into_planet(mut self, scene: &mut Scene) -> Planet {
     let albedo_changed = self.albedo_job.is_some();
-    if let Some(job) = self.albedo_job.take() {
-      self.land_albedo = job.finish();
+    match self.albedo_job.take() {
+      Some(AlbedoBuild::Frames(job)) => self.land_albedo = job.finish(),
+      Some(AlbedoBuild::Worker { noise, strength, .. }) => {
+        self.land_albedo = generate_albedo_map(Planet::NORMAL_MAP_SIZE, &noise, strength);
+      }
+      None => {}
     }
     let t = &self.params.terrain;
     let mut planet = self.planet;
@@ -2147,8 +2256,8 @@ impl PlanetPreview {
     if self.water_pending {
       let w = &self.params.water;
       planet.water.resample(
-        WaterSampler::from_params(w),
-        Planet::water_spec(w),
+        WaterSampler::from_params(w, t),
+        Planet::water_spec(w, t),
         Planet::water_config(w, PlanetMode::Builder),
       );
     }
@@ -2203,6 +2312,8 @@ struct LayerConfig {
   with_skirts: bool,
   /// Uses faceted per-triangle normals when `true`, smooth analytic normals when `false`.
   flat_shading: bool,
+  /// Draws the layer's patches in the wireframe overlay (the land only).
+  wireframe: bool,
 }
 
 /// How a layer picks its detail level from the distance to the focus points.
@@ -2316,6 +2427,17 @@ impl LayerConfig {
     }
     best
   }
+}
+
+thread_local! {
+  /// Patches uploaded since [`take_upload_stats`] last ran, and their time (ms).
+  static UPLOADS: Cell<(u32, f64)> = const { Cell::new((0, 0.)) };
+}
+
+/// Patches uploaded (GPU mesh and collider built) since the last call, and
+/// the main-thread time they took (ms): for the performance overlay.
+pub fn take_upload_stats() -> (u32, f64) {
+  UPLOADS.with(|u| u.replace((0, 0.)))
 }
 
 /// Monotonic clock in milliseconds for per-frame LOD build budgets.
@@ -2549,69 +2671,114 @@ impl LeafJob {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum SamplerSpec {
   Terrain { params: TerrainParams, plates_debug: bool },
-  Water { params: WaterParams },
+  Water { params: WaterParams, land: TerrainParams },
 }
 
 /// Leaf geometry requested from the workers (or built inline without them),
 /// waiting to be turned into scene groups by [`QuadtreeLayer::update_node`].
+///
+/// Each frame's traversal says what it wants ([`Self::request`]); then
+/// [`Self::dispatch`] sends the nearest wanted builds to the workers, as many
+/// as their queues have room for, and cancels builds nothing has wanted for a
+/// while (the camera moved on).
 struct LeafBuilds {
   /// Shared worker pool; `None` builds inline within the frame budget.
   workers: Option<Rc<LeafWorkers>>,
-  /// Keys requested and not yet returned.
+  /// Keys sent to the workers and not yet returned.
   pending: HashSet<u64>,
-  /// Built geometry for the layer's current tag, by node key.
-  ready: HashMap<u64, LeafData>,
+  /// Built patches for the layer's current tag, by node key.
+  ready: HashMap<u64, PackedLeaf>,
+  /// Builds wanted this frame and not yet sent: `(priority, job)`, nearest first.
+  wanted: HashMap<u64, (f32, LeafJob)>,
+  /// Frame each pending build was last wanted.
+  last_wanted: HashMap<u64, u32>,
+  /// Frames dispatched.
+  frame: u32,
 }
 
 impl LeafBuilds {
-  /// Most jobs in flight at once: keeps the workers' queues short, so each
-  /// frame's nearest-first order decides what gets built next.
-  const MAX_IN_FLIGHT: usize = 48;
   /// Built patches kept waiting for use before the oldest are dropped.
   const MAX_READY: usize = 512;
+  /// Frames a sent build may go unwanted before it's cancelled. Not one:
+  /// a frame whose budget runs out skips part of the tree.
+  const CANCEL_AFTER: u32 = 30;
 
   fn new(workers: Option<Rc<LeafWorkers>>) -> Self {
     Self {
       workers,
       pending: HashSet::new(),
       ready: HashMap::new(),
+      wanted: HashMap::new(),
+      last_wanted: HashMap::new(),
+      frame: 0,
     }
   }
 
-  /// Requests `node`'s geometry unless it's ready or already requested.
-  /// Without workers it's built now, if the frame budget allows.
+  /// Asks for `node`'s geometry unless it's ready. With workers it's queued
+  /// for [`Self::dispatch`]; without, it's built now if the budget allows.
   fn request<S: SurfaceSampler>(&mut self, node: &QuadNode, ctx: &UpdateCtx<'_, S>, budget: &mut BuildBudget) {
-    if self.ready.contains_key(&node.key) || self.pending.contains(&node.key) {
+    if self.ready.contains_key(&node.key) {
       return;
     }
-    let job = LeafJob::new(node, ctx.config);
     match &self.workers {
       Some(workers) if ctx.use_workers && workers.alive() => {
-        if self.pending.len() < Self::MAX_IN_FLIGHT {
-          workers.send_job(ctx.slot, ctx.tag, node.key, &job);
-          self.pending.insert(node.key);
+        if self.pending.contains(&node.key) {
+          self.last_wanted.insert(node.key, self.frame);
+        } else {
+          let priority = Planet::min_dist(node.center, ctx.focus_points);
+          self.wanted.entry(node.key).or_insert_with(|| (priority, LeafJob::new(node, ctx.config)));
         }
       }
       _ => {
         if budget.allows() {
           budget.spent = true;
-          self.ready.insert(node.key, job.run(ctx.sampler));
+          self.ready.insert(node.key, LeafJob::new(node, ctx.config).run(ctx.sampler).pack());
         }
       }
     }
+  }
+
+  /// Sends this frame's wanted builds, nearest first, while the workers have
+  /// room; cancels pending builds unwanted for [`Self::CANCEL_AFTER`] frames.
+  fn dispatch(&mut self, slot: u8, tag: u32) {
+    let Some(workers) = self.workers.clone() else {
+      self.wanted.clear();
+      return;
+    };
+    let mut wanted: Vec<(u64, (f32, LeafJob))> = self.wanted.drain().collect();
+    wanted.sort_by(|a, b| a.1 .0.total_cmp(&b.1 .0));
+    for (key, (priority, job)) in wanted.into_iter().take(workers.free_capacity()) {
+      workers.send_job(slot, tag, key, priority, &job);
+      self.pending.insert(key);
+      self.last_wanted.insert(key, self.frame);
+    }
+    let frame = self.frame;
+    let abandoned: Vec<u64> = self
+      .last_wanted
+      .iter()
+      .filter(|(_, wanted)| frame - **wanted > Self::CANCEL_AFTER)
+      .map(|(key, _)| *key)
+      .collect();
+    for key in abandoned {
+      workers.cancel(slot, tag, key);
+      self.pending.remove(&key);
+      self.last_wanted.remove(&key);
+    }
+    self.frame += 1;
   }
 
   fn has(&self, key: u64) -> bool {
     self.ready.contains_key(&key)
   }
 
-  fn take(&mut self, key: u64) -> Option<LeafData> {
+  fn take(&mut self, key: u64) -> Option<PackedLeaf> {
     self.ready.remove(&key)
   }
 
   /// A worker's result for `key` (`None` when it dropped the job).
-  fn accept(&mut self, key: u64, data: Option<LeafData>) {
+  fn accept(&mut self, key: u64, data: Option<PackedLeaf>) {
     self.pending.remove(&key);
+    self.last_wanted.remove(&key);
     if let Some(data) = data {
       if self.ready.len() >= Self::MAX_READY {
         self.ready.clear();
@@ -2624,6 +2791,52 @@ impl LeafBuilds {
   fn reset(&mut self) {
     self.pending.clear();
     self.ready.clear();
+    self.wanted.clear();
+    self.last_wanted.clear();
+  }
+}
+
+/// A built patch as the main thread uploads it: vertices already in the GPU
+/// layout ([`interleave_pbr`]), indices, bounds, and collider data. From a
+/// worker the arrays stay JS arrays: one copy into the GPU buffer, none
+/// through wasm memory.
+pub(super) struct PackedLeaf {
+  vertices: Floats,
+  indices: Indices,
+  /// Local bounding sphere `(centre, radius)`.
+  bounds: ([f32; 3], f32),
+  collider: LeafCollider,
+}
+
+/// A patch's collider mesh, converted to Rust only if the layer wants colliders.
+pub(super) enum LeafCollider {
+  Rust(Vec<Point3<f32>>, Vec<[u32; 3]>),
+  #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+  Js(js_sys::Float32Array, js_sys::Uint32Array),
+}
+
+impl LeafCollider {
+  fn into_parts(self) -> (Vec<Point3<f32>>, Vec<[u32; 3]>) {
+    match self {
+      Self::Rust(v, i) => (v, i),
+      Self::Js(v, i) => (
+        v.to_vec().chunks_exact(3).map(|c| Point3::new(c[0], c[1], c[2])).collect(),
+        i.to_vec().chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+      ),
+    }
+  }
+}
+
+impl LeafData {
+  /// Packs the patch for upload (on a worker, before posting it).
+  fn pack(self) -> PackedLeaf {
+    let g = &self.geometry;
+    PackedLeaf {
+      vertices: Floats::Rust(interleave_pbr(&g.vertices, &g.normals, &g.tangents, &self.uvs, &self.colors, &self.pbr)),
+      bounds: bounding_sphere(&g.vertices),
+      indices: Indices::Rust(self.geometry.indices),
+      collider: LeafCollider::Rust(self.collider_vertices, self.collider_indices),
+    }
   }
 }
 
@@ -2717,9 +2930,6 @@ struct UpdateCtx<'a, S: SurfaceSampler> {
   focus_points: &'a [Vector3<f32>],
   /// This frame's split rule (see [`LodMode::rule`]).
   rule: SplitRule,
-  /// Worker slot and sampler tag for this layer's jobs.
-  slot: u8,
-  tag: u32,
   /// Whether jobs go to the workers (off for synchronous preloads).
   use_workers: bool,
 }
@@ -2880,8 +3090,6 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
       renderer,
       focus_points,
       rule: self.config.lod.rule(focus_points),
-      slot: self.slot,
-      tag: self.tag,
       use_workers,
     };
     // Nearest first, so the frame's build budget goes to the detail closest
@@ -2893,6 +3101,9 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     });
     for root in &mut self.roots {
       Self::update_node(root, &ctx, &mut self.cache, &mut self.builds, scene, &mut budget);
+    }
+    if use_workers {
+      self.builds.dispatch(self.slot, self.tag);
     }
   }
 
@@ -3088,28 +3299,37 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     config: &LayerConfig,
     renderer: &Renderer,
   ) -> Group {
-    let data = LeafJob::new(node, config).run(sampler);
+    let data = LeafJob::new(node, config).run(sampler).pack();
     Self::finalize_leaf(node, data, config, renderer)
   }
 
   /// Turns built patch geometry into a scene group: GPU mesh, plus a collider
   /// when the layer wants one.
-  fn finalize_leaf(node: &QuadNode, data: LeafData, config: &LayerConfig, renderer: &Renderer) -> Group {
-    let render_geo = data.geometry;
-    let mut material = Material::vertex_color(data.colors)
-      .with_vertex_pbr(data.pbr)
-      .with_uvs(data.uvs)
+  fn finalize_leaf(node: &QuadNode, data: PackedLeaf, config: &LayerConfig, renderer: &Renderer) -> Group {
+    let started = now_ms();
+    let group = Self::leaf_group(node, data, config, renderer);
+    UPLOADS.with(|u| {
+      let (n, ms) = u.get();
+      u.set((n + 1, ms + now_ms() - started));
+    });
+    group
+  }
+
+  fn leaf_group(node: &QuadNode, data: PackedLeaf, config: &LayerConfig, renderer: &Renderer) -> Group {
+    // Per-vertex colors, surface and UVs are in the packed vertices.
+    let mut material = Material::vertex_color(Vec::new())
       .with_flat_normals(config.flat_shading)
       .with_bump(config.bump)
       .with_metallic(config.metallic)
       .with_roughness(config.roughness)
       .with_alpha(config.alpha)
       .with_double_sided(config.double_sided)
+      .with_wireframe(config.wireframe)
       .with_triplanar(config.uv_tile_scale / Planet::RADIUS);
     if let Some(albedo_map) = &config.albedo_map {
       material = material.with_base_color_texture(albedo_map.clone());
     }
-    let mesh = Mesh::new_solid(renderer, &render_geo, &material);
+    let mesh = Mesh::new_packed(renderer, &data.vertices, &data.indices, data.bounds, &material);
     let group = Group::new(node.node_name(config.prefix))
       .with_mesh(mesh)
       .with_transform(Similarity3::from_parts(
@@ -3122,7 +3342,8 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     // would pin the patch in world space instead: patches built after the
     // planet turned would appear unturned.
     if config.with_collider {
-      group.with_collider(ColliderBuilder::trimesh(data.collider_vertices, data.collider_indices).build())
+      let (vertices, indices) = data.collider.into_parts();
+      group.with_collider(ColliderBuilder::trimesh(vertices, indices).build())
     } else {
       group
     }
@@ -3241,8 +3462,8 @@ impl Planet {
     );
     let water = QuadtreeLayer::new(
       &ico,
-      WaterSampler::from_params(w),
-      Some(Self::water_spec(w)),
+      WaterSampler::from_params(w, t),
+      Some(Self::water_spec(w, t)),
       1,
       Self::water_config(w, mode),
       Self::CACHE_CAPACITY,
@@ -3263,8 +3484,9 @@ impl Planet {
   }
 
   /// What the workers need to rebuild the water sampler.
-  fn water_spec(w: &WaterParams) -> SamplerSpec {
-    SamplerSpec::Water { params: w.clone() }
+  /// Worker spec for water `w` masked by land `t` (see [`WaterSampler`]).
+  fn water_spec(w: &WaterParams, t: &TerrainParams) -> SamplerSpec {
+    SamplerSpec::Water { params: w.clone(), land: t.clone() }
   }
 
   /// Terrain sampler for `t`; `plates_debug` colors by plate structure.
@@ -3305,6 +3527,7 @@ impl Planet {
       with_collider: mode != PlanetMode::Builder,
       with_skirts: true,
       flat_shading: t.flat_shading,
+      wireframe: true,
     }
   }
 
@@ -3371,6 +3594,19 @@ impl Planet {
     self.terrain.config.max_relief
   }
 
+  /// The ball under the lowest possible ground `(centre, radius)`: opaque,
+  /// so the renderer skips whatever it hides.
+  pub fn occluder(&self) -> (Point3<f32>, f32) {
+    (Point3::from(Self::CENTER), Self::RADIUS - self.terrain.config.max_relief)
+  }
+
+  /// Patch builds `(in flight on workers, built and waiting, workers running)`.
+  pub fn build_queue(&self) -> (u32, u32, u32) {
+    let (t, w) = (&self.terrain.builds, &self.water.builds);
+    let workers = t.workers.as_ref().map_or(0, |w| w.count());
+    ((t.pending.len() + w.pending.len()) as u32, (t.ready.len() + w.ready.len()) as u32, workers as u32)
+  }
+
   /// Switches both layers to `mode`'s tuning in place, without rebuilding
   /// (see [`QuadtreeLayer::retune`]). Called with [`PlanetMode::Game`] when
   /// the launch camera flight lands.
@@ -3409,6 +3645,7 @@ impl Planet {
       // Thin skirts close the cracks where coarse and fine patches meet.
       with_skirts: true,
       flat_shading: w.flat_shading,
+      wireframe: false,
     }
   }
 
@@ -3479,6 +3716,36 @@ impl Planet {
         body.set_linvel(vel - up * v_up, true);
       }
     }
+  }
+
+  /// Holds node `node`'s body still while it's near the ground but no ground
+  /// collider has loaded under it yet (a patch's collider can arrive a few
+  /// frames after the body, e.g. right after spawning), so it can't fall
+  /// through ground that isn't there. Returns whether it was held.
+  pub fn hold_until_ground_loaded(&self, scene: &mut Scene, node: &str) -> bool {
+    /// Bodies farther than this (m) above the ground aren't held: they're flying.
+    const NEAR: f32 = 50.;
+    let Some(body) = scene.get_body(node) else {
+      return false;
+    };
+    let position = *body.translation();
+    let offset = position - Vector3::from(Self::CENTER);
+    let Some(up) = offset.try_normalize(1e-6) else {
+      return false;
+    };
+    let height = offset.norm() - self.surface_radius(up);
+    if height > NEAR {
+      return false;
+    }
+    // Patches approximate the exact surface: look a little past it.
+    let reach = height.max(0.) + Self::UNDERGROUND_BUFFER + 10.;
+    if scene.cast_ray(Point3::from(position), -up, reach, Some(node)).is_some() {
+      return false;
+    }
+    if let Some(body) = scene.get_body_mut(node) {
+      body.set_linvel(Vector3::zeros(), true);
+    }
+    true
   }
 
   /// Minimum Euclidean distance from `point` to any of `focus_points`.
@@ -3767,11 +4034,85 @@ mod tests {
   }
 
   #[test]
+  fn shore_mask_keeps_waves_off_the_land() {
+    let params = PlanetParams::default();
+    let land = TerrainSampler::from_params(&params.terrain);
+    let water = WaterSampler::from_params(&params.water, &params.terrain);
+    let wave = (params.water.displacement_amp * Planet::RADIUS as f64) as f32;
+    let (mut on_land, mut open_sea, mut tallest) = (0, 0, 0f32);
+    for i in 0..40_000 {
+      // Fibonacci sphere: even coverage.
+      let y = 1. - 2. * (i as f32 + 0.5) / 40_000.;
+      let a = i as f32 * 2.399_963;
+      let dir = Vector3::new((1. - y * y).sqrt() * a.cos(), y, (1. - y * y).sqrt() * a.sin());
+      let (ground, sea) = (land.radius(dir), water.radius(dir));
+      if ground >= Planet::RADIUS {
+        on_land += 1;
+        assert_eq!(sea, Planet::RADIUS, "no waves on land at {dir:?}");
+      } else {
+        assert!(sea > ground, "the seabed stays covered: sea {sea}, ground {ground}");
+        if Planet::RADIUS - ground > WaterSampler::SHORE_DEPTH {
+          open_sea += 1;
+          tallest = tallest.max((sea - Planet::RADIUS).abs());
+        }
+      }
+    }
+    assert!(on_land > 1000 && open_sea > 1000, "land {on_land}, open sea {open_sea}");
+    assert!(tallest > 0.5 * wave, "full waves in the open sea: {tallest} of {wave}");
+    assert_eq!(WaterSampler::shore_mask(wave, 0.), 0., "none at the coast");
+    assert_eq!(WaterSampler::shore_mask(wave, -50.), 0., "none on land");
+    assert_eq!(WaterSampler::shore_mask(wave, WaterSampler::SHORE_DEPTH), wave, "full strength offshore");
+  }
+
+  #[test]
+  #[ignore]
+  fn ocean_depth_histogram() {
+    let params = PlanetParams::default();
+    let land = TerrainSampler::from_params(&params.terrain);
+    let mut depths = vec![];
+    for i in 0..40_000 {
+      let y = 1. - 2. * (i as f32 + 0.5) / 40_000.;
+      let a = i as f32 * 2.399_963;
+      let dir = Vector3::new((1. - y * y).sqrt() * a.cos(), y, (1. - y * y).sqrt() * a.sin());
+      let d = Planet::RADIUS - land.radius(dir);
+      if d > 0. { depths.push(d); }
+    }
+    depths.sort_by(f32::total_cmp);
+    let q = |p: f32| depths[((depths.len() - 1) as f32 * p) as usize];
+    println!("terrain amp {} m; ocean share {:.2}; depth p10 {:.1} p25 {:.1} p50 {:.1} p75 {:.1} p90 {:.1} max {:.1}",
+      params.terrain.displacement_amp * Planet::RADIUS as f64, depths.len() as f32 / 40_000., q(0.1), q(0.25), q(0.5), q(0.75), q(0.9), q(1.0));
+  }
+
+  #[test]
+  #[ignore]
+  fn water_leaf_cost_with_shore_mask() {
+    let params = PlanetParams::default();
+    let ico = Geometry::from_genmesh(&IcoSphere::new());
+    let mut flat = params.water.clone();
+    flat.displacement_amp = 0.;
+    for (name, w) in [("no waves (no mask)", &flat), ("waves + shore mask", &params.water)] {
+      let sampler = WaterSampler::from_params(w, &params.terrain);
+      let roots = QuadtreeLayer::build_roots(&ico, &sampler);
+      let mut leaves = vec![];
+      for r in roots.iter().take(4) {
+        for c in r.make_children(&sampler).iter() {
+          leaves.extend((*c.make_children(&sampler)).iter().map(|n| (n.corners, n.uv_axes)));
+        }
+      }
+      let start = std::time::Instant::now();
+      for (corners, axes) in &leaves {
+        std::hint::black_box(Planet::subdivide_leaf(*corners, *axes, w.uv_scale, &sampler, Planet::WATER_LEAF_SUBDIVISIONS, 0.0, true));
+      }
+      println!("{name}: {:.0} us per water leaf", start.elapsed().as_secs_f64() * 1e6 / leaves.len() as f64);
+    }
+  }
+
+  #[test]
   fn water_quadtree_has_low_depth_high_frequency_waves_and_no_skirts() {
     let mut params = PlanetParams::default();
-    // Default water is flat (see `WaterParams::default`): dial in a 10 m swell.
+    // A 10 m swell.
     params.water.displacement_amp = 0.001;
-    let sampler = WaterSampler::from_params(&params.water);
+    let sampler = WaterSampler::from_params(&params.water, &params.terrain);
     let ico = Geometry::from_genmesh(&IcoSphere::new());
     let roots = QuadtreeLayer::build_roots(&ico, &sampler);
     assert_eq!(roots.len(), 20);
@@ -3854,6 +4195,56 @@ mod tests {
     raw["palette"][4]["metallic"] = 0.5.into();
     let loaded: TerrainParams = serde_json::from_value(raw).unwrap();
     assert!(loaded.metallic_layered);
+  }
+
+  #[test]
+  fn bodies_near_the_ground_wait_for_its_collider() {
+    use rapier3d::prelude::{ColliderBuilder, RigidBodyBuilder};
+    let params = PlanetParams::default();
+    let planet = Planet::from_params_with_textures(&params, generate_albedo_map(8, &params.terrain.albedo_noise, 0.3));
+    let mut scene = Scene::new();
+    let center = Vector3::from(Planet::CENTER);
+    let up = Vector3::y();
+    let ground = center + up * planet.surface_radius(up);
+    let body = RigidBodyBuilder::dynamic().translation(ground + up * 2.).linvel(-up * 10.).build();
+    scene
+      .add_group(Group::new("walker").with_body(body).with_collider(ColliderBuilder::ball(0.5).build()))
+      .unwrap();
+    scene.physics();
+    assert!(planet.hold_until_ground_loaded(&mut scene, "walker"), "no ground collider yet: held");
+    assert_eq!(*scene.get_body("walker").unwrap().linvel(), Vector3::zeros());
+
+    // Once a patch's collider is under it, it moves freely.
+    let patch = Group::new("patch").with_collider(ColliderBuilder::cuboid(20., 1., 20.).translation(ground - up).build());
+    Planet::add_leaf(&mut scene, patch).unwrap();
+    scene.physics();
+    assert!(!planet.hold_until_ground_loaded(&mut scene, "walker"));
+
+    // Far above the ground (flying), it's never held.
+    scene.get_body_mut("walker").unwrap().set_translation(ground + up * 500., true);
+    assert!(!planet.hold_until_ground_loaded(&mut scene, "walker"));
+  }
+
+  #[test]
+  fn packed_patches_hold_interleaved_vertices_bounds_and_collider() {
+    let params = PlanetParams::default();
+    let sampler = TerrainSampler::from_params(&params.terrain);
+    let ico = Geometry::from_genmesh(&IcoSphere::new());
+    let root = &QuadtreeLayer::build_roots(&ico, &sampler)[0];
+    let cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), PlanetMode::Game, false);
+    let data = LeafJob::new(root, &cfg).run(&sampler);
+    let (first, count, tris) = (data.geometry.vertices[0], data.geometry.vertices.len(), data.collider_indices.len());
+    let packed = data.pack();
+    let Floats::Rust(v) = &packed.vertices else { panic!("built here, so Rust") };
+    assert_eq!(v.len(), count * crate::renderer::PBR_VERTEX_FLOATS);
+    assert_eq!(&v[..3], &first, "positions lead each vertex");
+    let (center, radius) = packed.bounds;
+    for p in v.chunks_exact(crate::renderer::PBR_VERTEX_FLOATS) {
+      let d = ((p[0] - center[0]).powi(2) + (p[1] - center[1]).powi(2) + (p[2] - center[2]).powi(2)).sqrt();
+      assert!(d <= radius * 1.0001, "every vertex inside the bounds");
+    }
+    let (cv, ci) = packed.collider.into_parts();
+    assert!(!cv.is_empty() && ci.len() == tris);
   }
 
   #[test]
@@ -4177,12 +4568,13 @@ mod tests {
           with_collider: true,
           with_skirts: true,
           flat_shading: false,
+          wireframe: true,
         },
         16,
       ),
       water: QuadtreeLayer::new(
         &ico,
-        WaterSampler::from_params(&params.water),
+        WaterSampler::from_params(&params.water, &params.terrain),
         None,
         1,
         LayerConfig {
@@ -4206,6 +4598,7 @@ mod tests {
           with_collider: false,
           with_skirts: false,
           flat_shading: false,
+          wireframe: false,
         },
         16,
       ),
@@ -4836,12 +5229,101 @@ mod lod_bench {
     }
   }
 
+  /// Main-thread cost of a ground-level game frame, minus the GPU calls
+  /// (which only the browser can time): leaf builds (a worker's job), what
+  /// the main thread does with each result, and the per-frame physics and
+  /// transform passes with that many terrain colliders.
+  #[test]
+  #[ignore]
+  fn main_thread_breakdown() {
+    use rapier3d::prelude::{ColliderBuilder, RigidBodyBuilder};
+    let params = PlanetParams::default();
+    let sampler = TerrainSampler::from_params(&params.terrain);
+    let ico = Geometry::from_genmesh(&IcoSphere::new());
+    let cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), PlanetMode::Game, false);
+    let up = Vector3::y();
+    let ground = Vector3::from(Planet::CENTER) + up * sampler.radius(up).max(Planet::RADIUS);
+    let focus = [ground + up * 2., ground + up * 6.];
+    let rule = cfg.lod.rule(&focus);
+    fn collect(node: QuadNode, s: &TerrainSampler, c: &LayerConfig, rule: &SplitRule, focus: &[Vector3<f32>], out: &mut Vec<QuadNode>) {
+      if c.should_split(rule, node.depth, c.lod_distance(node.center, node.depth, focus)) {
+        for ch in *node.make_children(s) { collect(ch, s, c, rule, focus, out); }
+      } else {
+        out.push(node);
+      }
+    }
+    let mut nodes = Vec::new();
+    for r in QuadtreeLayer::build_roots(&ico, &sampler) { collect(r, &sampler, &cfg, &rule, &focus, &mut nodes); }
+    let n = nodes.len() as f64;
+
+    let start = Instant::now();
+    let built: Vec<LeafData> = nodes.iter().map(|node| LeafJob::new(node, &cfg).run(&sampler)).collect();
+    let build = start.elapsed().as_secs_f64() / n;
+    let verts = built.iter().map(|d| d.geometry.vertices.len()).sum::<usize>() as f64 / n;
+    let tris = built.iter().map(|d| d.geometry.indices.len() / 3).sum::<usize>() as f64 / n;
+
+    // Packing for upload (interleaving, bounds): now on the worker, after
+    // which the main thread does one JS-side copy into the GPU buffer.
+    let start = Instant::now();
+    for d in &built {
+      let d = LeafData {
+        geometry: Geometry {
+          vertices: d.geometry.vertices.clone(),
+          normals: d.geometry.normals.clone(),
+          tangents: d.geometry.tangents.clone(),
+          indices: d.geometry.indices.clone(),
+        },
+        colors: d.colors.clone(),
+        pbr: d.pbr.clone(),
+        uvs: d.uvs.clone(),
+        collider_vertices: Vec::new(),
+        collider_indices: Vec::new(),
+      };
+      std::hint::black_box(d.pack());
+    }
+    let pack = start.elapsed().as_secs_f64() / n;
+
+    let start = Instant::now();
+    let colliders: Vec<_> = built
+      .iter()
+      .map(|d| ColliderBuilder::trimesh(d.collider_vertices.clone(), d.collider_indices.clone()).build())
+      .collect();
+    let collider = start.elapsed().as_secs_f64() / n;
+
+    let mut scene = Scene::new();
+    for (i, c) in colliders.into_iter().enumerate() {
+      let g = Group::new(format!("leaf{i}"))
+        .with_transform(Similarity3::from_parts(Translation3::from(Planet::CENTER), UnitQuaternion::identity(), 1.))
+        .with_collider(c);
+      Planet::add_leaf(&mut scene, g).unwrap();
+    }
+    scene.sync_static_colliders();
+    let body = RigidBodyBuilder::dynamic().translation(ground + up * 1.5).ccd_enabled(true).build();
+    scene.add_group(Group::new("walker").with_body(body).with_collider(ColliderBuilder::capsule_y(0.68, 0.32).build())).unwrap();
+    for _ in 0..30 { scene.physics(); }
+    let steps = 240;
+    let start = Instant::now();
+    for _ in 0..steps {
+      scene.get_body_mut("walker").unwrap().set_linvel(Vector3::new(3., -1., 0.), true);
+      scene.physics();
+    }
+    let physics = start.elapsed().as_secs_f64() / steps as f64;
+    let start = Instant::now();
+    for _ in 0..steps { scene.sync_transforms(); std::hint::black_box(scene.meshes()); }
+    let transforms = start.elapsed().as_secs_f64() / steps as f64;
+
+    let us = |s: f64| format!("{:.0} µs", s * 1e6);
+    println!("ground frame: {} land leaves, {verts:.0} vertices / {tris:.0} triangles each", nodes.len());
+    println!("per leaf  | build (worker) {} | pack (worker, incl. clone) {} | collider (main) {}", us(build), us(pack), us(collider));
+    println!("per frame | physics step {} | transforms + mesh list {}", us(physics), us(transforms));
+  }
+
   #[test]
   #[ignore]
   fn game_leaf_counts() {
     let params = PlanetParams::default();
     let sampler = TerrainSampler::from_params(&params.terrain);
-    let water_sampler = WaterSampler::from_params(&params.water);
+    let water_sampler = WaterSampler::from_params(&params.water, &params.terrain);
     let ico = Geometry::from_genmesh(&IcoSphere::new());
     let land_cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), PlanetMode::Game, false);
     let water_cfg = Planet::water_config(&params.water, PlanetMode::Game);
@@ -5089,8 +5571,9 @@ mod realistic_defaults {
     // not mirror-like.
     let unresolved = (total - resolved).sqrt().sqrt();
     assert!(water.roughness < unresolved, "{} vs physical {unresolved}", water.roughness);
-    assert!((0.1..=0.2).contains(&water.roughness), "water roughness {}", water.roughness);
-    assert_eq!(water.displacement_amp, 0.0, "wind waves are far below the 41 m water mesh");
+    assert!((0.04..=0.2).contains(&water.roughness), "water roughness {}", water.roughness);
+    let swell = water.displacement_amp * Planet::RADIUS as f64;
+    assert!((swell - 75.0).abs() < 1e-6, "a 75 m swell: {swell}");
   }
 
   #[test]

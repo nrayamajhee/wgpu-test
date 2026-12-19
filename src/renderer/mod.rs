@@ -14,25 +14,27 @@ mod geometry;
 mod gltf;
 mod material;
 mod mesh;
+mod shadows;
 mod textures;
 mod viewport;
 
 pub use geometry::Geometry;
 pub use material::{Material, MaterialType, ProceduralBump, TextureSource};
 #[allow(unused_imports)]
-pub use mesh::{Mesh, CUBEMAP_UNIFORM_SIZE, PBR_UNIFORM_SIZE};
+pub use mesh::{bounding_sphere, interleave_pbr, Floats, Indices, Mesh, CUBEMAP_UNIFORM_SIZE, PBR_UNIFORM_SIZE, PBR_VERTEX_FLOATS};
 pub use textures::{Mipmapper, TextureCache};
 pub use viewport::{Viewport, ViewportFlight};
 
 use std::cell::RefCell;
 
 use crate::scene::Scene;
+use shadows::Shadows;
 use crate::lights::{Light, MAX_POINT_LIGHTS, MAX_SUNS};
 use crate::utils::iter_to_array;
 use gloo_utils::format::JsValueSerdeExt;
 use gloo_utils::window;
 use js_sys::{ArrayBuffer, Float32Array, Uint8Array};
-use nalgebra::Similarity3;
+use nalgebra::{Point3, Similarity3, Vector3, Vector4};
 use serde::Serialize;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
@@ -54,14 +56,17 @@ use web_sys::{
 
 /// Size of the per-frame uniform block (`Frame` in `pbr.wgsl`): view-projection,
 /// camera position, ambient, counts, [`MAX_SUNS`] suns and
-/// [`MAX_POINT_LIGHTS`] point lights (two `vec4`s each).
-const FRAME_UNIFORM_SIZE: usize = 4 * (16 + 4 * 3 + 8 * (MAX_SUNS + MAX_POINT_LIGHTS));
+/// [`MAX_POINT_LIGHTS`] point lights (two `vec4`s each), camera forward, then
+/// the shadow cascades (a matrix each, four `vec4`s of cascade data).
+const FRAME_UNIFORM_SIZE: usize =
+  4 * (16 + 4 * 3 + 8 * (MAX_SUNS + MAX_POINT_LIGHTS) + 4 + 16 * shadows::CASCADES + 16);
 
 /// Depth buffer format shared by all pipelines (32-bit float for Reversed-Z precision).
 const DEPTH_FORMAT: GpuTextureFormat = GpuTextureFormat::Depth32float;
 
 /// Vertex buffer layout: `(stride in bytes, [(format, shader location)])`.
-type BufferLayout<'a> = (f64, &'a [(GpuVertexFormat, u32)]);
+/// A vertex buffer's stride (bytes) and its attributes: `(format, byte offset, location)`.
+type BufferLayout<'a> = (f64, &'a [(GpuVertexFormat, f64, u32)]);
 
 /// Owns the canvas, GPU device, pipelines, render targets and shared GPU state.
 pub struct Renderer {
@@ -88,6 +93,17 @@ pub struct Renderer {
   /// Whether pass 2 draws the back faces of double-sided transparent meshes;
   /// see [`Renderer::set_transparent_back_faces`].
   transparent_back_faces: bool,
+  /// Line pipeline for the wireframe overlay (`wireframe.wgsl`).
+  pipeline_wireframe: GpuRenderPipeline,
+  /// Group 0 for `pipeline_wireframe` (frame uniforms only).
+  frame_bind_group_wireframe: GpuBindGroup,
+  /// Whether opaque meshes get a wireframe overlay; see [`Renderer::set_wireframe`].
+  wireframe: bool,
+  /// Opaque ball `(centre, radius)` that hides what's behind it, e.g. the
+  /// planet below its lowest ground; see [`Renderer::set_occluder`].
+  occluder: Option<(Point3<f32>, f32)>,
+  /// What the last [`Renderer::render`] did; see [`RenderStats`].
+  stats: RenderStats,
   /// Skybox (cube map) pipeline.
   pipeline_cubemap: GpuRenderPipeline,
   /// Depth/stencil target sized to the canvas. Kept alive for `depth_attachment`.
@@ -113,6 +129,8 @@ pub struct Renderer {
   /// Cube texture reflected by PBR surfaces: the scene's skybox once
   /// loaded, a black 1×1 cube until then.
   environment: GpuTexture,
+  /// Cascaded shadow maps for the first sun.
+  shadows: Shadows,
   /// Uploaded textures by source, so shared images upload once.
   textures: RefCell<TextureCache>,
   /// Mip level generation.
@@ -164,7 +182,7 @@ impl Renderer {
         &iter_to_array(
           attributes
             .iter()
-            .map(|&(format, location)| GpuVertexAttribute::new(format, 0., location)),
+            .map(|&(format, offset, location)| GpuVertexAttribute::new(format, offset, location)),
         ),
       )
     })));
@@ -204,6 +222,27 @@ impl Renderer {
     device.create_render_pipeline(&descriptor)
   }
 
+  /// Line pipeline for the wireframe overlay: no vertex buffers (the shader
+  /// reads indices and positions from storage), depth tested but not written.
+  fn create_wireframe_pipeline(device: &GpuDevice, target: GpuTextureFormat) -> GpuRenderPipeline {
+    let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(include_str!("wireframe.wgsl")));
+    let mut vertex = GpuVertexState::new(&module);
+    vertex.entry_point("vs_main");
+    let mut fragment = GpuFragmentState::new(&module, &iter_to_array([GpuColorTargetState::new(target)]));
+    fragment.entry_point("fs_main");
+    let mut descriptor = GpuRenderPipelineDescriptor::new(&"auto".into(), &vertex);
+    descriptor
+      .label("Wireframe pipeline")
+      .fragment(&fragment)
+      .primitive(GpuPrimitiveState::new().topology(GpuPrimitiveTopology::LineList))
+      .depth_stencil(
+        GpuDepthStencilState::new(DEPTH_FORMAT)
+          .depth_compare(GpuCompareFunction::GreaterEqual)
+          .depth_write_enabled(false),
+      );
+    device.create_render_pipeline(&descriptor)
+  }
+
   /// Depth-only pipeline for `shader`'s `vs_main` (with `fs_depth`, color
   /// writes masked off): writes the nearest front face's depth.
   fn create_depth_pipeline(
@@ -222,7 +261,7 @@ impl Renderer {
         &iter_to_array(
           attributes
             .iter()
-            .map(|&(format, location)| GpuVertexAttribute::new(format, 0., location)),
+            .map(|&(format, offset, location)| GpuVertexAttribute::new(format, offset, location)),
         ),
       )
     })));
@@ -298,14 +337,19 @@ impl Renderer {
     render_pass_descriptor.depth_stencil_attachment(&depth_attachment);
 
     use GpuVertexFormat::{Float32x2, Float32x3, Float32x4};
-    let pbr_buffers: &[BufferLayout] = &[
-      (12., &[(Float32x3, 0)]), // position
-      (12., &[(Float32x3, 1)]), // normal
-      (16., &[(Float32x4, 2)]), // tangent
-      (8., &[(Float32x2, 3)]),  // uv
-      (12., &[(Float32x3, 4)]), // color
-      (8., &[(Float32x2, 5)]),  // surface (roughness, metallic)
-    ];
+    // One interleaved buffer per mesh (see `mesh::PBR_VERTEX_FLOATS`): a
+    // single bind per draw instead of one per attribute.
+    let pbr_buffers: &[BufferLayout] = &[(
+      (mesh::PBR_VERTEX_FLOATS * 4) as f64,
+      &[
+        (Float32x3, 0., 0),  // position
+        (Float32x3, 12., 1), // normal
+        (Float32x4, 24., 2), // tangent
+        (Float32x2, 40., 3), // uv
+        (Float32x3, 48., 4), // color
+        (Float32x2, 60., 5), // surface (roughness, metallic)
+      ],
+    )];
     let pipeline_pbr = Self::create_pipeline(
       &device,
       "PBR pipeline",
@@ -361,7 +405,7 @@ impl Renderer {
       &device,
       "Cube map pipeline",
       include_str!("shader_cube.wgsl"),
-      &[(12., &[(Float32x3, 0)])],
+      &[(12., &[(Float32x3, 0., 0)])],
       surface_format,
       GpuCullMode::Front,
       Some((GpuCompareFunction::GreaterEqual, false)),
@@ -384,14 +428,16 @@ impl Renderer {
     ));
     let mipmapper = Mipmapper::new(&device);
     let environment = TextureCache::solid(&device, [0, 0, 0, 255], true, 6);
+    let shadows = Shadows::new(&device);
     let frame_bind_group =
-      Self::frame_bind_group(&device, &pipeline_pbr, &frame_buffer, &sampler, &environment);
+      Self::frame_bind_group(&device, &pipeline_pbr, &frame_buffer, &sampler, &environment, &shadows);
     let frame_bind_group_double_sided = Self::frame_bind_group(
       &device,
       &pipeline_pbr_double_sided,
       &frame_buffer,
       &sampler,
       &environment,
+      &shadows,
     );
     let frame_bind_group_transparent = Self::frame_bind_group(
       &device,
@@ -399,6 +445,7 @@ impl Renderer {
       &frame_buffer,
       &sampler,
       &environment,
+      &shadows,
     );
     let frame_bind_group_transparent_back = Self::frame_bind_group(
       &device,
@@ -406,7 +453,16 @@ impl Renderer {
       &frame_buffer,
       &sampler,
       &environment,
+      &shadows,
     );
+    let pipeline_wireframe = Self::create_wireframe_pipeline(&device, surface_format);
+    let frame_bind_group_wireframe = device.create_bind_group(&GpuBindGroupDescriptor::new(
+      &iter_to_array([JsValue::from(&GpuBindGroupEntry::new(
+        0,
+        &GpuBufferBinding::new(&frame_buffer),
+      ))]),
+      &pipeline_wireframe.get_bind_group_layout(0),
+    ));
     let frame_bind_group_transparent_depth = device.create_bind_group(&GpuBindGroupDescriptor::new(
       &iter_to_array([JsValue::from(&GpuBindGroupEntry::new(
         0,
@@ -427,6 +483,11 @@ impl Renderer {
       frame_bind_group_transparent_depth,
       pipeline_pbr_transparent_depth,
       transparent_back_faces: false,
+      pipeline_wireframe,
+      frame_bind_group_wireframe,
+      wireframe: false,
+      occluder: None,
+      stats: RenderStats::default(),
       pipeline_cubemap,
       depth_texture,
       color_attachment,
@@ -439,6 +500,7 @@ impl Renderer {
       frame_bind_group_transparent,
       frame_bind_group_transparent_back,
       environment,
+      shadows,
       textures: RefCell::new(TextureCache::default()),
       mipmapper,
     })
@@ -451,6 +513,7 @@ impl Renderer {
     frame_buffer: &GpuBuffer,
     sampler: &GpuSampler,
     environment: &GpuTexture,
+    shadows: &Shadows,
   ) -> GpuBindGroup {
     let cube_view = environment.create_view_with_descriptor(
       GpuTextureViewDescriptor::new().dimension(GpuTextureViewDimension::Cube),
@@ -460,6 +523,8 @@ impl Renderer {
         JsValue::from(&GpuBindGroupEntry::new(0, &GpuBufferBinding::new(frame_buffer))),
         JsValue::from(&GpuBindGroupEntry::new(1, sampler)),
         JsValue::from(&GpuBindGroupEntry::new(2, &cube_view)),
+        JsValue::from(&GpuBindGroupEntry::new(3, &shadows.array_view)),
+        JsValue::from(&GpuBindGroupEntry::new(4, &shadows.sampler)),
       ]),
       &pipeline.get_bind_group_layout(0),
     ))
@@ -473,6 +538,7 @@ impl Renderer {
       &self.frame_buffer,
       &self.sampler,
       &environment,
+      &self.shadows,
     );
     self.frame_bind_group_double_sided = Self::frame_bind_group(
       &self.device,
@@ -480,6 +546,7 @@ impl Renderer {
       &self.frame_buffer,
       &self.sampler,
       &environment,
+      &self.shadows,
     );
     self.frame_bind_group_transparent = Self::frame_bind_group(
       &self.device,
@@ -487,6 +554,7 @@ impl Renderer {
       &self.frame_buffer,
       &self.sampler,
       &environment,
+      &self.shadows,
     );
     self.frame_bind_group_transparent_back = Self::frame_bind_group(
       &self.device,
@@ -494,6 +562,7 @@ impl Renderer {
       &self.frame_buffer,
       &self.sampler,
       &environment,
+      &self.shadows,
     );
     self.environment = environment;
   }
@@ -557,6 +626,36 @@ impl Renderer {
   ///
   /// Adopts the scene's cube map (if any) as the PBR environment, uploads
   /// camera and light uniforms, then each mesh's uniforms, then draws.
+  /// The shadow cascade pipeline (for casters' bind group layouts).
+  pub fn shadow_pipeline(&self) -> &GpuRenderPipeline {
+    self.shadows.pipeline()
+  }
+
+  /// Casts sun shadows over camera depths `near..far` (metres along the view
+  /// direction): call each frame, e.g. reaching farther the higher the camera.
+  pub fn set_shadow_range(&mut self, near: f32, far: f32) {
+    self.shadows.set_range(near, far);
+  }
+
+  /// Skips drawing meshes wholly hidden behind an opaque ball `(centre,
+  /// radius)` from the camera, such as the planet's lowest possible ground.
+  pub fn set_occluder(&mut self, occluder: Option<(Point3<f32>, f32)>) {
+    self.occluder = occluder;
+  }
+
+  /// Counts and timings from the last [`Self::render`].
+  pub fn stats(&self) -> RenderStats {
+    self.stats
+  }
+
+  /// Draws every triangle edge of the meshes whose material opts in
+  /// ([`Material::with_wireframe`]: the land) over them, to see the
+  /// terrain's level of detail. Each mesh's bind group for it is made on
+  /// first use.
+  pub fn set_wireframe(&mut self, on: bool) {
+    self.wireframe = on;
+  }
+
   /// Whether to draw the back faces of double-sided transparent meshes, e.g.
   /// only while the camera is underwater. Seen from above, the ocean's back
   /// faces are its far side (with a second sun glint) and the undersides of
@@ -566,15 +665,66 @@ impl Renderer {
   }
 
   pub fn render(&mut self, scene: &Scene, viewport: &Viewport) {
-    let meshes = scene.meshes();
+    let started = now_ms();
+    let mut stats = RenderStats::default();
+    let mut meshes = scene.meshes();
+    // Opaque meshes grouped by pipeline, so it changes as rarely as possible.
+    meshes.sort_by_key(|(m, _)| (m.material_type != MaterialType::CubeMap, m.double_sided));
     if let Some(environment) = meshes.iter().find_map(|(m, _)| m.environment.as_ref()) {
       if *environment != self.environment {
         self.set_environment(environment.clone());
       }
     }
-    self.write_frame_uniforms(&scene.lights(), viewport);
+    let lights = scene.lights();
+    // The first sun casts shadows, through cascades fitted to this view; the
+    // far ones are re-rendered every other frame.
+    let sun = lights.iter().find_map(|(light, transform)| match light {
+      Light::Sun(s) => Some(transform.isometry.rotation * s.direction.into_inner()),
+      _ => None,
+    });
+    let (near, far) = self.shadows.range();
+    let cascades = sun.map(|sun| self.shadows.advance(shadows::fit_cascades(&viewport.frustum(), sun, near, far)));
+    self.write_frame_uniforms(&lights, viewport, cascades.as_ref().map(|(c, _)| c));
 
+    // Which meshes the camera can see: inside the view, and not hidden
+    // behind the occluder. The skybox is always drawn.
+    let culling = Culling::new(viewport, self.occluder);
+    let visible: Vec<bool> = meshes
+      .iter()
+      .map(|(m, t)| {
+        m.material_type == MaterialType::CubeMap
+          || culling.sees(t * Point3::from(m.bounds.0), m.bounds.1 * t.scaling())
+      })
+      .collect();
+
+    // Per-mesh uniforms, written only when they changed (straight from wasm
+    // memory, no JS array). Queue writes land before the command buffer runs,
+    // so the shadow and main passes both see this frame's.
     let queue = self.device.queue();
+    let mut data = Vec::with_capacity(36);
+    for (mesh, transform) in &meshes {
+      data.clear();
+      match mesh.material_type {
+        MaterialType::CubeMap => data.extend_from_slice((viewport.view_cube() * transform.to_homogeneous()).as_slice()),
+        MaterialType::Pbr => {
+          let (c, e) = (mesh.color, mesh.emissive);
+          data.extend_from_slice(transform.to_homogeneous().as_slice());
+          data.extend([c.r, c.g, c.b, c.a]);
+          data.extend([mesh.metallic, mesh.roughness, mesh.normal_scale, mesh.occlusion_strength]);
+          data.extend([e.r, e.g, e.b, mesh.triplanar_scale]);
+          let mut bump = mesh.bump.uniforms();
+          bump[7] = if mesh.flat_normals { 1.0 } else { 0.0 };
+          data.extend(bump);
+        }
+      }
+      let mut last = mesh.last_uniforms.borrow_mut();
+      if *last != data {
+        queue.write_buffer_with_u32_and_u8_array(&mesh.uniform_buffer, 0, as_bytes(&data));
+        last.clone_from(&data);
+        stats.uniform_writes += 1;
+      }
+    }
+
     self.color_attachment.view(
       &self
         .context
@@ -588,41 +738,26 @@ impl Renderer {
       .render_pass_descriptor
       .depth_stencil_attachment(&self.depth_attachment);
     let command_encoder = self.device.create_command_encoder();
+    // Shadow maps first; the main pass reads them.
+    if let Some((cascades, fresh)) = &cascades {
+      stats.shadow_draws = self.shadows.render(&command_encoder, cascades, *fresh, &meshes);
+    }
     let pass = command_encoder.begin_render_pass(&self.render_pass_descriptor);
     let (width, height) = (self.canvas.width(), self.canvas.height());
     pass.set_viewport(0., 0., width as f32, height as f32, 0., 1.);
     pass.set_scissor_rect(0, 0, width, height);
 
-    // Upload every mesh's per-object uniform buffer once, then draw in three
-    // passes so double-sided transparent surfaces (e.g. ocean) never blend
-    // back faces on top of front faces:
-    //   1. Opaque meshes + skybox
-    //   2. Back faces of double-sided transparent meshes (CullMode::Front)
-    //   3. Front faces of all transparent meshes (CullMode::Back)
-    for (mesh, transform) in &meshes {
-      let uniforms: Vec<f32> = match mesh.material_type {
-        MaterialType::CubeMap => (viewport.view_cube() * transform.to_homogeneous())
-          .as_slice()
-          .to_vec(),
-        MaterialType::Pbr => {
-          let (c, e) = (mesh.color, mesh.emissive);
-          let mut data = transform.to_homogeneous().as_slice().to_vec();
-          data.extend([c.r, c.g, c.b, c.a]);
-          data.extend([mesh.metallic, mesh.roughness, mesh.normal_scale, mesh.occlusion_strength]);
-          data.extend([e.r, e.g, e.b, mesh.triplanar_scale]);
-          let mut bump = mesh.bump.uniforms();
-          bump[7] = if mesh.flat_normals { 1.0 } else { 0.0 };
-          data.extend(bump);
-          data
+    // Pipeline and frame bind group are set only when they change.
+    let bound = std::cell::Cell::new(None::<*const GpuRenderPipeline>);
+    let bind = |pipeline: &GpuRenderPipeline, frame: Option<&GpuBindGroup>| {
+      if bound.get() != Some(pipeline as *const _) {
+        bound.set(Some(pipeline as *const _));
+        pass.set_pipeline(pipeline);
+        if let Some(frame) = frame {
+          pass.set_bind_group(0, Some(frame));
         }
-      };
-      queue.write_buffer_with_u32_and_buffer_source(
-        &mesh.uniform_buffer,
-        0,
-        &Float32Array::from(&uniforms[..]),
-      );
-    }
-
+      }
+    };
     let draw_mesh = |mesh: &Mesh| {
       for (slot, buffer) in mesh.vertex_buffers.iter().enumerate() {
         pass.set_vertex_buffer(slot as u32, Some(buffer));
@@ -630,62 +765,98 @@ impl Renderer {
       pass.set_index_buffer(&mesh.index_buffer, GpuIndexFormat::Uint32);
       pass.draw_indexed(mesh.index_count);
     };
+    let shown = || meshes.iter().zip(&visible).filter(|(_, v)| **v).map(|(m, _)| m);
 
-    // Pass 1: Opaque meshes and skybox.
-    for (mesh, _) in meshes.iter().filter(|(m, _)| !m.transparent) {
+    // Draw order, so double-sided transparent surfaces (e.g. ocean) never
+    // blend back faces on top of front faces:
+    //   1. Opaque meshes + skybox
+    //   2. Back faces of double-sided transparent meshes (CullMode::Front)
+    //   3. Front faces of all transparent meshes (CullMode::Back), after a
+    //      depth pre-pass of the double-sided ones.
+    for (mesh, _) in shown().filter(|(m, _)| !m.transparent) {
       match mesh.material_type {
         MaterialType::CubeMap => {
-          pass.set_pipeline(&self.pipeline_cubemap);
+          bind(&self.pipeline_cubemap, None);
           pass.set_bind_group(0, Some(&mesh.bind_groups[0]));
           pass.set_bind_group(1, Some(&mesh.bind_groups[1]));
+          // The cube map's group 0 isn't the frame's: rebind after it.
+          bound.set(None);
         }
         MaterialType::Pbr => {
-          pass.set_pipeline(self.pipeline_pbr_for(mesh.double_sided, false));
-          pass.set_bind_group(0, Some(self.frame_bind_group_for(mesh.double_sided, false)));
+          bind(
+            self.pipeline_pbr_for(mesh.double_sided, false),
+            Some(self.frame_bind_group_for(mesh.double_sided, false)),
+          );
           pass.set_bind_group(1, Some(&mesh.bind_groups[0]));
         }
       }
       draw_mesh(mesh);
+      stats.drawn += 1;
+    }
+
+    // Wireframe overlay of the meshes that opt in (the land), before water so
+    // it shows through it.
+    if self.wireframe {
+      bind(&self.pipeline_wireframe, Some(&self.frame_bind_group_wireframe));
+      for (mesh, _) in shown().filter(|(m, _)| m.wireframe && m.material_type == MaterialType::Pbr && m.index_count > 0) {
+        let group = mesh.wireframe_bind_group.get_or_init(|| {
+          self.create_bind_group(
+            &self.pipeline_wireframe.get_bind_group_layout(1),
+            &[
+              GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&mesh.uniform_buffer)),
+              GpuBindGroupEntry::new(1, &GpuBufferBinding::new(&mesh.index_buffer)),
+              GpuBindGroupEntry::new(2, &GpuBufferBinding::new(&mesh.vertex_buffers[0])),
+            ],
+          )
+        });
+        pass.set_bind_group(1, Some(group));
+        pass.draw(mesh.index_count / 3 * 6);
+      }
     }
 
     // Pass 2: Back faces of double-sided transparent meshes.
-    for (mesh, _) in meshes.iter().filter(|(m, _)| {
+    for (mesh, _) in shown().filter(|(m, _)| {
       self.transparent_back_faces && m.transparent && m.double_sided && m.bind_groups.len() > 1
     }) {
-      pass.set_pipeline(&self.pipeline_pbr_transparent_back);
-      pass.set_bind_group(0, Some(&self.frame_bind_group_transparent_back));
+      bind(&self.pipeline_pbr_transparent_back, Some(&self.frame_bind_group_transparent_back));
       pass.set_bind_group(1, Some(&mesh.bind_groups[1]));
       draw_mesh(mesh);
     }
 
     // Pass 3a: Depth of the front faces of double-sided transparent meshes, so
     // pass 3b shades only their nearest layer (no skirts seen through the sea).
-    for (mesh, _) in meshes
-      .iter()
-      .filter(|(m, _)| m.transparent && m.double_sided && m.bind_groups.len() > 2)
-    {
-      pass.set_pipeline(&self.pipeline_pbr_transparent_depth);
-      pass.set_bind_group(0, Some(&self.frame_bind_group_transparent_depth));
+    for (mesh, _) in shown().filter(|(m, _)| m.transparent && m.double_sided && m.bind_groups.len() > 2) {
+      bind(&self.pipeline_pbr_transparent_depth, Some(&self.frame_bind_group_transparent_depth));
       pass.set_bind_group(1, Some(&mesh.bind_groups[2]));
       draw_mesh(mesh);
     }
 
     // Pass 3b: Front faces of all transparent meshes.
-    for (mesh, _) in meshes.iter().filter(|(m, _)| m.transparent) {
-      pass.set_pipeline(&self.pipeline_pbr_transparent);
-      pass.set_bind_group(0, Some(&self.frame_bind_group_transparent));
+    for (mesh, _) in shown().filter(|(m, _)| m.transparent) {
+      bind(&self.pipeline_pbr_transparent, Some(&self.frame_bind_group_transparent));
       pass.set_bind_group(1, Some(&mesh.bind_groups[0]));
       draw_mesh(mesh);
+      stats.drawn += 1;
     }
 
     pass.end();
     queue.submit(&iter_to_array([command_encoder.finish()]));
+    stats.meshes = meshes.len() as u32;
+    stats.culled = visible.iter().filter(|v| !**v).count() as u32;
+    stats.encode_ms = now_ms() - started;
+    self.stats = stats;
   }
+
 
   /// Packs camera, lights and environment info into `frame_buffer`
   /// (layout of `Frame` in `pbr.wgsl`). Lights beyond the shader's limits
   /// are dropped; ambients are summed.
-  fn write_frame_uniforms(&self, lights: &[(&Light, Similarity3<f32>)], viewport: &Viewport) {
+  fn write_frame_uniforms(
+    &self,
+    lights: &[(&Light, Similarity3<f32>)],
+    viewport: &Viewport,
+    cascades: Option<&[shadows::Cascade; shadows::CASCADES]>,
+  ) {
     let mut ambient = [0f32; 3];
     let mut suns = Vec::with_capacity(MAX_SUNS * 8);
     let mut points = Vec::with_capacity(MAX_POINT_LIGHTS * 8);
@@ -723,6 +894,9 @@ impl Renderer {
     points.resize(MAX_POINT_LIGHTS * 8, 0.);
     data.extend(suns);
     data.extend(points);
+    let forward = viewport.forward();
+    data.extend([forward.x, forward.y, forward.z, 0.]);
+    data.extend(Shadows::frame_uniforms(cascades, self.shadows.range().0));
     self.device.queue().write_buffer_with_u32_and_buffer_source(
       &self.frame_buffer,
       0,
@@ -770,10 +944,40 @@ impl Renderer {
     let byte_len = data.len() * 4;
     let size = (byte_len + 3) & !3;
     let buffer = self.device.create_buffer(
-      GpuBufferDescriptor::new(size as f64, gpu_buffer_usage::VERTEX).mapped_at_creation(true),
+      // Storage too: the wireframe overlay reads positions in its vertex shader.
+      GpuBufferDescriptor::new(size as f64, gpu_buffer_usage::VERTEX | gpu_buffer_usage::STORAGE)
+        .mapped_at_creation(true),
     );
     let write_array = Float32Array::new(&buffer.get_mapped_range());
     write_array.set(&Float32Array::from(data), 0);
+    buffer.unmap();
+    buffer
+  }
+
+  /// Creates a vertex buffer from a JS array (e.g. one a worker posted): one
+  /// JS-side copy into the mapped buffer.
+  pub fn create_buffer_js(&self, data: &Float32Array) -> GpuBuffer {
+    let size = (data.byte_length() as usize + 3) & !3;
+    let buffer = self.device.create_buffer(
+      GpuBufferDescriptor::new(size as f64, gpu_buffer_usage::VERTEX | gpu_buffer_usage::STORAGE)
+        .mapped_at_creation(true),
+    );
+    Float32Array::new(&buffer.get_mapped_range()).set(data, 0);
+    buffer.unmap();
+    buffer
+  }
+
+  /// Creates an index buffer from a JS array; see [`Self::create_buffer_js`].
+  pub fn create_index_buffer_js(&self, data: &js_sys::Uint32Array) -> GpuBuffer {
+    let size = (data.byte_length() as usize + 3) & !3;
+    let buffer = self.device.create_buffer(
+      GpuBufferDescriptor::new(
+        size as f64,
+        gpu_buffer_usage::INDEX | gpu_buffer_usage::COPY_DST | gpu_buffer_usage::STORAGE,
+      )
+      .mapped_at_creation(true),
+    );
+    js_sys::Uint32Array::new(&buffer.get_mapped_range()).set(data, 0);
     buffer.unmap();
     buffer
   }
@@ -785,7 +989,8 @@ impl Renderer {
     let buffer = self.device.create_buffer(
       GpuBufferDescriptor::new(
         size as f64,
-        gpu_buffer_usage::INDEX | gpu_buffer_usage::COPY_DST,
+        // Storage too: the wireframe overlay reads indices in its vertex shader.
+        gpu_buffer_usage::INDEX | gpu_buffer_usage::COPY_DST | gpu_buffer_usage::STORAGE,
       )
       .mapped_at_creation(true),
     );
@@ -861,4 +1066,158 @@ pub struct Rect {
   pub width: u32,
   /// Height in pixels.
   pub height: u32,
+}
+
+/// What one [`Renderer::render`] did, for the performance overlay.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderStats {
+  /// Meshes in the scene.
+  pub meshes: u32,
+  /// Meshes drawn in the main pass (opaque and transparent fronts).
+  pub drawn: u32,
+  /// Meshes skipped: outside the view or behind the occluder.
+  pub culled: u32,
+  /// Draws into the shadow cascades.
+  pub shadow_draws: u32,
+  /// Per-mesh uniform buffers rewritten (the rest were unchanged).
+  pub uniform_writes: u32,
+  /// Main-thread time to record and submit the frame (ms).
+  pub encode_ms: f64,
+}
+
+/// Which meshes the camera can see: a bounding sphere must reach inside the
+/// view's side and near planes, and not lie wholly behind the occluder.
+struct Culling {
+  /// Inward planes `(normal, d)`: inside where `normal · p + d ≥ 0`.
+  planes: [(Vector3<f32>, f32); 5],
+  eye: Point3<f32>,
+  /// Occluder centre, radius, and the eye's tangent distance to it.
+  occluder: Option<(Point3<f32>, f32, f32)>,
+}
+
+impl Culling {
+  fn new(viewport: &Viewport, occluder: Option<(Point3<f32>, f32)>) -> Self {
+    let m = viewport.view_proj();
+    let row = |i: usize| Vector4::new(m[(i, 0)], m[(i, 1)], m[(i, 2)], m[(i, 3)]);
+    let plane = |v: Vector4<f32>| {
+      let n = Vector3::new(v.x, v.y, v.z);
+      let len = n.norm().max(1e-12);
+      (n / len, v.w / len)
+    };
+    let (r0, r1, r2, r3) = (row(0), row(1), row(2), row(3));
+    // Reversed-Z, infinite far: the near plane is z ≤ w; there's no far plane.
+    let planes = [plane(r3 + r0), plane(r3 - r0), plane(r3 + r1), plane(r3 - r1), plane(r3 - r2)];
+    let eye = viewport.eye_position();
+    let occluder = occluder.and_then(|(c, r)| {
+      let d2 = (c - eye).norm_squared();
+      // From inside the ball nothing is hidden by it.
+      (d2 > r * r).then(|| (c, r, (d2 - r * r).sqrt()))
+    });
+    Self { planes, eye, occluder }
+  }
+
+  fn sees(&self, center: Point3<f32>, radius: f32) -> bool {
+    if self.planes.iter().any(|(n, d)| n.dot(&center.coords) + d < -radius) {
+      return false;
+    }
+    !self.hidden(center, radius)
+  }
+
+  /// Whether the sphere is wholly behind the occluder: inside the cone the
+  /// occluder fills from the eye, and farther than its horizon (every ray in
+  /// that cone meets the ball before the horizon distance).
+  fn hidden(&self, center: Point3<f32>, radius: f32) -> bool {
+    let Some((c, r, horizon)) = self.occluder else {
+      return false;
+    };
+    let to_object = center - self.eye;
+    let dist = to_object.norm();
+    if dist <= radius || dist - radius <= horizon {
+      return false;
+    }
+    let to_occluder = c - self.eye;
+    let cone = (r / to_occluder.norm()).asin();
+    let spread = (radius / dist).asin();
+    let angle = to_object.angle(&to_occluder);
+    angle + spread < cone
+  }
+}
+
+/// `values` as bytes, for uploading from wasm memory.
+fn as_bytes(values: &[f32]) -> &[u8] {
+  // SAFETY: f32 has no padding or invalid bit patterns as bytes, u8 has
+  // alignment 1, and the length covers exactly the same memory.
+  unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) }
+}
+
+/// Monotonic clock in milliseconds (`performance.now()`; 0 off wasm).
+fn now_ms() -> f64 {
+  #[cfg(target_arch = "wasm32")]
+  {
+    web_sys::window().and_then(|w| w.performance()).map_or(0., |p| p.now())
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    0.
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Culling with no view planes (everything in view), the eye 1 km above a
+  /// 10 km ball.
+  fn above_a_planet() -> Culling {
+    let (center, radius) = (Point3::origin(), 10_000.);
+    let eye = Point3::new(0., radius + 1000., 0.);
+    Culling {
+      planes: [(Vector3::zeros(), 1.); 5],
+      eye,
+      occluder: Some((center, radius, ((eye - center).norm_squared() - radius * radius).sqrt())),
+    }
+  }
+
+  #[test]
+  fn the_far_side_of_the_planet_is_skipped() {
+    let c = above_a_planet();
+    // Just below the eye, and out at the horizon (~4.6 km): seen.
+    assert!(c.sees(Point3::new(0., 10_000., 0.), 50.));
+    assert!(c.sees(Point3::new(4_500., 9_000., 0.), 100.));
+    // The antipode, and well past the horizon: hidden.
+    assert!(!c.sees(Point3::new(0., -10_000., 0.), 500.));
+    assert!(!c.sees(Point3::new(10_000., -2_000., 0.), 200.));
+    // A patch past the horizon but big enough to peek over it: seen.
+    assert!(c.sees(Point3::new(10_000., -2_000., 0.), 9_000.));
+  }
+
+  #[test]
+  fn outside_a_view_plane_is_skipped() {
+    let mut c = above_a_planet();
+    // Only what's on the +x side of x = 0 is in view.
+    c.planes[0] = (Vector3::x(), 0.);
+    assert!(c.sees(Point3::new(100., 10_500., 0.), 1.));
+    assert!(c.sees(Point3::new(-0.5, 10_500., 0.), 1.), "straddling the plane");
+    assert!(!c.sees(Point3::new(-100., 10_500., 0.), 1.));
+  }
+
+  #[test]
+  fn interleaved_vertices_match_the_shaders() {
+    assert!(include_str!("wireframe.wgsl").contains(&format!("const VERTEX_FLOATS: u32 = {PBR_VERTEX_FLOATS}u;")));
+    let v = interleave_pbr(&[[1., 2., 3.], [4., 5., 6.]], &[[0., 0., 1.]; 2], &[], &[[0.5, 0.25]; 2], &[], &[]);
+    assert_eq!(v.len(), 2 * PBR_VERTEX_FLOATS);
+    // Second vertex: position, normal, default tangent, uv, default color and surface.
+    assert_eq!(
+      &v[PBR_VERTEX_FLOATS..],
+      &[4., 5., 6., 0., 0., 1., 0., 0., 0., 0., 0.5, 0.25, 1., 1., 1., 1., 1.]
+    );
+  }
+
+  #[test]
+  fn uniforms_upload_as_their_bytes() {
+    let values = [1.0f32, -2.5];
+    let bytes = as_bytes(&values);
+    assert_eq!(bytes.len(), 8);
+    assert_eq!(&bytes[4..], &(-2.5f32).to_ne_bytes());
+  }
 }

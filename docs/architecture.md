@@ -22,8 +22,9 @@ flowchart LR
   per frame.
 - **Planet patches are built off the main thread.** Trunk builds two
   binaries from the same crate: the app (`wgpu-test`) and `leaf-worker`, a Web
-  Worker target. The frame loop sends patch jobs to a small pool of these
-  workers and only uploads the returned geometry. See
+  Worker target. The frame loop sends patch jobs to a pool of these workers
+  and only uploads the returned geometry. The World Builder's albedo map is
+  made there too. [Performance](performance.md) has the measurements. See
   [Planet LOD](planet-lod.md#streaming-without-hitches-or-holes).
 
 ## Two phases
@@ -51,7 +52,8 @@ same planet without rebuilding it and loads the player and shuttle, which
 hovers above the zenith. The camera flies from orbit down to the shuttle, the
 player turns the planet under it like a trackball to pick the spawn point, and
 confirming switches the planet to gameplay tuning (colliders, gameplay split
-rule) and starts the simulation. Choosing **Create** while paused tears the game down and rebuilds
+rule), sets the shuttle down on that spot with the player on foot beside it,
+and starts the simulation. Choosing **Create** while paused tears the game down and rebuilds
 the preview from the same settings, so you can edit the world and relaunch it.
 
 ## The frame loop

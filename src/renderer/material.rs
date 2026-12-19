@@ -147,6 +147,11 @@ pub struct Material {
   pub emissive: Color,
   /// Disables back-face culling so both sides of triangles are rendered.
   pub double_sided: bool,
+  /// Drawn in the wireframe overlay (see [`Renderer::set_wireframe`]) when
+  /// `true`: only the land opts in.
+  ///
+  /// [`Renderer::set_wireframe`]: crate::renderer::Renderer::set_wireframe
+  pub wireframe: bool,
   /// When `> 0.0`, samples albedo, normal, and roughness via 3-axis triplanar
   /// projection from local 3D vertex position at `triplanar_scale` tiles per
   /// world unit (eliminating UV seams across spheres/planets).
@@ -180,6 +185,7 @@ impl Material {
       emissive_texture: None,
       emissive: Color::rgb(0., 0., 0.),
       double_sided: false,
+      wireframe: false,
       triplanar_scale: 0.,
       bump: ProceduralBump::NONE,
       flat_normals: false,
@@ -240,18 +246,6 @@ impl Material {
     self
   }
 
-  /// Sets per-vertex `[roughness, metallic]` multipliers (must match vertex count).
-  pub fn with_vertex_pbr(mut self, pbr: Vec<[f32; 2]>) -> Self {
-    self.vertex_pbr = pbr;
-    self
-  }
-
-  /// Sets per-vertex UV coordinates shared by all textures on this material.
-  pub fn with_uvs(mut self, coordinates: Vec<[f32; 2]>) -> Self {
-    self.texture_coordinates = coordinates;
-    self
-  }
-
   /// Sets the normal map and its strength.
   pub fn with_normal_texture(mut self, source: TextureSource, scale: f32) -> Self {
     self.normal_texture = Some(source);
@@ -282,6 +276,12 @@ impl Material {
   /// defaults to black, so set both).
   pub fn with_emissive_texture(mut self, source: TextureSource) -> Self {
     self.emissive_texture = Some(source);
+    self
+  }
+
+  /// Includes this material's meshes in the wireframe overlay.
+  pub fn with_wireframe(mut self, wireframe: bool) -> Self {
+    self.wireframe = wireframe;
     self
   }
 

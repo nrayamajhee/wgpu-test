@@ -81,14 +81,23 @@ hundred patches in one frame would stutter, so the work is spread out:
 
 - **Built on Web Workers.** Sampling the terrain for a patch is the expensive
   part, so it runs off the main thread. The app starts a second Trunk binary,
-  `leaf-worker` (a `data-type="worker"` target with a loader shim), a few
-  times: one per spare core, up to six. Each worker keeps the samplers the
-  layers last sent it, rebuilt from the same parameters, and posts finished
-  geometry back as transferred typed arrays. Jobs carry the layer's sampler
-  tag, so results for settings that have since changed are dropped. At most 48
-  jobs are in flight, so each frame's nearest-first order decides what's built
-  next. If a worker fails to start, its jobs are rebuilt inline; native tests
-  build inline too, and so do the loading screens' synchronous preloads.
+  `leaf-worker` (a `data-type="worker"` target with a loader shim), once per
+  spare core: all cores but two, or all but one past eight cores, up to ten.
+  Each worker keeps the samplers the layers last sent it, rebuilt from the
+  same parameters. It posts each patch back **packed for upload**: vertices
+  already interleaved in the GPU layout, plus bounds, as transferred typed
+  arrays. The main thread copies those straight into a GPU buffer without
+  passing them through wasm memory. Jobs carry the layer's sampler tag, so
+  results for settings that have since changed are dropped. If a worker fails
+  to start, its jobs are rebuilt inline; native tests build inline too, and so
+  do the loading screens' synchronous preloads.
+- **Nearest first, and cancelled when no longer wanted.** Each frame the
+  quadtree walk lists the patches it wants. The nearest are sent first, up to
+  8 in flight per worker: deep enough that no worker idles between frames,
+  short enough that a nearer patch never waits long. Each worker also builds
+  its own queue nearest first, one patch per task, so messages get through
+  between builds. A patch nothing has wanted for 30 frames (the camera moved
+  on) is cancelled, and the worker skips it if it hasn't started.
 - **A time budget per frame.** The main thread turns finished geometry into
   GPU meshes and colliders within 3 ms per frame for terrain and 1 ms for
   water (at least one patch always goes in). Roots and children are visited

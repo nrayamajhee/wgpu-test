@@ -1,13 +1,23 @@
 // glTF metallic-roughness PBR. See docs/rendering.md.
 //
 // Direct light: Cook-Torrance (GGX, Smith-Schlick, Schlick Fresnel) from
-// suns and point lights. Indirect light: ambient + environment cube map
+// suns and point lights; the first sun is shadowed by cascaded shadow maps
+// filtered with PCSS (see `sun_shadow`). Indirect light: ambient + environment cube map
 // (split-sum approximation). Output is linear; the sRGB render target encodes it.
 
 const PI: f32 = 3.14159265;
 // Must match MAX_SUNS / MAX_POINT_LIGHTS in src/lights/mod.rs.
 const MAX_SUNS: u32 = 4u;
 const MAX_POINT_LIGHTS: u32 = 8u;
+// Must match CASCADES / PCSS_CASCADES in src/renderer/shadows.rs.
+const CASCADES: u32 = 4u;
+const PCSS_CASCADES: u32 = 2u;
+// Share of each cascade's slice, at its far end, blended into the next.
+const CASCADE_BLEND: f32 = 0.1;
+// Farthest an occluder is looked for above a receiver (m), for the blocker search.
+const BLOCKER_REACH: f32 = 150.0;
+// Widest blur, in shadow-map texels.
+const MAX_BLUR_TEXELS: f32 = 24.0;
 
 struct Sun {
   direction: vec4<f32>, // xyz: direction light travels (world)
@@ -27,6 +37,12 @@ struct Frame {
   counts: vec4<f32>,      // x: suns, y: point lights, z: environment max mip
   suns: array<Sun, MAX_SUNS>,
   points: array<PointLight, MAX_POINT_LIGHTS>,
+  camera_forward: vec4<f32>,
+  cascade_view_proj: array<mat4x4<f32>, CASCADES>, // world → shadow-map clip
+  cascade_split: vec4<f32>,  // camera depth where each cascade's slice ends
+  cascade_size: vec4<f32>,   // world width of each cascade's map (m)
+  cascade_depth: vec4<f32>,  // world depth range of each cascade's map (m)
+  shadow: vec4<f32>,         // x: on, y: map size (texels), z: sun softness, w: first slice start
 };
 
 // Group 1: per mesh.
@@ -42,6 +58,8 @@ struct Object {
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var env_sampler: sampler;
 @group(0) @binding(2) var environment: texture_cube<f32>;
+@group(0) @binding(3) var shadow_map: texture_depth_2d_array;
+@group(0) @binding(4) var shadow_sampler: sampler_comparison;
 
 @group(1) @binding(0) var<uniform> object: Object;
 @group(1) @binding(1) var tex_sampler: sampler;
@@ -97,6 +115,108 @@ fn vs_main(in: VertexInput) -> VertexOutput {
 @fragment
 fn fs_depth() -> @location(0) vec4<f32> {
   return vec4(0.0);
+}
+
+// 16-tap Poisson disc in the unit circle, for blocker search and PCF.
+const POISSON = array<vec2<f32>, 16>(
+  vec2(-0.94201624, -0.39906216), vec2(0.94558609, -0.76890725),
+  vec2(-0.09418410, -0.92938870), vec2(0.34495938, 0.29387760),
+  vec2(-0.91588581, 0.45771432), vec2(-0.81544232, -0.87912464),
+  vec2(-0.38277543, 0.27676845), vec2(0.97484398, 0.75648379),
+  vec2(0.44323325, -0.97511554), vec2(0.53742981, -0.47373420),
+  vec2(-0.26496911, -0.41893023), vec2(0.79197514, 0.19090188),
+  vec2(-0.24188840, 0.99706507), vec2(-0.81409955, 0.91437590),
+  vec2(0.19984126, 0.78641367), vec2(0.14383161, -0.14100790),
+);
+
+// Per-pixel noise in [0, 1) (interleaved gradient noise): rotates the disc so
+// its 16 taps don't band.
+fn pixel_noise(pixel: vec2<f32>) -> f32 {
+  return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
+}
+
+// Sunlight reaching `world` (0 shadowed .. 1 lit) through cascade `c`.
+//
+// PCSS on the near cascades: (1) average the depth of the occluders around
+// the receiver (blocker search), (2) the penumbra grows with the gap between
+// blocker and receiver times the sun's angular size, (3) PCF over that width.
+// Shadows are sharp where things touch and soften with distance, like real
+// sunlight. Far cascades use a fixed 1.5-texel blur.
+fn cascade_shadow(c: u32, world: vec3<f32>, normal: vec3<f32>, rotation: mat2x2<f32>) -> f32 {
+  let map_size = frame.shadow.y;
+  let texel_world = frame.cascade_size[c] / map_size;
+  let texel_uv = 1.0 / map_size;
+  // Look up from slightly off the surface (normal offset), against acne.
+  let p = frame.cascade_view_proj[c] * vec4(world + normal * texel_world * 1.5, 1.0);
+  let uv = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+  if any(uv < vec2(0.0)) || any(uv > vec2(1.0)) || p.z > 1.0 {
+    return 1.0;
+  }
+  let receiver = p.z - 0.5 * texel_world / frame.cascade_depth[c];
+
+  var radius = 1.5 * texel_uv;
+  if c < PCSS_CASCADES {
+    // 1. Blocker search over the area occluders within reach could shade.
+    let search = clamp(frame.shadow.z * BLOCKER_REACH / frame.cascade_size[c],
+                       2.0 * texel_uv, MAX_BLUR_TEXELS * texel_uv);
+    var blockers = 0.0;
+    var count = 0.0;
+    for (var i = 0u; i < 16u; i++) {
+      let at = uv + rotation * POISSON[i] * search;
+      let texel = clamp(vec2<i32>(at * map_size), vec2(0), vec2(i32(map_size) - 1));
+      let depth = textureLoad(shadow_map, texel, c, 0);
+      if depth < receiver {
+        blockers += depth;
+        count += 1.0;
+      }
+    }
+    if count == 0.0 {
+      return 1.0;
+    }
+    // 2. Penumbra: the sun's size times the blocker-receiver gap (in metres).
+    let gap = (receiver - blockers / count) * frame.cascade_depth[c];
+    radius = clamp(frame.shadow.z * gap / frame.cascade_size[c], texel_uv, MAX_BLUR_TEXELS * texel_uv);
+  }
+
+  // 3. Percentage-closer filtering: each tap is itself a bilinear 2×2 compare.
+  var lit = 0.0;
+  for (var i = 0u; i < 16u; i++) {
+    lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + rotation * POISSON[i] * radius, c, receiver);
+  }
+  return lit / 16.0;
+}
+
+// Sunlight reaching `world` through the cascade covering its view depth,
+// blending into the next cascade (or out to fully lit past the last) at
+// each cascade's far end.
+fn sun_shadow(world: vec3<f32>, normal: vec3<f32>, pixel: vec2<f32>) -> f32 {
+  if frame.shadow.x < 0.5 {
+    return 1.0;
+  }
+  let depth = dot(world - frame.camera_position.xyz, frame.camera_forward.xyz);
+  var c = 0u;
+  for (var i = 0u; i < CASCADES; i++) {
+    if depth > frame.cascade_split[i] {
+      c = i + 1u;
+    }
+  }
+  if c >= CASCADES {
+    return 1.0;
+  }
+  let angle = 6.2831853 * pixel_noise(pixel);
+  let rotation = mat2x2(cos(angle), sin(angle), -sin(angle), cos(angle));
+  var lit = cascade_shadow(c, world, normal, rotation);
+  let start = select(frame.shadow.w, frame.cascade_split[max(c, 1u) - 1u], c > 0u);
+  let band = CASCADE_BLEND * (frame.cascade_split[c] - start);
+  let t = (depth - (frame.cascade_split[c] - band)) / band;
+  if t > 0.0 {
+    var next = 1.0;
+    if c + 1u < CASCADES {
+      next = cascade_shadow(c + 1u, world, normal, rotation);
+    }
+    lit = mix(lit, next, saturate(t));
+  }
+  return lit;
 }
 
 // GGX / Trowbridge-Reitz normal distribution. `a` = roughness².
@@ -347,12 +467,18 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
   let f0 = mix(vec3(0.04), albedo, metallic);
   let diffuse_color = albedo * (1.0 - metallic);
 
-  // Direct lighting.
+  // Direct lighting. The first sun is shadowed; the offset normal is the
+  // surface's own (unbumped), facing the viewer on double-sided surfaces.
   var color = vec3(0.0);
   for (var i = 0u; i < min(u32(frame.counts.x), MAX_SUNS); i++) {
     let sun = frame.suns[i];
-    color += direct(n, v, -normalize(sun.direction.xyz), sun.color.rgb,
-                    albedo, metallic, roughness, f0);
+    let l = -normalize(sun.direction.xyz);
+    var shadow = 1.0;
+    if i == 0u && dot(n, l) > 0.0 {
+      let surface_n = normalize(in.normal) * select(-1.0, 1.0, front_facing);
+      shadow = sun_shadow(in.world_position, surface_n, in.clip_position.xy);
+    }
+    color += shadow * direct(n, v, l, sun.color.rgb, albedo, metallic, roughness, f0);
   }
   for (var i = 0u; i < min(u32(frame.counts.y), MAX_POINT_LIGHTS); i++) {
     let light = frame.points[i];

@@ -8,3 +8,4 @@
 - [World Builder](world-builder.md)
 - [Rendering](rendering.md)
 - [Movement](movement.md)
+- [Performance](performance.md)

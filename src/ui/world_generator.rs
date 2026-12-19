@@ -21,8 +21,8 @@ use web_sys::{
 };
 
 use crate::ui::{
-  breadcrumb, button, icon_button, icons, panel, reactive_button, section, toggle,
-  toggle_icon_button, AppMode,
+  accordion, breadcrumb, button, card_stack, icon_button, icons, section, toggle,
+  toggle_icon_button, two_state_button,
   AppState,
 };
 use crate::world::{BumpParams, NoiseParams, Planet, PlanetParams, TerrainParams, WaterParams};
@@ -107,6 +107,7 @@ pub struct WorldGeneratorState {
   last_world: Rc<Signal<Option<String>>>,
   hide_water_in_terrain: Rc<Signal<bool>>,
   show_plates_debug: Rc<Signal<bool>>,
+  show_wireframe: Rc<Signal<bool>>,
   launch_requested: Cell<bool>,
   seed_nonce: Cell<u32>,
   id_nonce: Cell<u32>,
@@ -154,6 +155,7 @@ impl WorldGeneratorState {
       last_world: ctx.create_signal(last_name),
       hide_water_in_terrain: ctx.create_signal(false),
       show_plates_debug: ctx.create_signal(false),
+      show_wireframe: ctx.create_signal(false),
       launch_requested: Cell::new(false),
       seed_nonce: Cell::new(1),
       id_nonce: Cell::new(0),
@@ -382,67 +384,51 @@ impl WorldGeneratorState {
     true
   }
 
-  /// Rolls fresh deterministic-hash seeds for the active layer (`Water` or `Terrain`).
-  pub fn randomize_for(&self, mode: AppMode) {
-    let mut n = self.seed_nonce.get().wrapping_add(1);
-    let mut next_seed = || {
-      n = n.wrapping_mul(1664525).wrapping_add(1013904223);
-      (n >> 16) % 999
-    };
-    match mode {
-      AppMode::Water => {
-        let seed = next_seed();
-        let norm = next_seed();
-        self.seed_nonce.set(n);
-        self.update(|p| {
-          p.water.displacement.seed = seed;
-          p.water.bump.noise.seed = norm;
-        });
-      }
-      AppMode::Terrain => {
-        let plate_seed = next_seed();
-        let seed = next_seed();
-        let albedo = next_seed();
-        let norm = next_seed();
-        self.seed_nonce.set(n);
-        self.update(|p| {
-          p.terrain.tectonics.seed = plate_seed;
-          p.terrain.tectonics.ridge.seed = seed;
-          p.terrain.albedo_noise.seed = albedo;
-          p.terrain.bump.noise.seed = norm;
-        });
-      }
-      AppMode::Menu | AppMode::Game => {}
-    }
+  /// A fresh seed in `0..1000` for one seed field's die button: each roll
+  /// differs from the last.
+  pub fn random_seed(&self) -> u32 {
+    let n = self.seed_nonce.get().wrapping_mul(1664525).wrapping_add(1013904223);
+    self.seed_nonce.set(n);
+    (n >> 16) % 1000
   }
 
-  /// Whether water is currently hidden while editing in [`AppMode::Terrain`].
+  /// Whether water is hidden in the World Builder (to see the seabed).
   pub fn hide_water_in_terrain(&self) -> bool {
     self.hide_water_in_terrain.value()
   }
 
-  /// Toggles whether the water sphere is hidden in [`AppMode::Terrain`].
+  /// Toggles whether the water sphere is hidden in the World Builder.
   pub fn toggle_hide_water(&self) {
     self.hide_water_in_terrain.update(|hidden| *hidden = !*hidden);
   }
 
-  /// Whether the tectonic plates debug overlay is enabled in [`AppMode::Terrain`].
+  /// Whether the tectonic plates debug overlay is on in the World Builder.
   pub fn show_plates_debug(&self) -> bool {
     self.show_plates_debug.value()
   }
 
-  /// Toggles the tectonic plates debug overlay in [`AppMode::Terrain`].
+  /// Toggles the tectonic plates debug overlay.
   pub fn toggle_plates_debug(&self) {
     self.show_plates_debug.update(|shown| *shown = !*shown);
   }
 
-  /// Restores default parameters for the active layer (`Water` or `Terrain`).
-  pub fn reset_for(&self, mode: AppMode) {
-    match mode {
-      AppMode::Water => self.update(|p| p.water = WaterParams::default()),
-      AppMode::Terrain => self.update(|p| p.terrain = TerrainParams::default()),
-      AppMode::Menu | AppMode::Game => {}
-    }
+  /// Whether every triangle edge is drawn over the scene (a debug view, in
+  /// any mode), e.g. to see the terrain's level of detail.
+  pub fn show_wireframe(&self) -> bool {
+    self.show_wireframe.value()
+  }
+
+  /// Toggles the wireframe overlay.
+  pub fn toggle_wireframe(&self) {
+    self.show_wireframe.update(|shown| *shown = !*shown);
+  }
+
+  /// Restores every land and water setting to its default.
+  pub fn reset(&self) {
+    self.update(|p| {
+      p.water = WaterParams::default();
+      p.terrain = TerrainParams::default();
+    });
   }
 
   /// Requests a launch into full gameplay with the current settings, saving
@@ -531,27 +517,33 @@ impl WorldGeneratorUI {
         move || fs_state.fullscreen(),
         move |_| on_fullscreen.toggle_fullscreen(),
       );
+      // Debug: every triangle edge drawn over the scene, in any mode.
+      let wire_state = state.clone();
+      let on_wire = state.clone();
+      let wireframe_button = toggle_icon_button(
+        icons::WIREFRAME,
+        icons::WIREFRAME_ON,
+        "Wireframe",
+        move || wire_state.show_wireframe(),
+        move |_| on_wire.toggle_wireframe(),
+      );
       let launching = app_state.clone();
+      let launching_wire = app_state.clone();
       let top_bar = html! {
         header class="pointer-events-none fixed inset-x-0 top-0 z-30 flex h-16 items-center justify-between px-5" {
           { breadcrumb(app_state) }
           div class="ml-auto flex items-center gap-3" {
             { fps_element }
             // Buttons appear last: hidden while a world launches.
+            span class="pointer-events-auto" class:hidden={ move || launching_wire.launching() } { { wireframe_button } }
             span class="pointer-events-auto" class:hidden={ move || launching.launching() } { { fullscreen_button } }
           }
         }
       };
 
       // --- Water Mode Sections ---
-      let mut water_disp_controls =
-        Self::noise_controls(
-          state,
-          NoiseDomain::Planet,
-          |p| &p.water.displacement,
-          |p| &mut p.water.displacement,
-        );
-      water_disp_controls.push(Self::slider(
+      // Strength first, then the wave noise.
+      let mut water_disp_controls = vec![Self::slider(
         state,
         SliderSpec {
           label: "Strength",
@@ -562,6 +554,12 @@ impl WorldGeneratorUI {
           get: |p| p.water.displacement_amp * Planet::RADIUS as f64,
           set: |p, v| p.water.displacement_amp = v.clamp(0., 1000.) / Planet::RADIUS as f64,
         },
+      )];
+      water_disp_controls.extend(Self::noise_controls(
+        state,
+        NoiseDomain::Planet,
+        |p| &p.water.displacement,
+        |p| &mut p.water.displacement,
       ));
       water_disp_controls.push(Self::shading_toggle(
         state,
@@ -625,14 +623,9 @@ impl WorldGeneratorUI {
       let terrain_boundaries = section(
         "Plate Boundaries",
         vec![
-          Self::number_field(
+          Self::seed_field(
             state,
-            NumberSpec {
-              label: "Plate Seed",
-              min: 0.,
-              max: 999_999.,
-              step: 1.,
-            },
+            "Plate Seed",
             |p| p.terrain.tectonics.seed as f64,
             |p, v| p.terrain.tectonics.seed = v.round().max(0.) as u32,
           ),
@@ -779,11 +772,19 @@ impl WorldGeneratorUI {
         ),
       );
 
-      // First on the left: how tall mountains and deep rifts get, then the
-      // overall relief they scale.
+      // First on the left: the overall relief, then how tall mountains and
+      // deep rifts get within it.
       let terrain_disp = section(
         "Displacement",
         vec![
+          Self::size_slider(
+            state,
+            "Strength",
+            (10.0, 5000.0),
+            |p| p.terrain.displacement_amp * Planet::RADIUS as f64,
+            |p, v| p.terrain.displacement_amp = v / Planet::RADIUS as f64,
+            |_, m| format_distance(m),
+          ),
           Self::slider(
             state,
             SliderSpec {
@@ -807,14 +808,6 @@ impl WorldGeneratorUI {
               get: |p| p.terrain.tectonics.rift_depth as f64,
               set: |p, v| p.terrain.tectonics.rift_depth = v.clamp(0.0, 1.0) as f32,
             },
-          ),
-          Self::size_slider(
-            state,
-            "Strength",
-            (10.0, 5000.0),
-            |p| p.terrain.displacement_amp * Planet::RADIUS as f64,
-            |p, v| p.terrain.displacement_amp = v / Planet::RADIUS as f64,
-            |_, m| format_distance(m),
           ),
           Self::shading_toggle(
             state,
@@ -965,10 +958,6 @@ impl WorldGeneratorUI {
       // --- Reactive bindings for overlay visibility, mode groups, saves & bottom actions ---
       let overlay_show = app_state.clone();
       let overlay_hide = app_state.clone();
-      let water_left_app = app_state.clone();
-      let terrain_left_app = app_state.clone();
-      let water_right_app = app_state.clone();
-      let terrain_right_app = app_state.clone();
       let saves_state = state.clone();
       let save_row_state = state.clone();
       let card_show_state = state.clone();
@@ -976,16 +965,10 @@ impl WorldGeneratorUI {
       let form_state = state.clone();
 
       let save_state = state.clone();
-      let rand_app = app_state.clone();
-      let rand_state = state.clone();
-      let reset_app = app_state.clone();
       let reset_state = state.clone();
-      let terrain_bar_app = app_state.clone();
-      let terrain_bar_state = state.clone();
-      let legend_app = app_state.clone();
+      let water_bar_state = state.clone();
+      let plates_bar_state = state.clone();
       let legend_state = state.clone();
-      let primary_label_app = app_state.clone();
-      let primary_click_app = app_state.clone();
       let primary_click_state = state.clone();
 
       let ui = html! {
@@ -994,21 +977,21 @@ impl WorldGeneratorUI {
           class:block={ move || overlay_show.generating() }
           class:hidden={ move || !overlay_hide.generating() }
         {
-          if |legend_app, legend_state| legend_app.mode() == AppMode::Terrain && legend_state.show_plates_debug() {
+          if |legend_state| legend_state.show_plates_debug() {
             { Self::plates_color_guide() }
           }
-          div class="fixed left-5 top-[72px] bottom-[72px] flex w-[280px] flex-col justify-between gap-2.5" {
-            { panel(
-              move || water_left_app.mode() == AppMode::Water,
-              vec![water_disp, water_normal],
-            ) }
-            { panel(
-              move || terrain_left_app.mode() == AppMode::Terrain,
-              vec![terrain_disp, terrain_boundaries, terrain_ridges, terrain_erosion],
-            ) }
+          // Land and water each get their own card, land above water, on
+          // both sides: shape on the left, surface on the right.
+          // Cards show in full; each side's stack scrolls as one.
+          div class="fixed left-5 top-[72px] bottom-[72px] flex w-[280px] flex-col gap-2.5" {
+            { card_stack(vec![
+              accordion("Land", vec![terrain_disp, terrain_boundaries, terrain_ridges, terrain_erosion]),
+              accordion("Water", vec![water_disp]),
+            ]) }
+            div class="min-h-0 flex-1" {}
             // Saved presets (and the save-name form) share one scrollable card.
             div
-              class="panel-scroll pointer-events-auto max-h-[240px] shrink-0 flex-col divide-y divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-white/20 px-3 backdrop-blur-[10px]"
+              class="panel-scroll pointer-events-auto max-h-[240px] shrink-0 flex-col divide-y divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]"
               class:flex={ move || card_show_state.has_worlds() || card_show_state.save_draft().is_some() }
               class:hidden={ move || !card_hide_state.has_worlds() && card_hide_state.save_draft().is_none() }
             {
@@ -1021,66 +1004,43 @@ impl WorldGeneratorUI {
             }
           }
           div class="fixed right-5 top-[72px] bottom-[72px] flex w-[280px] flex-col gap-2.5" {
-            { panel(
-              move || water_right_app.mode() == AppMode::Water,
-              vec![water_material],
-            ) }
-            { panel(
-              move || terrain_right_app.mode() == AppMode::Terrain,
-              vec![terrain_albedo, terrain_albedo_noise, terrain_normal, terrain_roughness, terrain_metallic],
-            ) }
+            { card_stack(vec![
+              accordion(
+                "Land",
+                vec![terrain_albedo, terrain_albedo_noise, terrain_normal, terrain_roughness, terrain_metallic],
+              ),
+              accordion("Water", vec![water_normal, water_material]),
+            ]) }
           }
           div class="fixed inset-x-5 bottom-5 grid grid-cols-[1fr_auto_1fr] items-center gap-2.5 [&_button]:pointer-events-auto" {
             div class="flex justify-start gap-2.5" {
               { button("Save", move |_| save_state.begin_save()) }
             }
             div class="flex justify-center gap-2.5" {
-              { button("Randomize", move |_| rand_state.randomize_for(rand_app.mode())) }
-              { button("Reset", move |_| reset_state.reset_for(reset_app.mode())) }
-              if |terrain_bar_app, terrain_bar_state| terrain_bar_app.mode() == AppMode::Terrain {
-                {
-                  let label_state = terrain_bar_state.clone();
-                  let click_state = terrain_bar_state.clone();
-                  reactive_button(
-                    move || {
-                      if label_state.hide_water_in_terrain() {
-                        "Show Water".to_owned()
-                      } else {
-                        "Hide Water".to_owned()
-                      }
-                    },
-                    move |_| click_state.toggle_hide_water(),
-                  )
-                }
-                {
-                  let label_state = terrain_bar_state.clone();
-                  let click_state = terrain_bar_state.clone();
-                  reactive_button(
-                    move || {
-                      if label_state.show_plates_debug() {
-                        "Plates: On".to_owned()
-                      } else {
-                        "Plates: Off".to_owned()
-                      }
-                    },
-                    move |_| click_state.toggle_plates_debug(),
-                  )
-                }
+              { button("Reset", move |_| reset_state.reset()) }
+              {
+                let label_state = water_bar_state.clone();
+                let click_state = water_bar_state.clone();
+                two_state_button(
+                  "Hide Water",
+                  "Show Water",
+                  move || label_state.hide_water_in_terrain(),
+                  move |_| click_state.toggle_hide_water(),
+                )
+              }
+              {
+                let label_state = plates_bar_state.clone();
+                let click_state = plates_bar_state.clone();
+                two_state_button(
+                  "Show Plates",
+                  "Hide Plates",
+                  move || label_state.show_plates_debug(),
+                  move |_| click_state.toggle_plates_debug(),
+                )
               }
             }
             div class="flex justify-end gap-2.5" {
-              { reactive_button(
-                move || match primary_label_app.mode() {
-                  AppMode::Water => "Next".to_owned(),
-                  AppMode::Terrain => "Launch".to_owned(),
-                  AppMode::Menu | AppMode::Game => String::new(),
-                },
-                move |_| match primary_click_app.mode() {
-                  AppMode::Water => primary_click_app.set_mode(AppMode::Terrain),
-                  AppMode::Terrain => primary_click_state.request_launch(),
-                  AppMode::Menu | AppMode::Game => {}
-                },
-              ) }
+              { button("Launch", move |_| primary_click_state.request_launch()) }
             }
           }
         }
@@ -1091,7 +1051,7 @@ impl WorldGeneratorUI {
   }
 
   /// Renders the on-screen color guide explaining plate interiors and tectonic
-  /// seam colors whenever the Terrain **Plates: On** debug overlay is active.
+  /// seam colors whenever the **Show Plates** debug overlay is on.
   fn plates_color_guide() -> Element {
     let swatch = |swatch_class: &'static str, title: &'static str, hint: &'static str| -> Element {
       html! {
@@ -1429,14 +1389,9 @@ impl WorldGeneratorUI {
         ),
       };
     vec![
-      Self::number_field(
+      Self::seed_field(
         state,
-        NumberSpec {
-          label: "Random Seed",
-          min: 0.,
-          max: 999_999.,
-          step: 1.,
-        },
+        "Random Seed",
         move |p| get(p).seed as f64,
         move |p, v| get_mut(p).seed = v.round().max(0.) as u32,
       ),
@@ -1462,7 +1417,7 @@ impl WorldGeneratorUI {
           get_mut(p).details = v.round().clamp(1., NoiseParams::MAX_DETAILS as f64) as usize
         },
       ),
-      Self::number_field(
+      Self::slider_field(
         state,
         NumberSpec {
           label: "Persistence",
@@ -1470,10 +1425,11 @@ impl WorldGeneratorUI {
           max: 1.,
           step: 0.05,
         },
+        2,
         move |p| get(p).persistence,
         move |p, v| get_mut(p).persistence = v.clamp(0., 1.),
       ),
-      Self::number_field(
+      Self::slider_field(
         state,
         NumberSpec {
           label: "Lacunarity",
@@ -1481,6 +1437,7 @@ impl WorldGeneratorUI {
           max: NoiseParams::LACUNARITY_RANGE.1,
           step: 0.05,
         },
+        2,
         move |p| get(p).lacunarity,
         move |p, v| {
           get_mut(p).lacunarity = v.clamp(NoiseParams::LACUNARITY_RANGE.0, NoiseParams::LACUNARITY_RANGE.1)
@@ -1566,8 +1523,46 @@ impl WorldGeneratorUI {
     }
   }
 
-  /// Builds one reactive inline labeled `<input type="number">` row.
-  fn number_field(
+  /// A seed row: its number input plus a die button that rolls a new seed
+  /// for this setting alone.
+  fn seed_field(
+    state: &Rc<WorldGeneratorState>,
+    label: &'static str,
+    get: impl Fn(&PlanetParams) -> f64 + 'static,
+    set: impl Fn(&mut PlanetParams, f64) + 'static,
+  ) -> Element {
+    let set = Rc::new(set);
+    let set_input = set.clone();
+    let input_el = Self::number_input(
+      state,
+      NumberSpec {
+        label,
+        min: 0.,
+        max: 999_999.,
+        step: 1.,
+      },
+      get,
+      move |p, v| set_input(p, v),
+    );
+    let roll_state = state.clone();
+    let roll = icon_button(icons::DICE, &format!("Random {}", label.to_lowercase()), move |_| {
+      let seed = roll_state.random_seed() as f64;
+      roll_state.update(|p| set(p, seed));
+    });
+    html! {
+      div class="mt-2.5 flex items-center justify-between gap-2 text-sm" {
+        span class="text-white/90" { { format!("{label}:") } }
+        div class="flex items-center gap-1.5" {
+          { input_el }
+          { roll }
+        }
+      }
+    }
+  }
+
+  /// A reactive `<input type="number">` (as in [`Self::seed_field`]): edits
+  /// write through `set`, and it follows `get` when params change elsewhere.
+  fn number_input(
     state: &Rc<WorldGeneratorState>,
     spec: NumberSpec,
     get: impl Fn(&PlanetParams) -> f64 + 'static,
@@ -1608,13 +1603,7 @@ impl WorldGeneratorUI {
         }
       });
     }
-
-    html! {
-      label class="mt-2.5 flex items-center justify-between gap-2 text-sm" {
-        span class="text-white/90" { { format!("{}:", spec.label) } }
-        { input_el }
-      }
-    }
+    input_el
   }
 
   /// Builds one reactive labeled native `<input type="range">` row styled by
@@ -1781,12 +1770,14 @@ mod tests {
     assert_eq!(state.world_names(), vec!["Earth".to_owned()]);
     assert_eq!(state.active_world().as_deref(), Some("Earth"));
 
-    // Randomize / reset affect one layer; loading restores both.
-    state.randomize_for(AppMode::Water);
+    // A seed die rolls a new seed each time; reset and loading restore both
+    // layers.
+    let (a, b) = (state.random_seed(), state.random_seed());
+    assert!(a != b && a < 1000 && b < 1000);
+    state.update(|p| p.water.displacement.seed = defaults.water.displacement.seed + 1);
     assert_ne!(state.params().water.displacement.seed, defaults.water.displacement.seed);
     assert_eq!(state.params().terrain.tectonics.ridge.size, 32.0);
-    state.reset_for(AppMode::Water);
-    state.reset_for(AppMode::Terrain);
+    state.reset();
     assert_eq!(state.params(), defaults);
     assert!(state.load_world("Earth"));
     assert_eq!(state.params().water.roughness, 0.25);
@@ -1796,6 +1787,9 @@ mod tests {
     assert!(!state.show_plates_debug());
     state.toggle_plates_debug();
     assert!(state.show_plates_debug());
+    assert!(!state.show_wireframe());
+    state.toggle_wireframe();
+    assert!(state.show_wireframe());
 
     // Launching an unchanged world reuses it; a changed one is saved fresh.
     assert_eq!(state.last_world(), None);
@@ -1812,7 +1806,7 @@ mod tests {
     assert_eq!(state.worlds()["Earth"].water.alpha, defaults.water.alpha, "Earth untouched");
 
     // The menu launches a world by name.
-    state.reset_for(AppMode::Water);
+    state.reset();
     assert!(state.launch_world("Earth"));
     assert!(state.take_launch_request());
     assert_eq!(state.params().water.roughness, 0.25);

@@ -3,6 +3,8 @@
 //! Flow: build a [`Geometry`] + [`Material`] → [`Mesh::new`] uploads them →
 //! add the mesh to a [`Group`](crate::scene::Group).
 
+use std::cell::{OnceCell, RefCell};
+
 use wasm_bindgen::JsValue;
 use web_sys::{
   GpuBindGroup, GpuBindGroupEntry, GpuBuffer, GpuBufferBinding, GpuTexture,
@@ -20,6 +22,76 @@ pub const PBR_UNIFORM_SIZE: f64 = 144.;
 /// Size of a cube map mesh's uniform block: one `mat4x4<f32>`.
 pub const CUBEMAP_UNIFORM_SIZE: f64 = 64.;
 
+/// Floats per vertex in a PBR mesh's single interleaved vertex buffer:
+/// position (3), normal (3), tangent (4), UV (2), color (3) and surface
+/// `[roughness, metallic]` (2). Must match `VERTEX_FLOATS` in `wireframe.wgsl`.
+pub const PBR_VERTEX_FLOATS: usize = 17;
+
+/// Floats ready for upload: built in Rust, or a JS array as a worker posted
+/// it (copied straight into the GPU buffer, never through wasm memory).
+pub enum Floats {
+  Rust(Vec<f32>),
+  // Built only from worker messages (wasm).
+  #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+  Js(js_sys::Float32Array),
+}
+
+impl Floats {
+  pub fn len(&self) -> usize {
+    match self {
+      Self::Rust(v) => v.len(),
+      Self::Js(a) => a.length() as usize,
+    }
+  }
+}
+
+/// Triangle indices ready for upload; see [`Floats`].
+pub enum Indices {
+  Rust(Vec<u32>),
+  #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+  Js(js_sys::Uint32Array),
+}
+
+impl Indices {
+  pub fn len(&self) -> usize {
+    match self {
+      Self::Rust(v) => v.len(),
+      Self::Js(a) => a.length() as usize,
+    }
+  }
+}
+
+/// Interleaves per-vertex attributes into [`PBR_VERTEX_FLOATS`]-float
+/// vertices. An attribute without one entry per vertex takes its default
+/// (up normal, no tangent, zero UV, white, full roughness and metallic).
+pub fn interleave_pbr(
+  positions: &[[f32; 3]],
+  normals: &[[f32; 3]],
+  tangents: &[[f32; 4]],
+  uvs: &[[f32; 2]],
+  colors: &[[f32; 3]],
+  surface: &[[f32; 2]],
+) -> Vec<f32> {
+  fn at<const N: usize>(items: &[[f32; N]], i: usize, n: usize, default: [f32; N]) -> [f32; N] {
+    if items.len() == n {
+      items[i]
+    } else {
+      default
+    }
+  }
+  let n = positions.len();
+  let mut out = Vec::with_capacity(n * PBR_VERTEX_FLOATS);
+  for (i, p) in positions.iter().enumerate() {
+    out.extend_from_slice(p);
+    out.extend_from_slice(&at(normals, i, n, [0., 1., 0.]));
+    out.extend_from_slice(&at(tangents, i, n, [0.; 4]));
+    out.extend_from_slice(&at(uvs, i, n, [0.; 2]));
+    out.extend_from_slice(&at(colors, i, n, [1.; 3]));
+    out.extend_from_slice(&at(surface, i, n, [1.; 2]));
+  }
+  out
+}
+
 /// Default texel for a missing base color, metallic-roughness, occlusion or
 /// emissive texture (emissive is gated by its black default factor).
 const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -31,7 +103,7 @@ const FLAT_NORMAL: [u8; 4] = [128, 128, 255, 255];
 /// # Buffers and bind groups by pipeline
 /// | | PBR | Cube map |
 /// |---|---|---|
-/// | `vertex_buffers` | position, normal, tangent, UV, color, surface PBR (slots 0–5) | position (slot 0) |
+/// | `vertex_buffers` | one interleaved buffer: position, normal, tangent, UV, color, surface PBR | position (slot 0) |
 /// | `bind_groups` | `[group 1]`: uniforms, sampler, base color, normal, metallic-roughness, occlusion, emissive | `[group 0, group 1]`: uniforms; sampler + cube |
 ///
 /// PBR group 0 (camera, lights, environment) is owned by the [`Renderer`].
@@ -57,6 +129,8 @@ pub struct Mesh {
   pub emissive: Color,
   /// Whether back-face culling is disabled for this mesh.
   pub double_sided: bool,
+  /// Whether the wireframe overlay draws this mesh ([`Material::wireframe`]).
+  pub wireframe: bool,
   /// Whether this mesh uses the alpha-blended PBR pipeline and transparent pass.
   pub transparent: bool,
   /// Triplanar texture tiling density (`> 0.0` enables seamless 3-axis projection).
@@ -65,7 +139,8 @@ pub struct Mesh {
   pub bump: ProceduralBump,
   /// Shader-derived faceted normals, written to uniforms every frame.
   pub flat_normals: bool,
-  /// Vertex buffers in slot order (see table above).
+  /// Vertex buffers in slot order (see table above): PBR meshes have one,
+  /// interleaved ([`PBR_VERTEX_FLOATS`] floats a vertex).
   pub vertex_buffers: Vec<GpuBuffer>,
   /// `u32` triangle indices.
   pub index_buffer: GpuBuffer,
@@ -76,6 +151,17 @@ pub struct Mesh {
   /// For cube maps: the cube texture, used by the renderer as the PBR
   /// environment.
   pub environment: Option<GpuTexture>,
+  /// Local bounding sphere `(centre, radius)`, for culling shadow casters.
+  pub bounds: ([f32; 3], f32),
+  /// Group 1 of the shadow cascade pipeline (the object uniforms), for opaque
+  /// PBR meshes: they cast sun shadows.
+  pub shadow_bind_group: Option<GpuBindGroup>,
+  /// Group 1 of the wireframe overlay (uniforms, indices, positions), made
+  /// the first time the overlay draws this mesh.
+  pub wireframe_bind_group: OnceCell<GpuBindGroup>,
+  /// The uniforms last written to `uniform_buffer`: the renderer skips the
+  /// write when nothing changed (most meshes, most frames).
+  pub last_uniforms: RefCell<Vec<f32>>,
 }
 
 impl Mesh {
@@ -90,7 +176,6 @@ impl Mesh {
     material: &Material,
   ) -> Result<Self, JsValue> {
     let count = geometry.vertices.len();
-    let positions = renderer.create_buffer(&flatten(&geometry.vertices));
     let index_buffer = renderer.create_index_buffer(&geometry.indices);
 
     let (vertex_buffers, uniform_buffer, bind_groups, environment) = match material.material_type {
@@ -113,33 +198,14 @@ impl Mesh {
           ],
         );
         (
-          vec![positions],
+          vec![renderer.create_buffer(&flatten(&geometry.vertices))],
           uniform_buffer,
           vec![uniforms, textures],
           Some(texture),
         )
       }
       MaterialType::Pbr => {
-        let normals = if geometry.normals.len() == count {
-          flatten(&geometry.normals)
-        } else {
-          let mut computed = Geometry {
-            vertices: geometry.vertices.clone(),
-            normals: vec![],
-            tangents: vec![],
-            indices: geometry.indices.clone(),
-          };
-          computed.compute_normals();
-          flatten(&computed.normals)
-        };
-        let vertex_buffers = vec![
-          positions,
-          renderer.create_buffer(&normals),
-          renderer.create_buffer(&filled(&geometry.tangents, count, [0.; 4])),
-          renderer.create_buffer(&filled(&material.texture_coordinates, count, [0.; 2])),
-          renderer.create_buffer(&filled(&material.vertex_colors, count, [1.; 3])),
-          renderer.create_buffer(&filled(&material.vertex_pbr, count, [1.; 2])),
-        ];
+        let vertex_buffers = vec![renderer.create_buffer(&Self::interleave(geometry, material))];
 
         let texture = |source, srgb, default| async move {
           match source {
@@ -168,6 +234,7 @@ impl Mesh {
       }
     };
 
+    let shadow_bind_group = Self::shadow_bind_group(renderer, material, &uniform_buffer);
     Ok(Self {
       vertext_count: count as u32,
       index_count: geometry.indices.len() as u32,
@@ -179,6 +246,7 @@ impl Mesh {
       occlusion_strength: material.occlusion_strength,
       emissive: material.emissive,
       double_sided: material.double_sided,
+      wireframe: material.wireframe,
       transparent: material.is_transparent(),
       triplanar_scale: material.triplanar_scale,
       bump: material.bump,
@@ -186,64 +254,49 @@ impl Mesh {
       vertex_buffers,
       index_buffer,
       uniform_buffer,
+      shadow_bind_group,
+      wireframe_bind_group: OnceCell::new(),
+      last_uniforms: RefCell::new(Vec::new()),
       bind_groups,
       environment,
+      bounds: bounding_sphere(&geometry.vertices),
     })
   }
 
-  /// Synchronously uploads an untextured PBR `geometry` and `material`
-  /// (solid/vertex-color only, using default 1×1 textures). Useful for
-  /// runtime-streamed geometry such as terrain LOD sectors.
-  pub fn new_solid(renderer: &Renderer, geometry: &Geometry, material: &Material) -> Self {
-    let count = geometry.vertices.len();
-    let positions = renderer.create_buffer(&flatten(&geometry.vertices));
-    let index_buffer = renderer.create_index_buffer(&geometry.indices);
-    let normals = if geometry.normals.len() == count {
-      flatten(&geometry.normals)
-    } else {
-      let mut computed = Geometry {
-        vertices: geometry.vertices.clone(),
-        normals: vec![],
-        tangents: vec![],
-        indices: geometry.indices.clone(),
-      };
-      computed.compute_normals();
-      flatten(&computed.normals)
+  /// Synchronously uploads an untextured PBR mesh (solid/vertex-color only,
+  /// default 1×1 textures) from vertices already interleaved
+  /// ([`PBR_VERTEX_FLOATS`] floats each, see [`interleave_pbr`]) and their
+  /// local bounding sphere `(centre, radius)`: e.g. a terrain patch a worker
+  /// built, uploaded in one copy. `material`'s per-vertex attributes are
+  /// ignored (they're in `vertices`).
+  pub fn new_packed(
+    renderer: &Renderer,
+    vertices: &Floats,
+    indices: &Indices,
+    bounds: ([f32; 3], f32),
+    material: &Material,
+  ) -> Self {
+    let vertex_buffer = match vertices {
+      Floats::Rust(v) => renderer.create_buffer(v),
+      Floats::Js(a) => renderer.create_buffer_js(a),
     };
-    let vertex_buffers = vec![
-      positions,
-      renderer.create_buffer(&normals),
-      renderer.create_buffer(&filled(&geometry.tangents, count, [0.; 4])),
-      renderer.create_buffer(&filled(&material.texture_coordinates, count, [0.; 2])),
-      renderer.create_buffer(&filled(&material.vertex_colors, count, [1.; 3])),
-      renderer.create_buffer(&filled(&material.vertex_pbr, count, [1.; 2])),
-    ];
+    let index_buffer = match indices {
+      Indices::Rust(v) => renderer.create_index_buffer(v),
+      Indices::Js(a) => renderer.create_index_buffer_js(a),
+    };
     let white_srgb = renderer.solid_texture(WHITE, true);
     let white_lin = renderer.solid_texture(WHITE, false);
-    let base_color = match &material.base_color_texture {
+    let texture = |source: &Option<TextureSource>, srgb: bool, default: &GpuTexture| match source {
       Some(TextureSource::Rgba {
         width,
         height,
         pixels,
-      }) => renderer.rgba_texture(*width, *height, pixels, true),
-      _ => white_srgb.clone(),
+      }) => renderer.rgba_texture(*width, *height, pixels, srgb),
+      _ => default.clone(),
     };
-    let normal = match &material.normal_texture {
-      Some(TextureSource::Rgba {
-        width,
-        height,
-        pixels,
-      }) => renderer.rgba_texture(*width, *height, pixels, false),
-      _ => renderer.solid_texture(FLAT_NORMAL, false),
-    };
-    let metallic_roughness = match &material.metallic_roughness_texture {
-      Some(TextureSource::Rgba {
-        width,
-        height,
-        pixels,
-      }) => renderer.rgba_texture(*width, *height, pixels, false),
-      _ => white_lin.clone(),
-    };
+    let base_color = texture(&material.base_color_texture, true, &white_srgb);
+    let normal = texture(&material.normal_texture, false, &renderer.solid_texture(FLAT_NORMAL, false));
+    let metallic_roughness = texture(&material.metallic_roughness_texture, false, &white_lin);
     let (uniform_buffer, bind_groups) = Self::pbr_bind_groups(
       renderer,
       material.double_sided,
@@ -254,9 +307,10 @@ impl Mesh {
       &white_lin,
       &white_srgb,
     );
+    let shadow_bind_group = Self::shadow_bind_group(renderer, material, &uniform_buffer);
     Self {
-      vertext_count: count as u32,
-      index_count: geometry.indices.len() as u32,
+      vertext_count: (vertices.len() / PBR_VERTEX_FLOATS) as u32,
+      index_count: indices.len() as u32,
       material_type: MaterialType::Pbr,
       color: material.color,
       metallic: material.metallic,
@@ -265,16 +319,59 @@ impl Mesh {
       occlusion_strength: material.occlusion_strength,
       emissive: material.emissive,
       double_sided: material.double_sided,
+      wireframe: material.wireframe,
       transparent: material.is_transparent(),
       triplanar_scale: material.triplanar_scale,
       bump: material.bump,
       flat_normals: material.flat_normals,
-      vertex_buffers,
+      vertex_buffers: vec![vertex_buffer],
       index_buffer,
       uniform_buffer,
       bind_groups,
       environment: None,
+      bounds,
+      shadow_bind_group,
+      wireframe_bind_group: OnceCell::new(),
+      last_uniforms: RefCell::new(Vec::new()),
     }
+  }
+
+  /// `geometry` and `material`'s per-vertex attributes as one interleaved
+  /// PBR vertex list, computing normals if `geometry` has none.
+  fn interleave(geometry: &Geometry, material: &Material) -> Vec<f32> {
+    let computed;
+    let normals = if geometry.normals.len() == geometry.vertices.len() {
+      &geometry.normals
+    } else {
+      let mut g = Geometry {
+        vertices: geometry.vertices.clone(),
+        normals: vec![],
+        tangents: vec![],
+        indices: geometry.indices.clone(),
+      };
+      g.compute_normals();
+      computed = g.normals;
+      &computed
+    };
+    interleave_pbr(
+      &geometry.vertices,
+      normals,
+      &geometry.tangents,
+      &material.texture_coordinates,
+      &material.vertex_colors,
+      &material.vertex_pbr,
+    )
+  }
+
+  /// The shadow pass's bind group for an opaque PBR `material` (its shader
+  /// reads only the model matrix from `uniform_buffer`); `None` otherwise.
+  fn shadow_bind_group(renderer: &Renderer, material: &Material, uniform_buffer: &GpuBuffer) -> Option<GpuBindGroup> {
+    (matches!(material.material_type, MaterialType::Pbr) && !material.is_transparent()).then(|| {
+      renderer.create_bind_group(
+        &renderer.shadow_pipeline().get_bind_group_layout(1),
+        &[GpuBindGroupEntry::new(0, &GpuBufferBinding::new(uniform_buffer))],
+      )
+    })
   }
 
   /// Creates the per-mesh PBR uniform buffer and bind group(s) for group 1.
@@ -320,16 +417,29 @@ impl Mesh {
   }
 }
 
+/// Sphere around `vertices`: their box's centre, out to the farthest one.
+pub fn bounding_sphere(vertices: &[[f32; 3]]) -> ([f32; 3], f32) {
+  if vertices.is_empty() {
+    return ([0.; 3], 0.);
+  }
+  let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+  for v in vertices {
+    for i in 0..3 {
+      lo[i] = lo[i].min(v[i]);
+      hi[i] = hi[i].max(v[i]);
+    }
+  }
+  let center = [0, 1, 2].map(|i| (lo[i] + hi[i]) / 2.);
+  let radius = vertices
+    .iter()
+    .map(|v| (0..3).map(|i| (v[i] - center[i]).powi(2)).sum::<f32>())
+    .fold(0f32, f32::max)
+    .sqrt();
+  (center, radius)
+}
+
 /// Flattens `[f32; N]` items into a plain `f32` list for upload.
 fn flatten<const N: usize>(items: &[[f32; N]]) -> Vec<f32> {
   items.iter().flatten().copied().collect()
 }
 
-/// Flattens `items` if it has one entry per vertex, else `count` × `default`.
-fn filled<const N: usize>(items: &[[f32; N]], count: usize, default: [f32; N]) -> Vec<f32> {
-  if items.len() == count {
-    flatten(items)
-  } else {
-    flatten(&vec![default; count])
-  }
-}

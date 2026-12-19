@@ -1,11 +1,17 @@
-//! Leaf patch geometry built on Web Workers.
+//! Leaf patch geometry (and the World Builder's albedo map) built on Web Workers.
 //!
 //! Sampling the terrain for a patch is the expensive part of refining the
 //! quadtree, so it runs off the main thread: the `leaf-worker` binary (a Trunk
-//! worker target) is started a few times, each worker keeps the samplers the
-//! layers last sent it ([`SamplerSpec`]), builds [`LeafJob`]s and posts the
-//! geometry back as transferred typed arrays. The main thread only turns that
-//! geometry into GPU meshes and colliders.
+//! worker target) is started once per spare core. Each worker keeps the
+//! samplers the layers last sent it ([`SamplerSpec`]), builds [`LeafJob`]s and
+//! posts each patch back packed for upload ([`PackedLeaf`]: GPU-layout
+//! vertices as transferred typed arrays). The main thread only copies those
+//! into GPU buffers and builds colliders.
+//!
+//! **Scheduling.** The main thread sends the nearest wanted builds first,
+//! keeping at most [`PER_WORKER`] in flight per worker. Each worker queues
+//! them and always builds its nearest queued patch next, one per task, so a
+//! `cancel` (the camera moved on) or a new `spec` is seen between builds.
 //!
 //! Messages are tagged with the layer's sampler tag, so results for a sampler
 //! that has since been replaced are dropped. Off wasm (tests) there are no
@@ -15,12 +21,18 @@
 use std::rc::Rc;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::{LeafData, LeafJob, SamplerSpec};
+use super::{LeafJob, NoiseParams, PackedLeaf, SamplerSpec};
 
 #[cfg(target_arch = "wasm32")]
 pub use wasm::run_leaf_worker;
 #[cfg(target_arch = "wasm32")]
 pub(super) use wasm::LeafWorkers;
+
+/// Most builds in flight per worker: deep enough that a worker never idles
+/// between frames (a frame is ~16 ms, a build under 1 ms), short enough that
+/// newly wanted nearer patches don't wait long behind old ones.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+const PER_WORKER: usize = 8;
 
 /// Without wasm there are no workers: layers build their patches inline.
 #[cfg(not(target_arch = "wasm32"))]
@@ -34,9 +46,20 @@ impl LeafWorkers {
   pub(super) fn alive(&self) -> bool {
     false
   }
+  pub(super) fn count(&self) -> usize {
+    0
+  }
+  pub(super) fn free_capacity(&self) -> usize {
+    0
+  }
   pub(super) fn send_spec(&self, _slot: u8, _tag: u32, _spec: &SamplerSpec) {}
-  pub(super) fn send_job(&self, _slot: u8, _tag: u32, _key: u64, _job: &LeafJob) {}
-  pub(super) fn drain(&self) -> Vec<(u32, u64, Option<LeafData>)> {
+  pub(super) fn send_job(&self, _slot: u8, _tag: u32, _key: u64, _priority: f32, _job: &LeafJob) {}
+  pub(super) fn cancel(&self, _slot: u8, _tag: u32, _key: u64) {}
+  pub(super) fn send_albedo(&self, _id: u32, _size: u32, _noise: &NoiseParams, _strength: f32) {}
+  pub(super) fn take_albedo(&self, _id: u32) -> Option<Vec<u8>> {
+    None
+  }
+  pub(super) fn drain(&self) -> Vec<(u32, u64, Option<PackedLeaf>)> {
     Vec::new()
   }
 }
@@ -48,24 +71,27 @@ pub fn run_leaf_worker() {}
 #[cfg(target_arch = "wasm32")]
 mod wasm {
   use std::cell::{Cell, RefCell};
-  use std::collections::HashSet;
+  use std::collections::{HashMap, HashSet};
   use std::rc::Rc;
 
-  use js_sys::{Array, Float32Array, Object, Reflect, Uint32Array};
-  use nalgebra::Point3;
+  use js_sys::{Array, Float32Array, Object, Reflect, Uint32Array, Uint8Array};
   use wasm_bindgen::prelude::*;
   use wasm_bindgen::JsCast;
-  use web_sys::{DedicatedWorkerGlobalScope, Event, MessageEvent, Worker};
+  use web_sys::{DedicatedWorkerGlobalScope, Event, MessageChannel, MessageEvent, MessagePort, Worker};
 
-  use super::super::{LeafData, LeafJob, Planet, SamplerSpec, TerrainSampler, WaterSampler};
-  use crate::renderer::Geometry;
+  use super::super::{
+    albedo_pixels, LeafCollider, LeafJob, NoiseParams, PackedLeaf, Planet, SamplerSpec, TerrainSampler,
+    WaterSampler,
+  };
+  use super::PER_WORKER;
+  use crate::renderer::{Floats, Indices};
 
   /// Script Trunk generates to start the `leaf-worker` binary in a worker.
   const WORKER_URL: &str = "./leaf-worker_loader.js";
   /// Most workers started, whatever the core count.
-  const MAX_WORKERS: usize = 6;
+  const MAX_WORKERS: usize = 10;
 
-  type Results = Rc<RefCell<Vec<(u32, u64, Option<LeafData>)>>>;
+  type Results = Rc<RefCell<Vec<(u32, u64, Option<PackedLeaf>)>>>;
 
   /// One worker and its bookkeeping.
   struct Slot {
@@ -75,7 +101,7 @@ mod wasm {
     /// Set if the worker failed to start or crashed; it gets no more jobs.
     dead: Cell<bool>,
     backlog: RefCell<Vec<JsValue>>,
-    /// `(tag, key)` of jobs sent and not yet answered.
+    /// `(tag, key)` of jobs sent and not yet answered or cancelled.
     in_flight: RefCell<HashSet<(u32, u64)>>,
   }
 
@@ -93,6 +119,8 @@ mod wasm {
   pub(in super::super) struct LeafWorkers {
     slots: Vec<Rc<Slot>>,
     results: Results,
+    /// Finished albedo maps by request id.
+    albedo: Rc<RefCell<HashMap<u32, Vec<u8>>>>,
     _handlers: Vec<Closure<dyn FnMut(MessageEvent)>>,
     _error_handlers: Vec<Closure<dyn FnMut(Event)>>,
   }
@@ -113,12 +141,15 @@ mod wasm {
     }
 
     fn start() -> Option<Self> {
-      // Leave a core for the main thread and one for the browser.
+      // Leave a core for the main thread, and on smaller machines one for the
+      // browser (compositor, GPU process) too.
       let cores = web_sys::window()
         .map(|w| w.navigator().hardware_concurrency() as usize)
         .unwrap_or(4);
-      let count = cores.saturating_sub(2).clamp(1, MAX_WORKERS);
+      let spare = if cores > 8 { 1 } else { 2 };
+      let count = cores.saturating_sub(spare).clamp(1, MAX_WORKERS);
       let results: Results = Rc::default();
+      let albedo: Rc<RefCell<HashMap<u32, Vec<u8>>>> = Rc::default();
       let (mut slots, mut handlers, mut error_handlers) = (Vec::new(), Vec::new(), Vec::new());
       for _ in 0..count {
         let Ok(worker) = Worker::new(WORKER_URL) else {
@@ -131,7 +162,7 @@ mod wasm {
           backlog: RefCell::default(),
           in_flight: RefCell::default(),
         });
-        let (s, r) = (slot.clone(), results.clone());
+        let (s, r, a) = (slot.clone(), results.clone(), albedo.clone());
         let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
           let msg = e.data();
           let tag = get(&msg, "tag").as_f64().unwrap_or(0.) as u32;
@@ -150,6 +181,11 @@ mod wasm {
             Some("dropped") => {
               s.in_flight.borrow_mut().remove(&(tag, key));
               r.borrow_mut().push((tag, key, None));
+            }
+            Some("albedo") => {
+              let id = get(&msg, "id").as_f64().unwrap_or(0.) as u32;
+              let pixels = get(&msg, "pixels").unchecked_into::<Uint8Array>().to_vec();
+              a.borrow_mut().insert(id, pixels);
             }
             _ => {}
           }
@@ -174,14 +210,34 @@ mod wasm {
       (!slots.is_empty()).then_some(Self {
         slots,
         results,
+        albedo,
         _handlers: handlers,
         _error_handlers: error_handlers,
       })
     }
 
+    fn live(&self) -> impl Iterator<Item = &Rc<Slot>> {
+      self.slots.iter().filter(|s| !s.dead.get())
+    }
+
+    /// The live worker with the fewest builds in flight.
+    fn least_busy(&self) -> Option<&Rc<Slot>> {
+      self.live().min_by_key(|s| s.in_flight.borrow().len())
+    }
+
     /// Whether any worker can take jobs.
     pub(in super::super) fn alive(&self) -> bool {
-      self.slots.iter().any(|s| !s.dead.get())
+      self.live().next().is_some()
+    }
+
+    /// Workers that can take jobs.
+    pub(in super::super) fn count(&self) -> usize {
+      self.live().count()
+    }
+
+    /// Builds the workers can take now ([`PER_WORKER`] each, less those in flight).
+    pub(in super::super) fn free_capacity(&self) -> usize {
+      self.live().map(|s| PER_WORKER.saturating_sub(s.in_flight.borrow().len())).sum()
     }
 
     /// Gives every worker the sampler for layer `slot`'s current `tag`.
@@ -199,14 +255,9 @@ mod wasm {
       }
     }
 
-    /// Sends a build to the least busy live worker.
-    pub(in super::super) fn send_job(&self, slot: u8, tag: u32, key: u64, job: &LeafJob) {
-      let Some(s) = self
-        .slots
-        .iter()
-        .filter(|s| !s.dead.get())
-        .min_by_key(|s| s.in_flight.borrow().len())
-      else {
+    /// Sends a build to the least busy live worker; lower `priority` builds first.
+    pub(in super::super) fn send_job(&self, slot: u8, tag: u32, key: u64, priority: f32, job: &LeafJob) {
+      let Some(s) = self.least_busy() else {
         self.results.borrow_mut().push((tag, key, None));
         return;
       };
@@ -218,14 +269,51 @@ mod wasm {
       set(&msg, "slot", &(slot as f64).into());
       set(&msg, "tag", &(tag as f64).into());
       set(&msg, "key", &(key as f64).into());
+      set(&msg, "priority", &(priority as f64).into());
       set(&msg, "job", &json.as_str().into());
       s.in_flight.borrow_mut().insert((tag, key));
       s.post(msg.into());
     }
 
-    /// Results received since the last call: `(tag, key, geometry)`, the
-    /// geometry `None` for a dropped job.
-    pub(in super::super) fn drain(&self) -> Vec<(u32, u64, Option<LeafData>)> {
+    /// Withdraws a build sent with [`Self::send_job`]: the worker skips it if
+    /// it hasn't started it yet.
+    pub(in super::super) fn cancel(&self, slot: u8, tag: u32, key: u64) {
+      for s in &self.slots {
+        if s.in_flight.borrow_mut().remove(&(tag, key)) {
+          let msg = Object::new();
+          set(&msg, "kind", &"cancel".into());
+          set(&msg, "slot", &(slot as f64).into());
+          set(&msg, "tag", &(tag as f64).into());
+          set(&msg, "key", &(key as f64).into());
+          s.post(msg.into());
+        }
+      }
+    }
+
+    /// Asks a worker for a `size`² albedo map (request `id`); see [`Self::take_albedo`].
+    pub(in super::super) fn send_albedo(&self, id: u32, size: u32, noise: &NoiseParams, strength: f32) {
+      let (Some(s), Ok(json)) = (self.least_busy(), serde_json::to_string(noise)) else {
+        return;
+      };
+      // Older maps are superseded.
+      self.albedo.borrow_mut().clear();
+      let msg = Object::new();
+      set(&msg, "kind", &"albedo".into());
+      set(&msg, "id", &(id as f64).into());
+      set(&msg, "size", &(size as f64).into());
+      set(&msg, "strength", &(strength as f64).into());
+      set(&msg, "noise", &json.as_str().into());
+      s.post(msg.into());
+    }
+
+    /// Albedo map request `id`'s RGBA pixels, once a worker has posted them.
+    pub(in super::super) fn take_albedo(&self, id: u32) -> Option<Vec<u8>> {
+      self.albedo.borrow_mut().remove(&id)
+    }
+
+    /// Results received since the last call: `(tag, key, patch)`, the patch
+    /// `None` for a dropped job.
+    pub(in super::super) fn drain(&self) -> Vec<(u32, u64, Option<PackedLeaf>)> {
       self.results.take()
     }
   }
@@ -238,21 +326,95 @@ mod wasm {
     Water(WaterSampler),
   }
 
-  /// Entry point of the `leaf-worker` binary: answers spec and job messages
-  /// until the page closes.
-  // Used by the worker binary only.
+  /// Work queued in a worker.
   #[allow(dead_code)]
-  pub fn run_leaf_worker() {
-    let scope: DedicatedWorkerGlobalScope = js_sys::global().unchecked_into();
-    let samplers: RefCell<[Option<(u32, Sampler)>; 2]> = RefCell::new([None, None]);
-    let out = scope.clone();
-    let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
-      let msg = e.data();
-      let slot = (get(&msg, "slot").as_f64().unwrap_or(0.) as usize).min(1);
-      let tag = get(&msg, "tag").as_f64().unwrap_or(0.) as u32;
-      match get(&msg, "kind").as_string().as_deref() {
+  enum Task {
+    Leaf { slot: usize, tag: u32, key: f64, priority: f32, job: LeafJob },
+    Albedo { id: f64, size: u32, noise: NoiseParams, strength: f32 },
+  }
+
+  impl Task {
+    /// Lower runs first: albedo maps (the builder waits on them), then the
+    /// nearest patches.
+    #[allow(dead_code)]
+    fn priority(&self) -> f32 {
+      match self {
+        Self::Leaf { priority, .. } => *priority,
+        Self::Albedo { .. } => f32::NEG_INFINITY,
+      }
+    }
+  }
+
+  /// A worker's state: samplers, queue, and the port it wakes itself with.
+  #[allow(dead_code)]
+  struct WorkerState {
+    out: DedicatedWorkerGlobalScope,
+    samplers: RefCell<[Option<(u32, Sampler)>; 2]>,
+    queue: RefCell<Vec<Task>>,
+    /// Posting here runs [`WorkerState::run_next`] as a new task.
+    wake: MessagePort,
+    scheduled: Cell<bool>,
+  }
+
+  #[allow(dead_code)]
+  impl WorkerState {
+    /// Runs the next task soon, after any messages already waiting (so a
+    /// cancel or new spec is seen first).
+    fn schedule(&self) {
+      if !self.scheduled.replace(true) {
+        let _ = self.wake.post_message(&JsValue::NULL);
+      }
+    }
+
+    /// Runs the highest-priority queued task, then schedules the next.
+    fn run_next(&self) {
+      self.scheduled.set(false);
+      let task = {
+        let mut queue = self.queue.borrow_mut();
+        let next = (0..queue.len()).min_by(|&a, &b| queue[a].priority().total_cmp(&queue[b].priority()));
+        next.map(|i| queue.swap_remove(i))
+      };
+      match task {
+        Some(Task::Leaf { slot, tag, key, job, .. }) => {
+          let data = match &self.samplers.borrow()[slot] {
+            Some((current, sampler)) if *current == tag => Some(match sampler {
+              Sampler::Land(s) => job.run(s).pack(),
+              Sampler::Water(s) => job.run(s).pack(),
+            }),
+            _ => None,
+          };
+          match data {
+            Some(data) => {
+              let reply = reply("done", tag, key);
+              let transfer = encode(&reply, data);
+              let _ = self.out.post_message_with_transfer(&reply, &transfer);
+            }
+            None => {
+              let _ = self.out.post_message(&reply("dropped", tag, key));
+            }
+          }
+        }
+        Some(Task::Albedo { id, size, noise, strength }) => {
+          let pixels = Uint8Array::from(&albedo_pixels(size, &noise, strength)[..]);
+          let msg = Object::new();
+          set(&msg, "kind", &"albedo".into());
+          set(&msg, "id", &id.into());
+          set(&msg, "pixels", &pixels);
+          let _ = self.out.post_message_with_transfer(&msg, &Array::of1(&pixels.buffer()));
+        }
+        None => return,
+      }
+      if !self.queue.borrow().is_empty() {
+        self.schedule();
+      }
+    }
+
+    fn on_message(&self, msg: &JsValue) {
+      let slot = (get(msg, "slot").as_f64().unwrap_or(0.) as usize).min(1);
+      let tag = get(msg, "tag").as_f64().unwrap_or(0.) as u32;
+      match get(msg, "kind").as_string().as_deref() {
         Some("spec") => {
-          let json = get(&msg, "spec").as_string().unwrap_or_default();
+          let json = get(msg, "spec").as_string().unwrap_or_default();
           let Ok(spec) = serde_json::from_str::<SamplerSpec>(&json) else {
             return;
           };
@@ -260,39 +422,81 @@ mod wasm {
             SamplerSpec::Terrain { params, plates_debug } => {
               Sampler::Land(Planet::terrain_sampler(&params, plates_debug))
             }
-            SamplerSpec::Water { params } => Sampler::Water(WaterSampler::from_params(&params)),
+            SamplerSpec::Water { params, land } => Sampler::Water(WaterSampler::from_params(&params, &land)),
           };
-          samplers.borrow_mut()[slot] = Some((tag, sampler));
+          self.samplers.borrow_mut()[slot] = Some((tag, sampler));
+          // Queued builds for this layer's old sampler are dropped now.
+          let mut dropped = Vec::new();
+          self.queue.borrow_mut().retain(|task| match task {
+            Task::Leaf { slot: s, tag: t, key, .. } if *s == slot && *t != tag => {
+              dropped.push((*t, *key));
+              false
+            }
+            _ => true,
+          });
+          for (t, key) in dropped {
+            let _ = self.out.post_message(&reply("dropped", t, key));
+          }
         }
         Some("job") => {
-          let key = get(&msg, "key").as_f64().unwrap_or(0.);
-          let json = get(&msg, "job").as_string().unwrap_or_default();
-          let job = serde_json::from_str::<LeafJob>(&json).ok();
-          let data = match (&samplers.borrow()[slot], job) {
-            (Some((current, sampler)), Some(job)) if *current == tag => Some(match sampler {
-              Sampler::Land(s) => job.run(s),
-              Sampler::Water(s) => job.run(s),
-            }),
-            _ => None,
-          };
-          let reply = Object::new();
-          set(&reply, "tag", &(tag as f64).into());
-          set(&reply, "key", &key.into());
-          match data {
-            Some(data) => {
-              set(&reply, "kind", &"done".into());
-              let transfer = encode(&reply, data);
-              let _ = out.post_message_with_transfer(&reply, &transfer);
+          let json = get(msg, "job").as_string().unwrap_or_default();
+          let key = get(msg, "key").as_f64().unwrap_or(0.);
+          let priority = get(msg, "priority").as_f64().unwrap_or(0.) as f32;
+          match serde_json::from_str::<LeafJob>(&json) {
+            Ok(job) => {
+              self.queue.borrow_mut().push(Task::Leaf { slot, tag, key, priority, job });
+              self.schedule();
             }
-            None => {
-              set(&reply, "kind", &"dropped".into());
-              let _ = out.post_message(&reply);
+            Err(_) => {
+              let _ = self.out.post_message(&reply("dropped", tag, key));
             }
+          }
+        }
+        Some("cancel") => {
+          let key = get(msg, "key").as_f64().unwrap_or(0.);
+          self
+            .queue
+            .borrow_mut()
+            .retain(|task| !matches!(task, Task::Leaf { tag: t, key: k, .. } if *t == tag && *k == key));
+        }
+        Some("albedo") => {
+          let json = get(msg, "noise").as_string().unwrap_or_default();
+          if let Ok(noise) = serde_json::from_str::<NoiseParams>(&json) {
+            self.queue.borrow_mut().push(Task::Albedo {
+              id: get(msg, "id").as_f64().unwrap_or(0.),
+              size: get(msg, "size").as_f64().unwrap_or(0.) as u32,
+              noise,
+              strength: get(msg, "strength").as_f64().unwrap_or(0.) as f32,
+            });
+            self.schedule();
           }
         }
         _ => {}
       }
+    }
+  }
+
+  /// Entry point of the `leaf-worker` binary: answers spec, job, cancel and
+  /// albedo messages until the page closes.
+  // Used by the worker binary only.
+  #[allow(dead_code)]
+  pub fn run_leaf_worker() {
+    let scope: DedicatedWorkerGlobalScope = js_sys::global().unchecked_into();
+    let Ok(channel) = MessageChannel::new() else {
+      return;
+    };
+    let state = Rc::new(WorkerState {
+      out: scope.clone(),
+      samplers: RefCell::new([None, None]),
+      queue: RefCell::default(),
+      wake: channel.port2(),
+      scheduled: Cell::new(false),
     });
+    let runner = state.clone();
+    let run_next = Closure::<dyn FnMut(MessageEvent)>::new(move |_e: MessageEvent| runner.run_next());
+    channel.port1().set_onmessage(Some(run_next.as_ref().unchecked_ref()));
+    run_next.forget();
+    let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| state.on_message(&e.data()));
     scope.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
     on_message.forget();
     let ready = Object::new();
@@ -308,56 +512,57 @@ mod wasm {
     Reflect::get(o, &key.into()).unwrap_or(JsValue::UNDEFINED)
   }
 
+  /// A reply about build `key` of `tag`.
+  #[allow(dead_code)]
+  fn reply(kind: &str, tag: u32, key: f64) -> Object {
+    let msg = Object::new();
+    set(&msg, "kind", &kind.into());
+    set(&msg, "tag", &(tag as f64).into());
+    set(&msg, "key", &key.into());
+    msg
+  }
+
   /// Writes `data` into `msg` as typed arrays; returns their buffers to transfer.
   // Used by the worker binary only.
   #[allow(dead_code)]
-  fn encode(msg: &Object, data: LeafData) -> Array {
+  fn encode(msg: &Object, data: PackedLeaf) -> Array {
     let transfer = Array::new();
     let f32s = |name: &str, values: &[f32]| {
       let array = Float32Array::from(values);
       transfer.push(&array.buffer());
       set(msg, name, &array);
     };
-    let g = &data.geometry;
-    f32s("v", g.vertices.as_flattened());
-    f32s("n", g.normals.as_flattened());
-    f32s("t", g.tangents.as_flattened());
-    f32s("c", data.colors.as_flattened());
-    f32s("p", data.pbr.as_flattened());
-    f32s("u", data.uvs.as_flattened());
-    let cv: Vec<[f32; 3]> = data.collider_vertices.iter().map(|p| [p.x, p.y, p.z]).collect();
-    f32s("cv", cv.as_flattened());
     let u32s = |name: &str, values: &[u32]| {
       let array = Uint32Array::from(values);
       transfer.push(&array.buffer());
       set(msg, name, &array);
     };
-    u32s("i", &g.indices);
-    u32s("ci", data.collider_indices.as_flattened());
+    if let Floats::Rust(v) = &data.vertices {
+      f32s("v", v);
+    }
+    if let Indices::Rust(i) = &data.indices {
+      u32s("i", i);
+    }
+    let (c, r) = data.bounds;
+    f32s("b", &[c[0], c[1], c[2], r]);
+    if let LeafCollider::Rust(v, i) = &data.collider {
+      let flat: Vec<f32> = v.iter().flat_map(|p| [p.x, p.y, p.z]).collect();
+      f32s("cv", &flat);
+      u32s("ci", i.as_flattened());
+    }
     transfer
   }
 
-  /// Reads the geometry [`encode`] wrote.
-  fn decode(msg: &JsValue) -> LeafData {
-    fn f32s<const N: usize>(msg: &JsValue, name: &str) -> Vec<[f32; N]> {
-      let values = get(msg, name).unchecked_into::<Float32Array>().to_vec();
-      values.chunks_exact(N).map(|c| c.try_into().expect("chunk of N")).collect()
-    }
-    fn u32s(msg: &JsValue, name: &str) -> Vec<u32> {
-      get(msg, name).unchecked_into::<Uint32Array>().to_vec()
-    }
-    LeafData {
-      geometry: Geometry {
-        vertices: f32s(msg, "v"),
-        normals: f32s(msg, "n"),
-        tangents: f32s(msg, "t"),
-        indices: u32s(msg, "i"),
-      },
-      colors: f32s(msg, "c"),
-      pbr: f32s(msg, "p"),
-      uvs: f32s(msg, "u"),
-      collider_vertices: f32s::<3>(msg, "cv").into_iter().map(Point3::from).collect(),
-      collider_indices: u32s(msg, "ci").chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
+  /// Reads the patch [`encode`] wrote, leaving its arrays in JS.
+  fn decode(msg: &JsValue) -> PackedLeaf {
+    let f32s = |name| get(msg, name).unchecked_into::<Float32Array>();
+    let u32s = |name| get(msg, name).unchecked_into::<Uint32Array>();
+    let b = f32s("b").to_vec();
+    PackedLeaf {
+      vertices: Floats::Js(f32s("v")),
+      indices: Indices::Js(u32s("i")),
+      bounds: ([b[0], b[1], b[2]], b[3]),
+      collider: LeafCollider::Js(f32s("cv"), u32s("ci")),
     }
   }
 }

@@ -50,6 +50,7 @@ impl Gravity {
 
   /// Speed (m/s) of a circular orbit at distance `r` from the centre:
   /// gravity there exactly bends the path around the planet.
+  #[cfg_attr(not(test), allow(dead_code))]
   pub fn circular_speed(&self, r: f32) -> f32 {
     (self.surface_g * self.surface_radius * self.surface_radius / r.max(1.0)).sqrt()
   }

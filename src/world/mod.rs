@@ -11,6 +11,6 @@ pub use backdrop::Backdrop;
 #[allow(unused_imports)]
 pub use planet::run_leaf_worker;
 pub use planet::{
-  BiomeStop, BumpParams, NoiseParams, Planet, PlanetMode, PlanetParams, PlanetPreview, TerrainParams,
+  take_upload_stats, BiomeStop, BumpParams, NoiseParams, Planet, PlanetMode, PlanetParams, PlanetPreview, TerrainParams,
   WaterParams,
 };

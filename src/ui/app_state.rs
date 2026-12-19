@@ -9,29 +9,17 @@ use web_sys::{Event, HtmlCanvasElement, KeyboardEvent};
 
 use crate::renderer::get_window_dimension;
 
-/// Active application flow stage (`Menu -> Create (Water -> Terrain) -> Game`).
+/// Active application flow stage (`Menu -> Create -> Game`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AppMode {
   /// Main menu (Create, saved worlds, Book and Docs links, and Resume once a world exists).
   Menu,
-  /// Designing ocean displacement, normal map, and material parameters.
-  Water,
-  /// Designing terrain displacement, normal map, albedo, and combined roughness.
-  Terrain,
+  /// The World Builder: land and water settings side by side.
+  Create,
   /// Full-resolution geodesic quadtree planet gameplay (paused shows the [`MainMenu`](crate::ui::MainMenu)).
   Game,
 }
 
-impl AppMode {
-  /// Breadcrumb label of the World Builder stage (`Water` or `Land`), if this is one.
-  pub fn create_stage_label(self) -> Option<&'static str> {
-    match self {
-      AppMode::Water => Some("Water"),
-      AppMode::Terrain => Some("Land"),
-      AppMode::Menu | AppMode::Game => None,
-    }
-  }
-}
 
 /// Reactive UI state: active [`AppMode`], pause, fullscreen and canvas size.
 ///
@@ -53,7 +41,7 @@ pub struct AppState {
   fullscreen: Rc<Signal<bool>>,
   /// Whether the game is paused. Starts `true`.
   paused: Rc<Signal<bool>>,
-  /// Current flow mode (`Menu -> Water -> Terrain -> Game`). Starts in `Menu`.
+  /// Current flow mode (`Menu -> Create -> Game`). Starts in `Menu`.
   mode: Rc<Signal<AppMode>>,
   /// Whether a launched gameplay world exists (enables **Resume**).
   world_ready: Rc<Signal<bool>>,
@@ -175,9 +163,9 @@ impl AppState {
     self.mode.set_if_changed(mode);
   }
 
-  /// Whether the World Builder UI (`Water` or `Terrain`) is active.
+  /// Whether the World Builder UI is active.
   pub fn generating(&self) -> bool {
-    matches!(self.mode(), AppMode::Water | AppMode::Terrain)
+    self.mode() == AppMode::Create
   }
 
   /// Whether a launched gameplay world exists (it may be paused behind the menu).
@@ -202,11 +190,11 @@ impl AppState {
     self.set_mode(AppMode::Menu);
   }
 
-  /// Opens the World Builder at its first stage (`Create / Water`). When a world
+  /// Opens the World Builder (`Create`). When a world
   /// is running, the frame loop tears it down and rebuilds the preview from the
   /// current parameters so it can be edited and relaunched.
   pub fn create(&self) {
-    self.set_mode(AppMode::Water);
+    self.set_mode(AppMode::Create);
   }
 
   /// Exits the World Builder into [`AppMode::Game`] (paused until **Resume**).

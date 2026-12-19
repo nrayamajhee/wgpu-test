@@ -1,10 +1,10 @@
-//! Playable capsule character and the shuttle it pilots. See [`Player`].
+//! Playable character and the shuttle it pilots. See [`Player`].
 //!
 //! Both move through the shared [`motion`] physics (thrust, gravity and
 //! resistance); only their controls differ: walking is camera-relative WASD,
 //! flying is thrust along the nose with pitch, yaw and roll.
 
-use std::f32::consts::FRAC_PI_4;
+use std::f32::consts::FRAC_PI_2;
 
 use nalgebra::{vector, Similarity3, Translation3, UnitQuaternion, Vector3};
 use rapier3d::{dynamics::RigidBodyBuilder, geometry::ColliderBuilder};
@@ -13,7 +13,7 @@ use wasm_bindgen::JsValue;
 use crate::game::motion::{self, Body, Environment, Gravity, Handling};
 use crate::game::Shuttle;
 use crate::input::InputState;
-use crate::renderer::{Color, Geometry, Material, Mesh, Renderer, Viewport};
+use crate::renderer::{Geometry, Material, Mesh, Renderer, Viewport};
 use crate::scene::{Group, Scene};
 
 /// Movement speed level: Shift held = fast.
@@ -62,7 +62,7 @@ impl MovementSpeed {
 pub struct Player {
   /// Id of the player body scene node.
   node: String,
-  /// Id of the upper white head capsule node targeted by the camera on foot.
+  /// Id of the eye-level head node targeted by the camera on foot.
   head_node: String,
   /// The planet's pull.
   gravity: Gravity,
@@ -80,27 +80,23 @@ pub struct Player {
 impl Player {
   /// Default scene node id for the player capsule.
   pub const NODE: &'static str = "player";
-  /// Body capsule radius (total combined body + head height = 2.0 m).
-  const RADIUS: f32 = 0.44;
-  /// Half-height of the body capsule's cylindrical midsection (body height = 1.40 m).
-  const HALF_HEIGHT: f32 = 0.26;
-  /// Head capsule radius.
-  const HEAD_RADIUS: f32 = 0.30;
-  /// Half-height of the head capsule's cylindrical midsection (head height = 0.68 m).
-  const HEAD_HALF_HEIGHT: f32 = 0.04;
-  /// Vertical overlap where the head meets the body (`1.40 + 0.68 - 0.08 = 2.00 m`).
-  const HEAD_OVERLAP: f32 = 0.08;
-  /// Nose cuboid `[width, height, depth]`.
-  const NOSE_SIZE: [f32; 3] = [0.12, 0.12, 0.36];
+  /// Height (m) from soles to crown; the node origin is halfway up.
+  pub const HEIGHT: f32 = 2.0;
+  /// Physics capsule radius: it covers the whole body, soles to crown.
+  const RADIUS: f32 = 0.32;
+  /// Half-height of the physics capsule's cylindrical midsection.
+  const HALF_HEIGHT: f32 = Self::HEIGHT / 2. - Self::RADIUS;
 
-  /// Body albedo (linear).
-  const BODY_COLOR: Color = Color::rgb(0.85, 0.35, 0.2);
-  /// Head albedo (linear).
-  const HEAD_COLOR: Color = Color::rgb(0.92, 0.86, 0.78);
-  /// Nose albedo (linear).
-  const NOSE_COLOR: Color = Color::rgb(0.95, 0.72, 0.12);
-  /// Surface roughness for the character meshes.
-  const ROUGHNESS: f32 = 0.35;
+  /// The character model: a textured static mesh standing in a T-pose (no
+  /// skeleton or animations yet), scaled to fill the capsule by
+  /// [`Self::fit_model`].
+  const MODEL: &'static str = "gltf/woman_01.glb";
+  /// Turn about +Y that brings the model, which faces +X, round to face the
+  /// player's forward (−Z).
+  const MODEL_YAW: f32 = FRAC_PI_2;
+  /// Height of `"{node}_head"`, the camera's target on foot, above the node
+  /// origin (the capsule's centre): about eye level.
+  const HEAD_HEIGHT: f32 = 0.82;
 
   /// Fixed timestep matching Rapier's default `IntegrationParameters` (60 Hz).
   #[cfg(test)]
@@ -136,14 +132,11 @@ impl Player {
   const EXIT_OFFSET: f32 = 14.;
   /// Slerp responsiveness for player capsule rotation (1 / s).
   const PLAYER_ROT_SMOOTH: f32 = 12.;
-  /// Default orbit camera distance when walking as the player.
-  pub const PLAYER_CAMERA_DISTANCE: f32 = 5.;
-  /// Default orbit camera distance when piloting the shuttle.
-  pub const SHUTTLE_CAMERA_DISTANCE: f32 = 35.;
-  /// Camera collision zoom-in floor when walking as the player.
-  pub const PLAYER_COLLISION_MIN_DISTANCE: f32 = 1.5;
-  /// Camera collision zoom-in floor when piloting the shuttle.
-  pub const SHUTTLE_COLLISION_MIN_DISTANCE: f32 = 10.;
+  /// Camera zoom on foot (m): closest, farthest, default, and the closest
+  /// terrain collision may pull it in to.
+  const PLAYER_ZOOM: (f32, f32, f32, f32) = (1., 15., 5., 1.5);
+  /// Camera zoom in the shuttle (m), as [`Self::PLAYER_ZOOM`].
+  const SHUTTLE_ZOOM: (f32, f32, f32, f32) = (25., 180., 35., 10.);
 
   /// Controls node `node` under `gravity`, in the default [`Environment`].
   pub fn new(node: impl Into<String>, gravity: Gravity) -> Self {
@@ -173,20 +166,40 @@ impl Player {
     &mut self.environment
   }
 
-  /// Sends the shuttle along its nose at the speed of a circular orbit at its
-  /// height, so it circles the planet on gravity alone.
-  pub fn enter_orbit(&self, scene: &mut Scene) {
-    let Some(body) = scene.get_body_mut(Shuttle::NODE) else {
+  /// Sets the shuttle down at rest on the ground below it, and steps the
+  /// player out beside it, facing it, on foot. `surface` gives the ground's
+  /// distance from the planet's centre along a world direction.
+  pub fn spawn_beside_shuttle(&mut self, scene: &mut Scene, surface: impl Fn(Vector3<f32>) -> f32) {
+    let gravity = self.gravity;
+    let ground = |pos: Vector3<f32>, height: f32| {
+      let up = gravity.up(pos);
+      let center = gravity.center;
+      center + up * (surface(up) + height)
+    };
+    let Some(shuttle) = scene.get_body_mut(Shuttle::NODE) else {
       return;
     };
-    let pos = *body.translation();
-    let up = self.gravity.up(pos);
-    let nose = body.rotation() * -Vector3::z();
-    let Some(along) = (nose - up * nose.dot(&up)).try_normalize(1e-6) else {
-      return;
-    };
-    let speed = self.gravity.circular_speed((pos - self.gravity.center).norm());
-    body.set_linvel(along * speed, true);
+    // Its collider is a ball: rest it on the ground, plus a little to settle.
+    let shuttle_pos = ground(*shuttle.translation(), Shuttle::RADIUS + 0.5);
+    shuttle.set_translation(shuttle_pos, true);
+    shuttle.set_linvel(Vector3::zeros(), true);
+    self.shuttle_rates = Vector3::zeros();
+    if self.in_shuttle() {
+      self.toggle_vehicle(scene);
+    }
+    if let Some(body) = scene.get_body_mut(&self.node) {
+      // Soles 0.3 m above the ground; it drops onto it.
+      let pos = ground(*body.translation(), Self::HEIGHT / 2. + 0.3);
+      body.set_translation(pos, true);
+      body.set_linvel(Vector3::zeros(), true);
+      let up = gravity.up(pos);
+      let to_shuttle = shuttle_pos - pos;
+      if let Some(facing) = (to_shuttle - up * to_shuttle.dot(&up)).try_normalize(1e-6) {
+        self.facing = facing;
+        body.set_rotation(UnitQuaternion::face_towards(&-facing, &up), true);
+      }
+    }
+    scene.sync_transforms();
   }
 
   /// Starts the session inside the [`Shuttle`], stashing `player_group` until
@@ -212,7 +225,7 @@ impl Player {
   }
 
   /// Scene node id followed by the orbit camera: [`Shuttle::NODE`] while
-  /// piloting, otherwise the upper white head capsule (`"{node}_head"`).
+  /// piloting, otherwise the eye-level head node (`"{node}_head"`).
   pub fn camera_target_node(&self) -> &str {
     if self.in_shuttle() {
       Shuttle::NODE
@@ -224,6 +237,9 @@ impl Player {
   /// Builds a fresh dynamic rigid body for the player at `position`.
   fn make_body(position: Vector3<f32>) -> rapier3d::dynamics::RigidBody {
     RigidBodyBuilder::dynamic()
+      // A fall covers up to a metre a step: sweep it so it can't pass through
+      // the thin terrain mesh.
+      .ccd_enabled(true)
       .sleeping(false)
       .translation(position)
       .additional_mass(1.)
@@ -237,55 +253,60 @@ impl Player {
     ColliderBuilder::capsule_y(Self::HALF_HEIGHT, Self::RADIUS).build()
   }
 
-  /// Returns the [`Player::NODE`] group:
-  /// - body capsule with a dynamic rigid body and matching capsule collider
-  /// - `"player_head"`: a smaller capsule mounted on top of the body
-  /// - `"player_nose"`: a small rotated rectangle protruding in front (`-Z`)
-  ///   of the head to show orientation.
+  /// Returns the [`Player::NODE`] group: a dynamic body with a capsule
+  /// collider over the whole 2 m, the character model ([`Self::MODEL`])
+  /// filling it, and an empty `"{node}_head"` at eye level for the camera.
   ///
   /// # Errors
-  /// If mesh creation fails.
+  /// If the model fails to fetch or parse, or a mesh fails to upload.
   pub async fn group(renderer: &Renderer) -> Result<Group, JsValue> {
-    let body_geo = Geometry::capsule(Self::RADIUS, Self::HALF_HEIGHT);
-    let body_mat = Material::new(Self::BODY_COLOR).with_roughness(Self::ROUGHNESS);
-    let body_mesh = Mesh::new(renderer, &body_geo, &body_mat).await?;
-
-    let head_geo = Geometry::capsule(Self::HEAD_RADIUS, Self::HEAD_HALF_HEIGHT);
-    let head_mat = Material::new(Self::HEAD_COLOR).with_roughness(Self::ROUGHNESS);
-    let head_mesh = Mesh::new(renderer, &head_geo, &head_mat).await?;
-
-    let nose_geo = Geometry::cuboid(Self::NOSE_SIZE);
-    let nose_mat = Material::new(Self::NOSE_COLOR).with_roughness(Self::ROUGHNESS);
-    let nose_mesh = Mesh::new(renderer, &nose_geo, &nose_mat).await?;
-
-    let nose_z = -(Self::HEAD_RADIUS + Self::NOSE_SIZE[2] / 2. - 0.04);
-    let nose = Group::new(format!("{}_nose", Self::NODE))
-      .with_mesh(nose_mesh)
-      .with_transform(Similarity3::from_parts(
-        Translation3::new(0., 0., nose_z),
-        UnitQuaternion::from_axis_angle(&Vector3::z_axis(), FRAC_PI_4),
-        1.,
-      ));
-
-    let head_y =
-      Self::HALF_HEIGHT + Self::RADIUS + Self::HEAD_HALF_HEIGHT + Self::HEAD_RADIUS - Self::HEAD_OVERLAP;
-    let head = Group::new(format!("{}_head", Self::NODE))
-      .with_mesh(head_mesh)
-      .with_transform(Similarity3::from_parts(
-        Translation3::new(0., head_y, 0.),
-        UnitQuaternion::identity(),
-        1.,
-      ))
-      .with_child(nose);
-
-    let body = Self::make_body(vector![0., 25., 0.]);
-    let collider = Self::make_collider();
+    let bytes = Renderer::fetch_bytes(Self::MODEL).await?;
+    let parts = Geometry::from_gltf(&bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let mut model = Group::new(format!("{}_model", Self::NODE)).with_transform(Self::fit_model(&parts));
+    for (i, (geometry, material, local)) in parts.into_iter().enumerate() {
+      let mesh = Mesh::new(renderer, &geometry, &material).await?;
+      model.add_child(
+        Group::new(format!("{}_model_{i}", Self::NODE))
+          .with_mesh(mesh)
+          .with_transform(local),
+      );
+    }
+    let head = Group::new(format!("{}_head", Self::NODE)).with_transform(Similarity3::from_parts(
+      Translation3::new(0., Self::HEAD_HEIGHT, 0.),
+      UnitQuaternion::identity(),
+      1.,
+    ));
     Ok(
       Group::new(Self::NODE)
-        .with_mesh(body_mesh)
-        .with_body(body)
-        .with_collider(collider)
+        .with_body(Self::make_body(vector![0., 25., 0.]))
+        .with_collider(Self::make_collider())
+        .with_child(model)
         .with_child(head),
+    )
+  }
+
+  /// Places the model's parts (as [`Geometry::from_gltf`] returns them) in
+  /// the capsule: turned to face −Z, scaled to [`Self::HEIGHT`], feet on the
+  /// capsule's bottom, centred on its axis.
+  fn fit_model(parts: &[(Geometry, Material, Similarity3<f32>)]) -> Similarity3<f32> {
+    let turn = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), Self::MODEL_YAW);
+    let (mut lo, mut hi) = (Vector3::repeat(f32::MAX), Vector3::repeat(f32::MIN));
+    for (geometry, _, local) in parts {
+      for v in &geometry.vertices {
+        let p = turn * (local * nalgebra::Point3::from(*v)).coords;
+        lo = lo.inf(&p);
+        hi = hi.sup(&p);
+      }
+    }
+    if lo.x > hi.x {
+      return Similarity3::identity();
+    }
+    let scale = Self::HEIGHT / (hi.y - lo.y).max(1e-6);
+    let center = (lo + hi) / 2.;
+    Similarity3::from_parts(
+      Translation3::new(-center.x * scale, -Self::HEIGHT / 2. - lo.y * scale, -center.z * scale),
+      turn,
+      scale,
     )
   }
 
@@ -303,15 +324,24 @@ impl Player {
     let was_in_shuttle = self.in_shuttle();
     let result = self.update_with_basis(scene, viewport.forward(), viewport.right(), input, dt);
     if self.in_shuttle() != was_in_shuttle {
-      if self.in_shuttle() {
-        viewport.set_distance(Self::SHUTTLE_CAMERA_DISTANCE);
-        viewport.set_collision_min_distance(Self::SHUTTLE_COLLISION_MIN_DISTANCE);
-      } else {
-        viewport.set_distance(Self::PLAYER_CAMERA_DISTANCE);
-        viewport.set_collision_min_distance(Self::PLAYER_COLLISION_MIN_DISTANCE);
-      }
+      self.fit_camera(viewport);
     }
     result
+  }
+
+  /// Sets `viewport`'s zoom for what's being controlled: close behind the
+  /// player on foot, farther out (but still near) in the shuttle.
+  pub fn fit_camera(&self, viewport: &mut Viewport) {
+    let (min, max, distance, collision) = if self.in_shuttle() {
+      Self::SHUTTLE_ZOOM
+    } else {
+      Self::PLAYER_ZOOM
+    };
+    // Min first, so a lower max can't be clamped up by the old min.
+    viewport.set_min_distance(min);
+    viewport.set_max_distance(max);
+    viewport.set_distance(distance);
+    viewport.set_collision_min_distance(collision);
   }
 
   /// Core per-step update using explicit camera `cam_forward` and `cam_right`
@@ -661,17 +691,36 @@ mod tests {
   }
 
   #[test]
-  fn player_capsules_total_two_meters_and_camera_targets_head() {
-    let body_height = 2. * (Player::HALF_HEIGHT + Player::RADIUS);
-    let head_height = 2. * (Player::HEAD_HALF_HEIGHT + Player::HEAD_RADIUS);
-    let total_height = body_height + head_height - Player::HEAD_OVERLAP;
-    assert!(
-      (total_height - 2.0).abs() < 1e-5,
-      "expected 2.0 m combined player height, got {total_height}"
-    );
+  fn player_is_two_metres_soles_to_crown_and_camera_targets_head() {
+    let collider = 2. * (Player::HALF_HEIGHT + Player::RADIUS);
+    assert!((collider - Player::HEIGHT).abs() < 1e-5, "collider covers the whole body");
+    assert!(Player::HEAD_HEIGHT < Player::HEIGHT / 2., "the camera's head target is inside the body");
     let player = Player::new(Player::NODE, Gravity::new(Vector3::zeros(), 100.));
     assert_eq!(player.camera_target_node(), "player_head");
     let in_shuttle = player.with_shuttle_start(Group::new(Player::NODE));
     assert_eq!(in_shuttle.camera_target_node(), Shuttle::NODE);
   }
+
+  #[test]
+  fn the_model_stands_in_the_capsule_facing_forward() {
+    let bytes = std::fs::read(Player::MODEL).expect("model file");
+    let parts = Geometry::from_gltf(&bytes).expect("valid glb");
+    let fit = Player::fit_model(&parts);
+    let placed: Vec<Vector3<f32>> = parts
+      .iter()
+      .flat_map(|(g, _, local)| g.vertices.iter().map(move |v| (fit * (local * nalgebra::Point3::from(*v))).coords))
+      .collect();
+    let (lo, hi) = placed.iter().fold((Vector3::repeat(f32::MAX), Vector3::repeat(f32::MIN)), |(lo, hi), p| (lo.inf(p), hi.sup(p)));
+    assert!((lo.y + Player::HEIGHT / 2.).abs() < 1e-3, "feet on the capsule's bottom: {}", lo.y);
+    assert!((hi.y - Player::HEIGHT / 2.).abs() < 1e-3, "crown at its top: {}", hi.y);
+    assert!(((lo.x + hi.x) / 2.).abs() < 1e-3 && ((lo.z + hi.z) / 2.).abs() < 1e-3, "centred");
+    // T-pose: the arms spread sideways (along X), and the chest sticks out
+    // forward (−Z) more than the back does.
+    assert!(hi.x - lo.x > 1.2 && hi.z - lo.z < 0.5, "arms along X: {lo:?} {hi:?}");
+    let chest: Vec<&Vector3<f32>> = placed.iter().filter(|p| (0.35..0.50).contains(&p.y) && p.x.abs() < 0.2).collect();
+    let front = chest.iter().map(|p| -p.z).fold(f32::MIN, f32::max);
+    let back = chest.iter().map(|p| p.z).fold(f32::MIN, f32::max);
+    assert!(front > back, "faces −Z: chest front {front} vs back {back}");
+  }
+
 }
