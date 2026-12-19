@@ -23,16 +23,26 @@ else covered.
 
 ## Draw order and transparency
 
-Each frame is one render pass in three steps:
+Each frame is one render pass in four steps:
 
 1. Opaque meshes, then the skybox.
 2. **Back faces** of double-sided transparent meshes.
-3. **Front faces** of transparent meshes.
+3. **Depth pre-pass:** the depth of the front faces of double-sided
+   transparent meshes, with color writes off.
+4. **Front faces** of transparent meshes, passing only at or in front of that
+   depth.
 
-The water is double-sided so it looks right from below. Drawing its back faces
-before its front faces means the far side of a wave never blends on top of the
-near side. Transparent surfaces don't write depth, so the seabed and terrain
-behind them stay visible.
+The water is double-sided so it looks right from below. Back faces are drawn
+only while the camera is below sea level: from above they would be the far
+side of the ocean (with a second sun glint). Drawing them before the front
+faces means the far side of a wave never blends on top of the near side.
+
+The pre-pass means only the nearest water surface at each pixel is shaded.
+Without it, every water layer behind it would blend in too: the seam skirts
+hanging below patch edges showed through the translucent surface as dark
+lines. Now a skirt only shows where it fills a real crack, and there it
+shades like the surface. The seabed and terrain behind the water are opaque
+and drawn first, so they still show through.
 
 ## Lighting
 
@@ -46,7 +56,9 @@ Surfaces use the glTF metallic-roughness model:
 - **Output:** linear HDR, ACES tone-mapped, then written to an sRGB target that
   encodes gamma in hardware.
 
-The builder uses a brighter fill light than the game. That makes the globe
+The sun's strength is 8 (linear, before tone mapping): space sunlight with no
+sky to fill shadows, bright enough that sunlit grass and sand sit in the tone
+curve's mid-tones. The builder uses a brighter fill light than the game. That makes the globe
 readable from orbit while gameplay keeps deep shadows on the night side.
 
 ## Planet surfaces
@@ -65,11 +77,13 @@ take a different path through the same shader.
   Octaves below about 2 cm are dropped entirely, because 32-bit positions can't
   resolve them 10 km from the center.
 - **Per-vertex material.** Roughness and metallic arrive per vertex from the
-  biome palette. Snow can be glossy and highlands matte within one mesh.
+  biome palette, so each band can have its own finish within one mesh. The
+  default values come from physical measurements: see
+  [Realistic defaults](terrain.md#realistic-defaults).
 - **Flat shading on demand.** For a faceted look, the shader rebuilds each
   triangle's true normal from screen-space derivatives, so the mesh never
-  duplicates vertices. The builder preview relies on this; the game planet's
-  terrain patches build a separate per-face mesh instead.
+  duplicates vertices, and terrain patches skip their smooth normals
+  entirely.
 
 ## Textures
 

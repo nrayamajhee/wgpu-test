@@ -1,5 +1,6 @@
 //! UI-owned application state, applied to the renderer by the frame loop.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use fluid::{listen, Context, ListenerOptions, Signal};
@@ -11,7 +12,7 @@ use crate::renderer::get_window_dimension;
 /// Active application flow stage (`Menu -> Create (Water -> Terrain) -> Game`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AppMode {
-  /// Main menu (Create, Docs, fullscreen, and Resume once a world exists).
+  /// Main menu (Create, saved worlds, Book and Docs links, and Resume once a world exists).
   Menu,
   /// Designing ocean displacement, normal map, and material parameters.
   Water,
@@ -56,6 +57,14 @@ pub struct AppState {
   mode: Rc<Signal<AppMode>>,
   /// Whether a launched gameplay world exists (enables **Resume**).
   world_ready: Rc<Signal<bool>>,
+  /// Whether a world is launching (loading, then the camera flight down to the
+  /// shuttle): the menu and top bar buttons stay hidden until it lands.
+  launching: Rc<Signal<bool>>,
+  /// Whether the player is choosing where the shuttle spawns (launch stage
+  /// between loading and the camera flight).
+  choosing_spawn: Rc<Signal<bool>>,
+  /// Set when the spawn point is confirmed; consumed by the frame loop.
+  spawn_confirmed: Rc<Cell<bool>>,
   /// Target canvas size in pixels (the window's inner size).
   size: Rc<Signal<(u32, u32)>>,
   /// Canvas to lock the pointer to on resume (a DOM element, not the renderer).
@@ -72,6 +81,9 @@ impl AppState {
     let paused = context.create_signal(true);
     let mode = context.create_signal(AppMode::Menu);
     let world_ready = context.create_signal(false);
+    let launching = context.create_signal(false);
+    let choosing_spawn = context.create_signal(false);
+    let spawn_confirmed = Rc::new(Cell::new(false));
     let size = context.create_signal(get_window_dimension());
 
     context.run(|| {
@@ -101,10 +113,21 @@ impl AppState {
       {
         let paused = paused.clone();
         let mode = mode.clone();
+        let launching = launching.clone();
+        let choosing_spawn = choosing_spawn.clone();
+        let spawn_confirmed = spawn_confirmed.clone();
         let document = document.clone();
         let canvas = canvas.clone();
         listen::<KeyboardEvent>(&window, "keydown", ListenerOptions::new(), move |e| {
-          if mode.value() != AppMode::Game {
+          // Return confirms the spawn point (and, being a user gesture, may
+          // capture the pointer for the player controls).
+          if choosing_spawn.value() && matches!(e.code().as_str(), "Enter" | "NumpadEnter") {
+            choosing_spawn.set(false);
+            spawn_confirmed.set(true);
+            canvas.request_pointer_lock();
+            return;
+          }
+          if mode.value() != AppMode::Game || launching.value() {
             return;
           }
           if !e.repeat() && e.code() == "KeyP" {
@@ -124,6 +147,9 @@ impl AppState {
       paused,
       mode,
       world_ready,
+      launching,
+      choosing_spawn,
+      spawn_confirmed,
       size,
       canvas,
     }
@@ -159,9 +185,10 @@ impl AppState {
     self.world_ready.value()
   }
 
-  /// Whether gameplay is paused (pointer unlocked) while in [`AppMode::Game`].
+  /// Whether gameplay is paused (pointer unlocked) while in [`AppMode::Game`],
+  /// once the world has finished launching.
   pub fn game_paused(&self) -> bool {
-    self.mode() == AppMode::Game && self.paused()
+    self.mode() == AppMode::Game && self.paused() && !self.launching()
   }
 
   /// Whether the [`MainMenu`](crate::ui::MainMenu) overlay is visible: on the main
@@ -186,6 +213,53 @@ impl AppState {
   pub fn finish_generating(&self) {
     self.world_ready.set_if_changed(true);
     self.mode.set_if_changed(AppMode::Game);
+  }
+
+  /// Starts launching a world: leaves the World Builder for
+  /// [`AppMode::Game`] with the menu and top bar buttons hidden until
+  /// [`Self::end_launch`].
+  pub fn begin_launch(&self) {
+    self.launching.set_if_changed(true);
+    self.finish_generating();
+  }
+
+  /// The launched world has landed: the top bar buttons appear, and the game
+  /// runs (or shows the paused menu if the pointer isn't captured).
+  pub fn end_launch(&self) {
+    self.launching.set_if_changed(false);
+    self.choosing_spawn.set_if_changed(false);
+  }
+
+  /// Starts the spawn choice: the player turns the planet under the shuttle
+  /// until [`Self::confirm_spawn`].
+  pub fn begin_spawn_choice(&self) {
+    self.spawn_confirmed.set(false);
+    self.choosing_spawn.set_if_changed(true);
+  }
+
+  /// Whether the player is choosing the spawn point.
+  pub fn choosing_spawn(&self) -> bool {
+    self.choosing_spawn.value()
+  }
+
+  /// Confirms the spawn point and captures the pointer for the player controls
+  /// (call from a click or key press: pointer lock needs a user gesture).
+  pub fn confirm_spawn(&self) {
+    if self.choosing_spawn.value() {
+      self.choosing_spawn.set(false);
+      self.spawn_confirmed.set(true);
+      self.canvas.request_pointer_lock();
+    }
+  }
+
+  /// Consumes a pending spawn confirmation.
+  pub fn take_spawn_confirm(&self) -> bool {
+    self.spawn_confirmed.replace(false)
+  }
+
+  /// Whether a world is launching.
+  pub fn launching(&self) -> bool {
+    self.launching.value()
   }
 
   /// Marks the gameplay world as discarded (e.g. when re-entering the World Builder).

@@ -22,7 +22,7 @@ pub use material::{Material, MaterialType, ProceduralBump, TextureSource};
 #[allow(unused_imports)]
 pub use mesh::{Mesh, CUBEMAP_UNIFORM_SIZE, PBR_UNIFORM_SIZE};
 pub use textures::{Mipmapper, TextureCache};
-pub use viewport::Viewport;
+pub use viewport::{Viewport, ViewportFlight};
 
 use std::cell::RefCell;
 
@@ -81,6 +81,13 @@ pub struct Renderer {
   pipeline_pbr_transparent: GpuRenderPipeline,
   /// PBR mesh pipeline with alpha blending, front-face culling, and depth writes disabled (back faces of double-sided transparent meshes).
   pipeline_pbr_transparent_back: GpuRenderPipeline,
+  /// Depth-only pre-pass for the front faces of double-sided transparent meshes.
+  pipeline_pbr_transparent_depth: GpuRenderPipeline,
+  /// Group 0 for `pipeline_pbr_transparent_depth` (frame uniforms only).
+  frame_bind_group_transparent_depth: GpuBindGroup,
+  /// Whether pass 2 draws the back faces of double-sided transparent meshes;
+  /// see [`Renderer::set_transparent_back_faces`].
+  transparent_back_faces: bool,
   /// Skybox (cube map) pipeline.
   pipeline_cubemap: GpuRenderPipeline,
   /// Depth/stencil target sized to the canvas. Kept alive for `depth_attachment`.
@@ -197,6 +204,50 @@ impl Renderer {
     device.create_render_pipeline(&descriptor)
   }
 
+  /// Depth-only pipeline for `shader`'s `vs_main` (with `fs_depth`, color
+  /// writes masked off): writes the nearest front face's depth.
+  fn create_depth_pipeline(
+    device: &GpuDevice,
+    label: &str,
+    shader: &str,
+    buffers: &[BufferLayout],
+    target: GpuTextureFormat,
+  ) -> GpuRenderPipeline {
+    let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(shader));
+    let mut vertex = GpuVertexState::new(&module);
+    vertex.entry_point("vs_main");
+    vertex.buffers(&iter_to_array(buffers.iter().map(|(stride, attributes)| {
+      GpuVertexBufferLayout::new(
+        *stride,
+        &iter_to_array(
+          attributes
+            .iter()
+            .map(|&(format, location)| GpuVertexAttribute::new(format, 0., location)),
+        ),
+      )
+    })));
+    let mut color_target = GpuColorTargetState::new(target);
+    color_target.write_mask(0);
+    let mut fragment = GpuFragmentState::new(&module, &iter_to_array([color_target]));
+    fragment.entry_point("fs_depth");
+    let mut descriptor = GpuRenderPipelineDescriptor::new(&"auto".into(), &vertex);
+    descriptor
+      .label(label)
+      .fragment(&fragment)
+      .primitive(
+        GpuPrimitiveState::new()
+          .front_face(GpuFrontFace::Ccw)
+          .cull_mode(GpuCullMode::Back)
+          .topology(GpuPrimitiveTopology::TriangleList),
+      )
+      .depth_stencil(
+        GpuDepthStencilState::new(DEPTH_FORMAT)
+          .depth_compare(GpuCompareFunction::Greater)
+          .depth_write_enabled(true),
+      );
+    device.create_render_pipeline(&descriptor)
+  }
+
   /// Creates a window-sized canvas (not yet attached to the DOM), requests a
   /// GPU device and builds all pipelines.
   ///
@@ -275,6 +326,8 @@ impl Renderer {
       Some((GpuCompareFunction::Greater, true)),
       false,
     );
+    // Greater-or-equal: front faces of double-sided transparent meshes pass
+    // exactly where their depth pre-pass left the nearest layer.
     let pipeline_pbr_transparent = Self::create_pipeline(
       &device,
       "PBR transparent front pipeline",
@@ -282,8 +335,15 @@ impl Renderer {
       pbr_buffers,
       surface_format,
       GpuCullMode::Back,
-      Some((GpuCompareFunction::Greater, false)),
+      Some((GpuCompareFunction::GreaterEqual, false)),
       true,
+    );
+    let pipeline_pbr_transparent_depth = Self::create_depth_pipeline(
+      &device,
+      "PBR transparent depth pre-pass pipeline",
+      include_str!("pbr.wgsl"),
+      pbr_buffers,
+      surface_format,
     );
     let pipeline_pbr_transparent_back = Self::create_pipeline(
       &device,
@@ -347,6 +407,13 @@ impl Renderer {
       &sampler,
       &environment,
     );
+    let frame_bind_group_transparent_depth = device.create_bind_group(&GpuBindGroupDescriptor::new(
+      &iter_to_array([JsValue::from(&GpuBindGroupEntry::new(
+        0,
+        &GpuBufferBinding::new(&frame_buffer),
+      ))]),
+      &pipeline_pbr_transparent_depth.get_bind_group_layout(0),
+    ));
 
     Ok(Self {
       canvas,
@@ -357,6 +424,9 @@ impl Renderer {
       pipeline_pbr_double_sided,
       pipeline_pbr_transparent,
       pipeline_pbr_transparent_back,
+      frame_bind_group_transparent_depth,
+      pipeline_pbr_transparent_depth,
+      transparent_back_faces: false,
       pipeline_cubemap,
       depth_texture,
       color_attachment,
@@ -455,6 +525,11 @@ impl Renderer {
   pub fn pipeline_pbr_transparent_back(&self) -> &GpuRenderPipeline {
     &self.pipeline_pbr_transparent_back
   }
+  /// Depth pre-pass pipeline for double-sided transparent meshes (its group 1
+  /// holds only the object uniforms).
+  pub fn pipeline_pbr_transparent_depth(&self) -> &GpuRenderPipeline {
+    &self.pipeline_pbr_transparent_depth
+  }
   /// PBR frame bind group matching `pipeline_pbr_for(double_sided, transparent)`.
   fn frame_bind_group_for(&self, double_sided: bool, transparent: bool) -> &GpuBindGroup {
     if transparent {
@@ -482,6 +557,14 @@ impl Renderer {
   ///
   /// Adopts the scene's cube map (if any) as the PBR environment, uploads
   /// camera and light uniforms, then each mesh's uniforms, then draws.
+  /// Whether to draw the back faces of double-sided transparent meshes, e.g.
+  /// only while the camera is underwater. Seen from above, the ocean's back
+  /// faces are its far side (with a second sun glint) and the undersides of
+  /// seam skirts, which shade dark.
+  pub fn set_transparent_back_faces(&mut self, draw: bool) {
+    self.transparent_back_faces = draw;
+  }
+
   pub fn render(&mut self, scene: &Scene, viewport: &Viewport) {
     let meshes = scene.meshes();
     if let Some(environment) = meshes.iter().find_map(|(m, _)| m.environment.as_ref()) {
@@ -566,17 +649,28 @@ impl Renderer {
     }
 
     // Pass 2: Back faces of double-sided transparent meshes.
-    for (mesh, _) in meshes
-      .iter()
-      .filter(|(m, _)| m.transparent && m.double_sided && m.bind_groups.len() > 1)
-    {
+    for (mesh, _) in meshes.iter().filter(|(m, _)| {
+      self.transparent_back_faces && m.transparent && m.double_sided && m.bind_groups.len() > 1
+    }) {
       pass.set_pipeline(&self.pipeline_pbr_transparent_back);
       pass.set_bind_group(0, Some(&self.frame_bind_group_transparent_back));
       pass.set_bind_group(1, Some(&mesh.bind_groups[1]));
       draw_mesh(mesh);
     }
 
-    // Pass 3: Front faces of all transparent meshes.
+    // Pass 3a: Depth of the front faces of double-sided transparent meshes, so
+    // pass 3b shades only their nearest layer (no skirts seen through the sea).
+    for (mesh, _) in meshes
+      .iter()
+      .filter(|(m, _)| m.transparent && m.double_sided && m.bind_groups.len() > 2)
+    {
+      pass.set_pipeline(&self.pipeline_pbr_transparent_depth);
+      pass.set_bind_group(0, Some(&self.frame_bind_group_transparent_depth));
+      pass.set_bind_group(1, Some(&mesh.bind_groups[2]));
+      draw_mesh(mesh);
+    }
+
+    // Pass 3b: Front faces of all transparent meshes.
     for (mesh, _) in meshes.iter().filter(|(m, _)| m.transparent) {
       pass.set_pipeline(&self.pipeline_pbr_transparent);
       pass.set_bind_group(0, Some(&self.frame_bind_group_transparent));

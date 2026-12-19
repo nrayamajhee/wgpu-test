@@ -22,6 +22,10 @@ pub mod icons {
   pub const DELETE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V4.5h6V7"/><path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12"/><path d="M10 11v6M14 11v6"/></svg>"#;
   /// Check-mark icon used to confirm.
   pub const CONFIRM: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>"#;
+  /// Outward-corners icon used to enter fullscreen.
+  pub const FULLSCREEN: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>"#;
+  /// Inward-corners icon used to exit fullscreen.
+  pub const EXIT_FULLSCREEN: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"/></svg>"#;
   /// Cross icon used to cancel.
   pub const CANCEL: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>"#;
 }
@@ -106,6 +110,43 @@ pub fn icon_button(icon: &str, label: &str, on_click: impl FnMut(Event) + 'stati
     {}
   };
   el.set_inner_html(icon);
+  popup(&el, label);
+  el
+}
+
+/// Square icon-only frosted button that shows `on_icon` while `is_on()` is true
+/// and `off_icon` otherwise (see [`icons`]), labelled by `label` for assistive
+/// tech and in a hover [`popup`].
+pub fn toggle_icon_button(
+  off_icon: &str,
+  on_icon: &str,
+  label: &str,
+  is_on: impl Fn() -> bool + 'static,
+  on_click: impl FnMut(Event) + 'static,
+) -> Element {
+  let is_on = Rc::new(is_on);
+  let (show_on, hide_on, show_off, hide_off) =
+    (is_on.clone(), is_on.clone(), is_on.clone(), is_on);
+  let on = html! {
+    span class:contents={ move || show_on() } class:hidden={ move || !hide_on() } {}
+  };
+  on.set_inner_html(on_icon);
+  let off = html! {
+    span class:contents={ move || !show_off() } class:hidden={ move || hide_off() } {}
+  };
+  off.set_inner_html(off_icon);
+  let aria = label.to_owned();
+  let el = html! {
+    button
+      type="button"
+      aria-label={ aria }
+      class="grid h-8 w-8 shrink-0 place-items-center p-0"
+      @click={ on_click }
+    {
+      { off }
+      { on }
+    }
+  };
   popup(&el, label);
   el
 }

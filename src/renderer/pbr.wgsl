@@ -61,7 +61,9 @@ struct VertexInput {
 };
 
 struct VertexOutput {
-  @builtin(position) clip_position: vec4<f32>,
+  // Invariant: the translucent depth pre-pass and the shading pass must
+  // produce bit-identical depths for the same triangle.
+  @builtin(position) @invariant clip_position: vec4<f32>,
   @location(0) world_position: vec3<f32>,
   @location(1) normal: vec3<f32>,
   @location(2) tangent: vec4<f32>,
@@ -87,6 +89,14 @@ fn vs_main(in: VertexInput) -> VertexOutput {
   out.local_normal = in.normal;
   out.surface = in.surface;
   return out;
+}
+
+// Depth-only pre-pass for double-sided translucent surfaces (the ocean): only
+// the nearest layer is then shaded, so seam skirts below the surface never
+// show through it. Color writes are masked off; the value is unused.
+@fragment
+fn fs_depth() -> @location(0) vec4<f32> {
+  return vec4(0.0);
 }
 
 // GGX / Trowbridge-Reitz normal distribution. `a` = roughness².

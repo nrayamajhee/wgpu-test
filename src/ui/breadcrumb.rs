@@ -7,32 +7,28 @@ use web_sys::Element;
 
 use crate::ui::{AppMode, AppState};
 
-/// Reactive top-left breadcrumb rooted at the **Moksha** game title:
+/// Reactive top-left breadcrumb:
 ///
-/// - `Moksha` on the main menu (the title alone)
-/// - `Moksha / Create / Water | Land` (World Builder; the active stage is
-///   highlighted and the other is a link that switches to it)
-/// - `Moksha / Paused` (paused gameplay)
+/// - `Main Menu / Create / Water | Land` (World Builder; `Main Menu` is a link
+///   back to the main menu styled like the stage links, `Create` a small gray label, the active
+///   stage is highlighted and the other is a link that switches to it)
 ///
-/// Outside the main menu, clicking `Moksha` returns to it. Hidden during active
-/// (unpaused) gameplay.
+/// Shown only in the World Builder (the pause menu has its own centered title).
 pub fn breadcrumb(app_state: &Rc<AppState>) -> Element {
   let nav_show = app_state.clone();
   let nav_hide = app_state.clone();
-  let root_link = app_state.clone();
-  let root_current = app_state.clone();
   let on_menu = app_state.clone();
   let create_show = app_state.clone();
   let create_hide = app_state.clone();
-  let paused_show = app_state.clone();
-  let paused_hide = app_state.clone();
 
-  let visible = |app: &AppState| app.mode() != AppMode::Game || app.paused();
+  let visible = |app: &AppState| app.generating();
 
-  // The root crumb is a link-style button overriding the frosted `button` base style.
-  let crumb_link = "border-0 bg-transparent p-0 text-3xl font-bold tracking-tight backdrop-blur-none hover:bg-transparent hover:text-white focus:bg-transparent focus:text-white active:translate-y-0";
-  let crumb_current = "text-3xl font-bold tracking-tight text-white";
-  let separator = "text-3xl font-light text-white/35";
+  // `Main Menu` is a link-style button styled like an inactive stage crumb,
+  // overriding the frosted `button` base style.
+  let menu_link = "pointer-events-auto border-0 bg-transparent p-0 text-[24px] font-bold tracking-tight text-white/55 backdrop-blur-none hover:bg-transparent hover:text-white focus:bg-transparent focus:text-white active:translate-y-0";
+  let small_crumb = "text-[14px] font-semibold text-white/45";
+  let small_separator = "text-[14px] text-white/30";
+  let separator = "text-[24px] font-light text-white/35";
 
   html! {
     nav
@@ -41,34 +37,24 @@ pub fn breadcrumb(app_state: &Rc<AppState>) -> Element {
       class:flex={ move || visible(&nav_show) }
       class:hidden={ move || !visible(&nav_hide) }
     {
-      button
-        type="button"
-        class={ crumb_link }
-        class:"pointer-events-auto text-white/55"={ move || root_link.mode() != AppMode::Menu }
-        class:"pointer-events-none text-white"={ move || root_current.mode() == AppMode::Menu }
-        @click={ move |_| on_menu.open_menu() }
-      {
-        "Moksha"
-      }
       span
-        class="items-baseline gap-3"
+        class="items-baseline gap-2"
         class:flex={ move || create_show.generating() }
         class:hidden={ move || !create_hide.generating() }
       {
-        span class={ separator } { "/" }
-        span class={ crumb_current } { "Create" }
-        span class={ separator } { "/" }
+        button
+          type="button"
+          class={ menu_link }
+          @click={ move |_| on_menu.open_menu() }
+        {
+          "Main Menu"
+        }
+        span class={ small_separator } { "/" }
+        span class={ small_crumb } { "Create" }
+        span class={ small_separator } { "/" }
         { stage_crumb(app_state, AppMode::Water) }
         span class={ separator } { "|" }
         { stage_crumb(app_state, AppMode::Terrain) }
-      }
-      span
-        class="items-baseline gap-3"
-        class:flex={ move || paused_show.game_paused() }
-        class:hidden={ move || !paused_hide.game_paused() }
-      {
-        span class={ separator } { "/" }
-        span class={ crumb_current } { "Paused" }
       }
     }
   }
@@ -85,7 +71,7 @@ fn stage_crumb(app_state: &Rc<AppState>, stage: AppMode) -> Element {
   html! {
     button
       type="button"
-      class="border-0 bg-transparent p-0 text-3xl font-bold tracking-tight backdrop-blur-none hover:bg-transparent hover:text-white focus:bg-transparent focus:text-white active:translate-y-0"
+      class="border-0 bg-transparent p-0 text-[24px] font-bold tracking-tight backdrop-blur-none hover:bg-transparent hover:text-white focus:bg-transparent focus:text-white active:translate-y-0"
       class:"pointer-events-none text-white"={ move || active.mode() == stage }
       class:"pointer-events-auto text-white/55"={ move || inactive.mode() != stage }
       aria-current={ move || if current.mode() == stage { "step" } else { "false" } }

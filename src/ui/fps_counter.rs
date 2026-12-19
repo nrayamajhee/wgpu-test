@@ -10,11 +10,12 @@ use fluid_macro::html;
 use web_sys::Element;
 
 /// Reactive top-right HUD widget showing a rolling SVG cubic Bézier FPS chart
-/// next to the current FPS readout (inverse of true frame-to-frame latency).
+/// next to the current FPS number (inverse of true frame-to-frame latency),
+/// styled like a frosted-glass button with even padding.
 pub struct FpsCounter {
   /// Root DOM element built via `fluid`'s `html!` macro.
   root: Element,
-  /// Reactive readout text (e.g. `"60 FPS"`).
+  /// Reactive readout number (e.g. `"60"`).
   label: Rc<Signal<String>>,
   /// Reactive `(line_d, area_d)` SVG path data for the Bézier curve.
   paths: Rc<Signal<(String, String)>>,
@@ -28,20 +29,20 @@ impl FpsCounter {
   /// Number of recent frames displayed across the graph.
   const HISTORY: usize = 60;
   /// SVG viewBox width.
-  const WIDTH: f32 = 140.;
+  const WIDTH: f32 = 70.;
   /// SVG viewBox height.
-  const HEIGHT: f32 = 36.;
+  const HEIGHT: f32 = 16.;
   /// Vertical padding inside the SVG so peaks don't clip the stroke.
-  const PAD_Y: f32 = 3.;
+  const PAD_Y: f32 = 1.5;
   /// Minimum Y-axis ceiling in FPS (auto-scales higher on >60 Hz displays).
   const MIN_MAX_FPS: f32 = 60.;
 
   /// Creates the `fluid`-backed FPS counter DOM subtree owned by `ctx`.
   pub fn new(ctx: &Context) -> Self {
-    let label = ctx.create_signal("-- FPS".to_owned());
+    let label = ctx.create_signal("--".to_owned());
     let paths = ctx.create_signal((String::new(), String::new()));
-
     let label_sig = label.clone();
+
     let area_paths = paths.clone();
     let line_paths = paths.clone();
     let view_box = format!("0 0 {} {}", Self::WIDTH, Self::HEIGHT);
@@ -49,9 +50,11 @@ impl FpsCounter {
 
     let root = ctx.run(|| {
       html! {
-        div class="pointer-events-none select-none flex items-center gap-2.5 rounded-[var(--radius-ui)] border border-white/15 bg-black/45 px-2.5 py-1.5 backdrop-blur-[10px]" {
+        // 32 px tall like the icon buttons, on a darker borderless fill:
+        // even 8 px padding and gap, 16 px content (digits trimmed to cap height).
+        div class="pointer-events-none select-none box-border flex h-8 items-center gap-2 rounded-[8px] bg-black/45 p-2 text-[16px] leading-none font-semibold text-white backdrop-blur-[10px]" {
           svg
-            class="block h-9 w-[140px] overflow-visible"
+            class="block h-4 w-[70px] overflow-visible"
             viewBox={ view_box }
             aria-hidden="true"
           {
@@ -76,7 +79,7 @@ impl FpsCounter {
               d={ move || line_paths.with(|(line, _)| line.clone()) }
             {}
           }
-          div class="min-w-[58px] whitespace-nowrap text-right font-mono text-[13px] font-semibold leading-none tabular-nums text-white/92" {
+          span class="whitespace-nowrap tabular-nums [text-box:trim-both_cap_alphabetic]" {
             #text{ |label_sig| label_sig.cloned() }
           }
         }
@@ -132,7 +135,7 @@ impl FpsCounter {
       String::new()
     };
 
-    self.label.set(format!("{fps:3.0} FPS"));
+    self.label.set(format!("{fps:.0}"));
     self.paths.set((line_d, area_d));
   }
 

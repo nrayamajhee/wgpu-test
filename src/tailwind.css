@@ -20,7 +20,6 @@
   --color-glass-track: rgba(255, 255, 255, 0.22);
   --color-glass-thumb: rgba(255, 255, 255, 0.85);
   --color-glass-thumb-hover: rgba(255, 255, 255, 0.95);
-  --color-glass-thumb-border: rgba(255, 255, 255, 0.25);
 }
 
 @layer base {
@@ -46,6 +45,8 @@
     display: block;
     z-index: 1;
     position: fixed;
+    /* Touch gestures drive the camera, not page scroll or zoom. */
+    touch-action: none;
   }
 
   /* Canon frosted-glass button styling shared by <button> and .button links. */
@@ -56,12 +57,12 @@
     text-decoration: none;
     color: white;
     font-family: var(--font-sans);
-    font-size: 14px;
+    font-size: 16px;
     line-height: 1;
     font-weight: 600;
     cursor: pointer;
-    border-radius: var(--radius-ui);
-    padding: 10px;
+    border-radius: 8px;
+    padding: 8px 16px;
     border: 2px solid var(--color-glass-border);
     background: var(--color-glass);
     backdrop-filter: blur(10px);
@@ -139,12 +140,10 @@
     box-sizing: border-box;
     border-radius: 9999px;
     background: var(--color-glass-thumb);
-    background-clip: padding-box;
-    border: 2px solid var(--color-glass-thumb-border);
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    border: none;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
     transition:
       background-color 120ms ease,
-      border-color 120ms ease,
       transform 120ms ease,
       box-shadow 120ms ease;
   }
@@ -155,25 +154,23 @@
     box-sizing: border-box;
     border-radius: 9999px;
     background: var(--color-glass-thumb);
-    background-clip: padding-box;
-    border: 2px solid var(--color-glass-thumb-border);
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    border: none;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
     transition:
       background-color 120ms ease,
-      border-color 120ms ease,
       transform 120ms ease,
       box-shadow 120ms ease;
   }
 
   input[type="range"]:hover::-webkit-slider-thumb {
     background: var(--color-glass-thumb-hover);
-    border-color: rgba(255, 255, 255, 0.4);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
     transform: scale(1.08);
   }
 
   input[type="range"]:hover::-moz-range-thumb {
     background: var(--color-glass-thumb-hover);
-    border-color: rgba(255, 255, 255, 0.4);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
     transform: scale(1.08);
   }
 
@@ -190,13 +187,13 @@
   input[type="range"]:focus-visible::-webkit-slider-thumb {
     box-shadow:
       0 0 0 3px rgba(255, 255, 255, 0.25),
-      0 1px 4px rgba(0, 0, 0, 0.45);
+      0 1px 2px rgba(0, 0, 0, 0.22);
   }
 
   input[type="range"]:focus-visible::-moz-range-thumb {
     box-shadow:
       0 0 0 3px rgba(255, 255, 255, 0.25),
-      0 1px 4px rgba(0, 0, 0, 0.45);
+      0 1px 2px rgba(0, 0, 0, 0.22);
   }
 
   input[type="color"] {
@@ -234,22 +231,31 @@
   background: rgba(255, 255, 255, 0.55);
 }
 
-/* Dark-mode blue-hour gradient backdrop for the startup LoadingScreen. */
-.loading-backdrop {
-  background: linear-gradient(
-    180deg,
-    #080f1e 0%,
-    #111d34 22%,
-    #213552 45%,
-    #374d6a 65%,
-    #52627d 82%,
-    #636c84 90%,
-    #727489 96%,
-    #7c798c 100%
-  );
-}
-
 /* Darken Trunk's dev-server build failure overlay. */
 body > div[style*="z-index: 1000000"] {
   background-color: rgba(0, 0, 0, 0.78) !important;
+}
+
+/* Trunk dev-server build-failure overlay (inline-styled, matched by its z-index):
+   center the message at a readable width and put the icon on the title line. */
+body > div[style*="z-index: 1000000"] > div {
+  left: 0 !important;
+  right: 0 !important;
+  max-width: 1200px !important;
+  margin: 0 auto;
+  padding: 0 2rem;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+}
+
+body > div[style*="z-index: 1000000"] > div > div:first-child {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+body > div[style*="z-index: 1000000"] > div > div:first-child svg {
+  display: block;
+  width: 1.2em;
+  height: 1.2em;
 }

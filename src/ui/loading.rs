@@ -18,6 +18,18 @@ use web_sys::Element;
 pub struct LoadingState {
   /// Current loading step label, or `None` once startup has completed.
   status: Rc<Signal<Option<String>>>,
+  /// What covers the scene behind the status text.
+  backdrop: Rc<Signal<Backdrop>>,
+}
+
+/// What [`LoadingScreen`] shows behind its status text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backdrop {
+  /// Solid black (startup, before the skybox has loaded).
+  Black,
+  /// Nothing: the status text shows over the scene (as it builds, or while
+  /// launching a world).
+  Clear,
 }
 
 impl LoadingState {
@@ -25,6 +37,7 @@ impl LoadingState {
   pub fn new(ctx: &Context, initial: impl Into<String>) -> Self {
     Self {
       status: ctx.create_signal(Some(initial.into())),
+      backdrop: ctx.create_signal(Backdrop::Black),
     }
   }
 
@@ -33,9 +46,21 @@ impl LoadingState {
     self.status.set(Some(message.into()));
   }
 
-  /// Marks startup complete (`status = None`), hiding [`LoadingScreen`].
+  /// Removes the backdrop so the scene shows behind the status text.
+  pub fn reveal_scene(&self) {
+    self.backdrop.set(Backdrop::Clear);
+  }
+
+  /// Marks loading complete (`status = None`), hiding [`LoadingScreen`]; later
+  /// loads (launching a world) show over the scene.
   pub fn finish(&self) {
     self.status.set(None);
+    self.backdrop.set(Backdrop::Clear);
+  }
+
+  /// What currently covers the scene.
+  pub fn backdrop(&self) -> Backdrop {
+    *self.backdrop.get()
   }
 
   /// Whether the application is still loading.
@@ -64,8 +89,8 @@ pub async fn yield_frame() {
   let _ = JsFuture::from(promise).await;
 }
 
-/// Full-viewport startup loading overlay with a dark-mode blue-hour gradient
-/// backdrop and center-aligned status text driven by [`LoadingState`].
+/// Full-viewport loading overlay: center-aligned status text driven by
+/// [`LoadingState`] over its [`Backdrop`].
 pub struct LoadingScreen;
 
 impl LoadingScreen {
@@ -75,15 +100,23 @@ impl LoadingScreen {
     let show = loading.clone();
     let hide = loading.clone();
     let msg = loading.clone();
+    let black = loading.clone();
+    let covers = loading.clone();
     ctx.run(|| {
       html! {
         div
-          class="loading-backdrop fixed inset-0 z-50 place-items-center p-5"
+          class="fixed inset-0 z-50 place-items-center p-5"
           class:grid={ move || show.is_loading() }
           class:hidden={ move || !hide.is_loading() }
+          class:pointer-events-none={ move || covers.backdrop() == Backdrop::Clear }
+          class:bg-black={ move || black.backdrop() == Backdrop::Black }
         {
-          p class="select-none text-center text-lg font-medium leading-snug tracking-[0.01em] text-white" {
-            #text{ |msg| msg.message().unwrap_or_default() }
+          div class="relative flex items-center gap-3" {
+            // Spinner: a faint ring whose top and left edges are solid, rotating.
+            div class="size-5 shrink-0 animate-spin rounded-full border-2 border-white/20 border-t-white border-l-white" {}
+            p class="select-none text-lg font-medium leading-snug tracking-[0.01em] text-white [text-shadow:0_1px_8px_rgba(0,0,0,0.6)]" {
+              #text{ |msg| msg.message().unwrap_or_default() }
+            }
           }
         }
       }
@@ -98,15 +131,15 @@ mod tests {
   #[test]
   fn loading_state_tracks_status_and_completion() {
     let ctx = Context::new();
-    let state = LoadingState::new(&ctx, "Loading player...");
+    let state = LoadingState::new(&ctx, "Loading Player");
     assert!(state.is_loading());
-    assert_eq!(state.message().as_deref(), Some("Loading player..."));
+    assert_eq!(state.message().as_deref(), Some("Loading Player"));
 
-    state.set_status("Generating planet land mesh...");
+    state.set_status("Loading Land");
     assert!(state.is_loading());
     assert_eq!(
       state.message().as_deref(),
-      Some("Generating planet land mesh...")
+      Some("Loading Land")
     );
 
     state.finish();

@@ -24,19 +24,30 @@ types, fields and functions, see the [API reference](api/wgpu_test/index.html).
 | [Planet LOD](planet-lod.md) | Streaming a whole planet at 5 m detail with a geodesic quadtree |
 | [World Builder](world-builder.md) | The live preview, saving worlds, and the handoff to gameplay |
 | [Rendering](rendering.md) | Reversed-Z, transparency ordering, and per-pixel planetary shading |
+| [Movement](movement.md) | Shared walking and flight physics: gravity, resistance, orbits |
 
 ## Controls
 
 | Input | On foot | In the shuttle |
 |---|---|---|
-| `W` `A` `S` `D` | Move relative to the camera | Thrust (`W`/`S`) and yaw (`A`/`D`) |
+| `W` `S` | Move forward / back, relative to the camera | Thrust forward / back along the nose |
+| `A` `D` | Move left / right, relative to the camera | Turn left / right |
+| `↑` `↓` | — | Tilt the nose down / up (like a flight stick) |
+| `←` `→` | — | Bank left / right |
 | `Shift` | Sprint | Boost |
 | `Space` | Jump | — |
 | `F` | Board the shuttle when nearby | Exit beside it |
 | Mouse / wheel | Orbit / zoom the camera | Orbit / zoom the camera |
 | `Esc` or `P` | Pause (opens the menu) | Pause (opens the menu) |
 
-In the World Builder, drag the globe to orbit and scroll to zoom.
+In the World Builder:
+
+| Input | Action |
+|---|---|
+| Mouse drag, one-finger swipe | Orbit |
+| Touchpad two-finger scroll (both axes) | Orbit |
+| `Cmd` + scroll (`Ctrl` + scroll off macOS), touchpad pinch | Zoom |
+| Two-finger pinch (touch screen) | Zoom; moving both fingers orbits |
 
 ## Building
 

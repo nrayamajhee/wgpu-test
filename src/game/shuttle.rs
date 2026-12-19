@@ -50,6 +50,8 @@ impl Shuttle {
       .translation(vector![0., 30., 0.])
       .additional_mass(5.)
       .linear_damping(0.)
+      // Orbital speed covers ~8 m a step: sweep so it can't skip through terrain.
+      .ccd_enabled(true)
       .lock_rotations()
       .build();
     let collider = ColliderBuilder::ball(Self::RADIUS).build();

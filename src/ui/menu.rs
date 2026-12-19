@@ -7,12 +7,11 @@ use fluid_macro::html;
 use web_sys::Element;
 
 use crate::ui::{
-  button, icon_button, icons, link_button, reactive_button, AppState, WorldGeneratorState,
+  button, icon_button, icons, link_button, AppState, WorldGeneratorState,
 };
 
 /// Main menu, styled like the World Builder: the planet stays visible behind a
-/// light dim (the **Moksha** title sits top left in the breadcrumb) and a
-/// left-aligned stack of actions fills the bottom-left corner:
+/// light dim and one centered vertical stack holds every action:
 ///
 /// - **Resume** — once a world is running.
 /// - **Saved worlds** — a list of named worlds (water and land together), each
@@ -21,10 +20,13 @@ use crate::ui::{
 ///   highlighted.
 /// - **Create** — opens the World Builder; from a paused game it reopens the
 ///   builder on the current world's settings for editing and relaunch.
-/// - **Fullscreen** toggle, **Docs** and **API Docs** — always available.
 ///
-/// The same overlay doubles as the pause screen (the breadcrumb then reads
-/// `Moksha / Paused`). Both docs links are relative (`docs/` for the mdBook and
+/// - **Book** (the mdBook) and **Docs** (the API docs).
+///
+/// Every menu button has the same fixed width; the fullscreen toggle lives in
+/// the top bar next to the FPS counter. A divider separates the play actions
+/// from the docs links. The same overlay doubles as the pause screen, with a
+/// **Paused** title at the top center. Both docs links are relative (`docs/` for the mdBook and
 /// `docs/api/` for rustdoc), built by `scripts/build-docs.nu`.
 ///
 /// Shown while [`AppState::show_menu`] is true. Buttons only act on [`AppState`]
@@ -50,17 +52,25 @@ impl MainMenu {
     let list_gen = world_gen.clone();
     let row_gen = world_gen.clone();
     let on_create = app_state.clone();
-    let fs_label_app = app_state.clone();
-    let on_fullscreen = app_state.clone();
+    let paused_show = app_state.clone();
+    let paused_hide = app_state.clone();
 
     ctx.run(|| {
       html! {
         div
-          class="fixed inset-0 z-10 bg-black/25"
-          class:block={ move || show_app.show_menu() }
+          class="fixed inset-0 z-10 place-items-center bg-black/25"
+          class:grid={ move || show_app.show_menu() }
           class:hidden={ move || !hide_app.show_menu() }
         {
-          div class="fixed bottom-5 left-5 flex w-60 flex-col gap-2.5 [&_.button]:text-left [&_button]:text-left" {
+          // Pause title, top center on the top bar's row.
+          div
+            class="fixed inset-x-0 top-0 h-16 items-center justify-center text-[24px] font-bold tracking-tight text-white"
+            class:flex={ move || paused_show.game_paused() }
+            class:hidden={ move || !paused_hide.game_paused() }
+          {
+            "Paused"
+          }
+          div class="flex flex-col items-center gap-2.5 [&>button]:w-40 [&>span>button]:w-40 [&>.button]:w-40" {
             span
               class:contents={ move || resume_show.world_ready() }
               class:hidden={ move || !resume_hide.world_ready() }
@@ -68,7 +78,7 @@ impl MainMenu {
               { button("Resume", move |_| on_resume.resume()) }
             }
             div
-              class="panel-scroll pointer-events-auto mb-2.5 max-h-[240px] flex-col divide-y divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-white/20 px-3 backdrop-blur-[10px]"
+              class="panel-scroll pointer-events-auto mb-2.5 max-h-[240px] w-60 flex-col divide-y divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-white/20 px-3 backdrop-blur-[10px]"
               class:flex={ move || !saved_show_app.world_ready() && saved_show_gen.has_worlds() }
               class:hidden={ move || saved_hide_app.world_ready() || !saved_hide_gen.has_worlds() }
             {
@@ -78,18 +88,9 @@ impl MainMenu {
               }
             }
             { button("Create", move |_| on_create.create()) }
-            { reactive_button(
-              move || {
-                if fs_label_app.fullscreen() {
-                  "Exit Fullscreen".to_owned()
-                } else {
-                  "Fullscreen".to_owned()
-                }
-              },
-              move |_| on_fullscreen.toggle_fullscreen(),
-            ) }
-            { link_button("Docs", "docs/") }
-            { link_button("API Docs", "docs/api/") }
+            div class="my-6 h-px w-40 bg-white/20" {}
+            { link_button("Book", "docs/") }
+            { link_button("Docs", "docs/api/") }
           }
         }
       }

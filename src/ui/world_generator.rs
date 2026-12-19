@@ -7,7 +7,7 @@
 //! Worlds are saved whole (water and land together) under a name, in browser
 //! `localStorage` as one JSON map (`name -> PlanetParams`) under `world.saves`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -17,11 +17,12 @@ use gloo_utils::window;
 use serde::{de::DeserializeOwned, Serialize};
 use wasm_bindgen::JsCast;
 use web_sys::{
-  Element, Event, HtmlCanvasElement, HtmlInputElement, KeyboardEvent, MouseEvent, WheelEvent,
+  Element, Event, HtmlCanvasElement, HtmlInputElement, KeyboardEvent, PointerEvent, WheelEvent,
 };
 
 use crate::ui::{
-  breadcrumb, button, icon_button, icons, panel, reactive_button, section, toggle, AppMode,
+  breadcrumb, button, icon_button, icons, panel, reactive_button, section, toggle,
+  toggle_icon_button, AppMode,
   AppState,
 };
 use crate::world::{BumpParams, NoiseParams, Planet, PlanetParams, TerrainParams, WaterParams};
@@ -109,9 +110,12 @@ pub struct WorldGeneratorState {
   launch_requested: Cell<bool>,
   seed_nonce: Cell<u32>,
   id_nonce: Cell<u32>,
-  dragging: Rc<Cell<bool>>,
+  /// Pointers (mouse button or touch) held down on the canvas: id and last position.
+  pointers: Rc<RefCell<Vec<(i32, (f32, f32))>>>,
+  /// Accumulated orbit drag in pixels.
   drag_delta: Rc<Cell<(f32, f32)>>,
-  wheel_delta: Rc<Cell<f32>>,
+  /// Accumulated zoom as a log distance factor (`> 0` out, `< 0` in).
+  zoom_delta: Rc<Cell<f32>>,
 }
 
 impl WorldGeneratorState {
@@ -153,58 +157,117 @@ impl WorldGeneratorState {
       launch_requested: Cell::new(false),
       seed_nonce: Cell::new(1),
       id_nonce: Cell::new(0),
-      dragging: Rc::new(Cell::new(false)),
+      pointers: Rc::new(RefCell::new(Vec::new())),
       drag_delta: Rc::new(Cell::new((0., 0.))),
-      wheel_delta: Rc::new(Cell::new(0.)),
+      zoom_delta: Rc::new(Cell::new(0.)),
     }
   }
 
-  /// Registers canvas drag-to-orbit and wheel-to-zoom listeners owned by the
-  /// UI [`Context`] (ignoring events on the UI overlays).
+  /// Wires the World Builder camera controls to `canvas`:
+  /// - **Drag** (mouse click-drag, one-finger swipe) orbits.
+  /// - **Scroll** (touchpad two-finger scroll, both axes) orbits.
+  /// - **Cmd + scroll** (Ctrl + scroll off macOS) zooms, as does a touchpad
+  ///   pinch (which browsers report as Ctrl + scroll) and a two-finger pinch
+  ///   on touch screens.
   pub fn register_preview_controls(&self, canvas: &HtmlCanvasElement) {
+    /// Zoom per pixel of Ctrl + scroll, as a log distance factor.
+    const ZOOM_PER_PIXEL: f32 = 0.01;
+    /// Scroll pixels per line, for line-mode (mouse wheel) scroll events.
+    const LINE_PIXELS: f32 = 16.;
+
+    fn position(e: &PointerEvent) -> (f32, f32) {
+      (e.client_x() as f32, e.client_y() as f32)
+    }
+    /// Centroid and spread of the first two pointers.
+    fn pinch(points: &[(i32, (f32, f32))]) -> ((f32, f32), f32) {
+      let ((ax, ay), (bx, by)) = (points[0].1, points[1].1);
+      (((ax + bx) / 2., (ay + by) / 2.), (ax - bx).hypot(ay - by))
+    }
+
     self.ctx.run(|| {
-      let dragging = self.dragging.clone();
-      listen::<Event>(canvas, "mousedown", ListenerOptions::new(), move |_| {
-        dragging.set(true);
+      let pointers = self.pointers.clone();
+      let target = canvas.clone();
+      listen::<PointerEvent>(canvas, "pointerdown", ListenerOptions::new(), move |e| {
+        // Keep receiving moves when the pointer leaves the canvas mid-drag.
+        let _ = target.set_pointer_capture(e.pointer_id());
+        let mut points = pointers.borrow_mut();
+        points.retain(|&(id, _)| id != e.pointer_id());
+        points.push((e.pointer_id(), position(&e)));
       })
       .owned();
 
-      let dragging = self.dragging.clone();
-      let delta = self.drag_delta.clone();
-      listen::<MouseEvent>(&window(), "mousemove", ListenerOptions::new(), move |e| {
-        if !dragging.get() {
+      let pointers = self.pointers.clone();
+      let drag = self.drag_delta.clone();
+      let zoom = self.zoom_delta.clone();
+      listen::<PointerEvent>(canvas, "pointermove", ListenerOptions::new(), move |e| {
+        let mut points = pointers.borrow_mut();
+        let Some(i) = points.iter().position(|&(id, _)| id == e.pointer_id()) else {
           return;
+        };
+        let before = (points.len() >= 2).then(|| pinch(&points));
+        let (px, py) = points[i].1;
+        let (x, y) = position(&e);
+        points[i].1 = (x, y);
+        let (dx, dy) = drag.get();
+        match before {
+          // One pointer: orbit by its movement.
+          None => drag.set((dx + x - px, dy + y - py)),
+          // Two or more: the centroid orbits and the spread zooms.
+          Some(((cx, cy), spread)) => {
+            let ((nx, ny), next_spread) = pinch(&points);
+            drag.set((dx + nx - cx, dy + ny - cy));
+            if spread > 1. && next_spread > 1. {
+              zoom.set(zoom.get() + (spread / next_spread).ln());
+            }
+          }
         }
-        let (dx, dy) = delta.get();
-        delta.set((dx + e.movement_x() as f32, dy + e.movement_y() as f32));
       })
       .owned();
 
-      let dragging = self.dragging.clone();
-      listen::<Event>(&window(), "mouseup", ListenerOptions::new(), move |_| {
-        dragging.set(false);
-      })
-      .owned();
+      for name in ["pointerup", "pointercancel"] {
+        let pointers = self.pointers.clone();
+        listen::<PointerEvent>(canvas, name, ListenerOptions::new(), move |e| {
+          pointers.borrow_mut().retain(|&(id, _)| id != e.pointer_id());
+        })
+        .owned();
+      }
 
-      let dragging = self.dragging.clone();
+      let pointers = self.pointers.clone();
       listen::<Event>(&window(), "blur", ListenerOptions::new(), move |_| {
-        dragging.set(false);
+        pointers.borrow_mut().clear();
       })
       .owned();
 
-      let wheel = self.wheel_delta.clone();
-      listen::<WheelEvent>(canvas, "wheel", ListenerOptions::new(), move |e| {
-        wheel.set(wheel.get() + e.delta_y() as f32);
+      let drag = self.drag_delta.clone();
+      let zoom = self.zoom_delta.clone();
+      // Not passive, so modified scrolling doesn't zoom the page.
+      let options = ListenerOptions::new().passive(false);
+      listen::<WheelEvent>(canvas, "wheel", options, move |e| {
+        e.prevent_default();
+        let scale = if e.delta_mode() == WheelEvent::DOM_DELTA_LINE {
+          LINE_PIXELS
+        } else {
+          1.
+        };
+        let (sx, sy) = (e.delta_x() as f32 * scale, e.delta_y() as f32 * scale);
+        if e.meta_key() || e.ctrl_key() {
+          zoom.set(zoom.get() + sy * ZOOM_PER_PIXEL);
+        } else {
+          // Scrolling moves the planet like dragging it the opposite way.
+          let (dx, dy) = drag.get();
+          drag.set((dx - sx, dy - sy));
+        }
       })
       .owned();
     });
   }
 
-  /// Drains accumulated preview `(dx, dy)` drag pixels and scroll wheel delta.
+  /// Drains the accumulated orbit drag `(dx, dy)` in pixels and zoom as a log
+  /// distance factor.
   pub fn take_preview_orbit(&self) -> ((f32, f32), f32) {
     let d = self.drag_delta.replace((0., 0.));
-    let w = self.wheel_delta.replace(0.);
-    (d, w)
+    let z = self.zoom_delta.replace(0.);
+    (d, z)
   }
 
   /// Current [`PlanetParams`] snapshot (subscribes reactive `fluid` effects).
@@ -406,12 +469,6 @@ impl WorldGeneratorState {
     self.launch_requested.set(true);
   }
 
-  /// Whether a previously launched world is remembered (the menu backdrop then
-  /// shows it with land).
-  pub fn has_saved_world(&self) -> bool {
-    self.last_world.with(Option::is_some)
-  }
-
   /// Loads the saved world `name` and launches it, skipping the World Builder.
   /// Returns `false` if no such world is saved.
   pub fn launch_world(&self, name: &str) -> bool {
@@ -464,11 +521,25 @@ impl WorldGeneratorUI {
     fps_element: Element,
   ) -> (Element, Element) {
     ctx.run(|| {
-      // --- Top Panel (navigation breadcrumb on left, FPS counter on right) ---
+      // --- Top Panel (navigation breadcrumb on left, FPS counter and fullscreen toggle on right) ---
+      let fs_state = app_state.clone();
+      let on_fullscreen = app_state.clone();
+      let fullscreen_button = toggle_icon_button(
+        icons::FULLSCREEN,
+        icons::EXIT_FULLSCREEN,
+        "Fullscreen",
+        move || fs_state.fullscreen(),
+        move |_| on_fullscreen.toggle_fullscreen(),
+      );
+      let launching = app_state.clone();
       let top_bar = html! {
         header class="pointer-events-none fixed inset-x-0 top-0 z-30 flex h-16 items-center justify-between px-5" {
           { breadcrumb(app_state) }
-          div class="ml-auto" { { fps_element } }
+          div class="ml-auto flex items-center gap-3" {
+            { fps_element }
+            // Buttons appear last: hidden while a world launches.
+            span class="pointer-events-auto" class:hidden={ move || launching.launching() } { { fullscreen_button } }
+          }
         }
       };
 
@@ -521,6 +592,7 @@ impl WorldGeneratorUI {
       let water_material = section(
         "Material",
         vec![
+          Self::color_field(state, "Color", |p| p.water.color, |p, rgb| p.water.color = rgb),
           Self::slider(
             state,
             SliderSpec {
@@ -628,41 +700,114 @@ impl WorldGeneratorUI {
       );
 
       // Tier 2: ridged noise inside the boundary mask (bumps and holes).
-      let mut terrain_ridge_controls = Self::noise_controls(
+      let terrain_ridge_controls = Self::noise_controls(
         state,
         NoiseDomain::Planet,
         |p| &p.terrain.tectonics.ridge,
         |p| &mut p.terrain.tectonics.ridge,
       );
-      terrain_ridge_controls.push(Self::slider(
-        state,
-        SliderSpec {
-          label: "Mountain Height",
-          min: 0.0,
-          max: 1.0,
-          step: 0.05,
-          decimals: 2,
-          get: |p| p.terrain.tectonics.mountain_height as f64,
-          set: |p, v| p.terrain.tectonics.mountain_height = v.clamp(0.0, 1.0) as f32,
-        },
-      ));
-      terrain_ridge_controls.push(Self::slider(
-        state,
-        SliderSpec {
-          label: "Rift Depth",
-          min: 0.0,
-          max: 1.0,
-          step: 0.05,
-          decimals: 2,
-          get: |p| p.terrain.tectonics.rift_depth as f64,
-          set: |p, v| p.terrain.tectonics.rift_depth = v.clamp(0.0, 1.0) as f32,
-        },
-      ));
-      let terrain_ridges = section("Boundary Ridges", terrain_ridge_controls);
+      let terrain_ridges = section("Boundary Noise", terrain_ridge_controls);
 
+      // Erosion filter: branching gullies carved into the boundary relief.
+      // Strength first, then the gully noise and shaping.
+      let mut terrain_erosion_controls = vec![
+        Self::slider(
+          state,
+          SliderSpec {
+            label: "Strength",
+            min: 0.0,
+            max: 1.0,
+            step: 0.05,
+            decimals: 2,
+            get: |p| p.terrain.tectonics.erosion.strength as f64,
+            set: |p, v| p.terrain.tectonics.erosion.strength = v.clamp(0.0, 1.0) as f32,
+          },
+        ),
+      ];
+      terrain_erosion_controls.extend(Self::noise_controls(
+        state,
+        NoiseDomain::Planet,
+        |p| &p.terrain.tectonics.erosion.noise,
+        |p| &mut p.terrain.tectonics.erosion.noise,
+      ));
+      terrain_erosion_controls.extend([
+        Self::slider(
+          state,
+          SliderSpec {
+            label: "Detail",
+            min: 0.5,
+            max: 3.0,
+            step: 0.1,
+            decimals: 1,
+            get: |p| p.terrain.tectonics.erosion.detail as f64,
+            set: |p, v| p.terrain.tectonics.erosion.detail = v.clamp(0.5, 3.0) as f32,
+          },
+        ),
+        Self::slider(
+          state,
+          SliderSpec {
+            label: "Ridge Rounding",
+            min: 0.0,
+            max: 1.0,
+            step: 0.05,
+            decimals: 2,
+            get: |p| p.terrain.tectonics.erosion.ridge_rounding as f64,
+            set: |p, v| p.terrain.tectonics.erosion.ridge_rounding = v.clamp(0.0, 1.0) as f32,
+          },
+        ),
+        Self::slider(
+          state,
+          SliderSpec {
+            label: "Crease Rounding",
+            min: 0.0,
+            max: 1.0,
+            step: 0.05,
+            decimals: 2,
+            get: |p| p.terrain.tectonics.erosion.crease_rounding as f64,
+            set: |p, v| p.terrain.tectonics.erosion.crease_rounding = v.clamp(0.0, 1.0) as f32,
+          },
+        ),
+      ]);
+      let terrain_erosion = section(
+        "Erosion",
+        Self::enable_toggle(
+          state,
+          "Terrain erosion",
+          |p| p.terrain.tectonics.erosion.enabled,
+          |p, on| p.terrain.tectonics.erosion.enabled = on,
+          terrain_erosion_controls,
+        ),
+      );
+
+      // First on the left: how tall mountains and deep rifts get, then the
+      // overall relief they scale.
       let terrain_disp = section(
         "Displacement",
         vec![
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Mountain Height",
+              min: 0.0,
+              max: 1.0,
+              step: 0.05,
+              decimals: 2,
+              get: |p| p.terrain.tectonics.mountain_height as f64,
+              set: |p, v| p.terrain.tectonics.mountain_height = v.clamp(0.0, 1.0) as f32,
+            },
+          ),
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Rift Depth",
+              min: 0.0,
+              max: 1.0,
+              step: 0.05,
+              decimals: 2,
+              get: |p| p.terrain.tectonics.rift_depth as f64,
+              set: |p, v| p.terrain.tectonics.rift_depth = v.clamp(0.0, 1.0) as f32,
+            },
+          ),
           Self::size_slider(
             state,
             "Strength",
@@ -859,7 +1004,7 @@ impl WorldGeneratorUI {
             ) }
             { panel(
               move || terrain_left_app.mode() == AppMode::Terrain,
-              vec![terrain_boundaries, terrain_ridges, terrain_disp, terrain_normal],
+              vec![terrain_disp, terrain_boundaries, terrain_ridges, terrain_erosion],
             ) }
             // Saved presets (and the save-name form) share one scrollable card.
             div
@@ -882,7 +1027,7 @@ impl WorldGeneratorUI {
             ) }
             { panel(
               move || terrain_right_app.mode() == AppMode::Terrain,
-              vec![terrain_albedo, terrain_albedo_noise, terrain_roughness, terrain_metallic],
+              vec![terrain_albedo, terrain_albedo_noise, terrain_normal, terrain_roughness, terrain_metallic],
             ) }
           }
           div class="fixed inset-x-5 bottom-5 grid grid-cols-[1fr_auto_1fr] items-center gap-2.5 [&_button]:pointer-events-auto" {
@@ -1512,6 +1657,33 @@ impl WorldGeneratorUI {
     }
   }
 
+  /// Builds one reactive labeled `<input type="color">` row editing an sRGB triple.
+  fn color_field(
+    state: &Rc<WorldGeneratorState>,
+    label: &'static str,
+    get: fn(&PlanetParams) -> [u8; 3],
+    set: fn(&mut PlanetParams, [u8; 3]),
+  ) -> Element {
+    let state_input = state.clone();
+    let state_sync = state.clone();
+    html! {
+      label class="mt-2.5 flex items-center gap-1.5 text-sm" {
+        span class="flex-1 text-white/90" { { label } }
+        input
+          type="color"
+          prop:value={ move || rgb_to_hex(get(&state_sync.params())) }
+          @input={ move |e: Event| {
+            let Some(target) = e.target() else { return };
+            let Ok(input) = target.dyn_into::<HtmlInputElement>() else { return };
+            if let Some(rgb) = hex_to_rgb(&input.value()) {
+              state_input.update(|p| set(p, rgb));
+            }
+          } }
+        {}
+      }
+    }
+  }
+
   /// Builds one reactive labeled range `<input>` row from a [`SliderSpec`].
   fn slider(state: &Rc<WorldGeneratorState>, spec: SliderSpec) -> Element {
     Self::slider_field(
@@ -1626,7 +1798,7 @@ mod tests {
     assert!(state.show_plates_debug());
 
     // Launching an unchanged world reuses it; a changed one is saved fresh.
-    assert!(!state.has_saved_world());
+    assert_eq!(state.last_world(), None);
     state.request_launch();
     assert!(state.take_launch_request());
     assert!(!state.take_launch_request());
@@ -1649,7 +1821,7 @@ mod tests {
     // Deleting forgets it as current and last launched.
     assert!(state.delete_world("Earth"));
     assert_eq!(state.active_world(), None);
-    assert!(!state.has_saved_world());
+    assert_eq!(state.last_world(), None);
     assert!(!state.delete_world("Earth"));
   }
 

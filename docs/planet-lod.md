@@ -27,55 +27,99 @@ patch cache, so no other bookkeeping is needed.
 ## Leaves are fixed-size patches
 
 Only leaves are drawn. Every leaf, at any depth, is the same small triangulated
-patch: terrain leaves have 64 triangles and water leaves 16. The patch shrinks
-as depth grows. Each terrain leaf is one mesh and one static Rapier collider,
+patch: terrain leaves have 256 triangles and water leaves 64. The patch shrinks
+as depth grows. Leaves are deliberately big, so a quarter as many cover the
+view as with 64-triangle leaves at the same detail: fewer patches to build,
+swap and draw, and detail arrives in bigger pieces. Each terrain leaf is one mesh and one static Rapier collider,
 so physics detail follows rendering detail automatically.
 
 | | Terrain | Water |
 |---|---|---|
-| Deepest level | 8 (about 5 m triangles) | 6 (about 41 m triangles) |
-| Triangles per leaf | 64 | 16 |
+| Deepest level | 7 (about 5 m triangles) | 5 (about 41 m triangles) |
+| Triangles per leaf | 256 | 64 |
 | Collider | Yes | No |
-| New splits per frame | 4 | 2 |
+| Build time per frame | 3 ms | 1 ms |
 
 Water needs far less detail. It's mostly seen from a distance, and nothing
 stands on it.
 
 ## When to split and merge
 
-A leaf **splits** when the nearest focus point (player, shuttle or camera) is
-closer than 1.4× its edge length. Four sibling leaves **merge** back only when
-they, and their parent, are all farther than 1.8× the parent's edge length.
+In the game, a leaf **splits** when the nearest focus point (player, shuttle or
+camera) is closer than 0.7× its edge length. Four sibling leaves **merge** back
+only when they, and their parent, are all farther than 0.9× the parent's edge
+length. (Water uses 0.55× and 0.75×.)
 
 The gap between the two thresholds is deliberate. Without it, a node right at
 the boundary would split and merge on alternate frames.
 
 | Depth | Leaf edge | Splits within | Merges beyond |
 |---:|---:|---:|---:|
-| 0 | 10.5 km | 14.7 km | 18.9 km |
-| 4 | 657 m | 920 m | 1.18 km |
-| 7 | 82 m | 115 m | 148 m |
+| 0 | 10.5 km | 7.4 km | 9.5 km |
+| 3 | 1.31 km | 920 m | 1.18 km |
+| 6 | 164 m | 115 m | 148 m |
+
+### Orbit view
+
+The World Builder's orbit camera uses a rule that follows the zoom. The leaf
+size it aims for grows with distance `d` from the camera as
+`size₀ × (d / altitude)^p`, where both terms depend on the camera's altitude:
+
+| Camera | Size beneath the camera | Falloff `p` | Result |
+|---|---|---|---|
+| Zoomed out (3R from the centre) | altitude ÷ 2.5 | 0.5 | Low detail, even across the whole visible globe |
+| Zoomed in (1.05R) | altitude ÷ 6, the deepest level | 2 | The patch beneath the camera at full detail, falling off sharply around it |
+
+Between the two, both terms blend with the logarithm of the altitude. Either
+way the globe holds about 60 to 400 leaves; in the game, about 130 land and
+30 water leaves.
 
 ## Streaming without hitches or holes
 
 Building a patch means sampling terrain and uploading buffers. Doing that for a
 hundred patches in one frame would stutter, so the work is spread out:
 
-- **A split budget per frame.** Only four new terrain splits are built each
-  frame. Detail ripples outward over a few frames instead of arriving all at
-  once.
+- **Built on Web Workers.** Sampling the terrain for a patch is the expensive
+  part, so it runs off the main thread. The app starts a second Trunk binary,
+  `leaf-worker` (a `data-type="worker"` target with a loader shim), a few
+  times: one per spare core, up to six. Each worker keeps the samplers the
+  layers last sent it, rebuilt from the same parameters, and posts finished
+  geometry back as transferred typed arrays. Jobs carry the layer's sampler
+  tag, so results for settings that have since changed are dropped. At most 48
+  jobs are in flight, so each frame's nearest-first order decides what's built
+  next. If a worker fails to start, its jobs are rebuilt inline; native tests
+  build inline too, and so do the loading screens' synchronous preloads.
+- **A time budget per frame.** The main thread turns finished geometry into
+  GPU meshes and colliders within 3 ms per frame for terrain and 1 ms for
+  water (at least one patch always goes in). Roots and children are visited
+  nearest first, so the budget goes to the patches closest to the camera and
+  detail ripples outward over a few frames instead of popping in scattered
+  spots.
+- **Smooth normals come from the patch's own grid.** Each vertex normal sums
+  the normals of the six triangles around it, using a one-vertex border ring
+  sampled past the patch's edges, so patches meeting at an edge agree there.
+  That's about 30 extra samples per patch, making a smooth patch only about
+  60% more expensive than a flat one, for which the shader derives faceted
+  normals itself.
 - **A cache of detached patches.** Leaves that merge away aren't destroyed.
   They're detached from the scene, GPU buffers and colliders intact, into a
   256-entry least-recently-used cache. Re-splitting a cached area costs nothing
-  and doesn't count against the budget. Merges are never limited.
+  and doesn't count against the budget, nor does merging back to a cached parent.
 - **Atomic swaps.** All four children are ready, built or pulled from the
   cache, before their parent is removed. Neither the renderer nor physics ever
   sees a frame with a hole in the ground.
 
 ![Detail refining over successive frames as a focus point moves](diagrams/streaming-frames-wireframe.svg)
 
-At launch, the patches around the spawn point are built with no budget, so the
-first frame is already sharp.
+At launch, the builder's patches carry over. While the camera moves in and the
+spawn point is chosen, the orbit rule keeps refining around the camera, and
+every new land patch gets a collider; a builder patch without one is rebuilt
+with it, within the budget, once a focus point comes as close as its split
+distance. Confirming the spawn point switches the layers to the gameplay rule
+in place, so gameplay detail fills in around the shuttle during the camera's
+move down. A rule change keeps the patch cache (only a collider change empties
+it), and merging back to a parent that isn't cached waits for the budget, so
+the switch never stalls a frame.
 
 ## Seams between levels
 
@@ -85,9 +129,16 @@ cuts straight across, which can open hairline cracks.
 
 Two measures hide the seams:
 
-- **Skirts.** Each terrain leaf hangs a short wall down from its edges, deep
-  enough to cover any crack. Skirts are visual only and left out of colliders,
-  so nothing can catch on them.
+- **Skirts.** Each land and water leaf hangs a wall down from its edges, deep
+  enough to cover the crack to a neighbour up to three levels coarser: that
+  neighbour's flat triangles (8× ours) sag below the sphere by 8·tri²/R, plus
+  up to the layer's relief (none for flat water). A crack can be seen from
+  either side, so each skirt has triangles facing both ways, carrying the
+  surface normal so they shade like the surface above them. Below the surface
+  a skirt is hidden: land by depth, and the translucent water by its depth
+  pre-pass (see [Rendering](rendering.md#draw-order-and-transparency)), so
+  only the part filling a crack is ever seen. Skirts are visual only and left
+  out of colliders, so nothing can catch on them.
 - **Shared normals.** Normals come from the terrain function itself, by finite
   differences, not from the patch's triangles. Two neighboring leaves compute
   identical normals at a shared point whatever their depth, so lighting has no

@@ -3,6 +3,9 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link data-trunk rel="rust" href="Cargo.toml" data-bin="wgpu-test" data-type="main" />
+    <!-- Builds planet patches off the main thread (src/world/planet/jobs.rs). -->
+    <link data-trunk rel="rust" href="Cargo.toml" data-bin="leaf-worker" data-type="worker" data-loader-shim />
     <link data-trunk rel="tailwind-css" href="src/tailwind.css" />
     <link data-trunk rel="copy-dir" href="img" />
     <link data-trunk rel="copy-dir" href="gltf" />

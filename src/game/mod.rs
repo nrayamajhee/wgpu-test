@@ -1,5 +1,6 @@
 //! Gameplay: the [`Player`] capsule and [`Shuttle`].
 
+pub mod motion;
 mod player;
 mod shuttle;
 

@@ -310,6 +310,11 @@ impl Mesh {
     let mut groups = vec![make_group(renderer.pipeline_pbr_for(double_sided, transparent))];
     if transparent && double_sided {
       groups.push(make_group(renderer.pipeline_pbr_transparent_back()));
+      // Depth pre-pass: its shader reads only the object uniforms.
+      groups.push(renderer.create_bind_group(
+        &renderer.pipeline_pbr_transparent_depth().get_bind_group_layout(1),
+        &[GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&uniform_buffer))],
+      ));
     }
     (uniform_buffer, groups)
   }

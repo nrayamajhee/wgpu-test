@@ -4,6 +4,17 @@ authors = ["nrayamajhee <nishan@rayamajhee.com>"]
 version = "0.1.0"
 edition = "2021"
 
+# The app, plus the Web Worker that builds planet patches off the main thread
+# (a Trunk `data-type="worker"` target; see src/world/planet/jobs.rs).
+[[bin]]
+name = "wgpu-test"
+path = "src/main.rs"
+
+[[bin]]
+name = "leaf-worker"
+path = "src/leaf_worker.rs"
+test = false
+
 [dependencies]
 fluid = { git = "https://github.com/nrayamajhee/fluid.git" }
 fluid-macro = { git = "https://github.com/nrayamajhee/fluid.git" }
@@ -112,6 +123,11 @@ features = [
   "KeyboardEvent",
   "WheelEvent",
   "MouseEvent",
+  "PointerEvent",
+  "Worker",
+  "DedicatedWorkerGlobalScope",
+  "MessageEvent",
+  "Event",
   "HtmlInputElement",
   "EventTarget",
   "Storage"

@@ -4,13 +4,13 @@
 //! terrain and translucent PBR water — for gameplay. See [`Planet`] and
 //! [`PlanetParams`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use genmesh::generators::IcoSphere;
-use nalgebra::{vector, Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
-use noise::{Fbm, MultiFractal, NoiseFn, OpenSimplex};
-use rapier3d::{dynamics::RigidBodyBuilder, geometry::ColliderBuilder};
+use nalgebra::{vector, Isometry3, Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
+use noise::{Fbm, MultiFractal, NoiseFn, OpenSimplex, SuperSimplex};
+use rapier3d::geometry::ColliderBuilder;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
 
@@ -18,6 +18,10 @@ use super::Backdrop;
 use crate::lights::{Ambient, Sun};
 use crate::renderer::{Color, Geometry, Material, Mesh, ProceduralBump, Renderer, TextureSource};
 use crate::scene::{Group, Scene};
+
+mod jobs;
+pub use jobs::run_leaf_worker;
+use jobs::LeafWorkers;
 
 /// Reusable [`Fbm<OpenSimplex>`] noise configuration (`Seed`, `Size`, `Details`,
 /// `Persistence`, `Lacunarity`) shared across terrain and water displacement and normal maps.
@@ -136,42 +140,55 @@ fn srgb_u8_to_linear(rgb: [u8; 3]) -> [f32; 3] {
 
 /// Default 6-band elevation biome palette (ocean deep → underwater → shoreline →
 /// green → highland → snowcap), expressed as `-100..=100`% of displacement strength.
+///
+/// Colors are measured natural albedos divided by the default albedo map's mean
+/// (`0.733` linear, see [`TerrainParams::albedo_strength`]), so the rendered
+/// surface lands on the real value. Seabed stops are pre-darkened by the water
+/// column above them: the shallow shelf is sand, slightly darkened under the
+/// water (kept sandy rather than turquoise so coasts don't glow), the deep
+/// seabed fully absorbed (= the water's own color). All bands are dielectric
+/// (`metallic` 0) and rough, as natural ground is; damp shore sand and snow a
+/// little less so. Land stops sit where the default terrain's land area says
+/// (with [`TerrainParams::band_transition`] holding each band until just below
+/// the next): sand on the lowest ~20 % of land, green on ~75 %, rock a narrow
+/// ~3 % ring below snow on the top ~2 %. See the book's *Realistic defaults*
+/// section.
 pub const DEFAULT_BIOME_PALETTE: [BiomeStop; 6] = [
   BiomeStop {
-    altitude: -40.0,
-    color: [14, 72, 78],
-    roughness: 0.6,
+    altitude: -25.0,
+    color: [29, 61, 84],
+    roughness: 0.95,
     metallic: 0.0,
   },
   BiomeStop {
     altitude: -3.0,
-    color: [122, 110, 84],
-    roughness: 0.3,
+    color: [128, 120, 92],
+    roughness: 0.9,
     metallic: 0.0,
   },
   BiomeStop {
     altitude: 0.0,
-    color: [194, 174, 128],
-    roughness: 0.42,
-    metallic: 0.1,
-  },
-  BiomeStop {
-    altitude: 4.0,
-    color: [42, 92, 46],
-    roughness: 0.5,
+    color: [194, 182, 159],
+    roughness: 0.75,
     metallic: 0.0,
   },
   BiomeStop {
-    altitude: 20.0,
-    color: [118, 108, 98],
-    roughness: 0.65,
-    metallic: 0.36,
+    altitude: 8.0,
+    color: [62, 106, 48],
+    roughness: 0.9,
+    metallic: 0.0,
   },
   BiomeStop {
-    altitude: 40.0,
-    color: [235, 240, 245],
-    roughness: 0.04,
-    metallic: 0.12,
+    altitude: 66.0,
+    color: [148, 141, 135],
+    roughness: 0.8,
+    metallic: 0.0,
+  },
+  BiomeStop {
+    altitude: 86.0,
+    color: [255, 255, 255],
+    roughness: 0.5,
+    metallic: 0.0,
   },
 ];
 
@@ -183,10 +200,11 @@ pub const DEFAULT_BIOME_PALETTE: [BiomeStop; 6] = [
 ///    `boundary_width`). The mask decides *where* ridges, rifts, trenches, and
 ///    mid-ocean ridges form. Each plate also tilts from edge to edge by
 ///    boundary type (`tilt`, see [`TerrainSampler::edge_offset`]).
-/// 2. **Boundary ridges** — ridged noise applied only inside that mask, rendering
-///    bumps (convergent mountains, arcs, mid-ocean ridges) and holes (rifts,
-///    trenches) (`ridge`, `mountain_height`, `rift_depth`), relative to the
-///    planet's displacement strength.
+/// 2. **Boundary noise** — plain OpenSimplex fBm applied only inside that mask,
+///    rendering bumps (convergent mountains, arcs, mid-ocean ridges) and holes
+///    (rifts, trenches) (`ridge`, `mountain_height`, `rift_depth`), relative to
+///    the planet's displacement strength. Ridges and gullies are carved by the
+///    erosion filter, not by this noise.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TectonicParams {
@@ -208,13 +226,69 @@ pub struct TectonicParams {
   /// quiet or separating ones, so coastlines form inside plates.
   pub tilt: f32,
 
-  // --- Tier 2: Boundary Ridges (ridged noise inside the boundary mask) ---
-  /// Boundary ridged noise (`Seed`, `Size`, `Details`, `Persistence`).
+  // --- Tier 2: Boundary noise (OpenSimplex fBm inside the boundary mask) ---
+  /// Boundary noise (`Seed`, `Size`, `Details`, `Persistence`); named `ridge`
+  /// for save compatibility, though it's plain fBm now.
   pub ridge: NoiseParams,
+  /// How much the boundary noise shapes the belts (`0.0` keeps a quarter of
+  /// the uplift where the noise is lowest .. `1.0` lets it drop almost to the
+  /// belt's foot). Saves from before this setting
+  /// load as `0.0`, so their terrain is unchanged.
+  #[serde(default)]
+  pub ridge_contrast: f32,
   /// Convergent mountain belt, volcanic arc, and mid-ocean ridge bump amplitude (`0.0..=1.0`).
   pub mountain_height: f32,
   /// Divergent rift valley and subduction trench hole depth (`0.0..=1.0`).
   pub rift_depth: f32,
+
+  // --- Erosion (gullies and ridges carved into the boundary relief) ---
+  /// Erosion filter carving branching gullies into mountains, arcs, and rifts.
+  pub erosion: ErosionParams,
+}
+
+/// Erosion filter settings: branching gullies and sharp ridges carved into the
+/// boundary relief (mountains, arcs, ridges, rifts, trenches) without simulating
+/// water. See [`ErosionFilter`] for how it works.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ErosionParams {
+  /// Carves gullies when `true`; leaves the boundary relief untouched when `false`.
+  pub enabled: bool,
+  /// Gully pattern: `Seed`, `Size` (largest gully spacing), `Details` (octaves of
+  /// ever finer branching gullies), `Persistence` (depth kept per octave), and
+  /// `Lacunarity` (spacing shrink per octave).
+  pub noise: NoiseParams,
+  /// Gully depth as a fraction of the local relief (`0.0` none .. `1.0` as deep
+  /// as the mountain is high).
+  pub strength: f32,
+  /// How much finer octaves may carve into coarser gullies' ridges and valley
+  /// floors (`0.5` crisp, sparse branching .. `3.0` busy, intricate).
+  pub detail: f32,
+  /// Width of the smooth band along ridge crests (`0.0` knife-edge .. `1.0` rounded).
+  pub ridge_rounding: f32,
+  /// Width of the smooth band along gully floors (`0.0` V-shaped .. `1.0` rounded).
+  pub crease_rounding: f32,
+}
+
+impl Default for ErosionParams {
+  fn default() -> Self {
+    Self {
+      enabled: true,
+      // ~210 m gullies branching down to ~26 m, cut deep with knife-edge
+      // spurs between them: the eroded look at the scale of the ridges.
+      noise: NoiseParams {
+        seed: 5,
+        size: 2.0,
+        details: 4,
+        persistence: 0.5,
+        lacunarity: 2.0,
+      },
+      strength: 0.6,
+      detail: 1.5,
+      ridge_rounding: 0.1,
+      crease_rounding: 0.25,
+    }
+  }
 }
 
 impl TectonicParams {
@@ -235,28 +309,32 @@ impl TectonicParams {
 }
 
 impl Default for TectonicParams {
-  /// Earth-like defaults, fitted to Earth's hypsometric curve (see the
-  /// `default_terrain_matches_earth_hypsometry` test): 16 plates, ~45%
-  /// continental crust of which tilt drowns shelves to leave ~29% land,
-  /// narrow mountain belts, and shallow-relief trenches.
+  /// 32 plates, half of them continental, with moderately twisted edges,
+  /// wide boundary belts, half tilt, and tall, sharply ridged mountains over
+  /// deep rifts. (The Earth-fitted alternative is
+  /// checked by the `earth_fitted_terrain_matches_earth_hypsometry` test.)
   fn default() -> Self {
     Self {
       seed: 34,
-      plate_count: 16,
-      land_ratio: 0.45,
-      edge_twist: 0.54,
-      tilt: 0.75,
-      boundary_width: 0.04,
+      plate_count: 32,
+      land_ratio: 0.5,
+      edge_twist: 0.4,
+      tilt: 0.5,
+      boundary_width: 0.1,
 
+      // ~520 m cells: ridge crests every 300–500 m, steep enough to read as
+      // mountains within the 100 m relief (see the book's *Mountains* tuning).
       ridge: NoiseParams {
         seed: 1,
-        size: 23.0,
+        size: 5.0,
         details: 4,
-        persistence: 0.55,
+        persistence: 0.5,
         lacunarity: 2.0,
       },
-      mountain_height: 0.5,
-      rift_depth: 0.2,
+      ridge_contrast: 1.0,
+      mountain_height: 1.0,
+      rift_depth: 0.4,
+      erosion: ErosionParams::default(),
     }
   }
 }
@@ -310,14 +388,16 @@ impl BumpParams {
 impl Default for BumpParams {
   fn default() -> Self {
     Self {
+      // Sub-mesh ground detail: 10 m cells (twice the finest 5 m triangle)
+      // down to 4 cm over 8 octaves, ~7° RMS slope (`0.24 × 0.494`).
       noise: NoiseParams {
         seed: 100,
-        size: 14.4,
-        details: 13,
+        size: 0.096,
+        details: 8,
         persistence: 0.5,
         lacunarity: 2.0,
       },
-      strength: 0.2,
+      strength: 0.24,
     }
   }
 }
@@ -350,6 +430,13 @@ pub struct TerrainParams {
   /// Six elevation-band biome stops (ocean deep, underwater, shoreline, green, highland, snowcap)
   /// carrying per-biome color, roughness, and metallic.
   pub palette: [BiomeStop; 6],
+  /// Width (% of Strength) of the blend into each land band: a band's color
+  /// holds from its stop up to this far below the next stop, then blends into
+  /// it, so stops mark where bands begin. Underwater stops always fade
+  /// linearly with depth. Saves from before this setting load as
+  /// [`TerrainParams::LINEAR_BANDS`] (blend across the whole gap, as before).
+  #[serde(default = "TerrainParams::linear_bands")]
+  pub band_transition: f32,
   /// Applies the baked lighten/darken albedo texture over biome colors when `true`.
   pub albedo_enabled: bool,
   /// Albedo lighten/darken [`Fbm<OpenSimplex>`] noise (`Seed`, `Size`, `Details`, `Persistence`).
@@ -397,7 +484,13 @@ impl TerrainParams {
   ///   elevations): strength becomes the larger of the two, the relative
   ///   amplitudes reset to their defaults, and stops become percentages.
   /// - **Separate boundary warp** (`warp_strength`): becomes `edge_twist`.
+  /// - **Layered metallic that is 0 in every band** (the old default):
+  ///   becomes the Single mode at 0, the default now. It looks the same.
   pub fn migrate(&mut self, raw: &serde_json::Value) {
+    if self.metallic_layered && self.palette.iter().all(|stop| stop.metallic == 0.0) {
+      self.metallic_layered = false;
+      self.metallic = 0.0;
+    }
     let tectonics = raw.get("tectonics");
     let number = |key: &str| tectonics.and_then(|t| t.get(key)).and_then(serde_json::Value::as_f64);
     if raw.get("displacement_amp").is_none() {
@@ -419,6 +512,14 @@ impl TerrainParams {
     }
   }
 
+  /// [`Self::band_transition`] wide enough that every band blends across its
+  /// whole gap: plain linear interpolation between stops.
+  pub const LINEAR_BANDS: f32 = 200.0;
+
+  fn linear_bands() -> f32 {
+    Self::LINEAR_BANDS
+  }
+
   /// Shader bump: [`Self::bump`] when the normal map is enabled, else none.
   pub fn effective_bump(&self) -> ProceduralBump {
     self.bump.to_material(self.normal_enabled)
@@ -430,13 +531,14 @@ impl Default for TerrainParams {
     Self {
       tectonics: TectonicParams::default(),
 
-      displacement_amp: 0.074,
-      flat_shading: true,
+      displacement_amp: 0.01,
+      flat_shading: false,
 
-      normal_enabled: false,
+      normal_enabled: true,
       bump: BumpParams::default(),
 
       palette: DEFAULT_BIOME_PALETTE,
+      band_transition: 4.0,
       albedo_enabled: true,
       albedo_noise: NoiseParams {
         seed: 300,
@@ -451,8 +553,8 @@ impl Default for TerrainParams {
       roughness_blend: 0.35,
       metallic_blend: 0.35,
       roughness_layered: true,
-      roughness: 0.6,
-      metallic_layered: true,
+      roughness: 0.85,
+      metallic_layered: false,
       metallic: 0.0,
     }
   }
@@ -480,6 +582,8 @@ pub struct WaterParams {
   pub uv_scale: f32,
 
   // --- Material ---
+  /// Water sRGB albedo `[r, g, b]`, tinting the seabed seen through it.
+  pub color: [u8; 3],
   /// Water PBR roughness (`0.04` mirror .. `1.0` diffuse).
   pub roughness: f32,
   /// Water transparency alpha (`0.1` clear .. `1.0` opaque).
@@ -487,6 +591,17 @@ pub struct WaterParams {
 }
 
 impl WaterParams {
+  /// Default ocean color (sRGB): a dark open-water blue (linear
+  /// `[0.006, 0.030, 0.062]`), a little brighter than measured open-ocean
+  /// reflectance because this scene's sky (the Milky Way) is dark and gives
+  /// the sea little reflected light to show.
+  pub const DEFAULT_COLOR: [u8; 3] = [24, 52, 72];
+
+  /// [`Self::color`] as linear RGB.
+  fn linear_color(&self) -> [f32; 3] {
+    srgb_u8_to_linear(self.color)
+  }
+
   /// Shader bump: [`Self::bump`] when the normal map is enabled, else none.
   pub fn effective_bump(&self) -> ProceduralBump {
     self.bump.to_material(self.normal_enabled)
@@ -496,30 +611,40 @@ impl WaterParams {
 impl Default for WaterParams {
   fn default() -> Self {
     Self {
+      // Long swell cells (400 m → 100 m) a 41 m water triangle can carry, but
+      // flat by default: wind waves (8-20 m) are far finer than the mesh, and
+      // any geometric swell moves the shoreline across the 4 m beach band.
       displacement: NoiseParams {
         seed: 10,
-        size: 20.0,
+        size: 3.84,
         details: 3,
         persistence: 0.5,
         lacunarity: 2.0,
       },
-      displacement_amp: 0.01,
+      displacement_amp: 0.0,
       flat_shading: false,
 
       normal_enabled: true,
+      // Wind sea at 5 m/s over a 10 km fetch: 12.5 m cells (peak waves) down
+      // to 5 cm over 8 octaves, equal slope per octave (Phillips k^-3), RMS
+      // slope 0.149 = the resolved 8 of ~10 octaves of Cox-Munk's 0.0286.
       bump: BumpParams {
         noise: NoiseParams {
           seed: 200,
-          size: 1.07,
-          details: 6,
+          size: 0.12,
+          details: 8,
           persistence: 0.5,
           lacunarity: 2.0,
         },
-        strength: 0.19,
+        strength: 0.3,
       },
       uv_scale: 85.0,
 
-      roughness: 0.11,
+      color: WaterParams::DEFAULT_COLOR,
+      // Sharper than the physical ~0.3 for the unresolved slopes (GGX alpha =
+      // roughness²) so the sun glint stays bright against the dark sky: the
+      // highlight peak scales with 1/roughness⁴, so 0.15 is ~16× brighter.
+      roughness: 0.15,
       alpha: 0.9,
     }
   }
@@ -549,9 +674,10 @@ trait SurfaceSampler {
   }
 
   /// Evaluates the continuous smooth outward surface normal at unit direction
-  /// `dir` via central finite differences on the tangent plane. Because this
-  /// depends only on `dir` (not on a leaf's local triangles or skirts),
-  /// adjacent quadtree leaves share bit-for-bit identical normals along seams.
+  /// `dir` via central finite differences on the tangent plane (4 samples).
+  /// Patches use the cheaper [`Planet::grid_normals`]; tests use this as the
+  /// reference.
+  #[cfg(test)]
   fn normal(&self, dir: Vector3<f32>, radius: f32) -> [f32; 3] {
     const EPS: f32 = 1e-3;
     let ref_axis = if dir.y.abs() < 0.9 {
@@ -711,19 +837,82 @@ const OCEAN_DEBUG_PALETTE: [[u8; 3]; 10] = [
   [58, 100, 134], // harbor blue
 ];
 
-/// Cascaded Ridged OpenSimplex FBM evaluator normalized into `[0.0, 1.0]`.
-struct RidgedSimplex {
-  octaves: Vec<OpenSimplex>,
+/// 3D OpenSimplex noise (Kurt Spencer's lattice, kernel and gradients) that is
+/// continuous everywhere, in about `[-1, 1]`.
+///
+/// The `noise` crate's [`OpenSimplex`] sums only the corners of the lattice
+/// cell containing the point, but the `(2 − d²)⁴` kernel also reaches lattice
+/// points in neighboring cells, so its output jumps at cell boundaries. This
+/// sums every lattice point within the kernel's reach.
+struct ContinuousOpenSimplex {
+  seed: u32,
+}
+
+impl ContinuousOpenSimplex {
+  const STRETCH: f64 = -1.0 / 6.0;
+  const SQUISH: f64 = 1.0 / 3.0;
+  const NORM: f64 = 103.0;
+  /// The 26 lattice offsets from the point's cell that the kernel can reach
+  /// (checked against a wider neighborhood in tests).
+  const REACH: [[i32; 3]; 26] = [
+    [-1, 0, 1], [-1, 1, 0], [-1, 1, 1], [0, -1, 1], [0, 0, 0], [0, 0, 1], [0, 0, 2],
+    [0, 1, -1], [0, 1, 0], [0, 1, 1], [0, 1, 2], [0, 2, 0], [0, 2, 1], [1, -1, 0],
+    [1, -1, 1], [1, 0, -1], [1, 0, 0], [1, 0, 1], [1, 0, 2], [1, 1, -1], [1, 1, 0],
+    [1, 1, 1], [1, 2, 0], [2, 0, 0], [2, 0, 1], [2, 1, 0],
+  ];
+
+  fn new(seed: u32) -> Self {
+    Self { seed }
+  }
+
+  /// Spencer's 24 gradients: `±11` on one axis, `±4` on the others.
+  #[inline]
+  fn gradient(hash: u32) -> [f64; 3] {
+    let h = hash % 24;
+    let axis = (h % 3) as usize;
+    let sign = |bit: u32| if h / 3 & bit == 0 { 1.0 } else { -1.0 };
+    let mut g = [4.0 * sign(1), 4.0 * sign(2), 4.0 * sign(4)];
+    g[axis] *= 11.0 / 4.0;
+    g
+  }
+
+  fn get(&self, [x, y, z]: [f64; 3]) -> f64 {
+    let stretch = (x + y + z) * Self::STRETCH;
+    let cell = [x + stretch, y + stretch, z + stretch].map(|v| v.floor() as i32);
+    let mut value = 0.0;
+    for [i, j, k] in Self::REACH {
+      let v = [cell[0] + i, cell[1] + j, cell[2] + k];
+      let squish = (v[0] + v[1] + v[2]) as f64 * Self::SQUISH;
+      let d = [x - v[0] as f64 - squish, y - v[1] as f64 - squish, z - v[2] as f64 - squish];
+      let t = 2.0 - (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+      if t > 0.0 {
+        let g = Self::gradient(hash_cell(v[0], v[1], v[2], self.seed));
+        let t2 = t * t;
+        value += t2 * t2 * (d[0] * g[0] + d[1] * g[1] + d[2] * g[2]);
+      }
+    }
+    value / Self::NORM
+  }
+}
+
+/// Plain OpenSimplex fBm (octaves summed, no ridging) normalized into
+/// `[0.0, 1.0]`: the smooth base relief of the boundary belts. Ridges and
+/// gullies come only from the [`ErosionFilter`] carved into it.
+///
+/// Uses [`ContinuousOpenSimplex`]: the erosion filter differentiates this
+/// field, so any jump in it would become an abrupt gully direction change.
+struct SimplexFbm {
+  octaves: Vec<ContinuousOpenSimplex>,
   base_freq: f64,
   persistence: f64,
   lacunarity: f64,
 }
 
-impl RidgedSimplex {
+impl SimplexFbm {
   fn from_noise(params: &NoiseParams, domain_span: f64) -> Self {
     let count = params.details.clamp(1, NoiseParams::MAX_DETAILS);
     let octaves = (0..count)
-      .map(|i| OpenSimplex::new(params.seed.wrapping_add((i as u32).wrapping_mul(1013))))
+      .map(|i| ContinuousOpenSimplex::new(params.seed.wrapping_add((i as u32).wrapping_mul(1013))))
       .collect();
     Self {
       octaves,
@@ -733,38 +922,235 @@ impl RidgedSimplex {
     }
   }
 
-  /// Evaluates cascaded ridged multifractal noise on the unit sphere, returning
-  /// values in `[0.0, 1.0]` with sharp crests and smooth valleys.
+  /// Evaluates the fBm on the unit sphere, in `[0.0, 1.0]` around `0.5`.
   fn sample(&self, dir: Vector3<f32>) -> f32 {
-    let px = dir.x as f64;
-    let py = dir.y as f64;
-    let pz = dir.z as f64;
+    let p = [dir.x as f64, dir.y as f64, dir.z as f64];
     let mut freq = self.base_freq;
     let mut amp = 1.0_f64;
-    let mut weight = 1.0_f64;
     let mut sum = 0.0_f64;
     let mut max_sum = 0.0_f64;
-
     for simplex in &self.octaves {
-      let raw = simplex.get([px * freq, py * freq, pz * freq]);
-      // Smooth |raw| (C∞ at raw = 0) so finite-difference normals remain crease-free.
-      const EPS: f64 = 0.03;
-      let smooth_abs = (raw * raw + EPS * EPS).sqrt() - EPS;
-      let mut signal = 1.0 - (smooth_abs * 1.35).min(1.0);
-      signal *= signal;
-      signal *= weight;
-      weight = (signal * 1.8).clamp(0.25, 1.0);
-      sum += signal * amp;
+      sum += amp * simplex.get([p[0] * freq, p[1] * freq, p[2] * freq]);
       max_sum += amp;
       freq *= self.lacunarity;
       amp *= self.persistence;
     }
-
     if max_sum <= 1e-9 {
       0.5
     } else {
-      (sum / max_sum).clamp(0.0, 1.0) as f32
+      // Each octave stays within [-1, 1], so this needs no clamp (which would
+      // flatten the extremes).
+      (0.5 + 0.5 * sum / max_sum) as f32
     }
+  }
+}
+
+/// Orthonormal tangent axes `(t1, t2)` at unit direction `dir`.
+fn tangent_frame(dir: Vector3<f32>) -> (Vector3<f32>, Vector3<f32>) {
+  let ref_axis = if dir.y.abs() < 0.9 {
+    Vector3::y()
+  } else {
+    Vector3::x()
+  };
+  let t1 = ref_axis.cross(&dir).normalize();
+  (t1, dir.cross(&t1))
+}
+
+/// Integer lattice hash (`x`, `y`, `z`, `seed`) for erosion cell pivots.
+#[inline]
+fn hash_cell(x: i32, y: i32, z: i32, seed: u32) -> u32 {
+  let mut h = seed.wrapping_mul(0x9E37_79B9)
+    ^ (x as u32).wrapping_mul(0x85EB_CA6B)
+    ^ (y as u32).wrapping_mul(0xC2B2_AE35)
+    ^ (z as u32).wrapping_mul(0x27D4_EB2F);
+  h ^= h >> 15;
+  h = h.wrapping_mul(0x2C1B_3C6D);
+  h ^= h >> 12;
+  h = h.wrapping_mul(0x297A_2D39);
+  h ^= h >> 15;
+  h
+}
+
+/// `1 − (1 − t)²` on `t ∈ [0, 1]`: rises from `0` with a finite slope (unlike `√t`),
+/// so masks built from it fade without creases at peaks and valley floors.
+#[inline]
+fn ease_out(t: f32) -> f32 {
+  let v = 1.0 - t.clamp(0.0, 1.0);
+  1.0 - v * v
+}
+
+/// `1 − (1 − t)^p`: raises a mask (`p > 1`) or thins it (`p < 1`).
+#[inline]
+fn pow_inv(t: f32, p: f32) -> f32 {
+  1.0 - (1.0 - t.clamp(0.0, 1.0)).powf(p)
+}
+
+/// One gully octave: lattice frequency (cells per unit-sphere radian), height
+/// weight, and hash seed.
+struct ErosionOctave {
+  freq: f32,
+  weight: f32,
+  seed: u32,
+}
+
+/// Procedural erosion filter (after runevision's "fast and gorgeous erosion
+/// filter"): branching gullies and sharp ridges carved into a height field
+/// from its slope alone, so every point is evaluated independently.
+///
+/// - **Directional stripes.** Each octave scatters one pivot per lattice cell
+///   and draws cosine stripes running downhill through it; neighbouring cells'
+///   stripes are blended by a compact kernel. The blended `(cos, sin)` pair is
+///   normalized so gullies keep full depth where neighbouring cells disagree.
+/// - **Stacked fading.** A fade target (`-1` valley .. `+1` peak) and a mask
+///   (`0` flat .. `1` steep) carry through the octaves. Each octave blends its
+///   stripes toward the target where the mask is low, then marks its own crests
+///   and troughs in both, so finer gullies branch off coarser ones instead of
+///   scribbling over their ridges and valley floors.
+/// - **Straight gullies.** The slope that steers the next octave uses a
+///   constant magnitude for the base slope and each gully side (the sign of the
+///   stripe's sine), so child gullies leave their parents at a clean angle.
+struct ErosionFilter {
+  octaves: Vec<ErosionOctave>,
+  /// Gully depth as a fraction of the local relief.
+  strength: f32,
+  /// Mask carry-over exponent between octaves.
+  detail: f32,
+  ridge_rounding: f32,
+  crease_rounding: f32,
+  /// Finite-difference step (radians) for the input slope: a quarter of the
+  /// coarsest gully cell, so the slope sees the mountain, not its texture.
+  slope_step: f32,
+}
+
+impl ErosionFilter {
+  /// Maximum pivot offset from its cell center (per axis).
+  const JITTER: f32 = 0.2;
+  /// Squared kernel radius: covers every pivot that can reach a point from
+  /// the surrounding `3 × 3 × 3` cells and nothing beyond (`2 − 0.5 − JITTER`).
+  const KERNEL_R2: f32 = 1.3 * 1.3;
+  /// Slope each gully side adds to the next octave's steering slope, relative
+  /// to the base slope's `1` (`1` turns child gullies ~45° off their parents).
+  const GULLY_SLOPE: f32 = 1.0;
+
+  fn from_params(p: &ErosionParams) -> Option<Self> {
+    if !p.enabled || p.strength <= 0.0 {
+      return None;
+    }
+    let n = &p.noise;
+    let count = n.details.clamp(1, NoiseParams::MAX_DETAILS);
+    let base_freq = (SPHERE_NOISE_SPAN / n.size.max(1.0)) as f32;
+    let lacunarity = n.clamped_lacunarity() as f32;
+    let persistence = n.persistence.clamp(0.0, 1.0) as f32;
+    let mut octaves = Vec::with_capacity(count);
+    let (mut freq, mut weight, mut total) = (base_freq, 1.0_f32, 0.0_f32);
+    for i in 0..count {
+      octaves.push(ErosionOctave {
+        freq,
+        weight,
+        seed: n.seed.wrapping_add((i as u32).wrapping_mul(1013)),
+      });
+      total += weight;
+      freq *= lacunarity;
+      weight *= persistence;
+    }
+    for octave in &mut octaves {
+      octave.weight /= total;
+    }
+    Some(Self {
+      octaves,
+      strength: p.strength.clamp(0.0, 1.0),
+      detail: p.detail.clamp(0.1, 8.0),
+      ridge_rounding: p.ridge_rounding.clamp(0.0, 1.0),
+      crease_rounding: p.crease_rounding.clamp(0.0, 1.0),
+      slope_step: 0.25 / base_freq,
+    })
+  }
+
+  /// Blended stripe `(cos, sin)` at lattice point `q`, stripes running across
+  /// unit tangent `across` (phase advances one cycle per cell along it).
+  fn stripes(q: Vector3<f32>, across: Vector3<f32>, seed: u32) -> (f32, f32) {
+    let (bx, by, bz) = (q.x.round() as i32, q.y.round() as i32, q.z.round() as i32);
+    let (mut c, mut s, mut w_sum) = (0.0_f32, 0.0_f32, 0.0_f32);
+    for dz in -1..=1 {
+      for dy in -1..=1 {
+        for dx in -1..=1 {
+          let (x, y, z) = (bx + dx, by + dy, bz + dz);
+          let h = hash_cell(x, y, z, seed);
+          let jitter = |bits: u32| ((bits & 0x3FF) as f32 / 1023.0 - 0.5) * 2.0 * Self::JITTER;
+          let pivot = Vector3::new(
+            x as f32 + jitter(h),
+            y as f32 + jitter(h >> 10),
+            z as f32 + jitter(h >> 20),
+          );
+          let off = q - pivot;
+          let d2 = off.norm_squared();
+          if d2 >= Self::KERNEL_R2 {
+            continue;
+          }
+          let t = 1.0 - d2 / Self::KERNEL_R2;
+          let w = t * t * t;
+          let (sin, cos) = (std::f32::consts::TAU * off.dot(&across)).sin_cos();
+          c += w * cos;
+          s += w * sin;
+          w_sum += w;
+        }
+      }
+    }
+    if w_sum <= 1e-12 {
+      return (1.0, 0.0);
+    }
+    let (c, s) = (c / w_sum, s / w_sum);
+    // Normalize the pair so misaligned neighbours do not wash gullies out; below
+    // half length (closed loops of ridges and creases) only double it, to avoid spikes.
+    let len = (c * c + s * s).sqrt();
+    let k = if len > 1e-6 { (2.0_f32).min(1.0 / len) } else { 2.0 };
+    (c * k, s * k)
+  }
+
+  /// Gully height in `[-1, 1]` at `dir` from the uneroded `slope` (tangent
+  /// gradient, uphill), `altitude` (`-1` foot .. `+1` top of the relief), and
+  /// `steepness` (`~1` on a typical flank). `t1` is a fallback stripe axis on flats.
+  fn gullies(
+    &self,
+    dir: Vector3<f32>,
+    t1: Vector3<f32>,
+    slope: Vector3<f32>,
+    altitude: f32,
+    steepness: f32,
+  ) -> f32 {
+    let mut target = altitude;
+    let mut mask = ease_out(steepness);
+    let slope_len = slope.norm();
+    // Straight gullies: steer by the slope's direction only.
+    let mut steer = if slope_len > 1e-9 {
+      slope / slope_len
+    } else {
+      Vector3::zeros()
+    };
+    let mut height = 0.0;
+    for octave in &self.octaves {
+      let across = dir.cross(&steer);
+      let across_len = across.norm();
+      let across = if across_len > 1e-6 {
+        across / across_len
+      } else {
+        t1
+      };
+      let (cos, sin) = Self::stripes(dir * octave.freq, across, octave.seed);
+      let value = target + (cos - target) * mask;
+      height += octave.weight * value;
+
+      // Mark this octave's crests and troughs (where its own slope vanishes) so
+      // finer octaves fade toward them instead of carving across them.
+      let rounding =
+        self.crease_rounding + (self.ridge_rounding - self.crease_rounding) * (cos * 0.5 + 0.5);
+      let own_mask = ease_out(sin.abs() / rounding.max(0.02));
+      target = value;
+      mask = pow_inv(mask, self.detail) * own_mask;
+      // Uphill side of the stripe: `d cos / d across = -sin`.
+      steer -= across * (Self::GULLY_SLOPE * sin.signum());
+    }
+    height
   }
 }
 
@@ -792,10 +1178,10 @@ struct BiomeStopLinear {
   metallic: f32,
 }
 
-/// Two-octave OpenSimplex tangent-plane domain warp on the unit sphere, used to
+/// Two-octave SuperSimplex (continuous, see [`SimplexFbm`]) tangent-plane domain warp on the unit sphere, used to
 /// twist the tier-1 plate boundaries.
 struct WarpField {
-  octaves: [OpenSimplex; 2],
+  octaves: [SuperSimplex; 2],
   freq: f64,
   strength: f32,
 }
@@ -807,7 +1193,7 @@ impl WarpField {
   /// Builds a warp with cell `size` (`4.0..=640.0`) and tangent amplitude `strength` (`0.0..=0.5`).
   fn new(seed: u32, size: f64, strength: f32) -> Self {
     Self {
-      octaves: [OpenSimplex::new(seed), OpenSimplex::new(seed.wrapping_add(1))],
+      octaves: [SuperSimplex::new(seed), SuperSimplex::new(seed.wrapping_add(1))],
       freq: SPHERE_NOISE_SPAN / size.clamp(4.0, NoiseParams::MAX_PLANET_SIZE),
       strength: strength.clamp(0.0, 0.5),
     }
@@ -844,7 +1230,8 @@ impl WarpField {
 /// (elevation, biome vertex-color, debug plate overlay, and per-biome PBR):
 ///
 /// 1. **Plate boundaries** — warped spherical Voronoi plates form the boundary mask.
-/// 2. **Boundary ridges** — ridged noise inside the mask renders bumps and holes.
+/// 2. **Boundary noise** — plain OpenSimplex fBm inside the mask renders bumps
+///    and holes; the erosion filter then carves ridges and gullies into them.
 struct TerrainSampler {
   plates: Vec<Plate>,
 
@@ -859,14 +1246,23 @@ struct TerrainSampler {
   edge_scale: Vec<f32>,
 
   // --- Tier 2: Boundary Ridges ---
-  ridged: RidgedSimplex,
+  boundary_noise: SimplexFbm,
+  /// Share of the uplift kept where the boundary noise is lowest (`r = 0`).
+  ridge_floor: f32,
+  /// Uplift added per unit of boundary noise `r`.
+  ridge_gain: f32,
   mountain_height: f32,
   rift_depth: f32,
+  erosion: Option<ErosionFilter>,
 
   amp: f64,
   stops: [BiomeStopLinear; 6],
+  /// [`TerrainParams::band_transition`].
+  band_transition: f32,
   roughness_blend: f32,
   metallic_blend: f32,
+  /// Colors the surface by plate structure (matte) instead of biomes.
+  plates_debug: bool,
 }
 
 impl TerrainSampler {
@@ -998,14 +1394,19 @@ impl TerrainSampler {
       },
       boundary_width: t.boundary_width.clamp(0.04, 0.45),
 
-      ridged: RidgedSimplex::from_noise(&t.ridge, SPHERE_NOISE_SPAN),
+      boundary_noise: SimplexFbm::from_noise(&t.ridge, SPHERE_NOISE_SPAN),
+      ridge_floor: 0.25 - 0.2 * t.ridge_contrast.clamp(0.0, 1.0),
+      ridge_gain: 0.75 + 0.65 * t.ridge_contrast.clamp(0.0, 1.0),
       mountain_height: t.mountain_height.clamp(0.0, 1.0),
       rift_depth: t.rift_depth.clamp(0.0, 1.0),
+      erosion: ErosionFilter::from_params(&t.erosion),
 
       amp: p.displacement_amp,
       stops: Self::build_surface_stops(p),
+      band_transition: p.band_transition.max(0.0),
       roughness_blend: p.roughness_blend,
       metallic_blend: p.metallic_blend,
+      plates_debug: false,
     }
   }
 
@@ -1262,7 +1663,7 @@ impl TerrainSampler {
     }
   }
 
-  /// Tier 2: plate base elevation plus ridged noise inside the boundary mask —
+  /// Tier 2: plate base elevation plus OpenSimplex fBm inside the boundary mask —
   /// bumps on convergent belts, arcs, and mid-ocean ridges; holes in rifts and
   /// trenches; a scarp texture along transform faults.
   fn boundary_height(&self, dir: Vector3<f32>, ts: &TectonicField) -> f32 {
@@ -1271,27 +1672,58 @@ impl TerrainSampler {
     if !has_boundary {
       return ts.base_elev;
     }
-    let r = self.ridged.sample(dir);
-    let bumps = ts.uplift * (0.25 + 0.75 * r) + ts.shoulder_uplift;
+    let r = self.boundary_noise.sample(dir);
+    let bumps = ts.uplift * (self.ridge_floor + self.ridge_gain * r) + ts.shoulder_uplift;
     let holes = ts.rift_carve * (0.35 + 0.65 * r);
     let fault = ts.transform_weight * 0.12 * self.mountain_height * (r - 0.45);
     ts.base_elev + bumps - holes + fault
   }
 
+  /// [`Self::boundary_height`] at `dir`, evaluating its tectonic field.
+  fn uneroded_height(&self, dir: Vector3<f32>) -> f32 {
+    self.boundary_height(dir, &self.eval_tectonic_field(dir))
+  }
+
+  /// Carves [`ErosionFilter`] gullies into the boundary relief of height `h`
+  /// (from field `ts` at `dir`). The filter needs the slope, taken by finite
+  /// differences of the uneroded height; gully depth follows the local relief,
+  /// so plate interiors stay untouched.
+  fn eroded_height(&self, dir: Vector3<f32>, ts: &TectonicField, h: f32) -> f32 {
+    let Some(erosion) = &self.erosion else {
+      return h;
+    };
+    let relief = ts.uplift + ts.shoulder_uplift + ts.rift_carve;
+    if relief < 1e-4 {
+      return h;
+    }
+    let (t1, t2) = tangent_frame(dir);
+    let step = erosion.slope_step;
+    let h1 = self.uneroded_height((dir + t1 * step).normalize());
+    let h2 = self.uneroded_height((dir + t2 * step).normalize());
+    let slope = (t1 * (h1 - h) + t2 * (h2 - h)) / step;
+    // Fade target: -1 at the foot of the relief (or a rift floor), +1 at its top.
+    let altitude = ((h - ts.base_elev + ts.rift_carve) / relief).clamp(0.0, 1.0) * 2.0 - 1.0;
+    // Steepness relative to a boundary belt's own flank (rise `relief` over `boundary_width`).
+    let steepness = slope.norm() * self.boundary_width / relief;
+    h + erosion.strength * relief * erosion.gullies(dir, t1, slope, altitude, steepness)
+  }
+
   /// Evaluates the normalized soft-clamped terrain elevation in `(-1.0, 1.0)` at `dir`
-  /// by running both tiers in order: boundary mask → boundary ridges.
+  /// by running both tiers in order: boundary mask → boundary ridges → erosion.
   fn evaluate_height(&self, dir: Vector3<f32>) -> f32 {
     self.height_from_field(dir, &self.eval_tectonic_field(dir))
   }
 
   /// [`Self::evaluate_height`] from an already evaluated tectonic field `ts` at `dir`.
   fn height_from_field(&self, dir: Vector3<f32>, ts: &TectonicField) -> f32 {
-    (self.boundary_height(dir, ts) * 1.15).tanh()
+    let h = self.boundary_height(dir, ts);
+    (self.eroded_height(dir, ts, h) * 1.15).tanh()
   }
 
   /// Evaluates the linear-RGB debug overlay color at `dir`: per-plate muted
   /// tints by crust type (green land, blue ocean), plus White (convergent),
   /// Teal (divergent), and Red (transform) tectonic seam highlights.
+  #[cfg(test)]
   fn debug_color(&self, dir: Vector3<f32>) -> [f32; 3] {
     self.debug_color_from_field(&self.eval_tectonic_field(dir))
   }
@@ -1350,12 +1782,27 @@ impl TerrainSampler {
     }
   }
 
-  /// Evaluates `(linear_rgb, [roughness, metallic])` across the sorted biome
-  /// `stops` at elevation percentage `altitude`, applying `roughness_blend` and
-  /// `metallic_blend` contrast shaping to the PBR channels.
+  /// [`Self::biome_surface_banded`] blending linearly across every gap.
+  #[cfg(test)]
   fn biome_surface(
     stops: &[BiomeStopLinear; 6],
     altitude: f32,
+    roughness_blend: f32,
+    metallic_blend: f32,
+  ) -> ([f32; 3], [f32; 2]) {
+    Self::biome_surface_banded(stops, altitude, TerrainParams::LINEAR_BANDS, roughness_blend, metallic_blend)
+  }
+
+  /// Evaluates `(linear_rgb, [roughness, metallic])` across the sorted biome
+  /// `stops` at elevation percentage `altitude`. Between two land stops the
+  /// lower band holds until `transition` (% of Strength) below the upper stop,
+  /// then blends into it; gaps ending at or below sea level blend linearly (a
+  /// depth fade). `roughness_blend` and `metallic_blend` shape the PBR channels'
+  /// part of that blend.
+  fn biome_surface_banded(
+    stops: &[BiomeStopLinear; 6],
+    altitude: f32,
+    transition: f32,
     roughness_blend: f32,
     metallic_blend: f32,
   ) -> ([f32; 3], [f32; 2]) {
@@ -1366,8 +1813,13 @@ impl TerrainSampler {
       let s0 = window[0];
       let s1 = window[1];
       if altitude <= s1.altitude {
-        let span = (s1.altitude - s0.altitude).max(1e-5);
-        let t = ((altitude - s0.altitude) / span).clamp(0., 1.);
+        let start = if s1.altitude > 0.0 {
+          s0.altitude.max(s1.altitude - transition)
+        } else {
+          s0.altitude
+        };
+        let span = (s1.altitude - start).max(1e-5);
+        let t = ((altitude - start) / span).clamp(0., 1.);
         let color = [
           s0.color[0] + (s1.color[0] - s0.color[0]) * t,
           s0.color[1] + (s1.color[1] - s0.color[1]) * t,
@@ -1393,10 +1845,16 @@ impl SurfaceSampler for TerrainSampler {
 
   fn sample(&self, dir: Vector3<f32>) -> (f32, [f32; 3], [f32; 2]) {
     let max_disp = (Planet::RADIUS as f64 * self.amp) as f32;
-    let radius = (Planet::RADIUS + self.evaluate_height(dir) * max_disp).max(1.0);
-    let (color, pbr) = Self::biome_surface(
+    let ts = self.eval_tectonic_field(dir);
+    let radius = (Planet::RADIUS + self.height_from_field(dir, &ts) * max_disp).max(1.0);
+    if self.plates_debug {
+      // Matte, so glossy biome roughness does not wash plate colors out.
+      return (radius, self.debug_color_from_field(&ts), [0.92, 0.0]);
+    }
+    let (color, pbr) = Self::biome_surface_banded(
       &self.stops,
       Self::elevation_percent(radius, max_disp),
+      self.band_transition,
       self.roughness_blend,
       self.metallic_blend,
     );
@@ -1405,25 +1863,22 @@ impl SurfaceSampler for TerrainSampler {
 }
 
 /// High-frequency, low-depth ocean wave sampler on the unit sphere driven by
-/// [`Fbm<OpenSimplex>`] with a uniform solid blue albedo.
+/// [`Fbm<OpenSimplex>`] with a uniform [`WaterParams::color`] albedo.
 struct WaterSampler {
   noise: Fbm<OpenSimplex>,
   amp_norm: f64,
   amp: f64,
+  color: [f32; 3],
 }
 
 impl WaterSampler {
-  /// Solid ocean blue albedo (linear RGB), tuned so subtle alpha blending over
-  /// the green-brown lowland seabed yields an aqua-blue tint near coastlines
-  /// and rich deep blue over deeper/shadowed seabed.
-  const COLOR: [f32; 3] = [0.015, 0.16, 0.48];
-
   fn from_params(p: &WaterParams) -> Self {
     let (noise, amp_norm) = p.displacement.build_fbm(SPHERE_NOISE_SPAN);
     Self {
       noise,
       amp_norm,
       amp: p.displacement_amp,
+      color: p.linear_color(),
     }
   }
 }
@@ -1433,7 +1888,7 @@ impl SurfaceSampler for WaterSampler {
     let n = self.noise.get([dir.x as f64, dir.y as f64, dir.z as f64]) / self.amp_norm;
     let disp = (self.amp * n) as f32;
     let radius = (Planet::RADIUS * (1. + disp)).max(1.0);
-    (radius, Self::COLOR, [1.0, 1.0])
+    (radius, self.color, [1.0, 1.0])
   }
 }
 
@@ -1444,551 +1899,270 @@ impl SurfaceSampler for WaterSampler {
 /// `strength = 0.0` yields uniform white (untouched base color), while higher
 /// values introduce organic light/dark patches.
 fn generate_albedo_map(size: u32, params: &NoiseParams, strength: f32) -> TextureSource {
-  use std::f64::consts::TAU;
-  let n = size as usize;
-  let (fbm, amp_norm) = params.build_fbm(Planet::NORMAL_MAP_SIZE as f64);
-  let mut pixels = vec![0u8; n * n * 4];
-  let inv = 1. / size as f64;
-  let r = 1. / TAU;
-  let s = strength.clamp(0., 1.);
-
-  for y in 0..n {
-    let av = TAU * (y as f64 * inv);
-    let (sv, cv) = av.sin_cos();
-    for x in 0..n {
-      let au = TAU * (x as f64 * inv);
-      let (su, cu) = au.sin_cos();
-      let v = (fbm.get([r * cu, r * su, r * cv, r * sv]) / amp_norm) as f32;
-      // Neutral grayscale lighten/darken multiplier: 1.0 when strength == 0.
-      let lum = (1.0 - 0.45 * s + 0.45 * s * v).clamp(0.15, 1.0);
-      let c = (lum * 255.).round() as u8;
-
-      let idx = (y * n + x) * 4;
-      pixels[idx] = c;
-      pixels[idx + 1] = c;
-      pixels[idx + 2] = c;
-      pixels[idx + 3] = 255;
-    }
-  }
-
-  TextureSource::Rgba {
-    width: size,
-    height: size,
-    pixels: Rc::from(pixels),
-  }
+  let mut job = AlbedoJob::new(size, params, strength);
+  job.advance(f64::INFINITY);
+  job.finish()
 }
 
-/// Converts an indexed smooth-shaded mesh into an unshared flat-shaded mesh
-/// with crisp per-triangle geometric normals.
-#[allow(clippy::type_complexity)]
-fn flatten_mesh(
-  geo: &Geometry,
-  colors: &[[f32; 3]],
-  pbr: &[[f32; 2]],
-  uvs: &[[f32; 2]],
-) -> (Geometry, Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<[f32; 2]>) {
-  let count = geo.indices.len();
-  let mut vertices = Vec::with_capacity(count);
-  let mut normals = Vec::with_capacity(count);
-  let mut tangents = Vec::with_capacity(count);
-  let mut indices = Vec::with_capacity(count);
-  let mut out_colors = Vec::with_capacity(count);
-  let mut out_pbr = Vec::with_capacity(count);
-  let mut out_uvs = Vec::with_capacity(count);
-
-  for tri in geo.indices.chunks_exact(3) {
-    let i0 = tri[0] as usize;
-    let i1 = tri[1] as usize;
-    let i2 = tri[2] as usize;
-    let p0 = Vector3::from(geo.vertices[i0]);
-    let p1 = Vector3::from(geo.vertices[i1]);
-    let p2 = Vector3::from(geo.vertices[i2]);
-    let raw = (p1 - p0).cross(&(p2 - p0));
-    let n = if raw.norm_squared() > 1e-12 {
-      let u = raw.normalize();
-      [u.x, u.y, u.z]
-    } else {
-      geo.normals[i0]
-    };
-    let base = vertices.len() as u32;
-    for idx in [i0, i1, i2] {
-      vertices.push(geo.vertices[idx]);
-      normals.push(n);
-      tangents.push(geo.tangents[idx]);
-      out_colors.push(colors[idx]);
-      out_pbr.push(pbr[idx]);
-      out_uvs.push(uvs[idx]);
-    }
-    indices.extend_from_slice(&[base, base + 1, base + 2]);
-  }
-
-  (
-    Geometry {
-      vertices,
-      normals,
-      tangents,
-      indices,
-    },
-    out_colors,
-    out_pbr,
-    out_uvs,
-  )
+/// Albedo map generation that can be spread across frames, a row at a time
+/// (see [`generate_albedo_map`]).
+struct AlbedoJob {
+  fbm: Fbm<OpenSimplex>,
+  amp_norm: f64,
+  strength: f32,
+  size: usize,
+  pixels: Vec<u8>,
+  next_row: usize,
 }
 
-/// Precomputed unit-sphere icosphere topology (`20 × 4^S` triangles) with
-/// seamless per-root-face tangent frames and base UVs, used for the water
-/// (`S=4`) and land (`S=6`) spheres in [`PlanetPreview`].
-struct PreviewSphereTemplate {
-  dirs: Vec<Vector3<f32>>,
-  tangents: Vec<[f32; 4]>,
-  unit_uvs: Vec<[f32; 2]>,
-  indices: Vec<u32>,
-}
-
-impl PreviewSphereTemplate {
-  /// Builds an `S = subdivisions` icosphere template (`20 × 4^subdivisions` triangles).
-  fn new(subdivisions: usize) -> Self {
-    let ico = Geometry::from_genmesh(&IcoSphere::new());
-    let n = 1usize << subdivisions;
-    let verts_per_face = (n + 1) * (n + 2) / 2;
-    let tris_per_face = n * n;
-    let mut dirs = Vec::with_capacity(20 * verts_per_face);
-    let mut tangents = Vec::with_capacity(20 * verts_per_face);
-    let mut unit_uvs = Vec::with_capacity(20 * verts_per_face);
-    let mut indices = Vec::with_capacity(20 * tris_per_face * 3);
-    let inv_n = 1. / n as f32;
-
-    for tri in ico.indices.chunks_exact(3) {
-      let [a, b, c] =
-        [tri[0], tri[1], tri[2]].map(|idx| Vector3::from(ico.vertices[idx as usize]).normalize());
-      let [u_axis, v_axis] = QuadNode::root_uv_axes([a, b, c]);
-      let tangent = [u_axis.x, u_axis.y, u_axis.z, 1.];
-      let mut row_starts = Vec::with_capacity(n + 1);
-
-      for i in 0..=n {
-        row_starts.push(dirs.len() as u32);
-        let wc = i as f32 * inv_n;
-        for j in 0..=(n - i) {
-          let wb = j as f32 * inv_n;
-          let wa = (n - i - j) as f32 * inv_n;
-          let dir = (a * wa + b * wb + c * wc).normalize();
-          dirs.push(dir);
-          tangents.push(tangent);
-          unit_uvs.push([dir.dot(&u_axis), dir.dot(&v_axis)]);
-        }
-      }
-
-      for i in 0..n {
-        let r0 = row_starts[i];
-        let r1 = row_starts[i + 1];
-        let count = n - i;
-        for j in 0..count {
-          let ju = j as u32;
-          let v00 = r0 + ju;
-          let v01 = v00 + 1;
-          let v10 = r1 + ju;
-          indices.extend_from_slice(&[v00, v01, v10]);
-          if j + 1 < count {
-            let v11 = r1 + ju + 1;
-            indices.extend_from_slice(&[v01, v11, v10]);
-          }
-        }
-      }
-    }
-
+impl AlbedoJob {
+  fn new(size: u32, params: &NoiseParams, strength: f32) -> Self {
+    let n = size as usize;
+    let (fbm, amp_norm) = params.build_fbm(Planet::NORMAL_MAP_SIZE as f64);
     Self {
-      dirs,
-      tangents,
-      unit_uvs,
-      indices,
+      fbm,
+      amp_norm,
+      strength: strength.clamp(0., 1.),
+      size: n,
+      pixels: vec![0u8; n * n * 4],
+      next_row: 0,
     }
   }
 
-  /// Displaces this template using `sampler`, producing smooth analytic normals,
-  /// per-vertex linear RGB colors, and per-vertex `[roughness, metallic]`.
-  #[allow(clippy::type_complexity)]
-  fn sample<S: SurfaceSampler>(&self, sampler: &S) -> (Geometry, Vec<[f32; 3]>, Vec<[f32; 2]>) {
-    let count = self.dirs.len();
-    let mut vertices = Vec::with_capacity(count);
-    let mut normals = Vec::with_capacity(count);
-    let mut colors = Vec::with_capacity(count);
-    let mut pbr = Vec::with_capacity(count);
-    for &dir in &self.dirs {
-      let (r, color, surf) = sampler.sample(dir);
-      let p = dir * r;
-      vertices.push([p.x, p.y, p.z]);
-      normals.push(sampler.normal(dir, r));
-      colors.push(color);
-      pbr.push(surf);
+  /// Generates rows until `deadline` (ms, see `now_ms`); `true` once complete.
+  fn advance(&mut self, deadline: f64) -> bool {
+    use std::f64::consts::TAU;
+    let n = self.size;
+    let inv = 1. / n as f64;
+    let r = 1. / TAU;
+    let s = self.strength;
+    while self.next_row < n {
+      let y = self.next_row;
+      let av = TAU * (y as f64 * inv);
+      let (sv, cv) = av.sin_cos();
+      for x in 0..n {
+        let au = TAU * (x as f64 * inv);
+        let (su, cu) = au.sin_cos();
+        let v = (self.fbm.get([r * cu, r * su, r * cv, r * sv]) / self.amp_norm) as f32;
+        // Neutral grayscale lighten/darken multiplier: 1.0 when strength == 0.
+        let lum = (1.0 - 0.45 * s + 0.45 * s * v).clamp(0.15, 1.0);
+        let c = (lum * 255.).round() as u8;
+        let idx = (y * n + x) * 4;
+        self.pixels[idx..idx + 4].copy_from_slice(&[c, c, c, 255]);
+      }
+      self.next_row += 1;
+      if now_ms() >= deadline {
+        break;
+      }
     }
-    let geometry = Geometry {
-      vertices,
-      normals,
-      tangents: self.tangents.clone(),
-      indices: self.indices.clone(),
-    };
-    (geometry, colors, pbr)
+    self.next_row >= n
   }
 
-  /// Like [`Self::sample`] but samples each vertex once and derives smooth
-  /// normals from the displaced mesh (much cheaper at high subdivision).
-  #[allow(clippy::type_complexity)]
-  fn sample_with_mesh_normals<S: SurfaceSampler>(
-    &self,
-    sampler: &S,
-  ) -> (Geometry, Vec<[f32; 3]>, Vec<[f32; 2]>) {
-    let count = self.dirs.len();
-    let mut vertices = Vec::with_capacity(count);
-    let mut colors = Vec::with_capacity(count);
-    let mut pbr = Vec::with_capacity(count);
-    for &dir in &self.dirs {
-      let (r, color, surf) = sampler.sample(dir);
-      let p = dir * r;
-      vertices.push([p.x, p.y, p.z]);
-      colors.push(color);
-      pbr.push(surf);
+  /// The finished (or partially generated, if called early) texture.
+  fn finish(mut self) -> TextureSource {
+    if self.next_row < self.size {
+      self.advance(f64::INFINITY);
     }
-    let normals = mesh_normals(&vertices, &self.indices);
-    let geometry = Geometry {
-      vertices,
-      normals,
-      tangents: self.tangents.clone(),
-      indices: self.indices.clone(),
-    };
-    (geometry, colors, pbr)
-  }
-
-  /// Samples tectonic debug vertex colors (`plates + Red/Blue/Yellow seams`)
-  /// across the sphere directions without modifying geometry or normals.
-  fn sample_debug_colors(&self, sampler: &TerrainSampler) -> Vec<[f32; 3]> {
-    self
-      .dirs
-      .iter()
-      .map(|&dir| sampler.debug_color(dir))
-      .collect()
-  }
-
-  /// Scales unit UVs by `uv_scale`.
-  fn scaled_uvs(&self, uv_scale: f32) -> Vec<[f32; 2]> {
-    self
-      .unit_uvs
-      .iter()
-      .map(|&[u, v]| [u * uv_scale, v * uv_scale])
-      .collect()
+    TextureSource::Rgba {
+      width: self.size as u32,
+      height: self.size as u32,
+      pixels: Rc::from(self.pixels),
+    }
   }
 }
 
-/// Area-weighted smooth vertex normals of an indexed triangle mesh.
-fn mesh_normals(vertices: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
-  let mut acc = vec![Vector3::<f32>::zeros(); vertices.len()];
-  for tri in indices.chunks_exact(3) {
-    let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| Vector3::from(vertices[i as usize]));
-    // Unnormalized cross product: weights each face by its area.
-    let n = (b - a).cross(&(c - a));
-    for &i in tri {
-      acc[i as usize] += n;
-    }
-  }
-  acc
-    .into_iter()
-    .zip(vertices)
-    .map(|(n, v)| {
-      let n = if n.norm_squared() > 1e-20 { n.normalize() } else { Vector3::from(*v).normalize() };
-      [n.x, n.y, n.z]
-    })
-    .collect()
+/// Where a [`Planet`] is shown, which sets its quadtree tuning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanetMode {
+  /// World Builder: viewed from the orbit camera ([`LodMode::Orbit`], horizon
+  /// culling); no colliders.
+  Builder,
+  /// The launch camera flight down to the shuttle: builder tuning (so detail
+  /// follows the descending camera smoothly), but new land patches get
+  /// colliders, ready for gameplay.
+  Arrival,
+  /// Gameplay: detail concentrates around the player; terrain has colliders.
+  Game,
 }
 
-/// World Builder preview rendered as two fixed icospheres instead of the
-/// gameplay quadtree: water at `S=4` (`5,120` triangles) and land at `S=6`
-/// (`81,920` triangles).
+/// World Builder view of the planet: the same land and water quadtrees as
+/// gameplay ([`Planet`] in builder mode), built at startup and refined
+/// around the orbit camera.
 ///
-/// Supports staged visibility (`Water` shows only water; `Terrain` adds
-/// terrain alongside water) and caches displaced geometry + textures so
-/// material tweaks and the tectonic plate debug overlay update instantaneously
-/// without re-sampling displacement. Land is sampled once per vertex with
-/// mesh-derived normals, and flat shading is derived per pixel in the shader,
-/// so neither sphere duplicates vertices per face.
+/// Showing or hiding a layer stashes its patches, so stage switches are
+/// instant. A settings change resamples the affected layer in place within the
+/// frame budget (the old surface stays until replaced); albedo noise changes
+/// regenerate the albedo texture a few rows per frame first. Smooth frames
+/// take priority over how fast a change appears.
 pub struct PlanetPreview {
-  /// `S=4` water sphere.
-  template: PreviewSphereTemplate,
-  /// `S=6` land sphere, built on first use.
-  land_template: Option<PreviewSphereTemplate>,
   params: PlanetParams,
   show_plates_debug: bool,
-  water_geo: Option<(Geometry, Vec<[f32; 3]>, Vec<[f32; 2]>)>,
-  water_visible: bool,
-  stashed_water: Option<Group>,
-  land_albedo: Option<TextureSource>,
-  land_geo: Option<(Geometry, Vec<[f32; 3]>, Vec<[f32; 2]>)>,
-  land_debug_colors: Option<Vec<[f32; 3]>>,
-  land_visible: bool,
-  stashed_land: Option<Group>,
+  planet: Planet,
+  land_albedo: TextureSource,
+  /// Albedo texture being generated across frames.
+  albedo_job: Option<AlbedoJob>,
+  /// Land settings changed and not yet resampled (waiting for the albedo
+  /// texture, or for the last resample's patches to land).
+  terrain_pending: bool,
+  /// Water settings changed and not yet resampled.
+  water_pending: bool,
+  /// When (ms) each layer was last resampled: land, water.
+  last_resample_ms: [f64; 2],
 }
 
 impl PlanetPreview {
-  /// Scene node id of the preview land icosphere.
-  pub const LAND_NODE: &'static str = "preview_land";
-  /// Scene node id of the preview water icosphere.
-  pub const WATER_NODE: &'static str = "preview_water";
-  /// Subdivision level of the water icosphere (`20 × 4⁴ = 5,120` triangles).
-  pub const SUBDIVISIONS: usize = 4;
-  /// Subdivision level of the land icosphere (`20 × 4⁶ = 81,920` triangles).
-  pub const LAND_SUBDIVISIONS: usize = 6;
+  /// Time (ms) per frame spent generating a new albedo texture.
+  const ALBEDO_BUDGET_MS: f64 = 2.0;
+  /// Least time (ms) between resamples of a layer. A slider fires every
+  /// frame while dragged, and each resample discards the patches still being
+  /// built for the last one: without a pause nothing would ever land (slow
+  /// settings like erosion froze the surface until the drag ended).
+  const RESAMPLE_INTERVAL_MS: f64 = 250.0;
 
-  /// Creates the preview starting in `Water` mode (only water mounted in
-  /// `scene`; terrain is built lazily when entering `Terrain` mode).
-  pub fn new(scene: &mut Scene, renderer: &Renderer, params: &PlanetParams) -> Self {
-    let template = PreviewSphereTemplate::new(Self::SUBDIVISIONS);
-    let mut preview = Self {
-      template,
-      land_template: None,
+  /// Builds the builder planet for `params`. Nothing is in the scene yet:
+  /// call [`Self::preload_water`] and [`Self::preload_land`] before the first
+  /// [`Self::update`].
+  pub fn new(params: &PlanetParams) -> Self {
+    let t = &params.terrain;
+    let land_albedo = generate_albedo_map(Planet::NORMAL_MAP_SIZE, &t.albedo_noise, t.albedo_strength);
+    let planet = Planet::build(params, land_albedo.clone(), PlanetMode::Builder, false);
+    Self {
       params: params.clone(),
       show_plates_debug: false,
-      water_geo: None,
-      water_visible: true,
-      stashed_water: None,
-      land_albedo: None,
-      land_geo: None,
-      land_debug_colors: None,
-      land_visible: false,
-      stashed_land: None,
-    };
-    preview.rebuild_water(scene, renderer, true);
-    preview
-  }
-
-  /// Shows or hides the `S=4` water icosphere, stashing its detached [`Group`]
-  /// when hidden so toggling modes is instant.
-  pub fn set_water_visible(&mut self, scene: &mut Scene, renderer: &Renderer, visible: bool) {
-    if visible == self.water_visible {
-      return;
-    }
-    self.water_visible = visible;
-    if visible {
-      if let Some(group) = self.stashed_water.take() {
-        let _ = scene.add_group(group);
-      } else {
-        let needs_geo = self.water_geo.is_none();
-        self.rebuild_water(scene, renderer, needs_geo);
-      }
-    } else {
-      self.stashed_water = scene.take_group(Self::WATER_NODE);
+      planet,
+      land_albedo,
+      albedo_job: None,
+      terrain_pending: false,
+      water_pending: false,
+      last_resample_ms: [f64::NEG_INFINITY; 2],
     }
   }
 
-  /// Shows or hides the `S=6` terrain icosphere, building its textures and
-  /// geometry lazily on first entry into `Terrain` mode and stashing its
-  /// detached [`Group`] when returning to `Water` mode.
-  pub fn set_terrain_visible(&mut self, scene: &mut Scene, renderer: &Renderer, visible: bool) {
-    if visible == self.land_visible {
-      return;
-    }
-    self.land_visible = visible;
-    if visible {
-      if let Some(group) = self.stashed_land.take() {
-        let _ = scene.add_group(group);
-      } else {
-        self.ensure_land_textures();
-        let needs_geo = self.land_geo.is_none();
-        self.rebuild_land(scene, renderer, needs_geo);
-      }
-    } else {
-      self.stashed_land = scene.take_group(Self::LAND_NODE);
-    }
-  }
-
-  /// Incrementally applies updated [`PlanetParams`] and `show_plates_debug`
-  /// toggle, rebuilding only dirty textures or displaced icospheres.
-  pub fn sync(
+  /// Builds the water, refined around `focus_points` (the camera).
+  pub fn preload_water(
     &mut self,
     scene: &mut Scene,
     renderer: &Renderer,
-    next: &PlanetParams,
-    show_plates_debug: bool,
+    focus_points: &[Vector3<f32>],
   ) {
+    self.planet.water.preload(scene, renderer, focus_points);
+  }
+
+  /// Builds the land, refined around `focus_points` (the camera).
+  pub fn preload_land(
+    &mut self,
+    scene: &mut Scene,
+    renderer: &Renderer,
+    focus_points: &[Vector3<f32>],
+  ) {
+    self.planet.terrain.preload(scene, renderer, focus_points);
+  }
+
+  /// Shows or hides the water.
+  pub fn set_water_visible(&mut self, scene: &mut Scene, visible: bool) {
+    self.planet.water.set_visible(scene, visible);
+  }
+
+  /// Shows or hides the land.
+  pub fn set_terrain_visible(&mut self, scene: &mut Scene, visible: bool) {
+    self.planet.terrain.set_visible(scene, visible);
+  }
+
+  /// Applies updated [`PlanetParams`] and the plate debug toggle. Nothing is
+  /// rebuilt here: changed layers are marked for in-place resampling by
+  /// [`Self::update`].
+  pub fn sync(&mut self, next: &PlanetParams, show_plates_debug: bool) {
     if next == &self.params && show_plates_debug == self.show_plates_debug {
       return;
     }
-
     let water_changed = next.water != self.params.water;
-    let water_disp_dirty = next.water.displacement != self.params.water.displacement
-      || next.water.displacement_amp != self.params.water.displacement_amp;
-
-    let debug_changed = show_plates_debug != self.show_plates_debug;
-    let land_changed = next.terrain != self.params.terrain || debug_changed;
-    let tectonics_dirty = next.terrain.tectonics != self.params.terrain.tectonics;
-    let land_disp_dirty =
-      tectonics_dirty || next.terrain.displacement_amp != self.params.terrain.displacement_amp;
-    let land_surface_dirty = next.terrain.palette != self.params.terrain.palette
-      || next.terrain.roughness_blend != self.params.terrain.roughness_blend
-      || next.terrain.metallic_blend != self.params.terrain.metallic_blend
-      || next.terrain.roughness_layered != self.params.terrain.roughness_layered
-      || next.terrain.roughness != self.params.terrain.roughness
-      || next.terrain.metallic_layered != self.params.terrain.metallic_layered
-      || next.terrain.metallic != self.params.terrain.metallic;
+    let land_changed =
+      next.terrain != self.params.terrain || show_plates_debug != self.show_plates_debug;
     let albedo_dirty = next.terrain.albedo_noise != self.params.terrain.albedo_noise
       || next.terrain.albedo_strength != self.params.terrain.albedo_strength;
-
     self.params = next.clone();
     self.show_plates_debug = show_plates_debug;
 
     if water_changed {
-      self.stashed_water = None;
-      if water_disp_dirty {
-        self.water_geo = None;
-      }
-      if self.water_visible {
-        self.rebuild_water(scene, renderer, water_disp_dirty || self.water_geo.is_none());
-      }
+      self.water_pending = true;
     }
-
+    if albedo_dirty {
+      let t = &self.params.terrain;
+      self.albedo_job = Some(AlbedoJob::new(Planet::NORMAL_MAP_SIZE, &t.albedo_noise, t.albedo_strength));
+    }
     if land_changed {
-      if albedo_dirty && self.land_albedo.is_some() {
-        let t = &self.params.terrain;
-        self.land_albedo = Some(generate_albedo_map(
-          Planet::NORMAL_MAP_SIZE,
-          &t.albedo_noise,
-          t.albedo_strength,
-        ));
-      }
-      self.stashed_land = None;
-      if tectonics_dirty {
-        self.land_debug_colors = None;
-      }
-      if land_disp_dirty {
-        self.land_geo = None;
-      } else if land_surface_dirty {
-        // Fast path: re-evaluate biome colors & per-biome PBR on cached vertices
-        // without re-running displacement noise.
-        if let Some((geo, colors, pbr)) = self.land_geo.as_mut() {
-          let t = &self.params.terrain;
-          let stops = TerrainSampler::build_surface_stops(t);
-          let max_disp = (Planet::RADIUS as f64 * t.displacement_amp) as f32;
-          for ((v, c), surf) in geo
-            .vertices
-            .iter()
-            .zip(colors.iter_mut())
-            .zip(pbr.iter_mut())
-          {
-            let r = Vector3::from(*v).norm();
-            let elev = TerrainSampler::elevation_percent(r, max_disp);
-            let (col, pbr_val) =
-              TerrainSampler::biome_surface(&stops, elev, t.roughness_blend, t.metallic_blend);
-            *c = col;
-            *surf = pbr_val;
-          }
+      self.terrain_pending = true;
+    }
+  }
+
+  /// Advances any albedo regeneration, starts a land resample once its inputs
+  /// are ready, and refines both layers around `focus_points` within the frame budget.
+  pub fn update(&mut self, scene: &mut Scene, renderer: &Renderer, focus_points: &[Vector3<f32>]) {
+    if let Some(job) = self.albedo_job.as_mut() {
+      if job.advance(now_ms() + Self::ALBEDO_BUDGET_MS) {
+        if let Some(job) = self.albedo_job.take() {
+          self.land_albedo = job.finish();
         }
       }
-      if self.land_visible {
-        self.ensure_land_textures();
-        self.rebuild_land(scene, renderer, land_disp_dirty || self.land_geo.is_none());
-      }
     }
+    let now = now_ms();
+    let due = |last: f64| now - last >= Self::RESAMPLE_INTERVAL_MS;
+    if self.water_pending && due(self.last_resample_ms[1]) {
+      self.water_pending = false;
+      self.last_resample_ms[1] = now;
+      let w = &self.params.water;
+      self.planet.water.resample(
+        WaterSampler::from_params(w),
+        Planet::water_spec(w),
+        Planet::water_config(w, PlanetMode::Builder),
+      );
+    }
+    if self.terrain_pending && self.albedo_job.is_none() && due(self.last_resample_ms[0]) {
+      self.terrain_pending = false;
+      self.last_resample_ms[0] = now;
+      let t = &self.params.terrain;
+      let debug = self.show_plates_debug;
+      self.planet.terrain.resample(
+        Planet::terrain_sampler(t, debug),
+        Planet::terrain_spec(t, debug),
+        Planet::terrain_config(t, self.land_albedo.clone(), PlanetMode::Builder, debug),
+      );
+    }
+    self.planet.update(scene, renderer, focus_points);
   }
 
-  /// Removes both preview spheres from `scene` and converts this preview
-  /// into a gameplay quadtree [`Planet`], reusing the already-generated albedo texture.
+  /// Hands the planet over for the launch camera flight ([`PlanetMode::Arrival`]):
+  /// both layers become visible and keep their patches. Only land still
+  /// showing the plate debug view or awaiting a settings change is resampled.
+  /// Switch to [`PlanetMode::Game`] with [`Planet::set_mode`] once the flight lands.
   pub fn into_planet(mut self, scene: &mut Scene) -> Planet {
-    let _ = scene.take_group(Self::LAND_NODE);
-    let _ = scene.take_group(Self::WATER_NODE);
-    self.ensure_land_textures();
-    Planet::from_params_with_textures(
-      &self.params,
-      self.land_albedo.unwrap(),
-    )
-  }
-
-  fn ensure_land_textures(&mut self) {
+    let albedo_changed = self.albedo_job.is_some();
+    if let Some(job) = self.albedo_job.take() {
+      self.land_albedo = job.finish();
+    }
     let t = &self.params.terrain;
-    if self.land_albedo.is_none() {
-      self.land_albedo = Some(generate_albedo_map(
-        Planet::NORMAL_MAP_SIZE,
-        &t.albedo_noise,
-        t.albedo_strength,
-      ));
+    let mut planet = self.planet;
+    planet.terrain.set_visible(scene, true);
+    planet.water.set_visible(scene, true);
+    if self.water_pending {
+      let w = &self.params.water;
+      planet.water.resample(
+        WaterSampler::from_params(w),
+        Planet::water_spec(w),
+        Planet::water_config(w, PlanetMode::Builder),
+      );
     }
+    if self.show_plates_debug || self.terrain_pending || albedo_changed {
+      planet.terrain.resample(
+        Planet::terrain_sampler(t, false),
+        Planet::terrain_spec(t, false),
+        Planet::terrain_config(t, self.land_albedo, PlanetMode::Builder, false),
+      );
+    }
+    planet.set_mode(PlanetMode::Arrival);
+    planet
   }
 
-  fn rebuild_land(&mut self, scene: &mut Scene, renderer: &Renderer, resample_geo: bool) {
-    let _ = scene.take_group(Self::LAND_NODE);
-    let t = &self.params.terrain;
-    let template = self
-      .land_template
-      .get_or_insert_with(|| PreviewSphereTemplate::new(Self::LAND_SUBDIVISIONS));
-    let mut cached_sampler: Option<TerrainSampler> = None;
-    if resample_geo || self.land_geo.is_none() {
-      let sampler = TerrainSampler::from_params(t);
-      self.land_geo = Some(template.sample_with_mesh_normals(&sampler));
-      self.land_debug_colors = None;
-      cached_sampler = Some(sampler);
-    }
-    if self.show_plates_debug && self.land_debug_colors.is_none() {
-      let sampler = cached_sampler.unwrap_or_else(|| TerrainSampler::from_params(t));
-      self.land_debug_colors = Some(template.sample_debug_colors(&sampler));
-    }
-    let (geo, biome_colors, pbr) = self.land_geo.as_ref().unwrap();
-    let colors = if self.show_plates_debug {
-      self.land_debug_colors.as_ref().unwrap()
-    } else {
-      biome_colors
-    };
-    // Keep the debug plate view matte and free of micro-normal glare so
-    // glossy snowcap roughness does not wash plate colors out to white.
-    let (final_pbr, final_bump) = if self.show_plates_debug {
-      (vec![[0.92, 0.0]; pbr.len()], ProceduralBump::NONE)
-    } else {
-      (pbr.clone(), t.effective_bump())
-    };
-    let mut material = Material::vertex_color(colors.clone())
-      .with_vertex_pbr(final_pbr)
-      .with_uvs(template.scaled_uvs(t.uv_scale))
-      .with_bump(final_bump)
-      .with_flat_normals(t.flat_shading)
-      .with_metallic(1.0)
-      .with_roughness(1.0)
-      .with_triplanar(t.uv_scale / Planet::RADIUS);
-    if !self.show_plates_debug && t.albedo_enabled {
-      material = material.with_base_color_texture(self.land_albedo.as_ref().unwrap().clone());
-    }
-    let mesh = Mesh::new_solid(renderer, geo, &material);
-    let group = Group::new(Self::LAND_NODE)
-      .with_mesh(mesh)
-      .with_transform(Similarity3::from_parts(
-        Translation3::from(Planet::CENTER),
-        UnitQuaternion::identity(),
-        1.,
-      ));
-    let _ = scene.add_group(group);
-  }
-
-  fn rebuild_water(&mut self, scene: &mut Scene, renderer: &Renderer, resample_geo: bool) {
-    let _ = scene.take_group(Self::WATER_NODE);
-    let w = &self.params.water;
-    if resample_geo || self.water_geo.is_none() {
-      let sampler = WaterSampler::from_params(w);
-      self.water_geo = Some(self.template.sample(&sampler));
-    }
-    let (geo, colors, _) = self.water_geo.as_ref().unwrap();
-    let material = Material::vertex_color(colors.clone())
-      .with_uvs(self.template.scaled_uvs(w.uv_scale))
-      .with_bump(w.effective_bump())
-      .with_flat_normals(w.flat_shading)
-      .with_metallic(0.)
-      .with_roughness(w.roughness)
-      .with_alpha(w.alpha)
-      .with_double_sided(true)
-      .with_triplanar(w.uv_scale / Planet::RADIUS);
-    let mesh = Mesh::new_solid(renderer, geo, &material);
-    let group = Group::new(Self::WATER_NODE)
-      .with_mesh(mesh)
-      .with_transform(Similarity3::from_parts(
-        Translation3::from(Planet::CENTER),
-        UnitQuaternion::identity(),
-        1.,
-      ));
-    let _ = scene.add_group(group);
-  }
 }
 
 /// Rendering, LOD, and physics parameters for one quadtree surface layer.
@@ -1999,12 +2173,16 @@ struct LayerConfig {
   max_depth: u8,
   /// Fixed subdivision inside each leaf (`4^leaf_subdivisions` triangles).
   leaf_subdivisions: usize,
-  /// Split a leaf when `distance < edge_length * split_factor`.
-  split_factor: f32,
-  /// Merge 4 sibling leaves when all are beyond `parent_edge * merge_factor`.
-  merge_factor: f32,
-  /// Maximum new splits built per frame for this layer.
-  max_splits_per_frame: usize,
+  /// How far each detail level reaches from the focus points.
+  lod: LodMode,
+  /// Time (ms) each frame may spend building new leaves; at least one split
+  /// always runs so refinement never stalls.
+  frame_budget_ms: f64,
+  /// Never splits nodes hidden behind the planet's horizon from every focus
+  /// point (allowing for [`Self::max_relief`]).
+  horizon_cull: bool,
+  /// Highest peak / deepest trench (metres) the surface can reach.
+  max_relief: f32,
   /// PBR metallic factor (`0` dielectric, `1` metal).
   metallic: f32,
   /// PBR roughness factor (`0.04` glossy .. `1.0` diffuse).
@@ -2027,20 +2205,157 @@ struct LayerConfig {
   flat_shading: bool,
 }
 
+/// How a layer picks its detail level from the distance to the focus points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LodMode {
+  /// Gameplay: split while `distance < edge × split_factor`, merge beyond
+  /// `parent_edge × merge_factor`. Detail falls off in proportion to distance.
+  Proportional { split_factor: f32, merge_factor: f32 },
+  /// World Builder orbit camera (the first focus point): the target edge grows
+  /// with distance `d` as `edge₀ × (d / altitude)^p`. Zoomed out, `p` is small,
+  /// so detail is low but even across the globe; zoomed in, the patch under
+  /// the camera reaches the finest level and `p = 2` makes detail fall off
+  /// sharply around it.
+  Orbit,
+}
+
+impl LodMode {
+  /// Camera altitude (m) for the fully zoomed-in rule.
+  const ORBIT_ALT_IN: f32 = 0.05 * Planet::RADIUS;
+  /// Camera altitude (m) for the fully zoomed-out rule.
+  const ORBIT_ALT_OUT: f32 = 2.0 * Planet::RADIUS;
+  /// `altitude / edge₀` zoomed in: 500 m up, the nadir patch is ~83 m, the
+  /// finest level (16 × ~5 m triangles across).
+  const ORBIT_K_IN: f32 = 6.0;
+  /// `altitude / edge₀` zoomed out.
+  const ORBIT_K_OUT: f32 = 2.5;
+  /// Falloff exponent zoomed in (sharp) and zoomed out (near uniform).
+  const ORBIT_P_IN: f32 = 2.0;
+  const ORBIT_P_OUT: f32 = 0.5;
+  /// Merge hysteresis: merge only beyond this multiple of the split distance.
+  const ORBIT_MERGE_RATIO: f32 = 1.26;
+
+  /// The split rule for this frame's `focus_points`.
+  fn rule(&self, focus_points: &[Vector3<f32>]) -> SplitRule {
+    match *self {
+      Self::Proportional { split_factor, merge_factor } => SplitRule {
+        reach: split_factor,
+        edge_ref: 1.0,
+        exponent: 1.0,
+        merge_ratio: merge_factor / split_factor,
+      },
+      Self::Orbit => {
+        let eye = focus_points.first().copied().unwrap_or_else(Vector3::zeros);
+        let altitude = ((eye - Vector3::from(Planet::CENTER)).norm() - Planet::RADIUS)
+          .max(Self::ORBIT_ALT_IN);
+        let t = ((altitude / Self::ORBIT_ALT_IN).ln()
+          / (Self::ORBIT_ALT_OUT / Self::ORBIT_ALT_IN).ln())
+        .clamp(0.0, 1.0);
+        let k = Self::ORBIT_K_IN * (Self::ORBIT_K_OUT / Self::ORBIT_K_IN).powf(t);
+        let p = Self::ORBIT_P_IN + (Self::ORBIT_P_OUT - Self::ORBIT_P_IN) * t;
+        SplitRule {
+          reach: altitude,
+          edge_ref: altitude / k,
+          exponent: 1.0 / p,
+          merge_ratio: Self::ORBIT_MERGE_RATIO,
+        }
+      }
+    }
+  }
+}
+
+/// One frame's split rule: a node with edge `e` splits while closer than
+/// `reach × (e / edge_ref)^exponent` and merges beyond `merge_ratio` times that.
+#[derive(Clone, Copy, Debug)]
+struct SplitRule {
+  reach: f32,
+  edge_ref: f32,
+  exponent: f32,
+  merge_ratio: f32,
+}
+
+impl SplitRule {
+  /// Distance within which a node at `depth` splits.
+  fn split_distance(&self, depth: u8) -> f32 {
+    let edge = Planet::ROOT_EDGE / (1u32 << depth) as f32;
+    self.reach * (edge / self.edge_ref).powf(self.exponent)
+  }
+}
+
 impl LayerConfig {
   /// Whether a leaf at `depth` and distance `dist` should split into 4 children.
-  fn should_split(&self, depth: u8, dist: f32) -> bool {
-    if depth >= self.max_depth {
-      return false;
-    }
-    let edge = Planet::ROOT_EDGE / (1u32 << depth) as f32;
-    dist < edge * self.split_factor
+  fn should_split(&self, rule: &SplitRule, depth: u8, dist: f32) -> bool {
+    depth < self.max_depth && dist < rule.split_distance(depth)
   }
 
   /// Whether a parent at `parent_depth` should merge its 4 leaf children back.
-  fn should_merge(&self, parent_depth: u8, parent_dist: f32) -> bool {
-    let edge = Planet::ROOT_EDGE / (1u32 << parent_depth) as f32;
-    parent_dist > edge * self.merge_factor
+  fn should_merge(&self, rule: &SplitRule, parent_depth: u8, parent_dist: f32) -> bool {
+    parent_dist > rule.split_distance(parent_depth) * rule.merge_ratio
+  }
+
+  /// Distance from `center` (a node at `depth`) to the nearest focus point that
+  /// can see it; `f32::INFINITY` when [`Self::horizon_cull`] hides it from all.
+  fn lod_distance(&self, center: Vector3<f32>, depth: u8, focus_points: &[Vector3<f32>]) -> f32 {
+    if !self.horizon_cull {
+      return Planet::min_dist(center, focus_points);
+    }
+    let planet_center = Vector3::from(Planet::CENTER);
+    let node_dir = (center - planet_center).normalize();
+    let node_angle = Planet::ROOT_EDGE / (1u32 << depth) as f32 / Planet::RADIUS;
+    let mut best = f32::INFINITY;
+    for &p in focus_points {
+      let rel = p - planet_center;
+      let r = rel.norm();
+      // Ground can occlude down to the lowest possible surface, and peaks up to
+      // the highest can rise into view past the horizon.
+      let (lowest, highest) = (Planet::RADIUS - self.max_relief, Planet::RADIUS + self.max_relief);
+      let limit = (lowest / r).min(1.0).acos() + (lowest / highest).acos() + node_angle;
+      if node_dir.dot(&(rel / r)).clamp(-1.0, 1.0).acos() <= limit {
+        best = best.min((center - p).norm());
+      }
+    }
+    best
+  }
+}
+
+/// Monotonic clock in milliseconds for per-frame LOD build budgets.
+fn now_ms() -> f64 {
+  #[cfg(target_arch = "wasm32")]
+  {
+    fluid::now()
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1e3
+  }
+}
+
+/// Per-frame leaf build budget: a deadline, but always at least one build.
+struct BuildBudget {
+  deadline: f64,
+  spent: bool,
+}
+
+impl BuildBudget {
+  fn new(ms: f64) -> Self {
+    Self {
+      deadline: now_ms() + ms,
+      spent: false,
+    }
+  }
+
+  fn unlimited() -> Self {
+    Self {
+      deadline: f64::INFINITY,
+      spent: false,
+    }
+  }
+
+  fn allows(&self) -> bool {
+    !self.spent || now_ms() < self.deadline
   }
 }
 
@@ -2057,7 +2372,7 @@ struct QuadNode {
   /// Three unit-sphere corner directions in CCW outward winding order.
   corners: [Vector3<f32>; 3],
   /// Orthonormal `(u_axis, v_axis)` tangent frame inherited from the root
-  /// icosahedron face so UVs and tangents are continuous across all LOD splits.
+  /// face so UVs and tangents are continuous across all LOD splits.
   uv_axes: [Vector3<f32>; 2],
   /// Approximate world-space centre used for LOD distance checks.
   center: Vector3<f32>,
@@ -2065,6 +2380,15 @@ struct QuadNode {
   children: Option<Box<[QuadNode; 4]>>,
   /// Whether this node's `Group` is currently inserted in `Scene`.
   in_scene: bool,
+  /// Layer generation this node's group was built for (see [`QuadtreeLayer::resample`]).
+  generation: u32,
+  /// This node's group while its layer is hidden (see [`QuadtreeLayer::set_visible`]).
+  stash: Option<Group>,
+  /// Whether this node's group was built with a collider.
+  has_collider: bool,
+  /// Children made while waiting for their patches to be built, reused until
+  /// the split completes (saves re-sampling their centres every frame).
+  pending_children: Option<Box<[QuadNode; 4]>>,
 }
 
 impl QuadNode {
@@ -2104,6 +2428,10 @@ impl QuadNode {
       center: planet_center + avg_dir * r,
       children: None,
       in_scene: false,
+      generation: 0,
+      stash: None,
+      has_collider: false,
+      pending_children: None,
     }
   }
 
@@ -2165,6 +2493,140 @@ impl QuadNode {
   }
 }
 
+/// Inputs for building one leaf patch's geometry: everything but the sampler,
+/// so it can be sent to a [`jobs`] worker.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LeafJob {
+  corners: [[f32; 3]; 3],
+  uv_axes: [[f32; 3]; 2],
+  uv_tile_scale: f32,
+  subdivisions: u32,
+  skirt_drop: f32,
+  smooth: bool,
+}
+
+impl LeafJob {
+  /// The job for `node` under `config`.
+  fn new(node: &QuadNode, config: &LayerConfig) -> Self {
+    // Skirts hang down far enough to cover the crack to a coarser neighbour:
+    // its flat triangles, up to 8× ours (three levels coarser), sag below the
+    // sphere by (8·tri)²/(8R) = 8·tri²/R, plus the relief a coarser patch can
+    // miss, capped by the layer's relief. Below the surface they're hidden (by
+    // depth, or for water by its depth pre-pass), so length costs nothing.
+    let skirt_drop = if config.with_skirts {
+      let tri = node.edge_length() / (1usize << config.leaf_subdivisions) as f32;
+      let sag = 8.0 * tri * tri / Planet::RADIUS;
+      (1.0 + sag + (node.edge_length() * 0.04).min(config.max_relief)).min(200.0)
+    } else {
+      0.
+    };
+    Self {
+      corners: node.corners.map(|c| c.into()),
+      uv_axes: node.uv_axes.map(|a| a.into()),
+      uv_tile_scale: config.uv_tile_scale,
+      subdivisions: config.leaf_subdivisions as u32,
+      skirt_drop,
+      smooth: !config.flat_shading,
+    }
+  }
+
+  /// Builds the patch geometry with `sampler`.
+  fn run<S: SurfaceSampler>(&self, sampler: &S) -> LeafData {
+    Planet::subdivide_leaf(
+      self.corners.map(Vector3::from),
+      self.uv_axes.map(Vector3::from),
+      self.uv_tile_scale,
+      sampler,
+      self.subdivisions as usize,
+      self.skirt_drop,
+      self.smooth,
+    )
+  }
+}
+
+/// What a layer's surface is sampled from, sent to the [`jobs`] workers so
+/// they can build the same sampler.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum SamplerSpec {
+  Terrain { params: TerrainParams, plates_debug: bool },
+  Water { params: WaterParams },
+}
+
+/// Leaf geometry requested from the workers (or built inline without them),
+/// waiting to be turned into scene groups by [`QuadtreeLayer::update_node`].
+struct LeafBuilds {
+  /// Shared worker pool; `None` builds inline within the frame budget.
+  workers: Option<Rc<LeafWorkers>>,
+  /// Keys requested and not yet returned.
+  pending: HashSet<u64>,
+  /// Built geometry for the layer's current tag, by node key.
+  ready: HashMap<u64, LeafData>,
+}
+
+impl LeafBuilds {
+  /// Most jobs in flight at once: keeps the workers' queues short, so each
+  /// frame's nearest-first order decides what gets built next.
+  const MAX_IN_FLIGHT: usize = 48;
+  /// Built patches kept waiting for use before the oldest are dropped.
+  const MAX_READY: usize = 512;
+
+  fn new(workers: Option<Rc<LeafWorkers>>) -> Self {
+    Self {
+      workers,
+      pending: HashSet::new(),
+      ready: HashMap::new(),
+    }
+  }
+
+  /// Requests `node`'s geometry unless it's ready or already requested.
+  /// Without workers it's built now, if the frame budget allows.
+  fn request<S: SurfaceSampler>(&mut self, node: &QuadNode, ctx: &UpdateCtx<'_, S>, budget: &mut BuildBudget) {
+    if self.ready.contains_key(&node.key) || self.pending.contains(&node.key) {
+      return;
+    }
+    let job = LeafJob::new(node, ctx.config);
+    match &self.workers {
+      Some(workers) if ctx.use_workers && workers.alive() => {
+        if self.pending.len() < Self::MAX_IN_FLIGHT {
+          workers.send_job(ctx.slot, ctx.tag, node.key, &job);
+          self.pending.insert(node.key);
+        }
+      }
+      _ => {
+        if budget.allows() {
+          budget.spent = true;
+          self.ready.insert(node.key, job.run(ctx.sampler));
+        }
+      }
+    }
+  }
+
+  fn has(&self, key: u64) -> bool {
+    self.ready.contains_key(&key)
+  }
+
+  fn take(&mut self, key: u64) -> Option<LeafData> {
+    self.ready.remove(&key)
+  }
+
+  /// A worker's result for `key` (`None` when it dropped the job).
+  fn accept(&mut self, key: u64, data: Option<LeafData>) {
+    self.pending.remove(&key);
+    if let Some(data) = data {
+      if self.ready.len() >= Self::MAX_READY {
+        self.ready.clear();
+      }
+      self.ready.insert(key, data);
+    }
+  }
+
+  /// Forgets everything requested or built (after a resample).
+  fn reset(&mut self) {
+    self.pending.clear();
+    self.ready.clear();
+  }
+}
+
 /// CPU geometry produced for one fixed-size leaf patch before GPU upload.
 struct LeafData {
   /// Renderable geometry (surface triangles, plus optional downward seam skirts).
@@ -2209,6 +2671,14 @@ impl LeafCache {
     let pos = self.entries.iter().position(|(k, _)| *k == key)?;
     self.entries.remove(pos).map(|(_, g)| g)
   }
+
+  fn contains(&self, key: u64) -> bool {
+    self.entries.iter().any(|(k, _)| *k == key)
+  }
+
+  fn clear(&mut self) {
+    self.entries.clear();
+  }
 }
 
 /// One 20-root geodesic triangle quadtree layer (terrain or water).
@@ -2217,16 +2687,83 @@ struct QuadtreeLayer<S: SurfaceSampler> {
   config: LayerConfig,
   roots: Vec<QuadNode>,
   cache: LeafCache,
+  /// Bumped by [`Self::resample`]; leaves built for an older generation are
+  /// rebuilt in place (within the frame budget) while staying on screen.
+  generation: u32,
+  /// Hidden layers keep their patches stashed and skip updates.
+  visible: bool,
+  /// Worker slot this layer's sampler occupies (0 land, 1 water).
+  slot: u8,
+  /// Unique id of the layer's current sampler, tagging worker jobs so results
+  /// for an older sampler (or another planet) are ignored.
+  tag: u32,
+  /// Geometry requested from the workers and not yet used.
+  builds: LeafBuilds,
+}
+
+/// Next unique [`QuadtreeLayer::tag`].
+fn next_layer_tag() -> u32 {
+  use std::sync::atomic::{AtomicU32, Ordering};
+  static NEXT: AtomicU32 = AtomicU32::new(1);
+  NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Read-only inputs shared by one [`QuadtreeLayer::update_with_budget`] pass.
+struct UpdateCtx<'a, S: SurfaceSampler> {
+  sampler: &'a S,
+  config: &'a LayerConfig,
+  generation: u32,
+  renderer: &'a Renderer,
+  focus_points: &'a [Vector3<f32>],
+  /// This frame's split rule (see [`LodMode::rule`]).
+  rule: SplitRule,
+  /// Worker slot and sampler tag for this layer's jobs.
+  slot: u8,
+  tag: u32,
+  /// Whether jobs go to the workers (off for synchronous preloads).
+  use_workers: bool,
+}
+
+impl<S: SurfaceSampler> UpdateCtx<'_, S> {
+  /// World-space surface point above `node`'s center, from the current sampler.
+  fn surface_center(&self, node: &QuadNode) -> Vector3<f32> {
+    let dir = (node.corners[0] + node.corners[1] + node.corners[2]).normalize();
+    Vector3::from(Planet::CENTER) + dir * self.sampler.radius(dir)
+  }
 }
 
 impl<S: SurfaceSampler> QuadtreeLayer<S> {
-  fn new(ico: &Geometry, sampler: S, config: LayerConfig, cache_capacity: usize) -> Self {
+  /// A layer sampling `sampler`; with `spec` (what `sampler` was made from)
+  /// its patches are built by the shared worker pool, without it inline.
+  fn new(
+    ico: &Geometry,
+    sampler: S,
+    spec: Option<SamplerSpec>,
+    slot: u8,
+    config: LayerConfig,
+    cache_capacity: usize,
+  ) -> Self {
     let roots = Self::build_roots(ico, &sampler);
-    Self {
+    let workers = spec.as_ref().and_then(|_| LeafWorkers::shared());
+    let layer = Self {
       sampler,
       config,
       roots,
       cache: LeafCache::new(cache_capacity),
+      generation: 0,
+      visible: true,
+      slot,
+      tag: next_layer_tag(),
+      builds: LeafBuilds::new(workers),
+    };
+    layer.send_spec(spec.as_ref());
+    layer
+  }
+
+  /// Tells the workers which sampler this layer's current tag uses.
+  fn send_spec(&self, spec: Option<&SamplerSpec>) {
+    if let (Some(workers), Some(spec)) = (&self.builds.workers, spec) {
+      workers.send_spec(self.slot, self.tag, spec);
     }
   }
 
@@ -2246,8 +2783,37 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
   }
 
   /// Removes every patch group this layer currently has in `scene`.
+  /// Shows or hides the layer: hiding moves every on-screen patch into its
+  /// node's stash, showing puts them back, so toggling never rebuilds.
+  fn set_visible(&mut self, scene: &mut Scene, visible: bool) {
+    if visible == self.visible {
+      return;
+    }
+    self.visible = visible;
+    fn visit(node: &mut QuadNode, prefix: &str, scene: &mut Scene, visible: bool) {
+      if node.in_scene {
+        if visible {
+          if let Some(group) = node.stash.take() {
+            let _ = Planet::add_leaf(scene, group);
+          }
+        } else {
+          node.stash = scene.take_group(&node.node_name(prefix));
+        }
+      }
+      if let Some(children) = node.children.as_mut() {
+        for child in children.iter_mut() {
+          visit(child, prefix, scene, visible);
+        }
+      }
+    }
+    for root in &mut self.roots {
+      visit(root, self.config.prefix, scene, visible);
+    }
+  }
+
   fn remove_from_scene(&mut self, scene: &mut Scene) {
     fn visit(node: &mut QuadNode, prefix: &str, scene: &mut Scene) {
+      node.stash = None;
       if node.in_scene {
         let _ = scene.take_group(&node.node_name(prefix));
         node.in_scene = false;
@@ -2266,70 +2832,125 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
   /// Synchronously populates the 20 root faces and splits all quadtree nodes
   /// around `focus_points` down to their target depth.
   fn preload(&mut self, scene: &mut Scene, renderer: &Renderer, focus_points: &[Vector3<f32>]) {
+    self.show_roots(scene, renderer);
+    self.update_pass(scene, renderer, focus_points, BuildBudget::unlimited(), false);
+  }
+
+  /// Builds and shows the 20 root leaves (the coarsest whole surface).
+  fn show_roots(&mut self, scene: &mut Scene, renderer: &Renderer) {
     for root in &mut self.roots {
       if !root.in_scene && root.children.is_none() {
         let group = Self::build_leaf_group(root, &self.sampler, &self.config, renderer);
-        if scene.add_group(group).is_ok() {
+        root.has_collider = self.config.with_collider;
+        if Planet::add_leaf(scene, group).is_ok() {
           root.in_scene = true;
         }
       }
     }
-    self.update_with_budget(scene, renderer, focus_points, usize::MAX);
   }
 
-  /// Traverses all 20 root quadtrees, merging distant sibling groups and
-  /// splitting nearby leaves up to `max_splits` per call.
+  /// Refines and coarsens the tree around `focus_points`, building new leaves
+  /// and rebuilding stale ones (see [`Self::resample`]) within `budget`.
   fn update_with_budget(
     &mut self,
     scene: &mut Scene,
     renderer: &Renderer,
     focus_points: &[Vector3<f32>],
-    max_splits: usize,
+    budget: BuildBudget,
   ) {
-    if focus_points.is_empty() {
-      return;
-    }
-    let mut splits_left = max_splits;
-    for root in &mut self.roots {
-      Self::update_node(
-        root,
-        &self.sampler,
-        &self.config,
-        &mut self.cache,
-        scene,
-        renderer,
-        focus_points,
-        &mut splits_left,
-      );
-    }
+    self.update_pass(scene, renderer, focus_points, budget, true);
   }
 
-  /// Recursively updates one quadtree node: merges distant leaf siblings first,
-  /// then splits nearby leaves while `splits_left > 0`.
-  #[allow(clippy::too_many_arguments)]
-  fn update_node(
-    node: &mut QuadNode,
-    sampler: &S,
-    config: &LayerConfig,
-    cache: &mut LeafCache,
+  /// One refine/coarsen pass; `use_workers` false builds every patch inline.
+  fn update_pass(
+    &mut self,
     scene: &mut Scene,
     renderer: &Renderer,
     focus_points: &[Vector3<f32>],
-    splits_left: &mut usize,
+    mut budget: BuildBudget,
+    use_workers: bool,
   ) {
+    if focus_points.is_empty() || !self.visible {
+      return;
+    }
+    let ctx = UpdateCtx {
+      sampler: &self.sampler,
+      config: &self.config,
+      generation: self.generation,
+      renderer,
+      focus_points,
+      rule: self.config.lod.rule(focus_points),
+      slot: self.slot,
+      tag: self.tag,
+      use_workers,
+    };
+    // Nearest first, so the frame's build budget goes to the detail closest
+    // to the camera and it fills in outward.
+    self.roots.sort_by(|a, b| {
+      let da = Planet::min_dist(a.center, focus_points);
+      let db = Planet::min_dist(b.center, focus_points);
+      da.total_cmp(&db)
+    });
+    for root in &mut self.roots {
+      Self::update_node(root, &ctx, &mut self.cache, &mut self.builds, scene, &mut budget);
+    }
+  }
+
+
+  /// Swaps in a new `sampler` and `config` without clearing the screen: every
+  /// on-screen leaf is marked stale and rebuilt in place by later updates
+  /// (within their frame budgets), so the old surface stays until replaced.
+  fn resample(&mut self, sampler: S, spec: SamplerSpec, config: LayerConfig) {
+    self.sampler = sampler;
+    self.config = config;
+    self.generation = self.generation.wrapping_add(1);
+    self.cache.clear();
+    self.tag = next_layer_tag();
+    self.builds.reset();
+    self.send_spec(Some(&spec));
+  }
+
+  /// Changes the tuning (LOD rule, colliders) for the same surface without
+  /// rebuilding: patches stay on screen, and ones missing a collider that the
+  /// new tuning wants get it once a focus point comes near.
+  fn retune(&mut self, change: impl FnOnce(&mut LayerConfig)) {
+    let with_collider = self.config.with_collider;
+    change(&mut self.config);
+    // Cached patches stay valid for a new split rule; only a collider change
+    // makes them unusable.
+    if self.config.with_collider != with_collider {
+      self.cache.clear();
+    }
+  }
+
+  /// Indices of `children` ordered by distance to the nearest focus point.
+  fn nearest_first(children: &[QuadNode; 4], focus_points: &[Vector3<f32>]) -> [usize; 4] {
+    let dist = children.each_ref().map(|c| Planet::min_dist(c.center, focus_points));
+    let mut order = [0, 1, 2, 3];
+    order.sort_by(|&a, &b| dist[a].total_cmp(&dist[b]));
+    order
+  }
+
+  /// Caches a detached leaf group, unless it was built for an older generation.
+  fn cache_if_current(cache: &mut LeafCache, node: &QuadNode, ctx: &UpdateCtx<'_, S>, group: Group) {
+    if node.generation == ctx.generation && node.has_collider == ctx.config.with_collider {
+      cache.push(node.key, group);
+    }
+  }
+
+  fn update_node(
+    node: &mut QuadNode,
+    ctx: &UpdateCtx<'_, S>,
+    cache: &mut LeafCache,
+    builds: &mut LeafBuilds,
+    scene: &mut Scene,
+    budget: &mut BuildBudget,
+  ) {
+    let (config, prefix) = (ctx.config, ctx.config.prefix);
     if node.children.is_some() {
       if let Some(children) = node.children.as_mut() {
-        for child in children.iter_mut() {
-          Self::update_node(
-            child,
-            sampler,
-            config,
-            cache,
-            scene,
-            renderer,
-            focus_points,
-            splits_left,
-          );
+        for i in Self::nearest_first(children, ctx.focus_points) {
+          Self::update_node(&mut children[i], ctx, cache, builds, scene, budget);
         }
       }
 
@@ -2338,111 +2959,147 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
         if !all_leaves {
           return false;
         }
-        let parent_dist = Planet::min_dist(node.center, focus_points);
-        config.should_merge(node.depth, parent_dist)
-          && children
-            .iter()
-            .all(|c| config.should_merge(node.depth, Planet::min_dist(c.center, focus_points)))
+        let parent_dist = config.lod_distance(node.center, node.depth, ctx.focus_points);
+        config.should_merge(&ctx.rule, node.depth, parent_dist)
+          && children.iter().all(|c| {
+            config.should_merge(&ctx.rule, node.depth, config.lod_distance(c.center, node.depth, ctx.focus_points))
+          })
       });
+      if !can_merge {
+        return;
+      }
 
-      if can_merge {
-        let parent_group = cache
-          .take(node.key)
-          .unwrap_or_else(|| Self::build_leaf_group(node, sampler, config, renderer));
-        if let Some(children) = node.children.take() {
-          for child in children.into_iter() {
-            if child.in_scene {
-              if let Some(g) = scene.take_group(&child.node_name(config.prefix)) {
-                cache.push(child.key, g);
-              }
+      // Merging back to a cached parent is free; otherwise its patch is
+      // requested and the merge waits until it's built.
+      let cached = cache.contains(node.key);
+      if !cached {
+        builds.request(node, ctx, budget);
+      }
+      let parent_group = if cached {
+        cache.take(node.key)
+      } else if builds.has(node.key) && budget.allows() {
+        builds.take(node.key).map(|data| {
+          node.center = ctx.surface_center(node);
+          budget.spent = true;
+          Self::finalize_leaf(node, data, config, ctx.renderer)
+        })
+      } else {
+        None
+      };
+      let Some(parent_group) = parent_group else {
+        return;
+      };
+      node.generation = ctx.generation;
+      node.has_collider = config.with_collider;
+      if let Some(children) = node.children.take() {
+        for child in children.into_iter() {
+          if child.in_scene {
+            if let Some(g) = scene.take_group(&child.node_name(prefix)) {
+              Self::cache_if_current(cache, &child, ctx, g);
             }
           }
         }
-        if scene.add_group(parent_group).is_ok() {
-          node.in_scene = true;
-        }
+      }
+      if Planet::add_leaf(scene, parent_group).is_ok() {
+        node.in_scene = true;
       }
       return;
     }
 
-    let dist = Planet::min_dist(node.center, focus_points);
-    if config.should_split(node.depth, dist) && *splits_left > 0 {
-      let mut children = node.make_children(sampler);
-      let mut child_groups = Vec::with_capacity(4);
-      let mut built_any = false;
-      for child in children.iter() {
-        if let Some(cached) = cache.take(child.key) {
-          child_groups.push(cached);
-        } else {
-          built_any = true;
-          child_groups.push(Self::build_leaf_group(child, sampler, config, renderer));
+    // A stale leaf (built before the last resample), or a nearby one missing
+    // its collider (built before the last retune), is rebuilt in place.
+    let dist = config.lod_distance(node.center, node.depth, ctx.focus_points);
+    let stale = node.generation != ctx.generation;
+    let needs_collider = config.with_collider
+      && !node.has_collider
+      && dist < ctx.rule.split_distance(node.depth);
+    if node.in_scene && (stale || needs_collider) {
+      builds.request(node, ctx, budget);
+      if builds.has(node.key) && budget.allows() {
+        if let Some(data) = builds.take(node.key) {
+          node.center = ctx.surface_center(node);
+          let group = Self::finalize_leaf(node, data, config, ctx.renderer);
+          let _ = scene.take_group(&node.node_name(prefix));
+          node.in_scene = Planet::add_leaf(scene, group).is_ok();
+          node.generation = ctx.generation;
+          node.has_collider = config.with_collider;
+          budget.spent = true;
         }
       }
-      if built_any {
-        *splits_left = splits_left.saturating_sub(1);
-      }
+    }
 
-      if node.in_scene {
-        if let Some(parent_group) = scene.take_group(&node.node_name(config.prefix)) {
-          cache.push(node.key, parent_group);
-        }
-        node.in_scene = false;
+    if !config.should_split(&ctx.rule, node.depth, dist) {
+      node.pending_children = None;
+      return;
+    }
+    // All four children must be ready (cached or built) before the swap.
+    let mut children = node.pending_children.take().unwrap_or_else(|| node.make_children(ctx.sampler));
+    let mut all_ready = true;
+    for child in children.iter() {
+      if !cache.contains(child.key) {
+        builds.request(child, ctx, budget);
+        all_ready &= builds.has(child.key);
       }
-      for (child, group) in children.iter_mut().zip(child_groups) {
-        if scene.add_group(group).is_ok() {
-          child.in_scene = true;
+    }
+    if !all_ready || !budget.allows() {
+      node.pending_children = Some(children);
+      return;
+    }
+    let mut child_groups = Vec::with_capacity(4);
+    for child in children.iter_mut() {
+      child.generation = ctx.generation;
+      child.has_collider = config.with_collider;
+      match cache.take(child.key) {
+        Some(cached) => child_groups.push(cached),
+        None => {
+          let data = builds.take(child.key).expect("checked ready above");
+          budget.spent = true;
+          child_groups.push(Self::finalize_leaf(child, data, config, ctx.renderer));
         }
       }
-      node.children = Some(children);
+    }
 
-      if *splits_left > 0 {
-        if let Some(children) = node.children.as_mut() {
-          for child in children.iter_mut() {
-            Self::update_node(
-              child,
-              sampler,
-              config,
-              cache,
-              scene,
-              renderer,
-              focus_points,
-              splits_left,
-            );
-          }
+    if node.in_scene {
+      if let Some(parent_group) = scene.take_group(&node.node_name(prefix)) {
+        Self::cache_if_current(cache, node, ctx, parent_group);
+      }
+      node.in_scene = false;
+    }
+    for (child, group) in children.iter_mut().zip(child_groups) {
+      if Planet::add_leaf(scene, group).is_ok() {
+        child.in_scene = true;
+      }
+    }
+    node.children = Some(children);
+
+    if budget.allows() {
+      if let Some(children) = node.children.as_mut() {
+        for i in Self::nearest_first(children, ctx.focus_points) {
+          Self::update_node(&mut children[i], ctx, cache, builds, scene, budget);
         }
       }
     }
   }
 
-  /// Builds a fixed-size leaf render [`Group`] for `node`, optionally with a
-  /// coupled Rapier `trimesh` collider.
+  /// Builds `node`'s patch inline and turns it into a scene group.
   fn build_leaf_group(
     node: &QuadNode,
     sampler: &S,
     config: &LayerConfig,
     renderer: &Renderer,
   ) -> Group {
-    let skirt_drop = if config.with_skirts {
-      (node.edge_length() * 0.04).clamp(1.0, 200.0)
-    } else {
-      0.
-    };
-    let data = Planet::subdivide_leaf(
-      node.corners,
-      node.uv_axes,
-      config.uv_tile_scale,
-      sampler,
-      config.leaf_subdivisions,
-      skirt_drop,
-    );
-    let (render_geo, render_colors, render_pbr, render_uvs) = if config.flat_shading {
-      flatten_mesh(&data.geometry, &data.colors, &data.pbr, &data.uvs)
-    } else {
-      (data.geometry, data.colors, data.pbr, data.uvs)
-    };
-    let mut material = Material::vertex_color(render_colors)
-      .with_vertex_pbr(render_pbr)
-      .with_uvs(render_uvs)
+    let data = LeafJob::new(node, config).run(sampler);
+    Self::finalize_leaf(node, data, config, renderer)
+  }
+
+  /// Turns built patch geometry into a scene group: GPU mesh, plus a collider
+  /// when the layer wants one.
+  fn finalize_leaf(node: &QuadNode, data: LeafData, config: &LayerConfig, renderer: &Renderer) -> Group {
+    let render_geo = data.geometry;
+    let mut material = Material::vertex_color(data.colors)
+      .with_vertex_pbr(data.pbr)
+      .with_uvs(data.uvs)
+      .with_flat_normals(config.flat_shading)
       .with_bump(config.bump)
       .with_metallic(config.metallic)
       .with_roughness(config.roughness)
@@ -2453,19 +3110,21 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
       material = material.with_base_color_texture(albedo_map.clone());
     }
     let mesh = Mesh::new_solid(renderer, &render_geo, &material);
-    let group = Group::new(node.node_name(config.prefix)).with_mesh(mesh);
-    if config.with_collider {
-      let collider = ColliderBuilder::trimesh(data.collider_vertices, data.collider_indices).build();
-      let body = RigidBodyBuilder::fixed()
-        .translation(Planet::CENTER.into())
-        .build();
-      group.with_body(body).with_collider(collider)
-    } else {
-      group.with_transform(Similarity3::from_parts(
+    let group = Group::new(node.node_name(config.prefix))
+      .with_mesh(mesh)
+      .with_transform(Similarity3::from_parts(
         Translation3::from(Planet::CENTER),
         UnitQuaternion::identity(),
         1.,
-      ))
+      ));
+    // A collider without a rigid body is static and follows its node (and so
+    // the planet's rotation, via `Scene::sync_static_colliders`). A fixed body
+    // would pin the patch in world space instead: patches built after the
+    // planet turned would appear unturned.
+    if config.with_collider {
+      group.with_collider(ColliderBuilder::trimesh(data.collider_vertices, data.collider_indices).build())
+    } else {
+      group
     }
   }
 }
@@ -2480,6 +3139,10 @@ pub struct Planet {
   terrain: QuadtreeLayer<TerrainSampler>,
   /// Translucent PBR ocean quadtree (render-only).
   water: QuadtreeLayer<WaterSampler>,
+  /// The planet's orientation about [`Self::CENTER`] (turned while choosing a
+  /// spawn point; see [`Self::rotate`]). Patches are built in the planet's own
+  /// frame and placed under the [`Self::FRAME`] node, which carries it.
+  rotation: UnitQuaternion<f32>,
 }
 
 impl Planet {
@@ -2489,25 +3152,27 @@ impl Planet {
   pub const CENTER: [f32; 3] = [0., -Self::RADIUS - 10., 0.];
   /// Chord edge length of an icosahedron face on a sphere of [`Self::RADIUS`].
   const ROOT_EDGE: f32 = 1.051_462_2 * Self::RADIUS;
-  /// Maximum quadtree split depth (`depth = 8` with `LEAF_SUBDIVISIONS = 3` → ~5.1 m tris).
-  pub const MAX_DEPTH: u8 = 8;
-  /// Fixed subdivision inside every quadtree leaf (`4³ = 64` triangles, 45 vertices).
-  pub const LEAF_SUBDIVISIONS: usize = 3;
-  /// Split a leaf when `distance < edge_length * SPLIT_FACTOR`.
-  const SPLIT_FACTOR: f32 = 1.4;
+  /// Maximum quadtree split depth (`depth = 7` with `LEAF_SUBDIVISIONS = 4` → ~5.1 m tris).
+  pub const MAX_DEPTH: u8 = 7;
+  /// Fixed subdivision inside every quadtree leaf (`4⁴ = 256` triangles, 153
+  /// vertices): big leaves, so few of them cover the view.
+  pub const LEAF_SUBDIVISIONS: usize = 4;
+  /// Split a leaf when `distance < edge_length * SPLIT_FACTOR`. Half the old
+  /// 64-triangle leaves' 1.4, so triangles near the camera stay the same size.
+  const SPLIT_FACTOR: f32 = 0.7;
   /// Merge 4 leaf siblings back to parent when all are beyond `parent_edge * MERGE_FACTOR`.
-  const MERGE_FACTOR: f32 = 1.8;
-  /// Maximum quadtree splits (each builds up to 4 × 64 = 256 tris) per frame for terrain.
-  const MAX_SPLITS_PER_FRAME: usize = 4;
+  const MERGE_FACTOR: f32 = 0.9;
+  /// Time (ms) per frame the terrain layer may spend building leaves.
+  const FRAME_BUDGET_MS: f64 = 3.0;
   /// Water quadtree max depth (coarser than terrain since water is render-only).
-  pub const WATER_MAX_DEPTH: u8 = 6;
-  /// Water leaf subdivision (`4² = 16` triangles, 15 vertices per leaf).
-  pub const WATER_LEAF_SUBDIVISIONS: usize = 2;
+  pub const WATER_MAX_DEPTH: u8 = 5;
+  /// Water leaf subdivision (`4³ = 64` triangles, 45 vertices per leaf).
+  pub const WATER_LEAF_SUBDIVISIONS: usize = 3;
   /// Water split/merge hysteresis factors (tighter range than terrain).
-  const WATER_SPLIT_FACTOR: f32 = 1.1;
-  const WATER_MERGE_FACTOR: f32 = 1.5;
-  /// Maximum water quadtree splits per frame.
-  const WATER_MAX_SPLITS_PER_FRAME: usize = 2;
+  const WATER_SPLIT_FACTOR: f32 = 0.55;
+  const WATER_MERGE_FACTOR: f32 = 0.75;
+  /// Time (ms) per frame the water layer may spend building leaves.
+  const WATER_FRAME_BUDGET_MS: f64 = 1.0;
   /// Maximum detached leaf `Group`s retained in each layer's LRU cache.
   const CACHE_CAPACITY: usize = 256;
   /// Depth below the terrain surface required before popping a fallen body back out,
@@ -2521,10 +3186,13 @@ impl Planet {
   /// # Errors
   /// If a skybox image load fails.
   pub async fn new_environment(renderer: &Renderer) -> Result<Group, JsValue> {
+    // Space sunlight (no atmosphere, no sky fill): bright enough that sunlit
+    // natural albedos (grass ~0.08, sand ~0.35) land in the tone curve's
+    // mid-tones, and the dark ocean still reads blue rather than black.
     let sun = Group::new("sun").with_light(Sun::new(
       vector![-0.4, -1., -0.6],
       Color::rgb(1., 0.95, 0.85),
-      4.5,
+      Planet::SUN_INTENSITY,
     ));
     let ambient = Group::new("ambient").with_light(Ambient::new(Color::rgb(0.6, 0.7, 1.), 0.025));
     Ok(
@@ -2548,72 +3216,200 @@ impl Planet {
     let _ = scene.add_group(Group::new("ambient").with_light(light));
   }
 
-  /// Builds the full-resolution dual-layer [`Planet`] quadtree controller from
-  /// `params` and the pre-baked land albedo texture (reused from
-  /// [`PlanetPreview`] on launch).
+  /// Gameplay planet for `params`, using the already generated albedo texture.
+  #[cfg(test)]
   fn from_params_with_textures(params: &PlanetParams, land_albedo_map: TextureSource) -> Self {
+    Self::build(params, land_albedo_map, PlanetMode::Game, false)
+  }
+
+  /// Planet for `params` tuned for `mode`; `plates_debug` colors land by plate.
+  fn build(
+    params: &PlanetParams,
+    land_albedo_map: TextureSource,
+    mode: PlanetMode,
+    plates_debug: bool,
+  ) -> Self {
     let (t, w) = (&params.terrain, &params.water);
     let ico = Geometry::from_genmesh(&IcoSphere::new());
-
     let terrain = QuadtreeLayer::new(
       &ico,
-      TerrainSampler::from_params(t),
-      LayerConfig {
-        prefix: "planet_q",
-        max_depth: Self::MAX_DEPTH,
-        leaf_subdivisions: Self::LEAF_SUBDIVISIONS,
-        split_factor: Self::SPLIT_FACTOR,
-        merge_factor: Self::MERGE_FACTOR,
-        max_splits_per_frame: Self::MAX_SPLITS_PER_FRAME,
-        metallic: 1.0,
-        roughness: 1.0,
-        alpha: 1.,
-        double_sided: false,
-        albedo_map: t.albedo_enabled.then_some(land_albedo_map),
-        bump: t.effective_bump(),
-        uv_tile_scale: t.uv_scale,
-        with_collider: true,
-        with_skirts: true,
-        flat_shading: t.flat_shading,
-      },
+      Self::terrain_sampler(t, plates_debug),
+      Some(Self::terrain_spec(t, plates_debug)),
+      0,
+      Self::terrain_config(t, land_albedo_map, mode, plates_debug),
       Self::CACHE_CAPACITY,
     );
     let water = QuadtreeLayer::new(
       &ico,
       WaterSampler::from_params(w),
-      LayerConfig {
-        prefix: "water_q",
-        max_depth: Self::WATER_MAX_DEPTH,
-        leaf_subdivisions: Self::WATER_LEAF_SUBDIVISIONS,
-        split_factor: Self::WATER_SPLIT_FACTOR,
-        merge_factor: Self::WATER_MERGE_FACTOR,
-        max_splits_per_frame: Self::WATER_MAX_SPLITS_PER_FRAME,
-        metallic: 0.,
-        roughness: w.roughness,
-        alpha: w.alpha,
-        double_sided: true,
-        albedo_map: None,
-        bump: w.effective_bump(),
-        uv_tile_scale: w.uv_scale,
-        with_collider: false,
-        with_skirts: false,
-        flat_shading: w.flat_shading,
-      },
+      Some(Self::water_spec(w)),
+      1,
+      Self::water_config(w, mode),
       Self::CACHE_CAPACITY,
     );
-
-    Self { terrain, water }
+    Self {
+      terrain,
+      water,
+      rotation: UnitQuaternion::identity(),
+    }
   }
 
-  /// Synchronously populates the 20 root terrain faces and splits nearby
-  /// terrain quadtree nodes around `focus_points` before frame 0.
-  pub fn preload_terrain(
-    &mut self,
-    scene: &mut Scene,
-    renderer: &Renderer,
-    focus_points: &[Vector3<f32>],
-  ) {
-    self.terrain.preload(scene, renderer, focus_points);
+  /// What the workers need to rebuild [`Self::terrain_sampler`].
+  fn terrain_spec(t: &TerrainParams, plates_debug: bool) -> SamplerSpec {
+    SamplerSpec::Terrain {
+      params: t.clone(),
+      plates_debug,
+    }
+  }
+
+  /// What the workers need to rebuild the water sampler.
+  fn water_spec(w: &WaterParams) -> SamplerSpec {
+    SamplerSpec::Water { params: w.clone() }
+  }
+
+  /// Terrain sampler for `t`; `plates_debug` colors by plate structure.
+  fn terrain_sampler(t: &TerrainParams, plates_debug: bool) -> TerrainSampler {
+    let mut sampler = TerrainSampler::from_params(t);
+    sampler.plates_debug = plates_debug;
+    sampler
+  }
+
+  /// Terrain layer tuning. The plate debug view drops the albedo texture and
+  /// bump so plate colors read cleanly.
+  fn terrain_config(
+    t: &TerrainParams,
+    land_albedo_map: TextureSource,
+    mode: PlanetMode,
+    plates_debug: bool,
+  ) -> LayerConfig {
+    let game = mode == PlanetMode::Game;
+    LayerConfig {
+      prefix: "planet_q",
+      max_depth: Self::MAX_DEPTH,
+      leaf_subdivisions: Self::LEAF_SUBDIVISIONS,
+      lod: Self::terrain_lod(mode),
+      frame_budget_ms: Self::FRAME_BUDGET_MS,
+      horizon_cull: !game,
+      max_relief: (Self::RADIUS as f64 * t.displacement_amp) as f32,
+      metallic: 1.0,
+      roughness: 1.0,
+      alpha: 1.,
+      double_sided: false,
+      albedo_map: (t.albedo_enabled && !plates_debug).then_some(land_albedo_map),
+      bump: if plates_debug {
+        ProceduralBump::NONE
+      } else {
+        t.effective_bump()
+      },
+      uv_tile_scale: t.uv_scale,
+      with_collider: mode != PlanetMode::Builder,
+      with_skirts: true,
+      flat_shading: t.flat_shading,
+    }
+  }
+
+  /// Terrain split rule for `mode`.
+  fn terrain_lod(mode: PlanetMode) -> LodMode {
+    match mode {
+      PlanetMode::Game => LodMode::Proportional {
+        split_factor: Self::SPLIT_FACTOR,
+        merge_factor: Self::MERGE_FACTOR,
+      },
+      PlanetMode::Builder | PlanetMode::Arrival => LodMode::Orbit,
+    }
+  }
+
+  /// Water split rule for `mode`.
+  fn water_lod(mode: PlanetMode) -> LodMode {
+    match mode {
+      PlanetMode::Game => LodMode::Proportional {
+        split_factor: Self::WATER_SPLIT_FACTOR,
+        merge_factor: Self::WATER_MERGE_FACTOR,
+      },
+      PlanetMode::Builder | PlanetMode::Arrival => LodMode::Orbit,
+    }
+  }
+
+  /// Sun strength (linear radiance scale before ACES tone mapping).
+  pub const SUN_INTENSITY: f32 = 8.0;
+
+  /// Scene node every land and water patch hangs under; its transform is the
+  /// planet's [`rotation`](Self::rotate) about [`Self::CENTER`].
+  pub const FRAME: &'static str = "planet_frame";
+
+  /// Adds a patch group under [`Self::FRAME`], creating the frame node on first use.
+  fn add_leaf(scene: &mut Scene, group: Group) -> Result<(), JsValue> {
+    if !scene.contains(Self::FRAME) {
+      scene.add_group(Group::new(Self::FRAME))?;
+    }
+    scene.add_group_to(Self::FRAME, group)
+  }
+
+  /// Turns the planet by `rotation` about [`Self::CENTER`] (applied after its
+  /// current orientation). Static colliders follow at [`Scene::sync_static_colliders`].
+  pub fn rotate(&mut self, scene: &mut Scene, rotation: UnitQuaternion<f32>) {
+    self.rotation = UnitQuaternion::new_normalize((rotation * self.rotation).into_inner());
+    self.apply_rotation(scene);
+  }
+
+  /// Writes [`Self::rotation`] to the [`Self::FRAME`] node: rotate about the centre.
+  fn apply_rotation(&self, scene: &mut Scene) {
+    let center = Vector3::from(Self::CENTER);
+    let translation = Translation3::from(center - self.rotation * center);
+    let frame = Similarity3::from_isometry(Isometry3::from_parts(translation, self.rotation), 1.0);
+    scene.set_local_transform(Self::FRAME, frame);
+  }
+
+  /// A world-space point in the planet's own frame (where patches are built).
+  fn to_planet_frame(&self, world: Vector3<f32>) -> Vector3<f32> {
+    let center = Vector3::from(Self::CENTER);
+    center + self.rotation.inverse() * (world - center)
+  }
+
+  /// Highest the terrain can rise above [`Self::RADIUS`] (its Strength), in metres.
+  pub fn max_relief(&self) -> f32 {
+    self.terrain.config.max_relief
+  }
+
+  /// Switches both layers to `mode`'s tuning in place, without rebuilding
+  /// (see [`QuadtreeLayer::retune`]). Called with [`PlanetMode::Game`] when
+  /// the launch camera flight lands.
+  pub fn set_mode(&mut self, mode: PlanetMode) {
+    let game = mode == PlanetMode::Game;
+    self.terrain.retune(|c| {
+      c.lod = Self::terrain_lod(mode);
+      c.horizon_cull = !game;
+      c.with_collider = mode != PlanetMode::Builder;
+    });
+    self.water.retune(|c| {
+      c.lod = Self::water_lod(mode);
+      c.horizon_cull = !game;
+    });
+  }
+
+  /// Water layer tuning.
+  fn water_config(w: &WaterParams, mode: PlanetMode) -> LayerConfig {
+    let game = mode == PlanetMode::Game;
+    LayerConfig {
+      prefix: "water_q",
+      max_depth: Self::WATER_MAX_DEPTH,
+      leaf_subdivisions: Self::WATER_LEAF_SUBDIVISIONS,
+      lod: Self::water_lod(mode),
+      frame_budget_ms: Self::WATER_FRAME_BUDGET_MS,
+      horizon_cull: !game,
+      max_relief: (Self::RADIUS as f64 * w.displacement_amp) as f32,
+      metallic: 0.,
+      roughness: w.roughness,
+      alpha: w.alpha,
+      double_sided: true,
+      albedo_map: None,
+      bump: w.effective_bump(),
+      uv_tile_scale: w.uv_scale,
+      with_collider: false,
+      // Thin skirts close the cracks where coarse and fine patches meet.
+      with_skirts: true,
+      flat_shading: w.flat_shading,
+    }
   }
 
   /// Removes all terrain and water quadtree patches from `scene`, consuming the
@@ -2621,37 +3417,42 @@ impl Planet {
   pub fn remove_from_scene(mut self, scene: &mut Scene) {
     self.terrain.remove_from_scene(scene);
     self.water.remove_from_scene(scene);
-  }
-
-  /// Synchronously populates the 20 root water faces and splits nearby water
-  /// quadtree nodes around `focus_points` before frame 0.
-  pub fn preload_water(
-    &mut self,
-    scene: &mut Scene,
-    renderer: &Renderer,
-    focus_points: &[Vector3<f32>],
-  ) {
-    self.water.preload(scene, renderer, focus_points);
+    // The next planet starts unrotated.
+    self.rotation = UnitQuaternion::identity();
+    self.apply_rotation(scene);
   }
 
   /// Splits nearby quadtree leaves and merges distant sibling leaves around
   /// `focus_points` for both terrain and water layers. Call once per frame
   /// before [`Scene::physics`].
   pub fn update(&mut self, scene: &mut Scene, renderer: &Renderer, focus_points: &[Vector3<f32>]) {
-    let terrain_budget = self.terrain.config.max_splits_per_frame;
+    let local: Vec<Vector3<f32>> = focus_points.iter().map(|&p| self.to_planet_frame(p)).collect();
+    let focus_points = local.as_slice();
+    // Hand finished worker builds to their layers.
+    if let Some(workers) = self.terrain.builds.workers.clone() {
+      // Results for a replaced sampler (or an old planet) match neither tag.
+      for (tag, key, data) in workers.drain() {
+        if tag == self.terrain.tag {
+          self.terrain.builds.accept(key, data);
+        } else if tag == self.water.tag {
+          self.water.builds.accept(key, data);
+        }
+      }
+    }
+    let terrain_budget = BuildBudget::new(self.terrain.config.frame_budget_ms);
     self
       .terrain
       .update_with_budget(scene, renderer, focus_points, terrain_budget);
-    let water_budget = self.water.config.max_splits_per_frame;
+    let water_budget = BuildBudget::new(self.water.config.frame_budget_ms);
     self
       .water
       .update_with_budget(scene, renderer, focus_points, water_budget);
   }
 
   /// Evaluates the exact terrain surface radius from [`Planet::CENTER`] along
-  /// unit direction `dir`.
+  /// world-space unit direction `dir` (accounting for the planet's rotation).
   pub fn surface_radius(&self, dir: Vector3<f32>) -> f32 {
-    self.terrain.sampler.sample(dir).0
+    self.terrain.sampler.sample(self.rotation.inverse() * dir).0
   }
 
   /// If node `node`'s rigid body has fallen more than
@@ -2706,9 +3507,82 @@ impl Planet {
     parent_dist > edge * Self::MERGE_FACTOR
   }
 
+  /// Smooth normals for the `(n + 1)(n + 2) / 2` surface `vertices` of a patch
+  /// on spherical triangle `[a, b, c]`, in row order (row `i` has weight
+  /// `i / n` on `c`, column `j` weight `j / n` on `b`).
+  ///
+  /// Each normal is the area-weighted sum of the normals of the six triangles
+  /// around the vertex. The stencil is symmetric, so patches meeting at an edge
+  /// estimate the same normal there. Edge vertices need neighbors one step past
+  /// the edge, so the grid is extended by a border ring sampled on the same
+  /// lattice (barycentric weights down to `−1 / n`).
+  fn grid_normals<S: SurfaceSampler>(
+    [a, b, c]: [Vector3<f32>; 3],
+    n: usize,
+    vertices: &[[f32; 3]],
+    sampler: &S,
+  ) -> Vec<[f32; 3]> {
+    // Extended grid: i, j, k = n − i − j each ≥ −1, stored with i + 1, j + 1
+    // (so the shifted coordinates sum to m = n + 3).
+    let m = n + 3;
+    let inv_n = 1. / n as f32;
+    let index = |i: isize, j: isize| -> usize {
+      let (ie, je) = ((i + 1) as usize, (j + 1) as usize);
+      // Row ie of the extended triangle holds m + 1 − ie points.
+      ie * (m + 1) - ie * (ie.saturating_sub(1)) / 2 + je
+    };
+    let mut grid = vec![Vector3::zeros(); (m + 1) * (m + 2) / 2];
+    let mut inner = 0;
+    for ie in 0..=m {
+      for je in 0..=(m - ie) {
+        let (i, j) = (ie as isize - 1, je as isize - 1);
+        let k = n as isize - i - j;
+        grid[index(i, j)] = if i >= 0 && j >= 0 && k >= 0 {
+          inner += 1;
+          // Already sampled: rows match `vertices`' order.
+          let [x, y, z] = vertices[(i as usize) * (n + 1) - (i as usize) * (i as usize).saturating_sub(1) / 2 + j as usize];
+          Vector3::new(x, y, z)
+        } else if i.min(j).min(k) == -1 && [i, j, k].iter().filter(|&&w| w < 0).count() == 1 {
+          let dir = (a * (k as f32 * inv_n) + b * (j as f32 * inv_n) + c * (i as f32 * inv_n)).normalize();
+          dir * sampler.radius(dir)
+        } else {
+          // Corners outside two edges at once: never a neighbor.
+          Vector3::zeros()
+        };
+      }
+    }
+    debug_assert_eq!(inner, vertices.len());
+
+    let mut normals = Vec::with_capacity(vertices.len());
+    for i in 0..=n as isize {
+      for j in 0..=(n as isize - i) {
+        // The six lattice neighbors in angular order around the vertex.
+        let ring = [(i, j + 1), (i + 1, j), (i + 1, j - 1), (i, j - 1), (i - 1, j), (i - 1, j + 1)]
+          .map(|(ni, nj)| grid[index(ni, nj)]);
+        let p = grid[index(i, j)];
+        let mut normal = Vector3::zeros();
+        for k in 0..6 {
+          normal += (ring[k] - p).cross(&(ring[(k + 1) % 6] - p));
+        }
+        if normal.dot(&p) < 0. {
+          normal = -normal;
+        }
+        let normal = normal.try_normalize(1e-12).unwrap_or_else(|| p.normalize());
+        normals.push([normal.x, normal.y, normal.z]);
+      }
+    }
+    normals
+  }
+
   /// Subdivides one spherical triangle `corners` (`[a, b, c]` in CCW order)
   /// `subdivisions` times into `4^subdivisions` displaced surface triangles,
   /// plus downward visual skirts along its 3 edges when `skirt_drop > 0.0`.
+  ///
+  /// With `smooth_normals`, each vertex gets a normal from central differences
+  /// across its neighbors on the patch's vertex grid, extended by a one-vertex
+  /// border ring beyond the edges (see [`Self::grid_normals`]): about 30 extra
+  /// height samples per patch. Without, normals are left radial for flat
+  /// shading, which derives faceted normals per pixel in the shader.
   fn subdivide_leaf<S: SurfaceSampler>(
     [a, b, c]: [Vector3<f32>; 3],
     [u_axis, v_axis]: [Vector3<f32>; 2],
@@ -2716,12 +3590,13 @@ impl Planet {
     sampler: &S,
     subdivisions: usize,
     skirt_drop: f32,
+    smooth_normals: bool,
   ) -> LeafData {
     let n = 1usize << subdivisions;
     let surface_verts = (n + 1) * (n + 2) / 2;
     let surface_tris = n * n;
     let extra_verts = if skirt_drop > 0. { 6 * (n + 1) } else { 0 };
-    let extra_indices = if skirt_drop > 0. { 3 * n * 6 } else { 0 };
+    let extra_indices = if skirt_drop > 0. { 3 * n * 12 } else { 0 };
 
     let mut vertices = Vec::with_capacity(surface_verts + extra_verts);
     let mut normals = Vec::with_capacity(surface_verts + extra_verts);
@@ -2745,7 +3620,7 @@ impl Planet {
         let (r, color, surf) = sampler.sample(dir);
         let p = dir * r;
         vertices.push([p.x, p.y, p.z]);
-        normals.push(sampler.normal(dir, r));
+        normals.push([dir.x, dir.y, dir.z]);
         tangents.push(tangent);
         uvs.push([dir.dot(&u_axis) * uv_tile_scale, dir.dot(&v_axis) * uv_tile_scale]);
         dirs.push(dir);
@@ -2753,6 +3628,10 @@ impl Planet {
         pbr.push(surf);
         collider_vertices.push(Point3::new(p.x, p.y, p.z));
       }
+    }
+
+    if smooth_normals {
+      normals = Self::grid_normals([a, b, c], n, &vertices, sampler);
     }
 
     let mut indices = Vec::with_capacity(surface_tris * 3 + extra_indices);
@@ -2798,7 +3677,13 @@ impl Planet {
           let t1 = edge[s as usize + 1];
           let b0 = skirt_start + s;
           let b1 = b0 + 1;
+          // Both windings: a skirt is seen from either side of its edge (from
+          // the coarser neighbour or from the patch itself), and a back face is
+          // culled (or, on double-sided water, shaded as an underside). Its
+          // vertices carry the surface normal, so either face shades like the
+          // surface above it and the crack it covers disappears.
           indices.extend_from_slice(&[t0, b0, t1, t1, b0, b1]);
+          indices.extend_from_slice(&[t0, t1, b0, t1, b1, b0]);
         }
       }
     }
@@ -2834,9 +3719,31 @@ mod tests {
     let roots = QuadtreeLayer::build_roots(&ico, &sampler);
     assert_eq!(roots.len(), 20);
 
-    let children = roots[0].make_children(&sampler);
+    // The roots wind outward and tile the sphere: their solid angles sum to 4π.
     let mut keys = HashSet::new();
-    keys.insert(roots[0].key);
+    let mut solid_angle = 0.0;
+    for root in &roots {
+      assert!(keys.insert(root.key), "duplicate root key");
+      let [a, b, c] = root.corners;
+      assert!((b - a).cross(&(c - a)).dot(&(a + b + c)) > 0., "root {} wound inward", root.root_face);
+      // Van Oosterom–Strackee: tan(Ω/2) = a·(b×c) / (1 + a·b + b·c + c·a).
+      let num = a.dot(&b.cross(&c));
+      let den = 1.0 + a.dot(&b) + b.dot(&c) + c.dot(&a);
+      solid_angle += 2.0 * num.atan2(den);
+    }
+    assert!((solid_angle - 4.0 * std::f32::consts::PI).abs() < 1e-3, "roots cover {solid_angle} sr");
+    // Mean chord edge matches ROOT_EDGE.
+    let mean_edge = roots
+      .iter()
+      .map(|r| {
+        let [a, b, c] = r.corners;
+        ((a - b).norm() + (b - c).norm() + (c - a).norm()) / 3.0
+      })
+      .sum::<f32>()
+      / roots.len() as f32;
+    assert!((mean_edge * Planet::RADIUS - Planet::ROOT_EDGE).abs() < 1.0, "mean root edge {mean_edge}");
+
+    let children = roots[0].make_children(&sampler);
     for child in children.iter() {
       assert!(keys.insert(child.key), "duplicate quadtree key");
       let data = Planet::subdivide_leaf(
@@ -2846,9 +3753,10 @@ mod tests {
         &sampler,
         Planet::LEAF_SUBDIVISIONS,
         2.0,
+        true,
       );
-      assert_eq!(data.collider_indices.len(), 64);
-      assert_eq!(data.collider_vertices.len(), 45);
+      assert_eq!(data.collider_indices.len(), 256);
+      assert_eq!(data.collider_vertices.len(), 153);
       for [a, b, c] in data.collider_indices {
         let [pa, pb, pc] = [a, b, c].map(|i| data.collider_vertices[i as usize].coords);
         let face = (pb - pa).cross(&(pc - pa));
@@ -2860,7 +3768,9 @@ mod tests {
 
   #[test]
   fn water_quadtree_has_low_depth_high_frequency_waves_and_no_skirts() {
-    let params = PlanetParams::default();
+    let mut params = PlanetParams::default();
+    // Default water is flat (see `WaterParams::default`): dial in a 10 m swell.
+    params.water.displacement_amp = 0.001;
     let sampler = WaterSampler::from_params(&params.water);
     let ico = Geometry::from_genmesh(&IcoSphere::new());
     let roots = QuadtreeLayer::build_roots(&ico, &sampler);
@@ -2873,11 +3783,12 @@ mod tests {
       &sampler,
       Planet::WATER_LEAF_SUBDIVISIONS,
       0.0,
+      true,
     );
-    assert_eq!(data.geometry.vertices.len(), 15);
-    assert_eq!(data.geometry.indices.len(), 16 * 3);
-    assert_eq!(data.geometry.tangents.len(), 15);
-    assert_eq!(data.uvs.len(), 15);
+    assert_eq!(data.geometry.vertices.len(), 45);
+    assert_eq!(data.geometry.indices.len(), 64 * 3);
+    assert_eq!(data.geometry.tangents.len(), 45);
+    assert_eq!(data.uvs.len(), 45);
 
     let max_expected = (Planet::RADIUS as f64 * params.water.displacement_amp * 1.6) as f32;
     let mut min_r = f32::INFINITY;
@@ -2895,43 +3806,133 @@ mod tests {
   }
 
   #[test]
-  fn mesh_normal_land_matches_sampled_heights_and_points_outward() {
+  fn grid_normals_track_the_surface_and_agree_across_patch_seams() {
     let params = PlanetParams::default();
-    let template = PreviewSphereTemplate::new(4);
     let sampler = TerrainSampler::from_params(&params.terrain);
-    let (geo, colors, pbr) = template.sample_with_mesh_normals(&sampler);
-    assert_eq!(colors.len(), geo.vertices.len());
-    assert_eq!(pbr.len(), geo.vertices.len());
-    for ((v, n), d) in geo.vertices.iter().zip(&geo.normals).zip(&template.dirs) {
-      assert!((Vector3::from(*v).norm() - sampler.radius(*d)).abs() < 1e-2);
+    let ico = Geometry::from_genmesh(&IcoSphere::new());
+    let roots = QuadtreeLayer::build_roots(&ico, &sampler);
+    // Descend to two siblings at depth 6 (~160 m patches): children 0 and 3
+    // share the edge between midpoints ab and ca.
+    let mut node = roots[3].make_children(&sampler);
+    for _ in 0..5 {
+      let next = node[3].make_children(&sampler);
+      node = next;
+    }
+    let build = |q: &QuadNode| {
+      Planet::subdivide_leaf(q.corners, q.uv_axes, 1.0, &sampler, Planet::LEAF_SUBDIVISIONS, 0.0, true)
+    };
+    let (left, right) = (build(&node[0]), build(&node[3]));
+    let mut worst_seam = 0.0_f32;
+    for (pa, na) in left.geometry.vertices.iter().zip(&left.geometry.normals) {
+      for (pb, nb) in right.geometry.vertices.iter().zip(&right.geometry.normals) {
+        if (Vector3::from(*pa) - Vector3::from(*pb)).norm() < 1e-3 {
+          let angle = Vector3::from(*na).angle(&Vector3::from(*nb)).to_degrees();
+          worst_seam = worst_seam.max(angle);
+        }
+      }
+    }
+    assert!(worst_seam < 2.0, "normals differ across the seam by {worst_seam}°");
+
+    // Close to the analytic finite-difference normal, and facing outward.
+    for (p, n) in left.geometry.vertices.iter().zip(&left.geometry.normals) {
+      let p = Vector3::from(*p);
       let n = Vector3::from(*n);
-      assert!((n.norm() - 1.0).abs() < 1e-4);
-      assert!(n.dot(d) > 0.2, "mesh normal should face outward: {n:?} at {d:?}");
+      let dir = p.normalize();
+      let reference = Vector3::from(sampler.normal(dir, p.norm()));
+      assert!(n.dot(&dir) > 0.5, "normal should face outward");
+      assert!(n.angle(&reference).to_degrees() < 25.0, "normal strays from the surface");
     }
   }
 
   #[test]
-  fn preview_spheres_are_s4_water_and_s6_land() {
-    let water = PreviewSphereTemplate::new(PlanetPreview::SUBDIVISIONS);
-    assert_eq!(water.indices.len(), 20 * 256 * 3);
-    assert_eq!(water.dirs.len(), 20 * 153);
+  fn saved_all_zero_layered_metallic_loads_as_single() {
+    let mut raw = serde_json::to_value(TerrainParams::default()).unwrap();
+    raw["metallic_layered"] = true.into();
+    let loaded: TerrainParams = serde_json::from_value(raw.clone()).unwrap();
+    assert!(!loaded.metallic_layered && loaded.metallic == 0.0);
+    // Real per-band metal stays layered.
+    raw["palette"][4]["metallic"] = 0.5.into();
+    let loaded: TerrainParams = serde_json::from_value(raw).unwrap();
+    assert!(loaded.metallic_layered);
+  }
 
+  #[test]
+  fn rotating_the_planet_turns_its_surface_patches_and_colliders() {
+    use rapier3d::prelude::ColliderBuilder;
     let params = PlanetParams::default();
-    let template = PreviewSphereTemplate::new(PlanetPreview::LAND_SUBDIVISIONS);
-    let land = TerrainSampler::from_params(&params.terrain);
-    let (geo, colors, pbr) = template.sample_with_mesh_normals(&land);
-    assert_eq!(pbr.len(), geo.vertices.len());
-    let uvs = template.scaled_uvs(params.terrain.uv_scale);
-    assert_eq!(geo.indices.len(), 20 * 4096 * 3);
-    assert_eq!(geo.vertices.len(), 20 * 2145);
-    assert_eq!(colors.len(), geo.vertices.len());
-    assert_eq!(uvs.len(), geo.vertices.len());
+    let mut planet = Planet::from_params_with_textures(&params, generate_albedo_map(8, &params.terrain.albedo_noise, 0.3));
+    let mut scene = Scene::new();
+    // A static collider in the planet's own frame, like a terrain patch's.
+    let center = Vector3::from(Planet::CENTER);
+    let top = center + Vector3::y() * Planet::RADIUS;
+    let patch = Group::new("patch").with_collider(
+      ColliderBuilder::cuboid(5.0, 1.0, 5.0).translation(top).build(),
+    );
+    Planet::add_leaf(&mut scene, patch).unwrap();
+
+    // Turn the planet a quarter turn about z: the zenith moves to -x.
+    let quarter = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), std::f32::consts::FRAC_PI_2);
+    let before = planet.surface_radius(Vector3::y());
+    planet.rotate(&mut scene, quarter);
+    let moved = quarter * Vector3::y();
+    assert!((planet.surface_radius(moved) - before).abs() < 1e-3, "surface turns with the planet");
+    assert!((planet.to_planet_frame(center + moved * 50.0) - (center + Vector3::y() * 50.0)).norm() < 1e-3);
+
+    // The collider follows after syncing: a ray down onto the new spot hits it.
+    scene.sync_static_colliders();
+    let target = center + moved * Planet::RADIUS;
+    let origin = target + moved * 20.0;
+    let hit = scene.cast_ray(Point3::from(origin), -moved, 100.0, None);
+    assert!(hit.is_some_and(|toi| (toi - 19.0).abs() < 0.5), "collider at the rotated position: {hit:?}");
+
+    // Taking the patch out and putting it back keeps it on the rotated planet.
+    let group = scene.take_group("patch").unwrap();
+    Planet::add_leaf(&mut scene, group).unwrap();
+    scene.sync_static_colliders();
+    let hit = scene.cast_ray(Point3::from(origin), -moved, 100.0, None);
+    assert!(hit.is_some_and(|toi| (toi - 19.0).abs() < 0.5), "re-added collider: {hit:?}");
+
+    // A patch first built after the turn, shaped like `finalize_leaf`'s (node
+    // at the centre, collider relative to it), lands on the turned planet too,
+    // mesh and collider, and physics syncs don't move it back.
+    let fresh = Group::new("fresh")
+      .with_transform(Similarity3::from_parts(Translation3::from(Planet::CENTER), UnitQuaternion::identity(), 1.))
+      .with_collider(ColliderBuilder::cuboid(5.0, 1.0, 5.0).translation(Vector3::y() * Planet::RADIUS).build());
+    scene.take_group("patch");
+    Planet::add_leaf(&mut scene, fresh).unwrap();
+    scene.physics();
+    scene.sync_transforms();
+    let node_up = scene.world_transform("fresh").unwrap().isometry.rotation * Vector3::y();
+    assert!((node_up - moved).norm() < 1e-4, "patch turned with the planet: {node_up:?}");
+    let hit = scene.cast_ray(Point3::from(origin), -moved, 100.0, None);
+    assert!(hit.is_some_and(|toi| (toi - 19.0).abs() < 0.5), "fresh collider: {hit:?}");
+  }
+
+  #[test]
+  fn albedo_map_spread_across_frames_matches_one_shot() {
+    let t = TerrainParams::default();
+    let whole = generate_albedo_map(32, &t.albedo_noise, t.albedo_strength);
+    let mut job = AlbedoJob::new(32, &t.albedo_noise, t.albedo_strength);
+    let mut frames = 0;
+    // An already-passed deadline still makes one row of progress per call.
+    while !job.advance(f64::NEG_INFINITY) {
+      frames += 1;
+    }
+    assert_eq!(frames, 31, "one row per call");
+    let (TextureSource::Rgba { pixels: a, .. }, TextureSource::Rgba { pixels: b, .. }) =
+      (whole, job.finish())
+    else {
+      panic!("albedo maps are raw RGBA");
+    };
+    assert_eq!(a, b);
   }
 
   #[test]
   fn bump_settings_map_to_renderer_and_legacy_normal_fields_are_ignored() {
     let mut t = TerrainParams::default();
-    assert_eq!(t.effective_bump(), ProceduralBump::NONE, "normal map defaults off");
+    assert!(t.effective_bump().is_active(), "normal map defaults on");
+    t.normal_enabled = false;
+    assert_eq!(t.effective_bump(), ProceduralBump::NONE, "disabled normal map is no bump");
     t.normal_enabled = true;
     t.bump = BumpParams {
       noise: NoiseParams {
@@ -2969,6 +3970,10 @@ mod tests {
     assert!(!WaterParams::default().flat_shading, "water defaults to smooth shading");
     assert!(WaterParams::default().normal_enabled, "water normal map defaults on");
     assert_eq!(WaterParams::default().alpha, 0.9);
+    assert_eq!(w.color, WaterParams::DEFAULT_COLOR, "saves without a water color keep the default blue");
+    let lin = WaterParams::default().linear_color();
+    // A dark blue: blue dominant, well under 10 % reflectance.
+    assert!(lin[2] > lin[1] && lin[1] > lin[0] && lin[2] < 0.1, "default water color: {lin:?}");
   }
 
   #[test]
@@ -2986,8 +3991,8 @@ mod tests {
     };
     let (fbm_a, norm_a) = base.build_fbm(SPHERE_NOISE_SPAN);
     let (fbm_b, norm_b) = wide.build_fbm(SPHERE_NOISE_SPAN);
-    let ridged_a = RidgedSimplex::from_noise(&base, SPHERE_NOISE_SPAN);
-    let ridged_b = RidgedSimplex::from_noise(&wide, SPHERE_NOISE_SPAN);
+    let ridged_a = SimplexFbm::from_noise(&base, SPHERE_NOISE_SPAN);
+    let ridged_b = SimplexFbm::from_noise(&wide, SPHERE_NOISE_SPAN);
     let mut fbm_diff = 0.0_f64;
     let mut ridged_diff = 0.0_f32;
     for k in 0..64 {
@@ -3038,7 +4043,10 @@ mod tests {
 
   #[test]
   fn biome_pbr_blend_shapes_smooth_vs_sharp_transitions() {
-    let stops = TerrainSampler::build_stops(&DEFAULT_BIOME_PALETTE);
+    let mut palette = DEFAULT_BIOME_PALETTE;
+    palette[4] = BiomeStop { altitude: 20.0, roughness: 0.65, metallic: 0.36, ..palette[4] };
+    palette[5] = BiomeStop { altitude: 40.0, roughness: 0.04, metallic: 0.12, ..palette[5] };
+    let stops = TerrainSampler::build_stops(&palette);
     // Mid-band point 25% of the way from Highland (20%, rough 0.65, metal 0.36)
     // toward Snowcap (40%, rough 0.04, metal 0.12): altitude = 20 + 0.25 * 20 = 25%.
     let alt = 25.0;
@@ -3128,10 +4136,12 @@ mod tests {
   fn split_and_merge_thresholds_have_hysteresis() {
     for depth in 0..Planet::MAX_DEPTH {
       let edge = Planet::ROOT_EDGE / (1u32 << depth) as f32;
-      assert!(Planet::should_split(depth, edge * 1.2));
-      assert!(!Planet::should_split(depth, edge * 1.6));
-      assert!(!Planet::should_merge(depth, edge * 1.6));
-      assert!(Planet::should_merge(depth, edge * 2.0));
+      // Splits inside SPLIT_FACTOR edges, merges beyond MERGE_FACTOR, and
+      // neither in between.
+      assert!(Planet::should_split(depth, edge * 0.6));
+      assert!(!Planet::should_split(depth, edge * 0.8));
+      assert!(!Planet::should_merge(depth, edge * 0.8));
+      assert!(Planet::should_merge(depth, edge * 1.0));
     }
     assert!(!Planet::should_split(Planet::MAX_DEPTH, 0.));
   }
@@ -3144,13 +4154,19 @@ mod tests {
       terrain: QuadtreeLayer::new(
         &ico,
         TerrainSampler::from_params(&params.terrain),
+        None,
+        0,
         LayerConfig {
           prefix: "planet_q",
           max_depth: Planet::MAX_DEPTH,
           leaf_subdivisions: Planet::LEAF_SUBDIVISIONS,
-          split_factor: Planet::SPLIT_FACTOR,
-          merge_factor: Planet::MERGE_FACTOR,
-          max_splits_per_frame: Planet::MAX_SPLITS_PER_FRAME,
+          lod: LodMode::Proportional {
+            split_factor: Planet::SPLIT_FACTOR,
+            merge_factor: Planet::MERGE_FACTOR,
+          },
+          frame_budget_ms: Planet::FRAME_BUDGET_MS,
+          horizon_cull: false,
+          max_relief: 1000.0,
           metallic: 1.0,
           roughness: 1.0,
           alpha: 1.,
@@ -3167,13 +4183,19 @@ mod tests {
       water: QuadtreeLayer::new(
         &ico,
         WaterSampler::from_params(&params.water),
+        None,
+        1,
         LayerConfig {
           prefix: "water_q",
           max_depth: Planet::WATER_MAX_DEPTH,
           leaf_subdivisions: Planet::WATER_LEAF_SUBDIVISIONS,
-          split_factor: Planet::WATER_SPLIT_FACTOR,
-          merge_factor: Planet::WATER_MERGE_FACTOR,
-          max_splits_per_frame: Planet::WATER_MAX_SPLITS_PER_FRAME,
+          lod: LodMode::Proportional {
+            split_factor: Planet::WATER_SPLIT_FACTOR,
+            merge_factor: Planet::WATER_MERGE_FACTOR,
+          },
+          frame_budget_ms: Planet::WATER_FRAME_BUDGET_MS,
+          horizon_cull: false,
+          max_relief: 100.0,
           metallic: 0.,
           roughness: params.water.roughness,
           alpha: params.water.alpha,
@@ -3187,6 +4209,7 @@ mod tests {
         },
         16,
       ),
+      rotation: UnitQuaternion::identity(),
     };
     let center = Vector3::from(Planet::CENTER);
     let up = Vector3::y();
@@ -3197,7 +4220,7 @@ mod tests {
     scene
       .add_group(
         Group::new("test").with_body(
-          RigidBodyBuilder::dynamic()
+          rapier3d::dynamics::RigidBodyBuilder::dynamic()
             .translation(shallow_pos)
             .linvel(vector![0., -5., 0.])
             .build(),
@@ -3288,6 +4311,8 @@ mod tests {
     params.tectonics.mountain_height = 0.75;
     params.tectonics.rift_depth = 0.45;
     params.tectonics.ridge.size = 37.0;
+    // Erosion detail is covered by its own test.
+    params.tectonics.erosion.enabled = false;
     params
   }
 
@@ -3322,6 +4347,110 @@ mod tests {
   }
 
   /// Two antipodal plates (seam on the `x = 0` great circle) with tiers 1–2 only.
+  /// Land–land collision belt along the `x = 0` great circle, with or without erosion.
+  fn collision_sampler(erosion: bool) -> TerrainSampler {
+    let mut params = two_plate_params();
+    params.tectonics.erosion.enabled = erosion;
+    TerrainSampler::from_params_and_plates(
+      &params,
+      two_plates(true, 0.0, Vector3::new(0.0, -0.5, 0.0), true, 0.0, Vector3::new(0.0, 0.5, 0.0)),
+    )
+  }
+
+  #[test]
+  fn open_simplex_reaches_every_kernel_point_and_stays_in_range() {
+    let noise = ContinuousOpenSimplex::new(9);
+    let mut wide = 0.0;
+    let mut max = 0.0_f64;
+    for k in 0..20_000 {
+      let f = k as f64;
+      let p = [(f * 0.618).sin() * 40.0, (f * 0.414).cos() * 40.0, f * 0.0137 - 130.0];
+      let v = noise.get(p);
+      max = max.max(v.abs());
+      // A wider lattice neighborhood adds nothing: REACH covers the kernel.
+      let stretch = (p[0] + p[1] + p[2]) * ContinuousOpenSimplex::STRETCH;
+      let cell = p.map(|c| (c + stretch).floor() as i32);
+      let mut all = 0.0;
+      for i in -3..=4 {
+        for j in -3..=4 {
+          for l in -3..=4 {
+            let v = [cell[0] + i, cell[1] + j, cell[2] + l];
+            let sq = (v[0] + v[1] + v[2]) as f64 * ContinuousOpenSimplex::SQUISH;
+            let d = [p[0] - v[0] as f64 - sq, p[1] - v[1] as f64 - sq, p[2] - v[2] as f64 - sq];
+            let t = 2.0 - (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if t > 0.0 {
+              let g = ContinuousOpenSimplex::gradient(hash_cell(v[0], v[1], v[2], 9));
+              all += t.powi(4) * (d[0] * g[0] + d[1] * g[1] + d[2] * g[2]);
+            }
+          }
+        }
+      }
+      wide = f64::max(wide, (all / ContinuousOpenSimplex::NORM - v).abs());
+    }
+    assert!(wide < 1e-12, "missed kernel contributions: {wide}");
+    assert!((0.5..=1.05).contains(&max), "OpenSimplex should span about ±1, max |v| = {max}");
+  }
+
+  #[test]
+  fn boundary_noise_is_continuous() {
+    // The erosion filter differentiates the boundary relief, so its noise must
+    // not jump (the `noise` crate's OpenSimplex does, by up to ~0.01 per 1e-5;
+    // ContinuousOpenSimplex doesn't).
+    let ridged = SimplexFbm::from_noise(&TectonicParams::default().ridge, SPHERE_NOISE_SPAN);
+    let mut prev: Option<f32> = None;
+    let mut max_step = 0.0_f32;
+    for k in 0..100_000 {
+      let phi = k as f32 * 1e-5;
+      let v = ridged.sample(Vector3::new(0.3, phi.cos(), phi.sin()).normalize());
+      if let Some(p) = prev {
+        max_step = max_step.max((v - p).abs());
+      }
+      prev = Some(v);
+    }
+    assert!(max_step < 2e-3, "boundary noise jumps by {max_step} over 0.1 m");
+  }
+
+  #[test]
+  fn erosion_carves_continuous_gullies_only_into_boundary_relief() {
+    let (plain, eroded) = (collision_sampler(false), collision_sampler(true));
+    // Lines along the collision belt (crest at x = 0, flanks out to x ≈ 0.25).
+    let line = |x: f32, k: usize, step: f32| {
+      let phi = k as f32 * step;
+      Vector3::new(x, phi.cos(), phi.sin()).normalize()
+    };
+
+    // Plate interiors, beyond the belt, are untouched.
+    for x in [0.6, 1.0] {
+      for k in 0..200 {
+        let dir = line(x, k, 1e-2);
+        assert_eq!(eroded.evaluate_height(dir), plain.evaluate_height(dir));
+      }
+    }
+
+    // Gullies and ridges alternate along the flank.
+    let diffs: Vec<f32> = (0..2000)
+      .map(|k| {
+        let dir = line(0.12, k, 2e-4);
+        eroded.evaluate_height(dir) - plain.evaluate_height(dir)
+      })
+      .collect();
+    let (lo, hi) = diffs.iter().fold((f32::MAX, f32::MIN), |(a, b), &d| (a.min(d), b.max(d)));
+    assert!(lo < -0.03 && hi > 0.03, "flank should be carved both ways: {lo}..{hi}");
+
+    // No jumps: at 0.1 m spacing the eroded surface moves smoothly.
+    for x in [0.0, 0.05, 0.12, 0.2] {
+      let mut max_step = 0.0_f32;
+      let mut prev = eroded.evaluate_height(line(x, 0, 1e-5));
+      for k in 1..20_000 {
+        let h = eroded.evaluate_height(line(x, k, 1e-5));
+        assert!(h.is_finite());
+        max_step = max_step.max((h - prev).abs());
+        prev = h;
+      }
+      assert!(max_step < 6e-3, "eroded height jumps by {max_step} over 0.1 m at x = {x}");
+    }
+  }
+
   fn two_plate_sampler(
     p0_land: bool,
     p0_offset: f32,
@@ -3448,8 +4577,11 @@ mod tests {
   #[test]
   fn debug_color_returns_finite_rgb_and_highlights_seam_types() {
     let sampler = TerrainSampler::from_params(&TerrainParams::default());
-    let template = PreviewSphereTemplate::new(2);
-    for &dir in &template.dirs {
+    let golden = std::f32::consts::PI * (3.0 - 5.0_f32.sqrt());
+    for k in 0..2000 {
+      let y = 1.0 - 2.0 * (k as f32 + 0.5) / 2000.0;
+      let r = (1.0 - y * y).sqrt();
+      let dir = Vector3::new(r * (golden * k as f32).cos(), y, r * (golden * k as f32).sin());
       let c = sampler.debug_color(dir);
       for ch in c {
         assert!(
@@ -3575,8 +4707,8 @@ mod tests {
   }
 
   #[test]
-  fn edge_twist_default_matches_previous_warp_and_bends_scale_with_plate_count() {
-    let t = TectonicParams::default();
+  fn edge_twist_matches_previous_warp_and_bends_scale_with_plate_count() {
+    let t = TectonicParams { plate_count: 16, edge_twist: 0.54, ..TectonicParams::default() };
     let (size, strength) = t.boundary_warp();
     assert!((size - 18.0).abs() < 0.2, "16 plates keep the old 18-unit bends: {size}");
     assert!((strength - 0.27).abs() < 1e-6);
@@ -3594,7 +4726,7 @@ mod tests {
     assert_eq!(decoded.palette, DEFAULT_BIOME_PALETTE);
     assert!(decoded.flat_shading);
     assert_eq!(decoded.tectonics, TectonicParams::default());
-    assert!(!decoded.normal_enabled, "normal map defaults off");
+    assert!(decoded.normal_enabled, "normal map defaults on");
     assert!(decoded.albedo_enabled, "albedo texture defaults on");
   }
 }
@@ -3648,12 +4780,669 @@ mod earth_fit {
     best
   }
 
+  /// Settings fitted to Earth's hypsometric curve: 16 plates, ~45% continental
+  /// crust of which tilt drowns shelves to leave ~29% land, narrow mountain
+  /// belts, and shallow-relief trenches.
+  fn earth_fitted() -> TerrainParams {
+    let mut p = TerrainParams::default();
+    let t = &mut p.tectonics;
+    t.plate_count = 16;
+    t.land_ratio = 0.45;
+    t.edge_twist = 0.54;
+    t.tilt = 0.75;
+    t.boundary_width = 0.04;
+    t.mountain_height = 0.5;
+    t.rift_depth = 0.2;
+    p
+  }
+
   #[test]
-  fn default_terrain_matches_earth_hypsometry() {
-    let h = heights(&TerrainParams::default(), &[1, 7, 42, 99, 1234, 2024], 6_000);
+  fn earth_fitted_terrain_matches_earth_hypsometry() {
+    let h = heights(&earth_fitted(), &[1, 7, 42, 99, 1234, 2024], 6_000);
     let land = h.iter().filter(|&&v| v > 0.0).count() as f32 / h.len() as f32;
     assert!((0.25..0.33).contains(&land), "Earth is ~29% land, got {land}");
     let err = earth_error(&h);
     assert!(err < 30.0, "elevation bands should track Earth's hypsometry, error {err}");
   }
 }
+
+#[cfg(test)]
+mod lod_bench {
+  use super::*;
+  use std::time::Instant;
+
+  #[test]
+  #[ignore]
+  fn builder_leaf_counts() {
+    let params = PlanetParams::default();
+    let sampler = TerrainSampler::from_params(&params.terrain);
+    let ico = Geometry::from_genmesh(&IcoSphere::new());
+    let roots = QuadtreeLayer::build_roots(&ico, &sampler);
+    let config = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), PlanetMode::Builder, false);
+    fn count(node: &QuadNode, s: &TerrainSampler, c: &LayerConfig, rule: &SplitRule, focus: Vector3<f32>, hist: &mut [usize; 9]) {
+      if c.should_split(rule, node.depth, c.lod_distance(node.center, node.depth, &[focus])) {
+        for ch in node.make_children(s).iter() { count(ch, s, c, rule, focus, hist); }
+      } else {
+        hist[node.depth as usize] += 1;
+      }
+    }
+    for alt in [1.05_f32, 1.1, 1.3, 2.0, 3.0] {
+      let focus = Vector3::from(Planet::CENTER) + Vector3::new(0.3, 0.8, 0.52).normalize() * Planet::RADIUS * alt;
+      let rule = config.lod.rule(&[focus]);
+      let mut hist = [0usize; 9];
+      for r in &roots { count(r, &sampler, &config, &rule, focus, &mut hist); }
+      let total: usize = hist.iter().sum();
+      println!("alt={alt}R: {total} leaves {hist:?}");
+    }
+  }
+
+  #[test]
+  #[ignore]
+  fn game_leaf_counts() {
+    let params = PlanetParams::default();
+    let sampler = TerrainSampler::from_params(&params.terrain);
+    let water_sampler = WaterSampler::from_params(&params.water);
+    let ico = Geometry::from_genmesh(&IcoSphere::new());
+    let land_cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), PlanetMode::Game, false);
+    let water_cfg = Planet::water_config(&params.water, PlanetMode::Game);
+    fn count<S: SurfaceSampler>(node: &QuadNode, s: &S, c: &LayerConfig, rule: &SplitRule, focus: &[Vector3<f32>], hist: &mut [usize; 9]) {
+      if c.should_split(rule, node.depth, c.lod_distance(node.center, node.depth, focus)) {
+        for ch in node.make_children(s).iter() { count(ch, s, c, rule, focus, hist); }
+      } else {
+        hist[node.depth as usize] += 1;
+      }
+    }
+    let up = Vector3::y();
+    let shuttle = Vector3::from(Planet::CENTER) + up * (sampler.radius(up).max(Planet::RADIUS) + 17.0);
+    for cam in [8.0_f32, 50.0, 500.0, 2_000.0, 10_000.0] {
+      let camera = shuttle + Vector3::new(0.0, 0.5, 0.86).normalize() * cam;
+      let focus = [shuttle, shuttle, camera];
+      for (name, total) in [("land", true), ("water", false)] {
+        let mut hist = [0usize; 9];
+        if total {
+          let rule = land_cfg.lod.rule(&focus);
+          for r in &QuadtreeLayer::build_roots(&ico, &sampler) { count(r, &sampler, &land_cfg, &rule, &focus, &mut hist); }
+        } else {
+          let rule = water_cfg.lod.rule(&focus);
+          for r in &QuadtreeLayer::build_roots(&ico, &water_sampler) { count(r, &water_sampler, &water_cfg, &rule, &focus, &mut hist); }
+        }
+        let n: usize = hist.iter().sum();
+        println!("camera {cam} m {name}: {n} leaves {hist:?}");
+      }
+    }
+  }
+
+  #[test]
+  #[ignore]
+  fn one_frame_jobs() {
+    let params = PlanetParams::default();
+    let t = Instant::now();
+    let a = &params.terrain;
+    std::hint::black_box(generate_albedo_map(Planet::NORMAL_MAP_SIZE, &a.albedo_noise, a.albedo_strength));
+    println!("albedo map: {:?}", t.elapsed());
+    let t = Instant::now();
+    std::hint::black_box(TerrainSampler::from_params(a));
+    println!("terrain sampler: {:?}", t.elapsed());
+    let sampler = TerrainSampler::from_params(a);
+    let ico = Geometry::from_genmesh(&IcoSphere::new());
+    let roots = QuadtreeLayer::build_roots(&ico, &sampler);
+    let t = Instant::now();
+    for r in &roots {
+      std::hint::black_box(Planet::subdivide_leaf(r.corners, r.uv_axes, 10.0, &sampler, 3, 50.0, false));
+    }
+    println!("20 root leaves: {:?}", t.elapsed());
+  }
+
+  #[test]
+  #[ignore]
+  fn leaf_build_breakdown() {
+    let params = PlanetParams::default();
+    for erosion in [false, true] {
+      let mut t = params.terrain.clone();
+      t.tectonics.erosion.enabled = erosion;
+      let sampler = TerrainSampler::from_params(&t);
+      let ico = Geometry::from_genmesh(&IcoSphere::new());
+      let roots = QuadtreeLayer::build_roots(&ico, &sampler);
+      // Descend to depth 8 along a fixed path in several roots.
+      let mut leaves = Vec::new();
+      for root in roots.iter().take(20) {
+        let mut stack = vec![(root.corners, root.uv_axes, 0u8)];
+        while let Some((c, uv, d)) = stack.pop() {
+          if d == Planet::MAX_DEPTH { leaves.push((c, uv)); if leaves.len() % 20 == 0 { break; } continue; }
+          let kids = QuadNode::split_corners(c);
+          stack.push((kids[0], uv, d + 1));
+          stack.push((kids[3], uv, d + 1));
+        }
+      }
+      let leaves = &leaves[..leaves.len().min(200)];
+      let n = leaves.len() as f64;
+
+      let start = Instant::now();
+      let mut samples = 0usize;
+      for (c, _) in leaves {
+        for i in 0..=8usize { for j in 0..=(8 - i) {
+          let (wa, wb, wc) = ((8 - i - j) as f32 / 8., j as f32 / 8., i as f32 / 8.);
+          let dir = (c[0] * wa + c[1] * wb + c[2] * wc).normalize();
+          std::hint::black_box(sampler.sample(dir)); samples += 1;
+        }}
+      }
+      let heights = start.elapsed().as_secs_f64() / n;
+
+      let start = Instant::now();
+      let mut built = Vec::new();
+      for (c, uv) in leaves {
+        built.push(Planet::subdivide_leaf(*c, *uv, 10.0, &sampler, 3, 5.0, true));
+      }
+      let full = start.elapsed().as_secs_f64() / n;
+
+      let start = Instant::now();
+      for (c, uv) in leaves {
+        std::hint::black_box(Planet::subdivide_leaf(*c, *uv, 10.0, &sampler, 3, 5.0, false));
+      }
+      let flat = start.elapsed().as_secs_f64() / n;
+
+      let start = Instant::now();
+      for d in built {
+        std::hint::black_box(ColliderBuilder::trimesh(d.collider_vertices, d.collider_indices).build());
+      }
+      let collider = start.elapsed().as_secs_f64() / n;
+      println!(
+        "erosion={erosion}: {} leaves, {} samples/leaf | heights only {:.0} µs | smooth leaf {:.0} µs | flat leaf {:.0} µs | collider {:.0} µs",
+        n, samples / n as usize, heights * 1e6, full * 1e6, flat * 1e6, collider * 1e6
+      );
+    }
+  }
+}
+
+/// CPU port of the shader's procedural bump (`pbr.wgsl`: `gradient_noise_d`,
+/// `bump_height_gradient`, `apply_bump`) to measure the surface slopes a
+/// [`ProceduralBump`] produces, so its defaults can be set from target slopes.
+#[cfg(test)]
+mod bump_slope {
+  use super::*;
+
+  fn pcg3d(v: [u32; 3]) -> [u32; 3] {
+    let mut v = v.map(|x| x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223));
+    v[0] = v[0].wrapping_add(v[1].wrapping_mul(v[2]));
+    v[1] = v[1].wrapping_add(v[2].wrapping_mul(v[0]));
+    v[2] = v[2].wrapping_add(v[0].wrapping_mul(v[1]));
+    v = v.map(|x| x ^ (x >> 16));
+    v[0] = v[0].wrapping_add(v[1].wrapping_mul(v[2]));
+    v[1] = v[1].wrapping_add(v[2].wrapping_mul(v[0]));
+    v[2] = v[2].wrapping_add(v[0].wrapping_mul(v[1]));
+    v
+  }
+
+  fn lattice_gradient(c: [i64; 3], seed: u32) -> Vector3<f64> {
+    let s = [
+      seed.wrapping_mul(0x9E37_79B9),
+      seed.wrapping_mul(0x85EB_CA6B),
+      seed.wrapping_mul(0xC2B2_AE35),
+    ];
+    let h = pcg3d([c[0] as i32 as u32 ^ s[0], c[1] as i32 as u32 ^ s[1], c[2] as i32 as u32 ^ s[2]]);
+    Vector3::from(h.map(|x| ((x >> 8) as f32 * (2.0 / 16_777_215.0) - 1.0) as f64))
+  }
+
+  /// The shader's quintic gradient noise at `x`, in `f64` so central differences
+  /// of it match the analytic derivative the shader uses.
+  fn noise_value(x: Vector3<f64>, seed: u32) -> f64 {
+    let i = x.map(f64::floor);
+    let f = x - i;
+    let u = f.map(|t| t * t * t * (t * (t * 6.0 - 15.0) + 10.0));
+    let c = [i.x as i64, i.y as i64, i.z as i64];
+    let corner = |dx: i64, dy: i64, dz: i64| {
+      let g = lattice_gradient([c[0] + dx, c[1] + dy, c[2] + dz], seed);
+      g.dot(&(f - Vector3::new(dx as f64, dy as f64, dz as f64)))
+    };
+    let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+    let x00 = lerp(corner(0, 0, 0), corner(1, 0, 0), u.x);
+    let x10 = lerp(corner(0, 1, 0), corner(1, 1, 0), u.x);
+    let x01 = lerp(corner(0, 0, 1), corner(1, 0, 1), u.x);
+    let x11 = lerp(corner(0, 1, 1), corner(1, 1, 1), u.x);
+    lerp(lerp(x00, x10, u.y), lerp(x01, x11, u.y), u.z)
+  }
+
+  /// RMS slope (tangent of the tilt) of `bump` on a flat horizontal surface,
+  /// with every octave visible (a camera close enough to resolve them all).
+  pub(super) fn rms_slope(bump: &ProceduralBump) -> f32 {
+    let (size, persistence, lacunarity) = (bump.size as f64, bump.persistence as f64, bump.lacunarity as f64);
+    let height = |p: Vector3<f64>| {
+      let (mut freq, mut amp, mut max_amp, mut sum) = (1.0 / size, 1.0, 0.0, 0.0);
+      for k in 0..bump.octaves {
+        max_amp += amp;
+        sum += noise_value(p * freq, bump.seed + k * 1013) * amp;
+        amp *= persistence;
+        freq *= lacunarity;
+      }
+      0.5 * sum / max_amp * bump.distance as f64
+    };
+    let finest = size / lacunarity.powi(bump.octaves as i32 - 1);
+    let h = finest * 1e-4;
+    let mut sum_sq = 0.0_f64;
+    let count = 20_000;
+    for k in 0..count {
+      let t = k as f64;
+      let p = Vector3::new((t * 0.618_034).fract() * 97.0, 3.7, (t * 0.414_214).fract() * 89.0) * size;
+      let gx = (height(p + Vector3::x() * h) - height(p - Vector3::x() * h)) / (2.0 * h);
+      let gz = (height(p + Vector3::z() * h) - height(p - Vector3::z() * h)) / (2.0 * h);
+      sum_sq += gx * gx + gz * gz;
+    }
+    (sum_sq / count as f64).sqrt() as f32
+  }
+
+  #[test]
+  fn unit_slope_matches_equal_octave_theory() {
+    // Equal slope per octave (persistence 1/lacunarity): sqrt(n) octaves of
+    // ~0.35 each, over the amplitude sum 2 - 2^(1-n).
+    for n in [1_u32, 6, 8] {
+      let bump = ProceduralBump { size: 1.0, octaves: n, persistence: 0.5, lacunarity: 2.0, distance: 1.0, strength: 1.0, seed: 7 };
+      let theory = 0.352 * (n as f32).sqrt() / (2.0 - 2.0_f32.powi(1 - n as i32));
+      let got = rms_slope(&bump);
+      assert!((got - theory).abs() < 0.03, "{n} octaves: {got} vs {theory}");
+    }
+  }
+}
+
+/// The defaults' physical targets (book: *Realistic defaults*).
+#[cfg(test)]
+mod realistic_defaults {
+  use super::*;
+
+  /// Linear-light mean and relative RMS variation of an albedo multiplier map.
+  fn albedo_map_stats(params: &NoiseParams, strength: f32) -> (f32, f32) {
+    let TextureSource::Rgba { pixels, .. } = generate_albedo_map(Planet::NORMAL_MAP_SIZE, params, strength) else {
+      panic!("albedo maps are raw RGBA");
+    };
+    let lin: Vec<f32> = pixels.chunks_exact(4).map(|p| srgb_u8_to_linear([p[0], p[0], p[0]])[0]).collect();
+    let mean = lin.iter().sum::<f32>() / lin.len() as f32;
+    let var = lin.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / lin.len() as f32;
+    (mean, var.sqrt() / mean)
+  }
+
+  #[test]
+  fn land_bump_is_sub_mesh_detail_with_natural_ground_slopes() {
+    let bump = TerrainParams::default().effective_bump();
+    assert!(bump.is_active(), "land normal map defaults on");
+    // Base cell about twice the finest terrain triangle (~5 m): the bump adds
+    // what the mesh cannot carry instead of re-shading relief it already has.
+    assert!((8.0..=12.0).contains(&bump.size), "base cell {} m", bump.size);
+    let finest = bump.size / bump.lacunarity.powi(bump.octaves as i32 - 1);
+    assert!((0.02..=0.1).contains(&finest), "finest cell {finest} m");
+    // Natural ground at 0.1-10 m baselines: ~5-9° RMS slope (rock and lava rougher).
+    let slope = bump_slope::rms_slope(&bump).atan().to_degrees();
+    assert!((5.0..=9.0).contains(&slope), "land RMS bump slope {slope}°");
+  }
+
+  #[test]
+  fn water_bump_carries_the_resolved_share_of_cox_munk_slopes() {
+    let water = WaterParams::default();
+    let bump = water.effective_bump();
+    // Wind 5 m/s: Cox-Munk mean square slope 0.003 + 0.00512 U, spread evenly
+    // over the ~10.3 octaves from the 12.5 m peak waves to 1 cm capillaries.
+    let total = 0.003 + 0.00512 * 5.0;
+    let octaves = (12.5_f32 / 0.01).log2();
+    let resolved = total * bump.octaves as f32 / octaves;
+    let slope = bump_slope::rms_slope(&bump);
+    assert!((slope - resolved.sqrt()).abs() < 0.015, "water RMS slope {slope} vs {}", resolved.sqrt());
+    // Roughness is deliberately sharper than the unresolved slopes would give
+    // (GGX alpha ~ their RMS, roughness ~0.3) to keep a bright sun glint, but
+    // not mirror-like.
+    let unresolved = (total - resolved).sqrt().sqrt();
+    assert!(water.roughness < unresolved, "{} vs physical {unresolved}", water.roughness);
+    assert!((0.1..=0.2).contains(&water.roughness), "water roughness {}", water.roughness);
+    assert_eq!(water.displacement_amp, 0.0, "wind waves are far below the 41 m water mesh");
+  }
+
+  #[test]
+  fn land_is_rough_dielectric_with_natural_albedos() {
+    let t = TerrainParams::default();
+    let (mean, variation) = albedo_map_stats(&t.albedo_noise, t.albedo_strength);
+    assert!((mean - 0.733).abs() < 0.01, "palette colors assume a 0.733 albedo map mean, got {mean}");
+    assert!((0.05..=0.12).contains(&variation), "albedo patchiness {variation}");
+    let luminance = |c: [f32; 3]| (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) * mean;
+    let land = &t.palette[2..];
+    // Sand ~0.35, vegetation ~0.07, rock ~0.2, old snow ~0.7.
+    for (stop, (lo, hi)) in land.iter().zip([(0.3, 0.45), (0.05, 0.1), (0.15, 0.3), (0.6, 0.85)]) {
+      let albedo = luminance(srgb_u8_to_linear(stop.color));
+      assert!((lo..=hi).contains(&albedo), "albedo {albedo} at {}%", stop.altitude);
+    }
+    for stop in &t.palette {
+      assert_eq!(stop.metallic, 0.0, "natural ground is dielectric");
+      assert!(stop.roughness >= 0.5, "roughness {} at {}% reads as plastic", stop.roughness, stop.altitude);
+    }
+    assert_eq!(t.metallic, 0.0);
+    assert!(t.roughness >= 0.8);
+    // Fully absorbed deep seabed matches the water, so the alpha leak is invisible.
+    let seabed = srgb_u8_to_linear(t.palette[0].color).map(|c| c * mean);
+    for (got, want) in seabed.iter().zip(WaterParams::default().linear_color()) {
+      assert!((got - want).abs() < 0.002, "deep seabed {seabed:?} vs water");
+    }
+  }
+}
+
+/// Relief measurements behind the terrain defaults (`cargo test --release
+/// relief_report -- --ignored --nocapture`): land hypsometry, slopes at mesh
+/// scale, and ridge density across mountain belts.
+#[cfg(test)]
+mod relief {
+  use super::*;
+
+  /// Land statistics of one terrain.
+  pub(super) struct Relief {
+    /// Fraction of the surface above sea level.
+    pub land: f32,
+    /// Land elevation percentiles (`% of Strength`) at 50, 75, 90, 95, 98, 99 %.
+    pub pct: [f32; 6],
+    /// Sorted land elevations (`%`), for band-area queries.
+    pub land_alt: Vec<f32>,
+    /// Slope percentiles (degrees, 5 m baseline) on lowland (< 15 %) land.
+    pub low_slope: [f32; 3],
+    /// Slope percentiles (degrees) in mountain belts.
+    pub mtn_slope: [f32; 3],
+    /// Fraction of lowland land steeper than 35°.
+    pub low_steep: f32,
+    /// Ridge crests (local maxima with ≥ 3 m prominence) per km across mountain belts.
+    pub ridges_per_km: f32,
+    /// Mean crest sharpness: height above the mean of points 20 m either side (m).
+    pub crest_sharpness: f32,
+    /// Mountain ridges per km across belts: crests of the 60 m-smoothed
+    /// profile with ≥ 8 m prominence on both sides within 300 m.
+    pub major_per_km: f32,
+    /// Median and 90th-percentile slope (degrees) at a 60 m baseline in belts:
+    /// the ridge-and-valley steepness visible from a distance.
+    pub ridge_slope: [f32; 2],
+    /// Fraction of land inside mountain belts.
+    pub belt_share: f32,
+    /// Range-scale ridges per km in belts: crests of the 200 m-smoothed
+    /// profile with ≥ 10 m prominence on both sides within 600 m (what the
+    /// orbit view's ~400 m triangles can show).
+    pub range_per_km: f32,
+    /// Range-scale slope (degrees, 200 m baseline) in belts: median and p90.
+    pub range_slope: [f32; 2],
+    /// Share of land above 20 % that lies outside the belts (smooth plate tilt).
+    pub high_plain_share: f32,
+  }
+
+  fn fib(k: usize, count: usize) -> Vector3<f32> {
+    let golden = std::f32::consts::PI * (3.0 - 5.0_f32.sqrt());
+    let y = 1.0 - 2.0 * (k as f32 + 0.5) / count as f32;
+    let r = (1.0 - y * y).sqrt();
+    let th = golden * k as f32;
+    Vector3::new(r * th.cos(), y, r * th.sin())
+  }
+
+  fn percentile(sorted: &[f32], q: f32) -> f32 {
+    if sorted.is_empty() {
+      return f32::NAN;
+    }
+    sorted[((sorted.len() - 1) as f32 * q).round() as usize]
+  }
+
+  /// Fraction of `alt` (sorted land elevations) at or above `level` %.
+  pub(super) fn share_above(alt: &[f32], level: f32) -> f32 {
+    let i = alt.partition_point(|&a| a < level);
+    (alt.len() - i) as f32 / alt.len().max(1) as f32
+  }
+
+  pub(super) fn measure(p: &TerrainParams, count: usize) -> Relief {
+    measure_sampler(p, TerrainSampler::from_params(p), count)
+  }
+
+  fn measure_sampler(p: &TerrainParams, s: TerrainSampler, count: usize) -> Relief {
+    let max_disp = (Planet::RADIUS as f64 * p.displacement_amp) as f32;
+    let r_of = |d: Vector3<f32>| s.radius(d);
+    let step = 5.0 / Planet::RADIUS;
+    let mut land_alt = Vec::new();
+    let (mut low, mut mtn) = (Vec::new(), Vec::new());
+    let mut belts = Vec::new();
+    let (mut high, mut high_plain) = (0usize, 0usize);
+    for k in 0..count {
+      let dir = fib(k, count);
+      let ts = s.eval_tectonic_field(dir);
+      let h = s.height_from_field(dir, &ts);
+      if h <= 0.0 {
+        continue;
+      }
+      let alt = h * 100.0;
+      land_alt.push(alt);
+      if alt >= 20.0 {
+        high += 1;
+        if ts.uplift <= 0.1 {
+          high_plain += 1;
+        }
+      }
+      let (t1, t2) = tangent_frame(dir);
+      let r0 = Planet::RADIUS + h * max_disp;
+      let g1 = (r_of((dir + t1 * step).normalize()) - r0) / 5.0;
+      let g2 = (r_of((dir + t2 * step).normalize()) - r0) / 5.0;
+      let slope = (g1 * g1 + g2 * g2).sqrt().atan().to_degrees();
+      if ts.uplift > 0.1 {
+        mtn.push(slope);
+        if belts.len() < 400 {
+          belts.push((dir, t1));
+        }
+      } else if alt < 15.0 {
+        low.push(slope);
+      }
+    }
+    land_alt.sort_by(f32::total_cmp);
+    low.sort_by(f32::total_cmp);
+    mtn.sort_by(f32::total_cmp);
+    let q = |v: &[f32]| [percentile(v, 0.5), percentile(v, 0.9), percentile(v, 0.99)];
+    let low_steep = low.iter().filter(|&&a| a > 35.0).count() as f32 / low.len().max(1) as f32;
+
+    // Transects 2 km long, 10 m spacing, across belt points.
+    let (spacing, n) = (10.0_f32, 400usize);
+    let (mut crests, mut sharp, mut km, mut major) = (0usize, 0.0_f32, 0.0_f32, 0usize);
+    let mut ridge_slopes = Vec::new();
+    let mut inside_km = 0.0_f32;
+    let (mut range_crests, mut range_slopes) = (0usize, Vec::new());
+    for &(dir, t) in &belts {
+      let pts: Vec<Vector3<f32>> = (0..n)
+        .map(|i| {
+          let a = (i as f32 - n as f32 * 0.5) * spacing / Planet::RADIUS;
+          (dir + t * a).normalize()
+        })
+        .collect();
+      let prof: Vec<f32> = pts.iter().map(|&d| r_of(d)).collect();
+      let inside: Vec<bool> = pts.iter().map(|&d| s.eval_tectonic_field(d).uplift > 0.2).collect();
+      km += (n - 1) as f32 * spacing / 1000.0;
+      for i in 2..n - 2 {
+        let h = prof[i];
+        if h > prof[i - 1] && h >= prof[i + 1] {
+          // Prominence against the lowest point within 100 m either side.
+          let lo_l = prof[i.saturating_sub(10)..i].iter().cloned().fold(f32::INFINITY, f32::min);
+          let lo_r = prof[i + 1..(i + 11).min(n)].iter().cloned().fold(f32::INFINITY, f32::min);
+          if h - lo_l.max(lo_r) >= 3.0 {
+            crests += 1;
+            sharp += h - 0.5 * (prof[i - 2] + prof[i + 2]);
+          }
+        }
+      }
+      // 60 m box-smoothed profile: gullies out, mountain ridges in.
+      let sm: Vec<f32> = (3..n - 3).map(|i| prof[i - 3..=i + 3].iter().sum::<f32>() / 7.0).collect();
+      for i in 1..sm.len() - 1 {
+        if inside[i + 3] && sm[i] > sm[i - 1] && sm[i] >= sm[i + 1] {
+          let lo_l = sm[i.saturating_sub(30)..i].iter().cloned().fold(f32::INFINITY, f32::min);
+          let lo_r = sm[i + 1..(i + 31).min(sm.len())].iter().cloned().fold(f32::INFINITY, f32::min);
+          if sm[i] - lo_l.max(lo_r) >= 8.0 {
+            major += 1;
+          }
+        }
+      }
+      // 200 m box-smoothed profile: the mountain range's own ridges.
+      let big: Vec<f32> = (10..n - 10).map(|i| prof[i - 10..=i + 10].iter().sum::<f32>() / 21.0).collect();
+      for i in 1..big.len() - 1 {
+        if inside[i + 10] && big[i] > big[i - 1] && big[i] >= big[i + 1] {
+          let lo_l = big[i.saturating_sub(60)..i].iter().cloned().fold(f32::INFINITY, f32::min);
+          let lo_r = big[i + 1..(i + 61).min(big.len())].iter().cloned().fold(f32::INFINITY, f32::min);
+          if big[i] - lo_l.max(lo_r) >= 10.0 {
+            range_crests += 1;
+          }
+        }
+      }
+      for i in (0..n - 20).step_by(20) {
+        if inside[i] && inside[i + 20] {
+          range_slopes.push(((prof[i + 20] - prof[i]).abs() / 200.0).atan().to_degrees());
+        }
+      }
+      inside_km += inside.iter().filter(|&&b| b).count() as f32 * spacing / 1000.0;
+      for i in (0..n - 6).step_by(6) {
+        if !(inside[i] && inside[i + 6]) {
+          continue;
+        }
+        ridge_slopes.push(((prof[i + 6] - prof[i]).abs() / 60.0).atan().to_degrees());
+      }
+    }
+    ridge_slopes.sort_by(f32::total_cmp);
+    range_slopes.sort_by(f32::total_cmp);
+    Relief {
+      land: land_alt.len() as f32 / count as f32,
+      pct: [0.5, 0.75, 0.9, 0.95, 0.98, 0.99].map(|x| percentile(&land_alt, x)),
+      land_alt,
+      low_slope: q(&low),
+      mtn_slope: q(&mtn),
+      low_steep,
+      ridges_per_km: crests as f32 / km.max(1e-3),
+      crest_sharpness: sharp / crests.max(1) as f32,
+      major_per_km: major as f32 / inside_km.max(1e-3),
+      ridge_slope: [percentile(&ridge_slopes, 0.5), percentile(&ridge_slopes, 0.9)],
+      range_per_km: range_crests as f32 / inside_km.max(1e-3),
+      range_slope: [percentile(&range_slopes, 0.5), percentile(&range_slopes, 0.9)],
+      high_plain_share: high_plain as f32 / high.max(1) as f32,
+      belt_share: mtn.len() as f32 / (low.len() + mtn.len()).max(1) as f32,
+    }
+  }
+
+  fn print(name: &str, r: &Relief) {
+    let shares: Vec<String> = [2.0, 5.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]
+      .iter()
+      .map(|&l| format!("≥{l}:{:.1}", 100.0 * share_above(&r.land_alt, l)))
+      .collect();
+    println!(
+      "{name:<28} RANGE ridges/km {:.2} slope p50/90 {:.1}/{:.1}° | land ≥20% outside belts {:.0}%",
+      r.range_per_km, r.range_slope[0], r.range_slope[1], r.high_plain_share * 100.0
+    );
+    println!(
+      "{name:<28} belts {:.1}% of land | RIDGES/km {:.2} ridge-scale slope p50/90 {:.1}/{:.1}° | {}",
+      r.belt_share * 100.0, r.major_per_km, r.ridge_slope[0], r.ridge_slope[1], shares.join(" ")
+    );
+    println!(
+      "{name:<28} land {:>4.1}% | alt p50/75/90/95/98/99 {:>5.1} {:>5.1} {:>5.1} {:>5.1} {:>5.1} {:>5.1} | low slope p50/90/99 {:>4.1} {:>4.1} {:>4.1} (>35°: {:.1}%) | mtn slope {:>4.1} {:>4.1} {:>4.1} | ridges/km {:.2} sharp {:.2} m",
+      r.land * 100.0, r.pct[0], r.pct[1], r.pct[2], r.pct[3], r.pct[4], r.pct[5],
+      r.low_slope[0], r.low_slope[1], r.low_slope[2], r.low_steep * 100.0,
+      r.mtn_slope[0], r.mtn_slope[1], r.mtn_slope[2], r.ridges_per_km, r.crest_sharpness,
+    );
+  }
+
+  #[test]
+  fn default_mountains_are_ridged_and_lowlands_walkable() {
+    let mut old = TerrainParams::default();
+    old_defaults(&mut old);
+    let (new, old) = (measure(&TerrainParams::default(), 20_000), measure(&old, 20_000));
+    // Ridges and valleys, seen at a 60 m baseline inside mountain belts.
+    assert!(new.ridge_slope[0] >= 9.5, "ridge-scale slope median {}°", new.ridge_slope[0]);
+    assert!(new.ridge_slope[1] >= 25.0, "ridge-scale slope p90 {}°", new.ridge_slope[1]);
+    assert!(new.ridge_slope[0] > old.ridge_slope[0] * 1.3, "steeper than before ({}°)", old.ridge_slope[0]);
+    assert!(new.major_per_km >= 4.5, "mountain ridges per km {}", new.major_per_km);
+    // The whole range is steeper than the old swells at a 200 m baseline. (The
+    // smooth fBm base gives less large-scale contrast than the ridged noise
+    // this was first tuned with; the erosion filter carves the ridges.)
+    assert!(new.range_slope[0] > old.range_slope[0] * 1.15, "range slope {}° vs {}°", new.range_slope[0], old.range_slope[0]);
+    // Peaks use the relief: the top 1 % of land reaches past 85 % of Strength.
+    assert!(new.pct[5] >= 85.0, "p99 land altitude {}%", new.pct[5]);
+    // Lowlands stay walkable.
+    assert!(new.low_steep < 0.01, "lowland steeper than 35°: {}", new.low_steep);
+    assert!(new.low_slope[1] < 6.0, "lowland slope p90 {}°", new.low_slope[1]);
+  }
+
+  #[test]
+  fn green_and_shore_dominate_land_with_narrow_rock_and_small_snowcaps() {
+    let t = TerrainParams::default();
+    let r = measure(&t, 20_000);
+    // A band shows from about halfway through the blend into it.
+    let edge = |i: usize| t.palette[i].altitude - 0.5 * t.band_transition;
+    let share = |lo: f32, hi: f32| share_above(&r.land_alt, lo) - share_above(&r.land_alt, hi);
+    let (shore, green) = (share(f32::MIN, edge(3)), share(edge(3), edge(4)));
+    let (rock, snow) = (share(edge(4), edge(5)), share_above(&r.land_alt, edge(5)));
+    println!("land shares: shore {shore:.3} green {green:.3} rock {rock:.3} snow {snow:.3}");
+    assert!((0.12..=0.3).contains(&shore), "shore {shore}");
+    assert!(green >= 0.6, "green {green}");
+    assert!(shore + green >= 0.9, "green and shore dominate: {}", shore + green);
+    assert!((0.015..=0.06).contains(&rock), "rock {rock}");
+    assert!((0.005..=0.03).contains(&snow), "snow {snow}");
+  }
+
+  #[test]
+  fn land_bands_hold_until_just_below_the_next_stop() {
+    let t = TerrainParams::default();
+    let stops = TerrainSampler::build_stops(&t.palette);
+    let at = |alt: f32| TerrainSampler::biome_surface_banded(&stops, alt, t.band_transition, 0.0, 0.0).0;
+    let green = stops[3].color;
+    // Green holds all the way up to the blend into rock.
+    for alt in [stops[3].altitude, 30.0, stops[4].altitude - t.band_transition] {
+      let c = at(alt);
+      assert!((0..3).all(|i| (c[i] - green[i]).abs() < 1e-6), "green at {alt}%: {c:?}");
+    }
+    let mid = at(stops[4].altitude - 0.5 * t.band_transition);
+    for c in 0..3 {
+      assert!((mid[c] - 0.5 * (green[c] + stops[4].color[c])).abs() < 1e-5);
+    }
+    // Underwater stops keep the linear depth fade.
+    let deep = at(-14.0);
+    let lin = TerrainSampler::biome_surface(&stops, -14.0, 0.0, 0.0).0;
+    assert_eq!(deep, lin);
+  }
+
+  #[test]
+  fn saves_without_the_new_settings_keep_their_terrain() {
+    let p: TerrainParams = serde_json::from_str(r#"{"tectonics": {"seed": 3}}"#).unwrap();
+    assert_eq!(p.tectonics.ridge_contrast, 0.0, "old ridge shaping");
+    assert_eq!(p.band_transition, TerrainParams::LINEAR_BANDS, "old linear band blend");
+    let s = TerrainSampler::from_params(&p);
+    assert_eq!((s.ridge_floor, s.ridge_gain), (0.25, 0.75));
+  }
+
+  #[test]
+  #[ignore]
+  fn relief_report() {
+    let base = TerrainParams::default();
+    print("default", &measure(&base, 40_000));
+    let only = std::env::var("RELIEF").ok();
+    for (name, f) in variants() {
+      if only.as_deref().is_some_and(|o| !name.contains(o)) {
+        continue;
+      }
+      let mut p = base.clone();
+      f(&mut p);
+      print(name, &measure(&p, 40_000));
+    }
+  }
+
+
+
+  /// The terrain defaults before the ridged-mountain tuning.
+  pub(super) fn old_defaults(p: &mut TerrainParams) {
+    let t = &mut p.tectonics;
+    t.ridge.size = 23.0;
+    t.ridge.persistence = 0.55;
+    t.ridge_contrast = 0.0;
+    t.mountain_height = 0.8;
+    let e = &mut t.erosion;
+    e.noise.size = 2.5;
+    e.strength = 0.35;
+    e.ridge_rounding = 0.2;
+    e.crease_rounding = 0.3;
+  }
+
+  fn variants() -> Vec<(&'static str, fn(&mut TerrainParams))> {
+    vec![
+      ("old defaults", old_defaults),
+      ("seed 7", |p| p.tectonics.seed = 7),
+      ("seed 99", |p| p.tectonics.seed = 99),
+      ("seed 2024", |p| p.tectonics.seed = 2024),
+    ]
+  }
+
+}
+

@@ -7,7 +7,10 @@ mod backdrop;
 mod planet;
 
 pub use backdrop::Backdrop;
+// The `leaf-worker` binary's entry point (unused by the app itself).
+#[allow(unused_imports)]
+pub use planet::run_leaf_worker;
 pub use planet::{
-  BiomeStop, BumpParams, NoiseParams, Planet, PlanetParams, PlanetPreview, TerrainParams,
+  BiomeStop, BumpParams, NoiseParams, Planet, PlanetMode, PlanetParams, PlanetPreview, TerrainParams,
   WaterParams,
 };

@@ -30,16 +30,17 @@ mod ui;
 mod utils;
 mod world;
 
+use game::motion::{Environment, Gravity};
 use game::{Player, Shuttle};
 use input::{EventQueue, InputState};
-use nalgebra::{Point3, Vector3};
-use renderer::{Renderer, Viewport};
+use nalgebra::{Point3, UnitQuaternion, Vector3};
+use renderer::{Renderer, Viewport, ViewportFlight};
 use scene::Scene;
 use ui::{
-  AppMode, AppState, FpsCounter, LoadingScreen, LoadingState, MainMenu, WorldGeneratorState,
-  WorldGeneratorUI,
+  yield_frame, AppMode, AppState, FpsCounter, LoadingScreen, LoadingState, MainMenu, SpawnPrompt,
+  WorldGeneratorState, WorldGeneratorUI,
 };
-use world::{Planet, PlanetPreview};
+use world::{Planet, PlanetMode, PlanetPreview};
 
 use fluid::{on_animation_frame, Context};
 use gloo_console::log;
@@ -51,8 +52,8 @@ use std::rc::Rc;
 
 /// Active runtime phase owned by [`run_loop`].
 enum WorldPhase {
-  /// Main menu and World Builder (`Water` -> `Terrain`) rendered with fixed
-  /// icospheres ([`PlanetPreview`]: `S=4` water, `S=6` land).
+  /// Main menu and World Builder (`Water` -> `Terrain`), showing the planet's
+  /// land and water quadtrees in builder mode ([`PlanetPreview`]).
   Builder {
     preview: Option<PlanetPreview>,
     launching: bool,
@@ -62,7 +63,110 @@ enum WorldPhase {
     planet: Planet,
     player: Player,
     accumulator: f32,
+    /// Launch stage before the simulation starts (`None` once playing).
+    launch: Option<LaunchStage>,
   },
+}
+
+/// Launch stages between loading the player and shuttle and gameplay.
+enum LaunchStage {
+  /// The camera moves straight in from the builder view to the spawn view: a
+  /// little above the shuttle (placed straight into the screen), looking down
+  /// through it.
+  ToSpawnView(ViewportFlight),
+  /// The camera holds the spawn view, the shuttle at the centre of the screen,
+  /// while the player turns the planet under it like a trackball, until
+  /// confirming the spawn point.
+  ChoosingSpawn,
+  /// The camera flies down to the gameplay camera on the shuttle; the game runs
+  /// when it lands.
+  Landing(ViewportFlight),
+}
+
+/// Height (m) of the spawn view above the shuttle: farther out than the
+/// gameplay camera ([`Player::SHUTTLE_CAMERA_DISTANCE`]) so the ground turning
+/// below stays in view.
+const SPAWN_VIEW_HEIGHT: f32 = 150.0;
+/// Closest the spawn view zooms to the shuttle (m).
+const SPAWN_VIEW_MIN_HEIGHT: f32 = 40.0;
+/// Length (s) of the camera move in to the spawn view.
+const SPAWN_VIEW_SECONDS: f32 = 1.5;
+/// Length (s) of the camera move from the spawn view down to the shuttle.
+const ARRIVAL_SECONDS: f32 = 1.5;
+/// Gap (m) between the shuttle and the highest possible terrain while choosing
+/// the spawn point.
+const SPAWN_CLEARANCE: f32 = 5.0;
+
+/// Places the shuttle upright and at rest straight into the screen: on the
+/// line from the camera to the planet's centre (the centre of the view), clear
+/// of the highest possible terrain (the planet's Strength).
+fn place_shuttle_below_camera(scene: &mut Scene, viewport: &Viewport, planet: &Planet) {
+  let center = Vector3::from(Planet::CENTER);
+  let up = (viewport.eye_position().coords - center).normalize();
+  let radius = Planet::RADIUS + planet.max_relief() + Shuttle::RADIUS + SPAWN_CLEARANCE;
+  if let Some(body) = scene.get_body_mut(Shuttle::NODE) {
+    let upright = UnitQuaternion::rotation_between(&Vector3::y(), &up)
+      .unwrap_or_else(|| UnitQuaternion::from_axis_angle(&Vector3::x_axis(), std::f32::consts::PI));
+    body.set_translation(center + up * radius, true);
+    body.set_rotation(upright, true);
+    body.set_linvel(Vector3::zeros(), true);
+    body.set_angvel(Vector3::zeros(), true);
+  }
+  scene.sync_transforms();
+}
+
+/// Trackball: turns the planet so the surface beneath the shuttle follows a
+/// screen drag of `(dx, dy)` pixels, as if grabbing the ground and sliding it.
+fn drag_planet(planet: &mut Planet, scene: &mut Scene, viewport: &Viewport, (dx, dy): (f32, f32)) {
+  let center = Vector3::from(Planet::CENTER);
+  let Some(shuttle) = scene.world_transform(Shuttle::NODE) else {
+    return;
+  };
+  let below = (shuttle.isometry.translation.vector - center).normalize();
+  // Drag direction in the world (screen y points down).
+  let drag = viewport.right() * dx - viewport.up() * dy;
+  let Some(axis) = nalgebra::Unit::try_new(below.cross(&drag), 1e-6) else {
+    return;
+  };
+  // Move the ground by as many metres as the cursor covers at its distance.
+  let ground = center + below * planet.surface_radius(below);
+  let metres = drag.norm() * viewport.metres_per_pixel((viewport.eye_position().coords - ground).norm());
+  planet.rotate(scene, UnitQuaternion::from_axis_angle(&axis, metres / Planet::RADIUS));
+}
+
+/// The spawn view: [`SPAWN_VIEW_HEIGHT`] straight above the shuttle, looking
+/// down through it at the planet's centre, so the shuttle stays at the centre
+/// of the screen; the screen's up direction is kept. Zoom ranges from
+/// [`SPAWN_VIEW_MIN_HEIGHT`] above the shuttle out to the builder's farthest view.
+fn spawn_view(viewport: &Viewport, scene: &Scene) -> Viewport {
+  let center = Point3::from(Planet::CENTER);
+  let shuttle = scene
+    .world_transform(Shuttle::NODE)
+    .map(|t| Point3::from(t.isometry.translation.vector))
+    .unwrap_or(center + Vector3::y() * Planet::RADIUS);
+  let (dir, shuttle_r) = ((shuttle - center).normalize(), (shuttle - center).norm());
+  let up = viewport.up() - dir * viewport.up().dot(&dir);
+  let up = up.try_normalize(1e-3).unwrap_or_else(|| dir.cross(&Vector3::x()).normalize());
+  let mut view = viewport.clone();
+  view.set_min_distance(shuttle_r + SPAWN_VIEW_MIN_HEIGHT);
+  view.set_max_distance(Planet::RADIUS * 3.0);
+  view.set_look_at(center + dir * (shuttle_r + SPAWN_VIEW_HEIGHT), center, up);
+  view
+}
+
+/// The gameplay camera behind `player`'s camera target (the shuttle), with
+/// gameplay zoom limits: the end of the launch camera flight.
+fn gameplay_camera(viewport: &Viewport, scene: &Scene, player: &Player) -> Viewport {
+  let mut camera = viewport.clone();
+  camera.set_min_distance(0.5);
+  camera.set_max_distance(Planet::RADIUS);
+  camera.set_distance(Player::SHUTTLE_CAMERA_DISTANCE);
+  camera.set_collision_min_distance(Player::SHUTTLE_COLLISION_MIN_DISTANCE);
+  if let Some(target) = scene.world_transform(player.camera_target_node()) {
+    camera.follow(target.isometry);
+  }
+  camera.reset_view_angle();
+  camera
 }
 
 /// Mutable scene, camera, and phase state shared between [`run_loop`] and the
@@ -82,50 +186,70 @@ fn main() {
   })
 }
 
-/// Builds the renderer, skybox, and icosphere [`PlanetPreview`] (starting with
-/// only the water sphere visible behind the [`MainMenu`]), mounts the
-/// breadcrumb, World Builder UI, and menu, then starts [`run_loop`].
+/// Starts up in view: from a black screen, loads and shows the skybox, then the
+/// builder [`PlanetPreview`]'s water, then its land, then mounts the
+/// breadcrumb, World Builder UI, and menu and starts [`run_loop`].
 ///
 /// # Errors
 /// Fails if WebGPU is unavailable, an asset fails to load, or DOM insertion fails.
 async fn async_main() -> Result<(), JsValue> {
   // Mount the loading screen immediately before any GPU or asset work.
   let ctx = Context::new();
-  let loading = Rc::new(LoadingState::new(&ctx, "Initializing WebGPU renderer..."));
+  let loading = Rc::new(LoadingState::new(&ctx, "Initializing WebGPU Renderer"));
   let loading_screen = LoadingScreen::new(&ctx, &loading);
   body().append_child(&loading_screen)?;
 
-  // Configure renderer & environment skybox/lights.
-  loading.step("Initializing WebGPU renderer...").await;
-  let renderer = Renderer::new().await?;
+  // Start on black, then show each piece as soon as it's ready: skybox, water,
+  // land (the last launched world, or defaults), and finally the menu.
+  loading.step("Initializing WebGPU Renderer").await;
+  let mut renderer = Renderer::new().await?;
+  let app_state = Rc::new(AppState::new(&ctx, renderer.canvas().clone()));
 
   let mut viewport = Viewport::new(renderer.canvas());
   configure_builder_camera(&mut viewport);
 
   let mut scene = Scene::new();
-  loading.step("Loading planet skybox...").await;
+  loading.step("Loading Skybox").await;
   scene.add_group(Planet::new_environment(&renderer).await?)?;
   Planet::set_builder_ambient(&mut scene, true);
+  body().append_child(renderer.canvas())?;
 
   let world_gen = Rc::new(WorldGeneratorState::new(&ctx));
   world_gen.register_preview_controls(renderer.canvas());
+  let focus = [viewport.eye_position().coords];
+  let render = |scene: &mut Scene, renderer: &mut Renderer, viewport: &mut Viewport| {
+    let size = app_state.size();
+    renderer.fit(size);
+    viewport.fit(size);
+    scene.sync_transforms();
+    renderer.render(scene, viewport);
+  };
+  render(&mut scene, &mut renderer, &mut viewport);
+  loading.reveal_scene();
 
-  loading.step("Building water sphere preview...").await;
-  let preview = PlanetPreview::new(&mut scene, &renderer, &world_gen.params());
+  loading.step("Loading Water").await;
+  let mut preview = PlanetPreview::new(&world_gen.params());
+  preview.preload_water(&mut scene, &renderer, &focus);
+  render(&mut scene, &mut renderer, &mut viewport);
+
+  loading.step("Loading Land").await;
+  preview.preload_land(&mut scene, &renderer, &focus);
+  render(&mut scene, &mut renderer, &mut viewport);
+  yield_frame().await;
 
   let events = EventQueue::new();
   events.register();
 
-  // Mount canvas, top bar (breadcrumb + FPS), World Generator UI, and the main/pause menu.
-  let app_state = Rc::new(AppState::new(&ctx, renderer.canvas().clone()));
+  // Mount the top bar (breadcrumb + FPS), World Generator UI, and the main/pause menu.
   let fps_counter = FpsCounter::new(&ctx);
   let (top_bar, world_gen_ui) =
     WorldGeneratorUI::new(&ctx, &app_state, &world_gen, fps_counter.element().clone());
   let main_menu = MainMenu::new(&ctx, &app_state, &world_gen);
-  body().append_child(renderer.canvas())?;
+  let spawn_prompt = SpawnPrompt::new(&ctx, &app_state);
   body().append_child(&top_bar)?;
   body().append_child(&world_gen_ui)?;
   body().append_child(&main_menu)?;
+  body().append_child(&spawn_prompt)?;
   loading.finish();
 
   let renderer = Rc::new(RefCell::new(renderer));
@@ -147,12 +271,14 @@ fn configure_builder_camera(viewport: &mut Viewport) {
   viewport.reset_orbit(Point3::from(Planet::CENTER));
   // Raise the limit first: gameplay leaves `max_distance` at `RADIUS`, below the builder minimum.
   viewport.set_max_distance(Planet::RADIUS * 3.0);
-  viewport.set_min_distance(Planet::RADIUS * 1.18);
+  // Low enough (500 m up) that the orbit LOD reaches full detail beneath the
+  // camera, showing erosion gullies on the mountains.
+  viewport.set_min_distance(Planet::RADIUS * 1.05);
   viewport.set_distance(Planet::RADIUS * 2.55);
 }
 
 /// Tears down the gameplay world (quadtree planet, shuttle, and player) and
-/// rebuilds the icosphere [`PlanetPreview`] from `params`, so **Create** from a paused
+/// rebuilds the builder [`PlanetPreview`] from `params`, so **Create** from a paused
 /// game reopens the World Builder on the current world for editing and relaunch.
 fn return_to_builder(
   scene: &mut Scene,
@@ -176,7 +302,13 @@ fn return_to_builder(
   Planet::set_builder_ambient(scene, true);
   configure_builder_camera(viewport);
   *phase = WorldPhase::Builder {
-    preview: Some(PlanetPreview::new(scene, renderer, params)),
+    preview: Some({
+      let focus = [viewport.eye_position().coords];
+      let mut preview = PlanetPreview::new(params);
+      preview.preload_water(scene, renderer, &focus);
+      preview.preload_land(scene, renderer, &focus);
+      preview
+    }),
     launching: false,
   };
 }
@@ -195,16 +327,20 @@ fn focus_points(scene: &Scene, viewport: &Viewport) -> Vec<Vector3<f32>> {
   pts
 }
 
-/// Async transition from the World Builder preview into the full
-/// gameplay quadtree [`Planet`], shuttle, and player simulation.
+/// Async transition from the World Builder into gameplay: loads the player
+/// and shuttle, puts the shuttle straight into the screen above the planet, and
+/// moves the camera in to the spawn view ([`LaunchStage`]).
 async fn launch_world(
   runtime: Rc<RefCell<WorldRuntime>>,
   renderer: Rc<RefCell<Renderer>>,
   app_state: Rc<AppState>,
   loading: Rc<LoadingState>,
 ) -> Result<(), JsValue> {
-  loading.step("Preparing quadtree planet...").await;
-  let mut planet = {
+  // Hide the builder UI, the menu and the top bar buttons until the camera
+  // lands; the scene stays visible behind the loading text.
+  app_state.begin_launch();
+
+  let planet = {
     let mut rt = runtime.borrow_mut();
     let WorldRuntime { scene, phase, .. } = &mut *rt;
     let WorldPhase::Builder { preview, .. } = phase else {
@@ -216,66 +352,50 @@ async fn launch_world(
     preview.into_planet(scene)
   };
 
-  let (shuttle_group, player_group) = {
+  let (player_group, shuttle_group) = {
     let r = renderer.borrow();
-    loading.step("Loading shuttle...").await;
-    let shuttle_group = Shuttle::new(&r).await?;
-
-    loading.step("Loading player...").await;
+    loading.step("Loading Player").await;
     let player_group = Player::group(&r).await?;
-    (shuttle_group, player_group)
+
+    loading.step("Loading Shuttle").await;
+    let shuttle_group = Shuttle::new(&r).await?;
+    (player_group, shuttle_group)
   };
 
-  let player = Player::new(Player::NODE, Planet::CENTER.into()).with_shuttle_start(player_group);
+  // The air ends at the highest peaks: the shuttle starts just above them, in
+  // orbit, and drops into the air once slowed.
+  let player = Player::new(Player::NODE, Gravity::new(Planet::CENTER.into(), Planet::RADIUS))
+    .with_environment(Environment::with_top(planet.max_relief().max(10.)))
+    .with_shuttle_start(player_group);
 
-  let initial_focus = {
+  {
     let mut rt = runtime.borrow_mut();
     let WorldRuntime {
-      scene, viewport, ..
+      scene,
+      viewport,
+      phase,
     } = &mut *rt;
     Planet::set_builder_ambient(scene, false);
     scene.add_group(shuttle_group)?;
-    let spawn_r = planet.surface_radius(Vector3::y()).max(Planet::RADIUS) + Shuttle::RADIUS + 15.;
-    let spawn_pos = Vector3::from(Planet::CENTER) + Vector3::y() * spawn_r;
-    if let Some(body) = scene.get_body_mut(Shuttle::NODE) {
-      body.set_translation(spawn_pos, true);
-    }
-    scene.sync_transforms();
-    viewport.set_min_distance(0.5);
-    viewport.set_max_distance(Planet::RADIUS);
-    viewport.set_distance(Player::SHUTTLE_CAMERA_DISTANCE);
-    viewport.set_collision_min_distance(Player::SHUTTLE_COLLISION_MIN_DISTANCE);
-    if let Some(target) = scene.world_transform(player.camera_target_node()) {
-      viewport.follow(target.isometry);
-    }
-    focus_points(scene, viewport)
-  };
-
-  loading.step("Generating planet land mesh...").await;
-  {
-    let r = renderer.borrow();
-    let mut rt = runtime.borrow_mut();
-    planet.preload_terrain(&mut rt.scene, &r, &initial_focus);
-  }
-
-  loading.step("Generating planet water mesh...").await;
-  {
-    let r = renderer.borrow();
-    let mut rt = runtime.borrow_mut();
-    planet.preload_water(&mut rt.scene, &r, &initial_focus);
-    rt.phase = WorldPhase::Playing {
+    place_shuttle_below_camera(scene, viewport, &planet);
+    // Move straight in to the spawn view above the shuttle.
+    let end = spawn_view(viewport, scene);
+    let mut flight =
+      ViewportFlight::new(viewport.clone(), end, Planet::CENTER.into(), Planet::RADIUS, SPAWN_VIEW_SECONDS);
+    flight.apply(viewport);
+    *phase = WorldPhase::Playing {
       planet,
       player,
       accumulator: 0.,
+      launch: Some(LaunchStage::ToSpawnView(flight)),
     };
   }
 
-  app_state.finish_generating();
   loading.finish();
   Ok(())
 }
 
-/// Starts the per-frame animation loop driving either the icosphere World
+/// Starts the per-frame animation loop driving either the quadtree World
 /// Builder preview (`Water` -> `Terrain`) or the 60 Hz fixed-timestep gameplay
 /// simulation.
 fn run_loop(
@@ -331,30 +451,30 @@ fn run_loop(
       }
 
       match phase {
+        // While launching, the builder scene keeps rendering but stops updating.
+        WorldPhase::Builder { launching: true, .. } => {}
         WorldPhase::Builder { preview, launching } => {
-          if *launching {
-            return;
-          }
-
-          let ((dx, dy), wheel) = world_gen.take_preview_orbit();
+          let ((dx, dy), zoom) = world_gen.take_preview_orbit();
           if dx != 0. || dy != 0. {
             viewport.orbit_by(dx, dy);
           }
-          if wheel != 0. {
-            viewport.zoom_by(wheel);
+          if zoom != 0. {
+            viewport.zoom_log(zoom);
           }
 
           if let Some(preview) = preview.as_mut() {
             let mode = app_state.mode();
             let show_water = mode != AppMode::Terrain || !world_gen.hide_water_in_terrain();
             let show_plates = mode == AppMode::Terrain && world_gen.show_plates_debug();
-            // Behind the menu, a saved world renders in full (land and water).
-            let show_land =
-              mode == AppMode::Terrain || (mode == AppMode::Menu && world_gen.has_saved_world());
-            preview.set_water_visible(scene, &r, show_water);
-            preview.set_terrain_visible(scene, &r, show_land);
+            // Behind the menu, the current world (last launched, else defaults)
+            // renders in full: land and water.
+            let show_land = matches!(mode, AppMode::Terrain | AppMode::Menu);
+            preview.set_water_visible(scene, show_water);
+            preview.set_terrain_visible(scene, show_land);
             let params = world_gen.params();
-            preview.sync(scene, &r, &params, show_plates);
+            preview.sync(&params, show_plates);
+            // Land detail follows the orbit camera.
+            preview.update(scene, &r, &[viewport.eye_position().coords]);
           }
 
           if world_gen.take_launch_request() {
@@ -362,11 +482,89 @@ fn run_loop(
             trigger_launch = true;
           }
         }
+        // Launching: the simulation waits; detail follows the camera.
+        WorldPhase::Playing {
+          planet,
+          player,
+          launch: launch @ Some(_),
+          ..
+        } => {
+          let mut next = None;
+          match launch.as_mut() {
+            Some(LaunchStage::ToSpawnView(flight)) => {
+              flight.advance(frame_dt.clamp(0., MAX_FRAME_DT));
+              flight.apply(viewport);
+              if flight.done() {
+                next = Some(Some(LaunchStage::ChoosingSpawn));
+              }
+            }
+            Some(LaunchStage::ChoosingSpawn) => {
+              // Drag or scroll turns the planet; Cmd/Ctrl + scroll or pinch zooms.
+              let (drag, zoom) = world_gen.take_preview_orbit();
+              if drag != (0., 0.) {
+                drag_planet(planet, scene, viewport, drag);
+              }
+              if zoom != 0. {
+                viewport.zoom_log(zoom);
+              }
+              if app_state.take_spawn_confirm() {
+                // The planet's orientation is final: move its colliders to it,
+                // and switch to gameplay detail now so it fills in around the
+                // shuttle during the move down rather than after it.
+                scene.sync_static_colliders();
+                planet.set_mode(PlanetMode::Game);
+                // Physics starts once the camera lands; the shuttle starts in orbit.
+                player.enter_orbit(scene);
+                let end = gameplay_camera(viewport, scene, player);
+                let flight = ViewportFlight::new(
+                  viewport.clone(),
+                  end,
+                  Planet::CENTER.into(),
+                  Planet::RADIUS,
+                  ARRIVAL_SECONDS,
+                );
+                next = Some(Some(LaunchStage::Landing(flight)));
+              }
+            }
+            Some(LaunchStage::Landing(flight)) => {
+              flight.advance(frame_dt.clamp(0., MAX_FRAME_DT));
+              flight.apply(viewport);
+              if flight.done() {
+                next = Some(None);
+              }
+            }
+            None => {}
+          }
+          // The orbit rule reads the camera as the first focus point; gameplay
+          // detail also follows the shuttle.
+          let mut focus = vec![viewport.eye_position().coords];
+          if matches!(launch, Some(LaunchStage::Landing(_))) {
+            focus = focus_points(scene, viewport);
+          }
+          planet.update(scene, &r, &focus);
+          if let Some(stage) = next {
+            match launch.take() {
+              Some(LaunchStage::ToSpawnView(flight)) => {
+                *viewport = flight.into_end();
+                app_state.begin_spawn_choice();
+              }
+              Some(LaunchStage::Landing(flight)) => {
+                *viewport = flight.into_end();
+                app_state.end_launch();
+              }
+              _ => {}
+            }
+            *launch = stage;
+          }
+        }
         WorldPhase::Playing {
           planet,
           player,
           accumulator,
+          launch: None,
         } => {
+          // Builder drag/scroll input isn't used in gameplay: discard it.
+          let _ = world_gen.take_preview_orbit();
           // The menu (main or paused) halts simulation while the world stays rendered behind it.
           let paused = app_state.paused() || app_state.mode() != AppMode::Game;
           viewport.update(&input, paused);
@@ -401,6 +599,9 @@ fn run_loop(
         }
       }
 
+      // The ocean's back faces only matter from below the sea surface.
+      let eye_radius = (viewport.eye_position() - Point3::from(Planet::CENTER)).norm();
+      r.set_transparent_back_faces(eye_radius < Planet::RADIUS + 1.0);
       r.render(scene, viewport);
       fps_counter.tick();
 
@@ -413,7 +614,8 @@ fn run_loop(
         let app_state = app_state.clone();
         let loading = loading.clone();
         wasm_bindgen_futures::spawn_local(async move {
-          if let Err(err) = launch_world(runtime, renderer, app_state, loading).await {
+          if let Err(err) = launch_world(runtime, renderer, app_state.clone(), loading).await {
+            app_state.end_launch();
             log!("Failed to launch world", err);
           }
         });

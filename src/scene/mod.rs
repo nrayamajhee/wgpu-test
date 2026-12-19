@@ -51,6 +51,9 @@ pub struct Scene {
   r_handles: HashMap<String, RigidBodyHandle>,
   /// Collider of each node that has one.
   c_handles: HashMap<String, ColliderHandle>,
+  /// Pose relative to its node of each collider without a rigid body (static
+  /// colliders live in world space; see [`Scene::sync_static_colliders`]).
+  collider_local: HashMap<String, Isometry3<f32>>,
   /// Rapier: all rigid bodies.
   rigid_body_set: RigidBodySet,
   /// Rapier: all colliders.
@@ -91,6 +94,7 @@ impl Scene {
       lights: HashMap::new(),
       r_handles: HashMap::new(),
       c_handles: HashMap::new(),
+      collider_local: HashMap::new(),
       rigid_body_set: RigidBodySet::new(),
       collider_set: ColliderSet::new(),
       integration_parameters: IntegrationParameters::default(),
@@ -170,6 +174,7 @@ impl Scene {
           .insert_with_parent(collider, r_handle, &mut self.rigid_body_set)
       }
       None => {
+        self.collider_local.insert(name.clone(), *collider.position());
         collider.set_position(world.isometry * collider.position());
         self.collider_set.insert(collider)
       }
@@ -227,11 +232,16 @@ impl Scene {
     let transform = self.transforms.remove(id).unwrap_or_else(Similarity3::identity);
     let mesh = self.meshes.remove(id);
     let light = self.lights.remove(id);
-    let collider = self.c_handles.remove(id).and_then(|h| {
+    let mut collider = self.c_handles.remove(id).and_then(|h| {
       self
         .collider_set
         .remove(h, &mut self.island_manager, &mut self.rigid_body_set, false)
     });
+    // A static collider goes back to its node-relative pose, so re-inserting
+    // the group places it under the parent's transform at that time.
+    if let (Some(local), Some(collider)) = (self.collider_local.remove(id), collider.as_mut()) {
+      collider.set_position(local);
+    }
     let body = self.r_handles.remove(id).and_then(|h| {
       self.rigid_body_set.remove(
         h,
@@ -356,6 +366,44 @@ impl Scene {
       &(),
     );
     self.query_pipeline.update(&self.collider_set);
+  }
+
+  /// Sets node `key`'s transform relative to its parent (meshes follow at the
+  /// next render; static colliders below it follow at
+  /// [`Scene::sync_static_colliders`]). Returns `false` if there is no such node.
+  pub fn set_local_transform(&mut self, key: &str, transform: Similarity3<f32>) -> bool {
+    match self.transforms.get_mut(key) {
+      Some(t) => {
+        *t = transform;
+        true
+      }
+      None => false,
+    }
+  }
+
+  /// Moves every static collider (one without a rigid body) to its node's
+  /// current world transform, e.g. after [`Scene::set_local_transform`] moved
+  /// an ancestor.
+  pub fn sync_static_colliders(&mut self) {
+    let poses: Vec<(ColliderHandle, Isometry3<f32>)> = self
+      .collider_local
+      .iter()
+      .filter_map(|(id, local)| {
+        let handle = *self.c_handles.get(id)?;
+        Some((handle, self.world_transform(id)?.isometry * local))
+      })
+      .collect();
+    for (handle, pose) in poses {
+      if let Some(collider) = self.collider_set.get_mut(handle) {
+        collider.set_position(pose);
+      }
+    }
+    self.query_pipeline.update(&self.collider_set);
+  }
+
+  /// Whether node `key` exists.
+  pub fn contains(&self, key: &str) -> bool {
+    self.nodes.contains_key(key)
   }
 
   /// Transform of a node relative to its parent.

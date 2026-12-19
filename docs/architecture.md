@@ -20,6 +20,11 @@ flowchart LR
   and applied once per frame. A key that goes down and up within one frame
   still registers as a press. One-shot actions (jump, board) fire at most once
   per frame.
+- **Planet patches are built off the main thread.** Trunk builds two
+  binaries from the same crate: the app (`wgpu-test`) and `leaf-worker`, a Web
+  Worker target. The frame loop sends patch jobs to a small pool of these
+  workers and only uploads the returned geometry. See
+  [Planet LOD](planet-lod.md#streaming-without-hitches-or-holes).
 
 ## Two phases
 
@@ -27,21 +32,26 @@ The world is always in one of two phases:
 
 ```mermaid
 stateDiagram-v2
-    Builder: Builder (preview icospheres)
+    Builder: Builder (planet quadtrees, builder tuning)
     Playing: Playing (quadtree planet + physics)
     [*] --> Builder
     Builder --> Playing: Launch (async, with loading screen)
     Playing --> Builder: Create from the pause menu
 ```
 
-- **Builder:** the planet is a cheap preview that redraws as you edit. There's
-  no physics.
+- **Builder:** the same land and water quadtrees as the game, tuned for an
+  orbit view and without colliders, built in view at startup (skybox, water,
+  then land) before the menu appears.
+  Edits resample them in place. There's no physics.
 - **Playing:** the planet is a streamed quadtree with colliders, plus the
   player and shuttle.
 
-Launching runs asynchronously behind a loading screen. It converts the preview
-into the real planet, loads the shuttle model, and builds the terrain around the
-spawn point. Choosing **Create** while paused tears the game down and rebuilds
+Launching runs asynchronously with status lines over the scene. It keeps the
+same planet without rebuilding it and loads the player and shuttle, which
+hovers above the zenith. The camera flies from orbit down to the shuttle, the
+player turns the planet under it like a trackball to pick the spawn point, and
+confirming switches the planet to gameplay tuning (colliders, gameplay split
+rule) and starts the simulation. Choosing **Create** while paused tears the game down and rebuilds
 the preview from the same settings, so you can edit the world and relaunch it.
 
 ## The frame loop
@@ -55,7 +65,7 @@ In each playing frame:
 
 1. Refine the planet's level of detail around the player, the shuttle and the
    camera.
-2. Step physics: player and shuttle movement, then the Rapier simulation.
+2. Step physics: player and shuttle movement (see [Movement](movement.md)), then the Rapier simulation.
 3. Follow the active body with the camera and pull the camera in if terrain
    blocks the view.
 4. Render.

@@ -15,6 +15,7 @@ use crate::scene::Scene;
 /// `∞ → z = 0.0`) paired with a `Depth32Float` depth buffer so millimeter-scale
 /// precision holds from `0.1 m` out past planetary orbit distances.
 /// Owned by the frame loop and driven by [`Viewport::update`].
+#[derive(Clone)]
 pub struct Viewport {
   /// Eye transform relative to the target; its translation length is the effective orbit distance.
   view: Isometry3<f32>,
@@ -161,6 +162,14 @@ impl Viewport {
     self.clamp_distance();
   }
 
+  /// Returns to the default viewing angle (slightly above and behind the
+  /// target, in the target's frame) at the current distance.
+  pub fn reset_view_angle(&mut self) {
+    let eye: Point3<f32> = [0., 1.8, 5.].into();
+    self.view = Isometry3::look_at_rh(&eye, &Point3::origin(), &Vector3::y());
+    self.clamp_distance();
+  }
+
   /// Applies this frame's mouse input: movement orbits, wheel zooms.
   /// Ignored while `paused`.
   pub fn update(&mut self, input: &InputState, paused: bool) {
@@ -187,11 +196,11 @@ impl Viewport {
     self.view.rotation *= q_ver * q_hor;
   }
 
-  /// Directly zooms by a scroll delta (`wheel > 0` out, `< 0` in).
-  pub fn zoom_by(&mut self, wheel: f32) {
-    if wheel != 0. {
-      self.zoom(wheel);
-    }
+  /// Scales the orbit distance by `exp(amount)` (`> 0` out, `< 0` in),
+  /// clamped to the min/max distance.
+  pub fn zoom_log(&mut self, amount: f32) {
+    self.desired_distance *= amount.exp();
+    self.clamp_distance();
   }
 
   /// Zooms 5% per frame with scroll: `wheel > 0` out, `< 0` in. Clamped to
@@ -255,6 +264,29 @@ impl Viewport {
     self.view.rotation *= q_ver * q_hor;
   }
 
+  /// World-space length covered by one screen pixel at `distance` from the eye.
+  pub fn metres_per_pixel(&self, distance: f32) -> f32 {
+    distance * 2.0 * (Self::FOV * 0.5).tan() / self.size.1.max(1) as f32
+  }
+
+  /// Camera up direction in world space (unit vector).
+  pub fn up(&self) -> Vector3<f32> {
+    self.camera_rotation().inverse() * Vector3::y()
+  }
+
+  /// World-space point the camera orbits and looks at.
+  pub fn target_position(&self) -> Point3<f32> {
+    self.target.translation.vector.into()
+  }
+
+  /// Places the eye at `eye` looking at `look_at` with `up` roughly up,
+  /// orbiting `look_at` with a world-aligned frame.
+  pub fn set_look_at(&mut self, eye: Point3<f32>, look_at: Point3<f32>, up: Vector3<f32>) {
+    self.target = Isometry3::translation(look_at.x, look_at.y, look_at.z);
+    self.view = Isometry3::look_at_rh(&Point3::from(eye - look_at), &Point3::origin(), &up);
+    self.desired_distance = (eye - look_at).norm();
+  }
+
   /// Camera forward direction in world space (unit vector).
   pub fn forward(&self) -> Vector3<f32> {
     self.camera_rotation().inverse() * (-Vector3::z())
@@ -275,6 +307,78 @@ impl Viewport {
     } else {
       xz.normalize()
     }
+  }
+}
+
+/// A camera flight between two viewport states around a planet: the eye swings
+/// around the planet `center` to above the destination while descending (on a
+/// logarithmic altitude scale, so the approach slows as it nears the ground),
+/// and the look target slides from the start target to the end target.
+pub struct ViewportFlight {
+  start: Viewport,
+  end: Viewport,
+  center: Point3<f32>,
+  radius: f32,
+  duration: f32,
+  elapsed: f32,
+}
+
+impl ViewportFlight {
+  /// Share of the flight spent swinging around the planet; descent spans all of it.
+  const SWING_SHARE: f32 = 0.6;
+
+  /// Flight from `start` to `end` over `duration` seconds around a planet of
+  /// `radius` at `center`.
+  pub fn new(start: Viewport, end: Viewport, center: Point3<f32>, radius: f32, duration: f32) -> Self {
+    Self { start, end, center, radius, duration, elapsed: 0. }
+  }
+
+  /// Advances the flight by `dt` seconds.
+  pub fn advance(&mut self, dt: f32) {
+    self.elapsed = (self.elapsed + dt).min(self.duration);
+  }
+
+  /// Whether the flight has reached its end.
+  pub fn done(&self) -> bool {
+    self.elapsed >= self.duration
+  }
+
+  /// The destination viewport.
+  pub fn into_end(self) -> Viewport {
+    self.end
+  }
+
+  /// Moves `viewport` to the flight's current position.
+  pub fn apply(&mut self, viewport: &mut Viewport) {
+    let smooth = |x: f32| {
+      let x = x.clamp(0., 1.);
+      x * x * x * (x * (x * 6. - 15.) + 10.)
+    };
+    let t = self.elapsed / self.duration.max(f32::EPSILON);
+    let (swing, descent) = (smooth(t / Self::SWING_SHARE), smooth(t));
+
+    let rel0 = self.start.eye_position() - self.center;
+    let rel1 = self.end.eye_position() - self.center;
+    let (dir0, dir1) = (Unit::new_normalize(rel0), Unit::new_normalize(rel1));
+    let dir = dir0.try_slerp(&dir1, swing, 1e-6).unwrap_or(if swing < 0.5 { dir0 } else { dir1 });
+    let alt0 = (rel0.norm() - self.radius).max(1.);
+    let alt1 = (rel1.norm() - self.radius).max(1.);
+    let altitude = alt0 * (alt1 / alt0).powf(descent);
+    let eye = self.center + dir.into_inner() * (self.radius + altitude);
+
+    // Turn the camera's orientation at the same pace as the descent, so it
+    // rotates and zooms together (aiming at a sliding look point instead would
+    // keep the view on the far start target until the very end).
+    let orientation = |v: &Viewport| {
+      let forward = v.target_position() - v.eye_position();
+      UnitQuaternion::face_towards(&forward, &v.up())
+    };
+    let rotation = orientation(&self.start).slerp(&orientation(&self.end), descent);
+    let (forward, up) = (rotation * Vector3::z(), rotation * Vector3::y());
+    let dist0 = (self.start.target_position() - self.start.eye_position()).norm().max(1e-3);
+    let dist1 = (self.end.target_position() - self.end.eye_position()).norm().max(1e-3);
+    let look_distance = dist0 * (dist1 / dist0).powf(descent);
+    viewport.set_look_at(eye, eye + forward * look_distance, up);
   }
 }
 
