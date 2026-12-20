@@ -14,11 +14,12 @@ its own cards on the left and right:
 | **Planet** | Land: Displacement (strength, mountain height, rift depth, shading), Plate Boundaries (seed, edge twist, boundary size, tilt, plate count, land ratio), Mountain Noise (seed, size, details, persistence, lacunarity, contrast), Erosion (strength, gully noise, detail, gully weight, ridge and crease rounding). Water: Displacement (strength, wave noise, smooth or flat shading) | Land: Normal, Roughness, Metallic (Single, 0 by default). Water: Normal, Material (color, roughness, transparency) |
 | **LOD** | — | Level of Detail: Spread, Triangle Size (see [The settings](planet-lod.md#the-settings)) |
 | **Atmosphere** | Sun and Moon: time of day, day length, the moon's phase | Air: height, amount, haze, sunset color (see [The settings](atmosphere.md#the-settings)) |
+| **Clouds** | Amount: on or off, cover, density | Look and Wind: height, thickness, wind speed (see [The settings](clouds.md#the-settings)) |
 | **Biomes** | Climate: Temperature (sun strength, axial tilt, how much colder peaks are, when the sea freezes), Rain and Snow by latitude, Variation from place to place (see [Climate](climate.md)) | Biomes by Climate (the temperature and rain each is at home in, color), Biomes by Shape (where each begins, color, drainage), Biome Borders (wander, blend, noise), Albedo Texture (noise) |
 | **Moon** | — | — |
 
-Planet and Biomes settings are part of the world and saved with it. LOD and
-Atmosphere settings cover all worlds, the game included, and are remembered by
+Planet and Biomes settings are part of the world and saved with it. LOD,
+Atmosphere and Clouds settings cover all worlds, the game included, and are remembered by
 themselves.
 
 The **LOD** tab opens with the wireframe on, so you see the triangles you're
@@ -34,19 +35,31 @@ show in full; when a side's cards don't fit, that side scrolls as one.
 Every seed field (Plate Seed, and each noise group's Random Seed) has a die
 button beside it that rolls a new seed for that setting alone.
 
-The bottom bar has **Save**, which stores the whole world, **Reset**, which
-restores the settings on the open tab and no others, and:
+On the left of the bottom bar are **Save**, which stores the whole world, and
+**Reset**, which restores the settings on the open tab and no others. In the
+middle are:
 
 - **Hide Water** (water shows by default; the button then reads **Show Water**),
   to see the seabed.
+- **Hide Clouds** (the button then reads **Show Clouds**), to see the ground
+  under them. It's for building only: the game always has its clouds, unless
+  they're off on the Clouds tab.
 - **Show Plates**, on the Planet tab only, a debug toggle that colours the tectonic
   plates there (the button then reads **Hide Plates**).
+- **Climate Map**, on the Biomes tab only: **Biomes** (the usual colors),
+  **Temperature** (of the air at the ground's own height), **Rain** (rain and
+  snow a year) or **Clouds** (the share of the time it's usually cloudy). These
+  are what the [biomes](climate.md) and the [clouds](clouds.md) both come
+  from. A key at the top gives the values. While a map is up, the water and
+  the clouds are hidden so the whole globe shows it, seabed included. The
+  workers repaint the land when you switch, as for the plates.
 
 The top bar's wireframe button (next to the frame rate) draws the land's
 and water's triangle edges in white, in any mode, to show the level of detail
 (the player and shuttle stay shaded): small triangles near the camera, large
 ones far away, and the skirts along patch seams. The button beside it shows
-[ambient occlusion](rendering.md#ambient-occlusion-view) alone, in gray.
+[ambient occlusion](rendering.md#ambient-occlusion-view) alone, in gray, on
+the land and water only. Neither hides the clouds.
 
 The rightmost button is **Launch**. [Terrain Generation](terrain.md) explains
 what each land control does.
@@ -73,7 +86,15 @@ at least half of the moon is lit in any phase.
 The builder shows the real planet: the same land and water quadtrees as the
 game (see [Planet LOD](planet-lod.md)), built at startup so the first view is
 already detailed. Startup begins on a black screen and shows each piece as soon
-as it's ready: the skybox, the water, the land, then the menu.
+as it's ready: **Loading Skybox**, **Loading Water**, **Loading Terrain**,
+**Loading Clouds** (until the climate's usual clouds are painted, 8 s at most)
+and **Loading Moon**.
+
+Meanwhile the camera looks at the planet from behind, against the sun: a dark
+disc with a glowing rim. Once everything is in, it turns round to the
+builder's view in 2 seconds, at the same distance. The first second is the
+turn alone; over the second, the menu and top bar fade in. Detail is built for
+where the camera ends up, not where it starts.
 
 - **The same level of detail rule.** Detail gets finer as you zoom in, to about
   5 m triangles at the closest zoom, enough to see erosion gullies.

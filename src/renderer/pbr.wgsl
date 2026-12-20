@@ -49,6 +49,11 @@ struct Frame {
   place_color: vec4<f32>,    // rgb: its color, w: 1 = known
 };
 
+// Flags in `Object.bump_shape.w`: flat normals, and whether the debug views
+// (the ambient occlusion view) apply to it: the land and the water.
+const OBJECT_FLAT: u32 = 1u;
+const OBJECT_DEBUG: u32 = 2u;
+
 // Group 1: per mesh.
 struct Object {
   model: mat4x4<f32>,     // uniform scale only
@@ -56,7 +61,7 @@ struct Object {
   params: vec4<f32>,      // metallic, roughness, normal_scale, occlusion_strength
   emissive: vec4<f32>,    // rgb: emissive factor, w: triplanar_scale (> 0 enables triplanar)
   bump_noise: vec4<f32>,  // procedural bump fBM: 1/size, octaves, persistence, lacunarity
-  bump_shape: vec4<f32>,  // procedural bump: strength (0 = off), distance, seed; w: flat normals
+  bump_shape: vec4<f32>,  // procedural bump: strength (0 = off), distance, seed; w: flags (OBJECT_FLAT, OBJECT_DEBUG)
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -74,6 +79,7 @@ struct Object {
 @group(0) @binding(12) var sky_view_lut: texture_2d<f32>;
 @group(0) @binding(13) var ground_colors: texture_cube<f32>;
 @group(0) @binding(14) var contact_map: texture_2d<f32>; // see contact.wgsl
+@group(0) @binding(15) var cloud_shade: texture_cube<f32>; // see clouds.wgsl
 
 @group(1) @binding(0) var<uniform> object: Object;
 @group(1) @binding(1) var tex_sampler: sampler;
@@ -331,67 +337,6 @@ fn attenuation(distance: f32, range: f32) -> f32 {
 const BUMP_MIN_WAVELENGTH: f32 = 0.02;
 const BUMP_MAX_OCTAVES: i32 = 16;
 
-fn pcg3d(v_in: vec3<u32>) -> vec3<u32> {
-  var v = v_in * 1664525u + 1013904223u;
-  v.x += v.y * v.z;
-  v.y += v.z * v.x;
-  v.z += v.x * v.y;
-  v ^= v >> vec3(16u);
-  v.x += v.y * v.z;
-  v.y += v.z * v.x;
-  v.z += v.x * v.y;
-  return v;
-}
-
-// Pseudo-random lattice gradient in [-1, 1]^3.
-fn lattice_gradient(cell: vec3<i32>, seed: u32) -> vec3<f32> {
-  let h = pcg3d(bitcast<vec3<u32>>(cell) ^ vec3(seed * 0x9E3779B9u, seed * 0x85EBCA6Bu, seed * 0xC2B2AE35u));
-  return vec3<f32>(h >> vec3(8u)) * (2.0 / 16777215.0) - 1.0;
-}
-
-// 3D gradient noise (quintic) with analytic derivatives (Quilez):
-// returns (value, d/dx, d/dy, d/dz), value roughly in [-0.8, 0.8].
-fn gradient_noise_d(x: vec3<f32>, seed: u32) -> vec4<f32> {
-  let i = floor(x);
-  let f = x - i;
-  let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-  let du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
-  let c = vec3<i32>(i);
-
-  let ga = lattice_gradient(c, seed);
-  let gb = lattice_gradient(c + vec3(1, 0, 0), seed);
-  let gc = lattice_gradient(c + vec3(0, 1, 0), seed);
-  let gd = lattice_gradient(c + vec3(1, 1, 0), seed);
-  let ge = lattice_gradient(c + vec3(0, 0, 1), seed);
-  let gf = lattice_gradient(c + vec3(1, 0, 1), seed);
-  let gg = lattice_gradient(c + vec3(0, 1, 1), seed);
-  let gh = lattice_gradient(c + vec3(1, 1, 1), seed);
-
-  let va = dot(ga, f);
-  let vb = dot(gb, f - vec3(1.0, 0.0, 0.0));
-  let vc = dot(gc, f - vec3(0.0, 1.0, 0.0));
-  let vd = dot(gd, f - vec3(1.0, 1.0, 0.0));
-  let ve = dot(ge, f - vec3(0.0, 0.0, 1.0));
-  let vf = dot(gf, f - vec3(1.0, 0.0, 1.0));
-  let vg = dot(gg, f - vec3(0.0, 1.0, 1.0));
-  let vh = dot(gh, f - vec3(1.0, 1.0, 1.0));
-
-  let k_xy = va - vb - vc + vd;
-  let k_yz = va - vc - ve + vg;
-  let k_zx = va - vb - ve + vf;
-  let k_xyz = -va + vb + vc - vd + ve - vf - vg + vh;
-
-  let value = va + u.x * (vb - va) + u.y * (vc - va) + u.z * (ve - va)
-    + u.x * u.y * k_xy + u.y * u.z * k_yz + u.z * u.x * k_zx + u.x * u.y * u.z * k_xyz;
-  let gradient = ga + u.x * (gb - ga) + u.y * (gc - ga) + u.z * (ge - ga)
-    + u.x * u.y * (ga - gb - gc + gd) + u.y * u.z * (ga - gc - ge + gg)
-    + u.z * u.x * (ga - gb - ge + gf) + u.x * u.y * u.z * (-ga + gb + gc - gd + ge - gf - gg + gh)
-    + du * (vec3(vb - va, vc - va, ve - va)
-      + u.yzx * vec3(k_xy, k_yz, k_zx)
-      + u.zxy * vec3(k_zx, k_xy, k_yz)
-      + u.yzx * u.zxy * k_xyz);
-  return vec4(value, gradient);
-}
 
 // Gradient (per local unit) of normalized fBM height in [0, 1]: `octaves`
 // whole octaves, each `lacunarity` times finer and `persistence` times weaker.
@@ -445,22 +390,6 @@ const SHADED_AROUND: f32 = 0.4;
 // the average sky over the surface itself, which may be in another time of day.
 const LOCAL_REFLECTIONS: vec2<f32> = vec2(800.0, 4000.0);
 
-// The air between the camera, itself in the air, and a surface `distance` away,
-// per unit of sunlight.
-fn haze_to(distance: f32, pixel: vec2<f32>) -> Crossing {
-  // Tables filled by `aerial`: slice k ends at ((k + 0.5) / slices)² of the reach.
-  let slices = f32(textureDimensions(aerial_light_lut).z);
-  let w = sqrt(saturate(distance / atmosphere.forward.w));
-  let at = vec3(pixel / vec2(atmosphere.right.w, atmosphere.up.w), w);
-  // Nearer than the first slice: fade to no air at all.
-  let near = saturate(w * slices * 2.0);
-  let part = near * near;
-  return Crossing(
-    textureSampleLevel(aerial_light_lut, lut_sampler, at, 0.0).rgb * part,
-    mix(vec3(1.0), textureSampleLevel(aerial_clear_lut, lut_sampler, at, 0.0).rgb, part),
-  );
-}
-
 @fragment
 fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
   return shade(in, front_facing);
@@ -508,6 +437,25 @@ fn with_bounces(open: f32, albedo: vec3<f32>) -> vec3<f32> {
   return max(vec3(open), ((open * a + b) * open + c) * open);
 }
 
+// Where the sun is this far below the horizon or less, the clouds' shade is
+// its; further round, the moon's. Must match `clouds.wgsl`.
+const SUN_SIDE: f32 = -0.15;
+
+// Share of the light from `toward` that the clouds let through to `p` (from the
+// planet's centre). The map is for sea level: from higher up, it's looked up
+// where the light would reach the sea.
+fn cloud_shadow(p: vec3<f32>, toward: vec3<f32>) -> f32 {
+  let top = atmosphere.sunset.w;
+  if top <= 0.0 { return 1.0; }
+  let r = length(p);
+  let height = r - ground_radius();
+  if height >= top { return 1.0; }
+  let mu = dot(p, toward) / r;
+  let sea = p - toward * max(height, 0.0) / max(mu, 0.05);
+  let clear = textureSampleLevel(cloud_shade, lut_sampler, unturned(normalize(sea)), 0.0).r;
+  return mix(clear, 1.0, smoothstep(atmosphere.sunset.z, top, height));
+}
+
 fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
   let view_distance = 1.0 / in.clip_position.w;
   let view_slope = fwidth(view_distance);
@@ -530,7 +478,7 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 
   // Uniform branch: triplanar projection for seamless planetary surfaces vs standard mesh UVs.
   if tri_scale > 0.0 {
-    let tri_n = select(normalize(in.local_normal), face_n, object.bump_shape.w > 0.5);
+    let tri_n = select(normalize(in.local_normal), face_n, (u32(object.bump_shape.w) & OBJECT_FLAT) != 0u);
     let tri_n_ff = select(-tri_n, tri_n, front_facing);
     let w_raw = pow(abs(tri_n_ff), vec3(4.0));
     let blend = w_raw / max(w_raw.x + w_raw.y + w_raw.z, 1e-5);
@@ -605,6 +553,10 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
       if i == 0u {
         sunlight *= uneclipsed;
       }
+      // The clouds' shade is mapped for the sun, or the moon where the sun is down.
+      if (i == 0u) == (dot(up, atmosphere.sun.xyz) > SUN_SIDE) {
+        sunlight *= cloud_shadow(from_center, l);
+      }
       if i == u32(frame.counts.w) {
         let surface_n = normalize(in.normal) * select(-1.0, 1.0, front_facing);
         let lit = sun_shadow(in.world_position, surface_n, in.clip_position.xy);
@@ -669,7 +621,7 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
   if frame.camera_forward.w > 0.5 && object.base_color.a >= 1.0 {
     contact = contact_openness(in.clip_position.xy, view_distance, 0.01 * view_distance + 2.0 * view_slope);
   }
-  if frame.ambient.w > 0.5 {
+  if frame.ambient.w > 0.5 && (u32(object.bump_shape.w) & OBJECT_DEBUG) != 0u {
     // As the target encodes it, the share that's open is the gray on screen.
     return vec4(vec3(pow(open * contact * occlusion, 2.2)), base.a);
   }
@@ -688,7 +640,7 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
       haze.light = sky_from_table(sky_view_lut, p, -v, false);
       haze.clear = transmittance_to_space(length(p), dot(p, -v) / length(p));
     } else {
-      haze = haze_to(distance, in.clip_position.xy);
+      haze = haze_to(aerial_light_lut, aerial_clear_lut, distance, in.clip_position.xy);
     }
   }
   color = color * haze.clear + haze.light * full_sun;

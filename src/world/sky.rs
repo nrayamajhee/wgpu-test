@@ -5,7 +5,7 @@ use nalgebra::{Point3, Similarity3, Translation3, Unit, UnitQuaternion, Vector3}
 use serde::{Deserialize, Serialize};
 
 use super::{Moon, Planet};
-use crate::renderer::Atmosphere;
+use crate::renderer::{Atmosphere, CloudLayer};
 
 /// Air and sun settings for the **Atmosphere** card.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -26,11 +26,72 @@ pub struct SkyParams {
   pub moon_days: f32,
   /// Real minutes a whole day takes; 0 = the sun stands still.
   pub day_minutes: f32,
+  pub clouds: CloudParams,
 }
 
 impl Default for SkyParams {
   fn default() -> Self {
-    Self { height: 800., density: 1., haze: 1.5, sunset: 1.5, sun_hours: 0., moon_days: 12., day_minutes: 0. }
+    Self {
+      height: 800.,
+      density: 1.,
+      haze: 1.5,
+      sunset: 1.5,
+      sun_hours: 0.,
+      moon_days: 12.,
+      day_minutes: 0.,
+      clouds: CloudParams::default(),
+    }
+  }
+}
+
+/// Settings of the **Clouds** card. Where clouds form is up to the climate;
+/// these say how much and what they're like.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudParams {
+  pub on: bool,
+  /// How cloudy, relative to what the climate makes usual.
+  pub cover: f32,
+  /// Height of the cloud base above the sea (m).
+  pub height: f32,
+  /// From the base to the top of the tallest towers (m).
+  pub thickness: f32,
+  /// How much light they stop, relative to real clouds'.
+  pub density: f32,
+  /// Speed of the strongest winds (m/s).
+  pub wind: f32,
+}
+
+impl Default for CloudParams {
+  fn default() -> Self {
+    // Set for how they look from the ground, where the horizon is only about
+    // 150 m away: on Earth the cloud base is about 0.3 of the way to it. The
+    // highest peaks rise into them, as real high mountains do.
+    Self { on: true, cover: 1., height: 60., thickness: 120., density: 1., wind: 8. }
+  }
+}
+
+impl CloudParams {
+  /// Range of each setting.
+  pub const COVER: (f32, f32) = (0., 2.);
+  pub const HEIGHT: (f32, f32) = (20., 400.);
+  pub const THICKNESS: (f32, f32) = (30., 400.);
+  pub const DENSITY: (f32, f32) = (0.1, 4.);
+  pub const WIND: (f32, f32) = (0., 40.);
+  /// Light that real clouds stop per metre, at the densest (about 20 m to see into them).
+  const EXTINCTION: f32 = 0.05;
+
+  fn clamped(self) -> Self {
+    let default = Self::default();
+    let clamp = |v: f32, (min, max): (f32, f32), default: f32| if v.is_finite() { v.clamp(min, max) } else { default };
+    Self {
+      on: self.on,
+      cover: clamp(self.cover, Self::COVER, default.cover),
+      height: clamp(self.height, Self::HEIGHT, default.height),
+      thickness: clamp(self.thickness, Self::THICKNESS, default.thickness),
+      density: clamp(self.density, Self::DENSITY, default.density),
+      wind: clamp(self.wind, Self::WIND, default.wind),
+    }
   }
 }
 
@@ -62,7 +123,23 @@ impl SkyParams {
       sun_hours: if self.sun_hours.is_finite() { self.sun_hours.rem_euclid(24.) } else { 0. },
       moon_days: if self.moon_days.is_finite() { self.moon_days.rem_euclid(Self::MONTH) } else { default.moon_days },
       day_minutes: clamp(self.day_minutes, Self::DAY_MINUTES, default.day_minutes),
+      clouds: self.clouds.clamped(),
     }
+  }
+
+  /// The layer of clouds, if they're on: inside the air, a little below its top.
+  pub fn cloud_layer(&self) -> Option<CloudLayer> {
+    let c = &self.clouds;
+    let top = (c.height + c.thickness).min(self.height * 0.95);
+    let bottom = c.height.min(top - 20.);
+    (c.on && c.cover > 0. && bottom > 0.).then_some(CloudLayer {
+      axis: Self::axis(),
+      cover: c.cover,
+      bottom,
+      top,
+      extinction: CloudParams::EXTINCTION * c.density,
+      wind: c.wind,
+    })
   }
 
   /// The air around the planet.
@@ -77,6 +154,7 @@ impl SkyParams {
       sunset: 1. + (Atmosphere::earthlike_sunset(Planet::RADIUS, self.height) - 1.) * self.sunset,
       moon: (self.moon_transform() * Point3::origin(), Moon::RADIUS),
       turn: UnitQuaternion::identity(),
+      clouds: None,
     }
   }
 
@@ -276,8 +354,24 @@ mod tests {
   }
 
   #[test]
+  fn clouds_stay_inside_the_air() {
+    let mut sky = SkyParams::default();
+    let layer = sky.cloud_layer().unwrap();
+    assert_eq!((layer.bottom, layer.top), (60., 180.));
+    sky.height = 300.;
+    let layer = sky.cloud_layer().unwrap();
+    assert!(layer.top <= 285. && layer.bottom < layer.top, "{layer:?}");
+    sky.clouds.on = false;
+    assert!(sky.cloud_layer().is_none());
+    // Settings stored before there were clouds still load, with clouds.
+    let old: SkyParams = serde_json::from_str(r#"{"height": 900, "haze": 2}"#).unwrap();
+    assert_eq!(old.clouds, CloudParams::default());
+  }
+
+  #[test]
   fn stored_settings_are_kept_in_range() {
-    let sky = SkyParams { height: 0., density: f32::NAN, haze: -3., sunset: 9., sun_hours: 25., moon_days: 30.53, day_minutes: 1e9 }.clamped();
+    let clouds = CloudParams { on: false, cover: -1., height: 9_999., thickness: f32::INFINITY, density: 0., wind: 50. };
+    let sky = SkyParams { height: 0., density: f32::NAN, haze: -3., sunset: 9., sun_hours: 25., moon_days: 30.53, day_minutes: 1e9, clouds }.clamped();
     let default = SkyParams::default();
     assert_eq!(
       sky,
@@ -288,7 +382,8 @@ mod tests {
         sunset: 3.,
         sun_hours: 1.,
         moon_days: sky.moon_days,
-        day_minutes: 60.
+        day_minutes: 60.,
+        clouds: CloudParams { on: false, cover: 0., height: 400., thickness: 120., density: 0.1, wind: 40. },
       }
     );
     assert!((sky.moon_days - 1.).abs() < 1e-3);

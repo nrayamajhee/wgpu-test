@@ -1,10 +1,14 @@
-//! A small map of the whole planet's colors, from which the light that the
-//! ground reflects up is taken: onto the shuttle in flight, the water, and into
-//! what shiny surfaces reflect.
+//! Small maps of the whole planet, painted by the workers whenever the land,
+//! water or climate change ([`ColorMap`]):
 //!
-//! The six faces of a cube, [`SIZE`] texels wide (about 39 m each). The workers
-//! paint it in strips once no patch waits for them, whenever the land, water or
-//! climate change ([`ColorMap`]).
+//! - **Colors**, from which the light that the ground reflects up is taken: onto
+//!   the shuttle in flight, the water, and into what shiny surfaces reflect.
+//!   The six faces of a cube, [`SIZE`] texels wide (about 39 m each), painted in
+//!   strips once no patch waits for them.
+//! - **Usual clouds**, from the [climate](crate::world::climate): how cloudy each
+//!   place is as a rule, and how tall its clouds grow. The weather varies around
+//!   that. [`CLOUD_SIZE`] texels a side (about 160 m), painted in one go before
+//!   anything else, as it's quick and the sky waits for it.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -12,20 +16,28 @@ use std::rc::Rc;
 use nalgebra::Vector3;
 
 use super::surroundings::Land;
+use crate::world::climate::Climate;
 use super::{LeafWorkers, Planet, SurfaceSampler, WaterSampler};
-use crate::renderer::GROUND_MAP_SIZE as SIZE;
+use crate::renderer::{GROUND_MAP_SIZE as SIZE, USUAL_CLOUDS_SIZE as CLOUD_SIZE};
 
 /// Rows painted at a time: a few hundredths of a second's work.
 const ROWS: u32 = 16;
 /// Strips in the whole map.
 pub(super) const STRIPS: u32 = 6 * SIZE / ROWS;
+/// The job after the last strip: the usual clouds.
+pub(super) const CLOUDS: u32 = STRIPS;
 /// Angle (radians) between texels.
 const SPACING: f32 = std::f32::consts::FRAC_PI_2 / SIZE as f32;
 
-/// Direction of the point (`x`, `y`) of a face of a cube texture, in texels.
-/// Points past the edges of the face are fine.
+/// Direction of the point (`x`, `y`) of a face of a cube texture `SIZE` texels
+/// wide. Points past the edges of the face are fine.
 fn direction(face: u32, x: f32, y: f32) -> Vector3<f32> {
-  let (a, b) = ((x + 0.5) / SIZE as f32 * 2. - 1., (y + 0.5) / SIZE as f32 * 2. - 1.);
+  direction_in(SIZE, face, x, y)
+}
+
+/// [`direction`] in a cube `size` texels wide.
+fn direction_in(size: u32, face: u32, x: f32, y: f32) -> Vector3<f32> {
+  let (a, b) = ((x + 0.5) / size as f32 * 2. - 1., (y + 0.5) / size as f32 * 2. - 1.);
   match face {
     0 => Vector3::new(1., -b, -a),
     1 => Vector3::new(-1., -b, a),
@@ -75,37 +87,66 @@ pub(super) fn paint(water: &WaterSampler, strip: u32) -> Vec<u8> {
   pixels
 }
 
-/// The map as it comes in from the workers.
+/// Paints the usual clouds (RGBA: cover, towers, water over
+/// [`Climate::MOST_WATER`]): every face of the map, one after another.
+pub(super) fn paint_clouds(water: &WaterSampler) -> Vec<u8> {
+  let climate = &water.land.climate;
+  let byte = |x: f32| (x.clamp(0., 1.) * 255.).round() as u8;
+  (0..6 * CLOUD_SIZE * CLOUD_SIZE)
+    .flat_map(|i| {
+      let (face, y, x) = (i / (CLOUD_SIZE * CLOUD_SIZE), i / CLOUD_SIZE % CLOUD_SIZE, i % CLOUD_SIZE);
+      let usual = climate.clouds(direction_in(CLOUD_SIZE, face, x as f32, y as f32));
+      [byte(usual.cover), byte(usual.towers), byte(usual.water / Climate::MOST_WATER), 255]
+    })
+    .collect()
+}
+
+/// A finished map, RGBA as [`paint`] and [`paint_clouds`] make them.
+pub(super) enum Painted<'a> {
+  Colors(&'a [u8]),
+  Clouds(Vec<u8>),
+}
+
+/// The maps as they come in from the workers.
 #[derive(Default)]
 pub(super) struct ColorMap {
-  /// The water layer's tag that the map is for (its sampler knows the land too).
+  /// The water layer's tag that the maps are for (its sampler knows the land too).
   tag: u32,
   pixels: Vec<u8>,
   missing: HashSet<u32>,
 }
 
 impl ColorMap {
-  /// Asks for a new map if `tag` is new. Returns the map when its last strip is in.
-  pub(super) fn update(&mut self, workers: &Rc<LeafWorkers>, tag: u32) -> Option<&[u8]> {
+  /// Asks for new maps if `tag` is new. Returns those that are in since the last
+  /// call: the colors once their last strip is.
+  pub(super) fn update(&mut self, workers: &Rc<LeafWorkers>, tag: u32) -> Vec<Painted<'_>> {
     if tag != self.tag {
       self.tag = tag;
       self.pixels.resize((6 * SIZE * SIZE * 4) as usize, 0);
       self.missing = (0..STRIPS).collect();
+      workers.send_colors(tag, CLOUDS);
       for strip in 0..STRIPS {
         workers.send_colors(tag, strip);
       }
     }
-    let strips = workers.take_colors();
-    if strips.is_empty() {
-      return None;
-    }
-    for (tag, strip, pixels) in strips {
-      let start = strip as usize * pixels.len();
-      if tag == self.tag && self.missing.remove(&strip) {
+    let mut painted = Vec::new();
+    let mut colors = false;
+    for (tag, strip, pixels) in workers.take_colors() {
+      if tag != self.tag {
+        continue;
+      }
+      if strip == CLOUDS {
+        painted.push(Painted::Clouds(pixels));
+      } else if self.missing.remove(&strip) {
+        let start = strip as usize * pixels.len();
         self.pixels[start..start + pixels.len()].copy_from_slice(&pixels);
+        colors = self.missing.is_empty();
       }
     }
-    self.missing.is_empty().then_some(&self.pixels)
+    if colors {
+      painted.push(Painted::Colors(&self.pixels));
+    }
+    painted
   }
 }
 
@@ -150,6 +191,23 @@ mod tests {
       }
     }
     assert!(wet > 0 && dry > 0, "{wet} wet, {dry} dry");
+  }
+
+  #[test]
+  fn usual_clouds_are_painted_where_the_climate_says() {
+    let water = Planet::water_sampler(&PlanetParams::default());
+    let start = std::time::Instant::now();
+    let pixels = paint_clouds(&water);
+    println!("{:?}", start.elapsed());
+    assert_eq!(pixels.len(), (6 * CLOUD_SIZE * CLOUD_SIZE * 4) as usize);
+    for i in [0, 777, 5_000, 20_000] {
+      let (face, y, x) = (i / (CLOUD_SIZE * CLOUD_SIZE), i / CLOUD_SIZE % CLOUD_SIZE, i % CLOUD_SIZE);
+      let usual = water.land.climate.clouds(direction_in(CLOUD_SIZE, face, x as f32, y as f32));
+      let p = &pixels[i as usize * 4..][..2];
+      assert!((p[0] as f32 / 255. - usual.cover).abs() < 0.01 && (p[1] as f32 / 255. - usual.towers).abs() < 0.01);
+    }
+    let cover = pixels.chunks(4).map(|p| p[0] as f32 / 255.).sum::<f32>() / (pixels.len() / 4) as f32;
+    assert!((0.3..0.7).contains(&cover), "{cover}");
   }
 
   /// Time to paint the map, and a picture of it at `OUT`.

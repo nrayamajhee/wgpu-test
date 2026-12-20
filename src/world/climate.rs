@@ -88,6 +88,20 @@ pub struct Conditions {
   pub precipitation: f32,
 }
 
+/// The clouds a place usually has: what the weather varies around.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UsualClouds {
+  /// Share of the time the sky there is clouded over, `0.0..=1.0`.
+  pub cover: f32,
+  /// How tall they grow, `0.0..=1.0`: 0 for flat layers, 1 for towers as tall as
+  /// the cloud layer.
+  pub towers: f32,
+  /// Water in a metre of cloud, against a cloud at [`Climate::MILD`]: from a
+  /// tenth at the poles to [`Climate::MOST_WATER`] in the tropics. Cold air
+  /// holds little water, so its clouds are thin and pale.
+  pub water: f32,
+}
+
 /// The climate of a planet, ready to be asked about any place on it.
 pub struct Climate {
   /// The line from pole to pole: the one the sun turns about.
@@ -124,6 +138,22 @@ impl Climate {
   const COLD: (f32, f32) = (-15., 10.);
   /// See [`Self::sea_frost`] (°C).
   pub const NEAR_FREEZING: f32 = 7.5;
+  /// Humidity (rain over rain and evaporation) at which clouds begin, and at
+  /// which they're as usual as they get.
+  const HUMIDITY: (f32, f32) = (0.08, 0.7);
+  /// Most of the time a place is clouded over: Earth's cloudiest are near 80 %.
+  const MOST_COVER: f32 = 0.8;
+  /// Temperatures (°C) over which towers take over from flat layers.
+  const TOWERS: (f32, f32) = (12., 26.);
+  /// Temperature (°C) of air whose clouds hold as much water as the Density
+  /// setting says.
+  pub const MILD: f32 = 15.;
+  /// Share more water air holds per °C warmer (Clausius–Clapeyron).
+  const WATER_PER_DEGREE: f32 = 0.07;
+  /// Least and most water in a cloud, against one at [`Self::MILD`]: cold clouds
+  /// still show, and tropical towers don't go black.
+  const LEAST_WATER: f32 = 0.1;
+  pub const MOST_WATER: f32 = 1.25;
   /// The noise is about ±0.2 as a rule; this makes it about ±1.
   const NOISE_GAIN: f32 = 5.;
 
@@ -185,6 +215,28 @@ impl Climate {
     let carried = Self::COLD_RAIN + (1. - Self::COLD_RAIN) * smooth_step((temperature - cold) / (mild - cold));
     let varied = usual + self.rain_variation * Self::variation(&self.wetness, direction);
     Conditions { temperature, precipitation: varied.max(0.) * carried }
+  }
+
+  /// How cloudy it usually is in `direction`, by the sea: cloudy where the
+  /// air holds about all the water it can, clear where the sun would dry up
+  /// more rain than falls. Warm, wet air rises in towers; cool air lies in
+  /// flat layers.
+  pub fn clouds(&self, direction: Vector3<f32>) -> UsualClouds {
+    let here = self.at_sea_level(direction);
+    let humidity = here.precipitation / (here.precipitation + Self::evaporation(here.temperature));
+    let (dry, wet) = Self::HUMIDITY;
+    let cover = Self::MOST_COVER * smooth_step((humidity - dry) / (wet - dry));
+    let (cool, warm) = Self::TOWERS;
+    let towers = smooth_step((here.temperature - cool) / (warm - cool)) * smooth_step((humidity - 0.3) / 0.3);
+    let water = (Self::WATER_PER_DEGREE * (here.temperature - Self::MILD)).exp().clamp(Self::LEAST_WATER, Self::MOST_WATER);
+    UsualClouds { cover, towers, water }
+  }
+
+  /// Water (mm a year) that open ground at `temperature` (°C) could give off:
+  /// how much rain it takes to keep the air there moist. After Turc's formula
+  /// for Earth, never below what cold air still takes.
+  fn evaporation(temperature: f32) -> f32 {
+    (300. + 25. * temperature + 0.05 * temperature.powi(3)).max(100.)
   }
 
   /// Temperature (°C) by the sea in `direction`. Takes half as long as
@@ -329,6 +381,39 @@ mod tests {
       along.iter().map(of).fold(f32::MIN, f32::max) - along.iter().map(of).fold(f32::MAX, f32::min)
     };
     assert!(range(|c| c.temperature) > 5. && range(|c| c.precipitation) > 400.);
+  }
+
+  /// Mean usual clouds all the way around at `latitude`.
+  fn clouds_around(latitude: f32) -> UsualClouds {
+    let climate = Climate::new(&ClimateParams::default(), HIGHEST);
+    let all: Vec<_> = (0..180).map(|i| climate.clouds(place(latitude, i as f32 * 2.))).collect();
+    let n = all.len() as f32;
+    let mean = |f: fn(&UsualClouds) -> f32| all.iter().map(f).sum::<f32>() / n;
+    UsualClouds { cover: mean(|c| c.cover), towers: mean(|c| c.towers), water: mean(|c| c.water) }
+  }
+
+  #[test]
+  fn clouds_follow_the_rain_and_the_warmth() {
+    let [equator, desert, temperate, pole] = [0., 25., 50., 85.].map(clouds_around);
+    println!("{equator:?} {desert:?} {temperate:?} {pole:?}");
+    // On Earth: about 65 %, 30 % or less, 70 % and 60 %.
+    assert!(equator.cover > 0.5 && temperate.cover > 0.5 && pole.cover > 0.35, "cloudy where it's wet or cold");
+    assert!(desert.cover < 0.2, "the desert belts are nearly clear: {desert:?}");
+    assert!(equator.towers > 0.6, "towers over the wet tropics: {equator:?}");
+    assert!(temperate.towers < 0.15 && pole.towers < 0.05, "flat layers where it's cool");
+    // Thin where it's cold: cold air holds little water.
+    assert!(pole.water < 0.4 && equator.water > 1.1, "{pole:?} {equator:?}");
+    assert!(desert.water > temperate.water && temperate.water > pole.water);
+    // Cloudier wherever the rain is heavier, at the same latitude.
+    let climate = Climate::new(&ClimateParams::default(), HIGHEST);
+    let mut along: Vec<_> = (0..360).map(|i| {
+      let here = place(40., i as f32);
+      (climate.at_sea_level(here).precipitation, climate.clouds(here).cover)
+    }).collect();
+    along.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (dry, wet) = along.split_at(180);
+    let mean = |half: &[(f32, f32)]| half.iter().map(|x| x.1).sum::<f32>() / half.len() as f32;
+    assert!(mean(wet) > mean(dry) + 0.05, "{} {}", mean(wet), mean(dry));
   }
 
   #[test]

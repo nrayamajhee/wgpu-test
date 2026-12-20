@@ -11,10 +11,10 @@ mod sky;
 
 pub use backdrop::Backdrop;
 pub use moon::Moon;
-pub use sky::SkyParams;
+pub use sky::{CloudParams, SkyParams};
 // The `leaf-worker` binary's entry point (unused by the app itself).
 #[allow(unused_imports)]
 pub use planet::run_leaf_worker;
 pub use planet::{
-  take_upload_stats, Biomes, BumpParams, ClimateBiome, Finish, LodOutlook, LodParams, NoiseParams, Planet, PlanetParams, PlanetPreview, TectonicParams, Underfoot,
+  take_upload_stats, Biomes, BumpParams, ClimateBiome, Finish, GroundView, LodOutlook, LodParams, NoiseParams, Planet, PlanetParams, PlanetPreview, TectonicParams, Underfoot,
 };

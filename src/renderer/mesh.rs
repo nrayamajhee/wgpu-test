@@ -19,7 +19,8 @@ use crate::renderer::{
 
 /// Size of a PBR mesh's uniform block (`Object` in `pbr.wgsl`): model
 /// matrix, base color, `[metallic, roughness, normal_scale, occlusion_strength]`,
-/// emissive and the two [`ProceduralBump`] vectors (the last lane flags flat normals).
+/// emissive and the two [`ProceduralBump`] vectors (the last lane holds flags:
+/// flat normals, and whether the debug views show the mesh).
 pub const PBR_UNIFORM_SIZE: f64 = 144.;
 /// Size of a cube map mesh's uniform block: one `mat4x4<f32>`.
 pub const CUBEMAP_UNIFORM_SIZE: f64 = 64.;

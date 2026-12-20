@@ -325,7 +325,8 @@ mod wasm {
       self.albedo.borrow_mut().remove(&id)
     }
 
-    /// Asks for strip `strip` of the color map of water layer `tag`.
+    /// Asks for strip `strip` of the color map of water layer `tag`, or for its
+    /// usual clouds ([`color_map::CLOUDS`]).
     pub(in super::super) fn send_colors(&self, tag: u32, strip: u32) {
       let live: Vec<_> = self.live().collect();
       if live.is_empty() {
@@ -374,6 +375,8 @@ mod wasm {
       match self {
         Self::Leaf { priority, .. } => *priority,
         Self::Albedo { .. } => f32::NEG_INFINITY,
+        // The clouds are quick, and wait for nothing.
+        Self::Colors { strip, .. } if *strip == color_map::CLOUDS => f32::NEG_INFINITY,
         Self::Colors { .. } => f32::INFINITY,
       }
     }
@@ -440,7 +443,12 @@ mod wasm {
           // A map of a world that has changed since isn't wanted.
           if let Some((current, Sampler::Water(water))) = &self.samplers.borrow()[1] {
             if *current == tag {
-              let pixels = Uint8Array::from(&color_map::paint(water, strip)[..]);
+              let pixels = if strip == color_map::CLOUDS {
+                color_map::paint_clouds(water)
+              } else {
+                color_map::paint(water, strip)
+              };
+              let pixels = Uint8Array::from(&pixels[..]);
               let reply = reply("colors", tag, strip as f64);
               set(&reply, "pixels", &pixels);
               let _ = self.out.post_message_with_transfer(&reply, &Array::of1(&pixels.buffer()));
@@ -464,8 +472,8 @@ mod wasm {
             return;
           };
           let sampler = match spec {
-            SamplerSpec::Terrain { params, climate, plates_debug } => {
-              Sampler::Land(Planet::terrain_sampler(&params, &climate, plates_debug))
+            SamplerSpec::Terrain { params, climate, view } => {
+              Sampler::Land(Planet::terrain_sampler(&params, &climate, view))
             }
             SamplerSpec::Water { params, land, climate } => {
               Sampler::Water(WaterSampler::from_params(&params, &land).in_climate(&climate))

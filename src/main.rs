@@ -42,7 +42,7 @@ use ui::{
   yield_frame, AppMode, AppState, BuilderTab, FpsCounter, FrameSample, LoadingScreen, LoadingState, MainMenu,
   PerfOverlay, SpawnPrompt, WorldGeneratorState, WorldGeneratorUI,
 };
-use world::{take_upload_stats, LodParams, Moon, Planet, PlanetPreview, SkyParams, Underfoot};
+use world::{take_upload_stats, GroundView, LodParams, Moon, Planet, PlanetPreview, SkyParams, Underfoot};
 
 use fluid::{on_animation_frame, Context};
 use gloo_console::log;
@@ -149,20 +149,26 @@ async fn async_main() -> Result<(), JsValue> {
   configure_builder_camera(&mut viewport);
 
   let mut scene = Scene::new();
-  loading.step("Loading Sky and Moon").await;
+  loading.step("Loading Skybox").await;
   scene.add_group(Planet::new_environment(&renderer).await?)?;
   Planet::set_builder_ambient(&mut scene, true);
   body().append_child(renderer.canvas())?;
 
   let world_gen = Rc::new(WorldGeneratorState::new(&ctx));
   world_gen.register_preview_controls(renderer.canvas());
+  // Detail goes where the camera ends up; until loading is done it looks at
+  // the planet from behind, against the sun.
   let focus = [viewport.eye_position().coords];
+  let mut opening = OpeningShot::new(&viewport, &world_gen.sky());
+  opening.advance(&mut viewport, 0.);
   let render = |scene: &mut Scene, renderer: &mut Renderer, viewport: &mut Viewport| {
     let size = app_state.size();
     renderer.fit(size);
     viewport.fit(size);
     scene.sync_transforms();
-    apply_sky(&world_gen.sky(), UnitQuaternion::identity(), viewport, scene, renderer);
+    let sky = world_gen.sky();
+    apply_sky(&sky, UnitQuaternion::identity(), viewport, scene, renderer);
+    renderer.set_clouds(sky.cloud_layer(), 0.);
     renderer.render(scene, viewport);
   };
   render(&mut scene, &mut renderer, &mut viewport);
@@ -173,11 +179,25 @@ async fn async_main() -> Result<(), JsValue> {
   preview.preload_water(&mut scene, &renderer, &focus);
   render(&mut scene, &mut renderer, &mut viewport);
 
-  loading.step("Loading Land").await;
+  loading.step("Loading Terrain").await;
   preview.preload_land(&mut scene, &renderer, &focus);
   render(&mut scene, &mut renderer, &mut viewport);
   yield_frame().await;
 
+  // The usual clouds come from the climate, painted by the workers.
+  loading.step("Loading Clouds").await;
+  let started = fluid::now();
+  while world_gen.sky().cloud_layer().is_some() && !renderer.clouds_ready() && fluid::now() - started < CLOUDS_WAIT_MS {
+    preview.update(&mut scene, &renderer, &focus);
+    render(&mut scene, &mut renderer, &mut viewport);
+    yield_frame().await;
+  }
+
+  loading.step("Loading Moon").await;
+  scene.add_group(Moon::new(&renderer).await?)?;
+  render(&mut scene, &mut renderer, &mut viewport);
+
+  loading.finish();
   let events = EventQueue::new();
   events.register();
 
@@ -188,11 +208,38 @@ async fn async_main() -> Result<(), JsValue> {
     WorldGeneratorUI::new(&ctx, &app_state, &world_gen, fps_counter.element().clone());
   let main_menu = MainMenu::new(&ctx, &app_state, &world_gen);
   let spawn_prompt = SpawnPrompt::new(&ctx, &app_state);
+  // The opening shot: from behind the planet, round to the builder's view,
+  // with the menu fading in toward the end.
+  let fading = [&top_bar, &main_menu];
+  for element in fading {
+    element.set_attribute("style", "opacity: 0")?;
+  }
   body().append_child(&top_bar)?;
   body().append_child(&world_gen_ui)?;
   body().append_child(&main_menu)?;
   body().append_child(&spawn_prompt)?;
-  loading.finish();
+  // Two frames, so the browser has drawn it see-through before it fades.
+  yield_frame().await;
+  yield_frame().await;
+  for element in fading {
+    // Just the turn at first; the menu fades in over the second half.
+    let half = OpeningShot::LENGTH / 2.;
+    element.set_attribute("style", &format!("opacity: 1; transition: opacity {half}s ease-in-out {half}s"))?;
+  }
+  let mut last = fluid::now();
+  while !opening.done() {
+    let now = fluid::now();
+    let dt = ((now - last) / 1000.).clamp(0., 0.1) as f32;
+    last = now;
+    opening.advance(&mut viewport, dt);
+    preview.update(&mut scene, &renderer, &[viewport.eye_position().coords]);
+    renderer.pass_clouds(dt);
+    render(&mut scene, &mut renderer, &mut viewport);
+    yield_frame().await;
+  }
+  for element in fading {
+    element.remove_attribute("style")?;
+  }
 
   let renderer = Rc::new(RefCell::new(renderer));
   let runtime = Rc::new(RefCell::new(WorldRuntime {
@@ -216,6 +263,51 @@ async fn async_main() -> Result<(), JsValue> {
     perf,
   );
   Ok(())
+}
+
+/// Longest start-up waits (ms) for the usual clouds before going on without them.
+const CLOUDS_WAIT_MS: f64 = 8000.;
+
+/// The camera's first move: from the planet's night side, looking past it at
+/// the sun, round to where the World Builder starts, at the same distance. The
+/// menu fades in over its second half.
+struct OpeningShot {
+  /// Angles around and above the equator at the start and end.
+  from: (f32, f32),
+  to: (f32, f32),
+  seconds: f32,
+}
+
+impl OpeningShot {
+  /// How long it takes (s).
+  const LENGTH: f32 = 2.;
+
+  /// From behind the planet to `viewport`'s view, with the sun where `sky` puts it.
+  fn new(viewport: &Viewport, sky: &SkyParams) -> Self {
+    let (around, above) = viewport.angles();
+    let (behind, sun_above) = viewport.angles_of(sky.toward_sun());
+    // The short way round.
+    let turn = (around - behind + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+    Self {
+      from: (around - turn, sun_above.clamp(-1.2, 1.2)),
+      to: (around, above),
+      seconds: 0.,
+    }
+  }
+
+  /// Moves `viewport` on by `dt` seconds.
+  fn advance(&mut self, viewport: &mut Viewport, dt: f32) {
+    self.seconds += dt;
+    let t = (self.seconds / Self::LENGTH).min(1.);
+    // Eased in and out.
+    let s = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+    let mix = |a: f32, b: f32| a + (b - a) * s;
+    viewport.set_angles(mix(self.from.0, self.to.0), mix(self.from.1, self.to.1));
+  }
+
+  fn done(&self) -> bool {
+    self.seconds >= Self::LENGTH
+  }
 }
 
 /// Orbits the camera around the planet at World Builder distances, with the north
@@ -448,6 +540,8 @@ fn run_loop(
   const MAX_STEPS_PER_FRAME: usize = 4;
 
   let mut input = InputState::default();
+  // Clouds left out around the camera while a spawn point is chosen (m).
+  let mut clear_around = 0f32;
   let mut last_time_ms = fluid::now();
   let mut underfoot = Underfoot::default();
   let mut last_frame_ms = frame_time_ms();
@@ -540,12 +634,20 @@ fn run_loop(
             // The builder shows land and water together (water can be
             // hidden); behind the menu, the current world renders in full.
             let creating = app_state.mode() == AppMode::Create;
-            let show_water = !creating || !world_gen.hide_water_in_terrain();
-            let show_plates = app_state.viewing(BuilderTab::Planet) && world_gen.show_plates_debug();
+            // A climate map covers the sea too, so the water hides while it's up.
+            let view = if app_state.viewing(BuilderTab::Planet) && world_gen.show_plates_debug() {
+              GroundView::Plates
+            } else if app_state.viewing(BuilderTab::Biomes) {
+              world_gen.climate_map()
+            } else {
+              GroundView::Biomes
+            };
+            let climate_map = matches!(view, GroundView::Temperature | GroundView::Rain | GroundView::Clouds);
+            let show_water = !creating || !(world_gen.hide_water_in_terrain() || climate_map);
             preview.set_water_visible(scene, show_water);
             preview.set_terrain_visible(scene, true);
             let params = world_gen.params();
-            preview.sync(&params, show_plates);
+            preview.sync(&params, view);
             preview.set_lod(world_gen.lod());
             // Land detail follows the orbit camera.
             let started = fluid::now();
@@ -734,6 +836,29 @@ fn run_loop(
       // Only worth it with something near: the player, or the ground itself.
       r.set_contact_shading(matches!(&*phase, WorldPhase::Playing { .. }) || altitude < 300.);
       apply_sky(&sky, turn, viewport, scene, &mut r);
+      // Looking down on the planet from among the clouds, as when choosing where
+      // to land or zoomed in on it, those between the camera and the ground are
+      // left out.
+      let looking_down = matches!(
+        &*phase,
+        WorldPhase::Builder { .. }
+          | WorldPhase::Playing { launch: Some(LaunchStage::ToSpawnView(_) | LaunchStage::ChoosingSpawn), .. }
+      );
+      let low = sky.cloud_layer().is_some_and(|l| above_planet < l.top + 200.);
+      let wanted = if looking_down && low { 1.3 * above_planet } else { 0. };
+      let dt = frame_dt.clamp(0., MAX_FRAME_DT);
+      clear_around += (wanted - clear_around) * (1. - (-dt / 0.5).exp());
+      // The builder can hide them, as it can the water.
+      // A climate map on the Biomes tab is shown without them.
+      let map_up = app_state.viewing(BuilderTab::Biomes) && world_gen.climate_map() != GroundView::Biomes;
+      let hidden = app_state.mode() == AppMode::Create && (world_gen.hide_clouds() || map_up);
+      r.set_clouds(sky.cloud_layer().filter(|_| !hidden), clear_around);
+      // The wind stops with the game.
+      let stopped = matches!(&*phase, WorldPhase::Playing { launch: None, .. })
+        && (app_state.paused() || app_state.mode() != AppMode::Game);
+      if !stopped {
+        r.pass_clouds(dt);
+      }
       r.render(scene, viewport);
       fps_counter.tick();
       let stats = r.stats();

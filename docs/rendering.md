@@ -35,6 +35,10 @@ frame itself is one render pass in four steps:
 4. **Front faces** of transparent meshes, passing only at or in front of that
    depth.
 
+After it, three compute passes and a blend draw the [clouds](clouds.md#drawing-them)
+on top, using the depth the frame left. They stay in the wireframe and ambient
+occlusion views, which are of the land and water alone.
+
 The water is double-sided so it looks right from below. Back faces are drawn
 only while the camera is below the waves: from above they would be the far
 side of the ocean (with a second sun glint). Drawing them before the front
@@ -223,8 +227,9 @@ its own.
 The button next to it shows ambient occlusion alone, as gray in place of color
 and light: white sees all of its surroundings, black none. It's the product of
 all a pixel can have (see [Indirect light](#indirect-light)): the land's own
-shading, per vertex; contact shading; and a model's occlusion texture. It works in any mode and
-together with the wireframe. Hills and valleys hide little of the sky (a few
+shading, per vertex, and contact shading. It shows only on the land and the
+water, as the wireframe does: the player, the shuttle, the moon and the clouds
+are drawn as usual. It works in any mode and together with the wireframe. Hills and valleys hide little of the sky (a few
 percent, 17 % in the deepest places measured), so from afar the land is nearly white.
 The sky stays as it is, and water is plain white: hide it to see the seabed.
 
@@ -311,6 +316,13 @@ the up axis, dragging up or down goes toward it. The wheel zooms within limits t
   cursor, however close the camera is.
 - **Terrain never hides the target.** A small sphere is cast from the target
   toward the camera. If terrain is in the way, the camera moves in front of it.
+- **The camera stays off the ground.** The sphere keeps the line to the target
+  clear, but not the camera's own footing: on a slope behind the player, or
+  zoomed in closer than the sphere's limit, it could sink into the terrain. So
+  a ray also looks down from 5 m above the camera. If the ground under it is
+  less than 0.6 m below, the camera rises to 0.6 m above it, still looking at
+  the target. That may bring it a little closer than its zoom limit: staying
+  out of the ground comes first.
 
 ## Not yet implemented
 

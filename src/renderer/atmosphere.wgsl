@@ -20,7 +20,8 @@ struct Atmosphere {
   mie: vec4<f32>,             // x: scattering, y: extinction (1/m), z: 1 / scale height, w: forward lean
   ozone: vec4<f32>,           // rgb: absorption at the layer's middle (1/m), w: middle height
   shape: vec4<f32>,           // x: top of the air (m), y: ozone half thickness, z: ground albedo, w: starlight
-  sunset: vec4<f32>,          // x: air toward a setting sun, relative to this planet's, y: that air here, in overheads
+  sunset: vec4<f32>,          // x: air toward a setting sun, relative to this planet's, y: that air here, in overheads,
+                              // z, w: height of the bottom and top of the clouds (w = 0: none)
   sun: vec4<f32>,             // xyz: toward the sun, w: sine of its softened radius
   sun_light: vec4<f32>,       // rgb: sunlight above the air, w: exposure
   camera: vec4<f32>,          // xyz: position, never below ground, w: 1 = above the air
@@ -283,6 +284,22 @@ fn sky_from_table(table: texture_2d<f32>, p: vec3<f32>, d: vec3<f32>, below: boo
   let azimuth_cos = dot(d_side, sun_side) / max(length(d_side) * length(sun_side), 1e-6);
   let column = sqrt(saturate(0.5 - 0.5 * azimuth_cos)) * (size.x - 1.0);
   return textureSampleLevel(table, lut_sampler, (vec2(column, row) + 0.5) / size, 0.0).rgb;
+}
+
+// The air between the camera, itself in the air, and something `distance` away
+// at `pixel` on the canvas, per unit of sunlight, from the tables `aerial` filled.
+fn haze_to(light_table: texture_3d<f32>, clear_table: texture_3d<f32>, distance: f32, pixel: vec2<f32>) -> Crossing {
+  // Slice k ends at ((k + 0.5) / slices)² of the reach.
+  let slices = f32(textureDimensions(light_table).z);
+  let w = sqrt(saturate(distance / atmosphere.forward.w));
+  let at = vec3(pixel / vec2(atmosphere.right.w, atmosphere.up.w), w);
+  // Nearer than the first slice: fade to no air at all.
+  let near = saturate(w * slices * 2.0);
+  let part = near * near;
+  return Crossing(
+    textureSampleLevel(light_table, lut_sampler, at, 0.0).rgb * part,
+    mix(vec3(1.0), textureSampleLevel(clear_table, lut_sampler, at, 0.0).rgb, part),
+  );
 }
 
 // ACES filmic tone mapping (Narkowicz fit): HDR -> [0, 1].

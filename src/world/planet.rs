@@ -33,7 +33,7 @@ mod underfoot;
 pub use jobs::run_leaf_worker;
 pub use lod::{LodOutlook, LodParams};
 pub use underfoot::Underfoot;
-use color_map::ColorMap;
+use color_map::{ColorMap, Painted};
 use jobs::LeafWorkers;
 use lod::LodRule;
 use open_sea::OpenSea;
@@ -1686,8 +1686,8 @@ struct TerrainSampler {
   border_strength: f32,
   /// [`TerrainParams::band_transition`].
   band_transition: f32,
-  /// Colors the surface by plate structure (matte) instead of biomes.
-  plates_debug: bool,
+  /// What the surface is colored by: biomes, or a map for the builder.
+  view: GroundView,
   /// Mean of the albedo texture, which the colors are multiplied by.
   albedo: f32,
   surroundings: Surroundings,
@@ -1836,7 +1836,7 @@ impl TerrainSampler {
       border_noise: SimplexFbm::from_noise(&p.border_noise, SPHERE_NOISE_SPAN),
       border_strength: p.border_strength.clamp(0.0, 1.0),
       band_transition: p.band_transition.max(0.0),
-      plates_debug: false,
+      view: GroundView::Biomes,
       // The noise averages to 0 (see `AlbedoJob::advance`).
       albedo: (1. - 0.45 * p.albedo_strength.clamp(0., 1.)).powf(2.2),
       surroundings: Surroundings::default(),
@@ -2347,11 +2347,19 @@ impl SurfaceSampler for TerrainSampler {
   }
 
   fn paint(&self, dir: Vector3<f32>, (radius, ridge): (f32, f32), steepness: f32, spacing: f32) -> ([f32; 3], [f32; 2]) {
-    if self.plates_debug {
-      // Matte, so glossy biome roughness does not wash plate colors out.
-      return (self.debug_color_from_field(&self.eval_tectonic_field(dir)), [0.92, 0.0]);
-    }
     let max_disp = (Planet::RADIUS as f64 * self.amp) as f32;
+    // Maps are matte, so glossy biome roughness does not wash their colors out.
+    const MATTE: [f32; 2] = [0.92, 0.0];
+    match self.view {
+      GroundView::Biomes => {}
+      GroundView::Plates => return (self.debug_color_from_field(&self.eval_tectonic_field(dir)), MATTE),
+      GroundView::Temperature => {
+        let altitude = Self::elevation_percent(radius, max_disp) / 100. * max_disp;
+        return (GroundView::temperature_color(self.climate.at(dir, altitude).temperature), MATTE);
+      }
+      GroundView::Rain => return (GroundView::rain_color(self.climate.at_sea_level(dir).precipitation), MATTE),
+      GroundView::Clouds => return (GroundView::cloud_color(self.climate.clouds(dir).cover), MATTE),
+    }
     let ground = self.ground(dir, Self::elevation_percent(radius, max_disp), steepness, ridge, spacing);
     (ground.color, ground.pbr)
   }
@@ -2626,7 +2634,7 @@ impl AlbedoJob {
 /// take priority over how fast a change appears.
 pub struct PlanetPreview {
   params: PlanetParams,
-  show_plates_debug: bool,
+  view: GroundView,
   planet: Planet,
   land_albedo: TextureSource,
   /// Albedo texture being generated across frames.
@@ -2657,10 +2665,10 @@ impl PlanetPreview {
   pub fn new(params: &PlanetParams, lod: LodParams) -> Self {
     let t = &params.terrain;
     let land_albedo = generate_albedo_map(Planet::NORMAL_MAP_SIZE, &t.albedo_noise, t.albedo_strength);
-    let planet = Planet::build(params, land_albedo.clone(), lod, false);
+    let planet = Planet::build(params, land_albedo.clone(), lod, GroundView::Biomes);
     Self {
       params: params.clone(),
-      show_plates_debug: false,
+      view: GroundView::Biomes,
       planet,
       land_albedo,
       albedo_job: None,
@@ -2706,11 +2714,11 @@ impl PlanetPreview {
     self.planet.set_lod(lod);
   }
 
-  /// Applies updated [`PlanetParams`] and the plate debug toggle. Nothing is
+  /// Applies updated [`PlanetParams`] and what colors the land. Nothing is
   /// rebuilt here: changed layers are marked for in-place resampling by
   /// [`Self::update`].
-  pub fn sync(&mut self, next: &PlanetParams, show_plates_debug: bool) {
-    if next == &self.params && show_plates_debug == self.show_plates_debug {
+  pub fn sync(&mut self, next: &PlanetParams, view: GroundView) {
+    if next == &self.params && view == self.view {
       return;
     }
     // The land masks the waves and holds the lakes (see `WaterSampler`), and the
@@ -2721,11 +2729,11 @@ impl PlanetPreview {
       || next.terrain != self.params.terrain;
     let land_changed = climate_changed
       || next.terrain != self.params.terrain
-      || show_plates_debug != self.show_plates_debug;
+      || view != self.view;
     let albedo_dirty = next.terrain.albedo_noise != self.params.terrain.albedo_noise
       || next.terrain.albedo_strength != self.params.terrain.albedo_strength;
     self.params = next.clone();
-    self.show_plates_debug = show_plates_debug;
+    self.view = view;
 
     if water_changed {
       self.water_pending = true;
@@ -2804,7 +2812,7 @@ impl PlanetPreview {
       self.terrain_pending = false;
       self.last_resample_ms[0] = now;
       let t = &self.params.terrain;
-      let debug = self.show_plates_debug;
+      let debug = self.view;
       self.planet.terrain.resample(
         Planet::terrain_sampler(t, &self.params.climate, debug),
         Planet::terrain_spec(&self.params, debug),
@@ -2854,11 +2862,11 @@ impl PlanetPreview {
         Planet::water_config(w, planet.lod),
       );
     }
-    if self.show_plates_debug || self.terrain_pending || albedo_changed {
+    if self.view != GroundView::Biomes || self.terrain_pending || albedo_changed {
       planet.terrain.resample(
-        Planet::terrain_sampler(t, &self.params.climate, false),
-        Planet::terrain_spec(&self.params, false),
-        Planet::terrain_config(t, self.land_albedo, planet.lod, true, false),
+        Planet::terrain_sampler(t, &self.params.climate, GroundView::Biomes),
+        Planet::terrain_spec(&self.params, GroundView::Biomes),
+        Planet::terrain_config(t, self.land_albedo, planet.lod, true, GroundView::Biomes),
       );
     }
     planet.terrain.retune(|c| c.with_collider = true);
@@ -3160,11 +3168,84 @@ impl LeafJob {
   }
 }
 
+/// What colors the land in the World Builder: its biomes, or a map of what
+/// makes them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GroundView {
+  #[default]
+  Biomes,
+  /// The tectonic plates and their boundaries.
+  Plates,
+  /// Air temperature, at the ground's own height.
+  Temperature,
+  /// Rain and snow in a year.
+  Rain,
+  /// How often it's usually cloudy.
+  Clouds,
+}
+
+impl GroundView {
+  /// Temperature (°C) at each color of [`Self::temperature_color`].
+  pub const TEMPERATURE_STOPS: [(f32, u32); 7] = [
+    (-30., 0x313695),
+    (-15., 0x4575b4),
+    (0., 0xabd9e9),
+    (10., 0xffffbf),
+    (20., 0xfdae61),
+    (30., 0xd73027),
+    (40., 0xa50026),
+  ];
+  /// Rain (mm a year) at each color of [`Self::rain_color`].
+  pub const RAIN_STOPS: [(f32, u32); 6] = [
+    (0., 0x8c510a),
+    (250., 0xd8b365),
+    (500., 0xf6e8c3),
+    (1000., 0x5ab4ac),
+    (2000., 0x01665e),
+    (3000., 0x003c30),
+  ];
+  /// Share of the time it's cloudy at each color of [`Self::cloud_color`].
+  pub const CLOUD_STOPS: [(f32, u32); 3] = [(0., 0x2a2f3a), (0.4, 0x8a93a3), (0.8, 0xffffff)];
+
+  /// Linear color for `temperature` (°C).
+  pub fn temperature_color(temperature: f32) -> [f32; 3] {
+    Self::ramp(&Self::TEMPERATURE_STOPS, temperature)
+  }
+
+  /// Linear color for `rain` (mm a year).
+  pub fn rain_color(rain: f32) -> [f32; 3] {
+    Self::ramp(&Self::RAIN_STOPS, rain)
+  }
+
+  /// Linear color for a share `cover` of the time cloudy.
+  pub fn cloud_color(cover: f32) -> [f32; 3] {
+    Self::ramp(&Self::CLOUD_STOPS, cover)
+  }
+
+  /// Linear color at `x` along `stops` of sRGB colors, blended in sRGB as the
+  /// key in the builder is.
+  fn ramp(stops: &[(f32, u32)], x: f32) -> [f32; 3] {
+    let srgb = |c: u32| [(c >> 16) & 255, (c >> 8) & 255, c & 255].map(|v| v as f32 / 255.);
+    let i = stops.iter().position(|s| s.0 > x).unwrap_or(stops.len());
+    let color = if i == 0 {
+      srgb(stops[0].1)
+    } else if i == stops.len() {
+      srgb(stops[i - 1].1)
+    } else {
+      let ((x0, a), (x1, b)) = (stops[i - 1], stops[i]);
+      let t = (x - x0) / (x1 - x0);
+      let (a, b) = (srgb(a), srgb(b));
+      [0, 1, 2].map(|k| a[k] + (b[k] - a[k]) * t)
+    };
+    color.map(|c| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) })
+  }
+}
+
 /// What a layer's surface is sampled from, sent to the [`jobs`] workers so
 /// they can build the same sampler.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum SamplerSpec {
-  Terrain { params: TerrainParams, climate: ClimateParams, plates_debug: bool },
+  Terrain { params: TerrainParams, climate: ClimateParams, view: GroundView },
   Water { params: WaterParams, land: TerrainParams, climate: ClimateParams },
 }
 
@@ -3997,7 +4078,6 @@ impl Planet {
       Group::new("planet")
         .with_child(Backdrop::new(renderer).await?)
         .with_child(sun)
-        .with_child(super::Moon::new(renderer).await?)
         .with_child(ambient),
     )
   }
@@ -4020,27 +4100,27 @@ impl Planet {
   /// Gameplay planet for `params`, using the already generated albedo texture.
   #[cfg(test)]
   fn from_params_with_textures(params: &PlanetParams, land_albedo_map: TextureSource) -> Self {
-    let mut planet = Self::build(params, land_albedo_map, LodParams::default(), false);
+    let mut planet = Self::build(params, land_albedo_map, LodParams::default(), GroundView::Biomes);
     planet.terrain.retune(|c| c.with_collider = true);
     planet
   }
 
-  /// Planet for `params` with detail spread by `lod`, without colliders;
-  /// `plates_debug` colors land by plate.
+  /// Planet for `params` with detail spread by `lod`, without colliders; `view`
+  /// says what colors the land.
   fn build(
     params: &PlanetParams,
     land_albedo_map: TextureSource,
     lod: LodParams,
-    plates_debug: bool,
+    view: GroundView,
   ) -> Self {
     let (t, w) = (&params.terrain, &params.water);
     let ico = Geometry::from_genmesh(&IcoSphere::new());
     let terrain = QuadtreeLayer::new(
       &ico,
-      Self::terrain_sampler(t, &params.climate, plates_debug),
-      Some(Self::terrain_spec(params, plates_debug)),
+      Self::terrain_sampler(t, &params.climate, view),
+      Some(Self::terrain_spec(params, view)),
       0,
-      Self::terrain_config(t, land_albedo_map, lod, false, plates_debug),
+      Self::terrain_config(t, land_albedo_map, lod, false, view),
       Self::CACHE_CAPACITY,
     );
     let water = QuadtreeLayer::new(
@@ -4071,11 +4151,11 @@ impl Planet {
   }
 
   /// What the workers need to rebuild [`Self::terrain_sampler`].
-  fn terrain_spec(p: &PlanetParams, plates_debug: bool) -> SamplerSpec {
+  fn terrain_spec(p: &PlanetParams, view: GroundView) -> SamplerSpec {
     SamplerSpec::Terrain {
       params: p.terrain.clone(),
       climate: p.climate.clone(),
-      plates_debug,
+      view,
     }
   }
 
@@ -4084,10 +4164,10 @@ impl Planet {
     SamplerSpec::Water { params: p.water.clone(), land: p.terrain.clone(), climate: p.climate.clone() }
   }
 
-  /// Sampler for the land `t` in the climate `c`; `plates_debug` colors by plate structure.
-  fn terrain_sampler(t: &TerrainParams, c: &ClimateParams, plates_debug: bool) -> TerrainSampler {
+  /// Sampler for the land `t` in the climate `c`, colored as `view` says.
+  fn terrain_sampler(t: &TerrainParams, c: &ClimateParams, view: GroundView) -> TerrainSampler {
     let mut sampler = TerrainSampler::from_params(t).in_climate(c);
-    sampler.plates_debug = plates_debug;
+    sampler.view = view;
     sampler
   }
 
@@ -4096,15 +4176,16 @@ impl Planet {
     WaterSampler::from_params(&p.water, &p.terrain).in_climate(&p.climate)
   }
 
-  /// Terrain layer tuning. The plate debug view drops the albedo texture and
-  /// bump so plate colors read cleanly.
+  /// Terrain layer tuning. The builder's maps drop the albedo texture and bump
+  /// so their colors read cleanly.
   fn terrain_config(
     t: &TerrainParams,
     land_albedo_map: TextureSource,
     lod: LodParams,
     with_collider: bool,
-    plates_debug: bool,
+    view: GroundView,
   ) -> LayerConfig {
+    let map = view != GroundView::Biomes;
     LayerConfig {
       prefix: "planet_q",
       leaf_subdivisions: Self::LEAF_SUBDIVISIONS,
@@ -4115,8 +4196,8 @@ impl Planet {
       roughness: 1.0,
       alpha: 1.,
       double_sided: false,
-      albedo_map: (t.albedo_enabled && !plates_debug).then_some(land_albedo_map),
-      bump: if plates_debug {
+      albedo_map: (t.albedo_enabled && !map).then_some(land_albedo_map),
+      bump: if map {
         ProceduralBump::NONE
       } else {
         t.effective_bump()
@@ -4258,8 +4339,11 @@ impl Planet {
           self.water.builds.accept(key, data);
         }
       }
-      if let Some(pixels) = self.colors.update(&workers, self.water.tag) {
-        renderer.set_ground_colors(pixels);
+      for map in self.colors.update(&workers, self.water.tag) {
+        match map {
+          Painted::Colors(pixels) => renderer.set_ground_colors(pixels),
+          Painted::Clouds(pixels) => renderer.set_usual_clouds(&pixels),
+        }
       }
     }
     let terrain_budget = BuildBudget::new(self.terrain.config.frame_budget_ms);
@@ -4820,7 +4904,7 @@ mod tests {
     let sampler = TerrainSampler::from_params(&params.terrain);
     let ico = Geometry::from_genmesh(&IcoSphere::new());
     let root = &QuadtreeLayer::build_roots(&ico, &sampler)[0];
-    let cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), LodParams::default(), true, false);
+    let cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), LodParams::default(), true, GroundView::Biomes);
     let data = LeafJob::new(root, &cfg).run(&sampler);
     let (first, count, tris) = (data.geometry.vertices[0], data.geometry.vertices.len(), data.collider_indices.len());
     let packed = data.pack();
@@ -5108,7 +5192,7 @@ mod tests {
   fn land_leaves(lod: LodParams, height: f32) -> Vec<(u8, f32)> {
     let params = PlanetParams::default();
     let sampler = TerrainSampler::from_params(&params.terrain);
-    let cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), lod, false, false);
+    let cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), lod, false, GroundView::Biomes);
     let dir = Vector3::new(0.3, 0.8, 0.52).normalize();
     let eye = Vector3::from(Planet::CENTER) + dir * (sampler.radius(dir).max(Planet::RADIUS) + height);
     let rule = QuadtreeLayer::lod_rule(&sampler, &cfg, lod, &[eye]);
@@ -5201,7 +5285,7 @@ mod tests {
     assert!(offsets(&g.indices[skirts + surface..]).iter().all(|o| (o - job.skirt_drop).abs() < 0.01), "rising last");
 
     // Nothing sees the land from below: one set is enough.
-    let land = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), LodParams::default(), true, false);
+    let land = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), LodParams::default(), true, GroundView::Biomes);
     assert!(!LeafJob::new(&roots[0], &land).seen_from_below);
   }
 
@@ -5935,7 +6019,7 @@ mod lod_bench {
       LodParams { finest: 13, ..default },
     ] {
       println!("{lod:?}");
-      let land_cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), lod, true, false);
+      let land_cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), lod, true, GroundView::Biomes);
       let water_cfg = Planet::water_config(&params.water, lod);
       for height in [2.0_f32, 6.0, 17.0, 60.0, 80.0, 300.0, 1_000.0, 2_000.0, 5_000.0, 10_000.0, 20_000.0] {
         let focus = [ground + dir * height];
@@ -5966,7 +6050,7 @@ mod lod_bench {
       let side = dir.cross(&Vector3::x()).normalize();
       let ground = Vector3::from(Planet::CENTER) + dir * land.radius(dir).max(Planet::RADIUS);
       let (eye, player, shuttle) = (ground + dir * 4. - side * 8., ground + dir, ground + dir * 5. + side * 25.);
-      let land_cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), LodParams::default(), true, false);
+      let land_cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), LodParams::default(), true, GroundView::Biomes);
       let water_cfg = Planet::water_config(&params.water, LodParams::default());
       for (name, focus) in [("eye", vec![eye]), ("eye + player", vec![eye, player]), ("all three", vec![eye, player, shuttle])] {
         let rule = QuadtreeLayer::lod_rule(&land, &land_cfg, land_cfg.lod, &focus);
@@ -5989,7 +6073,7 @@ mod lod_bench {
     let params = PlanetParams::default();
     let sampler = TerrainSampler::from_params(&params.terrain);
     let ico = Geometry::from_genmesh(&IcoSphere::new());
-    let cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), LodParams::default(), true, false);
+    let cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), LodParams::default(), true, GroundView::Biomes);
     let up = Vector3::y();
     let ground = Vector3::from(Planet::CENTER) + up * sampler.radius(up).max(Planet::RADIUS);
     let focus = [ground + up * 2., ground + up * 6.];
@@ -7070,7 +7154,7 @@ mod walking {
       }
       if !self.swaps && !self.shown.is_empty() { return; }
       let sampler = &self.planet.terrain.sampler;
-      let cfg = Planet::terrain_config(&PlanetParams::default().terrain, TextureSource::Url(String::new()), LodParams::default(), true, false);
+      let cfg = Planet::terrain_config(&PlanetParams::default().terrain, TextureSource::Url(String::new()), LodParams::default(), true, GroundView::Biomes);
       let rule = QuadtreeLayer::lod_rule(sampler, &cfg, cfg.lod, focus);
       let mut nodes = Vec::new();
       for r in QuadtreeLayer::build_roots(&self.ico, sampler) { collect(r, sampler, &rule, focus, &mut nodes); }

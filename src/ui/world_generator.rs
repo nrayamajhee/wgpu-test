@@ -26,6 +26,7 @@ use crate::ui::{
   AppState, BuilderTab,
 };
 use crate::world::{Biomes, ClimateBiome, Finish, TectonicParams, LodOutlook, LodParams, BumpParams, NoiseParams, Planet, PlanetParams, SkyParams};
+use crate::world::{CloudParams, GroundView};
 
 /// `localStorage` key storing the map of saved worlds (`name -> PlanetParams`).
 const WORLDS_STORAGE_KEY: &str = "world.saves";
@@ -118,7 +119,10 @@ pub struct WorldGeneratorState {
   /// Name of the last launched world, whose settings the menu backdrop shows.
   last_world: Rc<Signal<Option<String>>>,
   hide_water_in_terrain: Rc<Signal<bool>>,
+  hide_clouds: Rc<Signal<bool>>,
   show_plates_debug: Rc<Signal<bool>>,
+  /// The map the Biomes tab colors the globe with, if not its biomes.
+  climate_map: Rc<Signal<GroundView>>,
   show_wireframe: Rc<Signal<bool>>,
   /// The same while the LOD tab is open, which starts with it on.
   show_lod_wireframe: Rc<Signal<bool>>,
@@ -173,7 +177,9 @@ impl WorldGeneratorState {
       save_draft: ctx.create_signal(None),
       last_world: ctx.create_signal(last_name),
       hide_water_in_terrain: ctx.create_signal(false),
+      hide_clouds: ctx.create_signal(false),
       show_plates_debug: ctx.create_signal(false),
+      climate_map: ctx.create_signal(GroundView::Biomes),
       show_wireframe: ctx.create_signal(false),
       show_lod_wireframe: ctx.create_signal(true),
       show_occlusion: ctx.create_signal(false),
@@ -474,6 +480,16 @@ impl WorldGeneratorState {
     self.hide_water_in_terrain.update(|hidden| *hidden = !*hidden);
   }
 
+  /// Whether the clouds are hidden in the World Builder (to see the ground).
+  pub fn hide_clouds(&self) -> bool {
+    self.hide_clouds.value()
+  }
+
+  /// Toggles whether the clouds are hidden in the World Builder.
+  pub fn toggle_hide_clouds(&self) {
+    self.hide_clouds.update(|hidden| *hidden = !*hidden);
+  }
+
   /// Whether the tectonic plates debug overlay is on in the World Builder.
   pub fn show_plates_debug(&self) -> bool {
     self.show_plates_debug.value()
@@ -482,6 +498,17 @@ impl WorldGeneratorState {
   /// Toggles the tectonic plates debug overlay.
   pub fn toggle_plates_debug(&self) {
     self.show_plates_debug.update(|shown| *shown = !*shown);
+  }
+
+  /// What the Biomes tab colors the globe with: its biomes, or a map of the
+  /// temperature, the rain or the usual clouds.
+  pub fn climate_map(&self) -> GroundView {
+    self.climate_map.value()
+  }
+
+  /// Shows `map` on the Biomes tab.
+  pub fn set_climate_map(&self, map: GroundView) {
+    self.climate_map.set_if_changed(map);
   }
 
   /// Whether every triangle edge is drawn over the scene (a debug view, in
@@ -522,7 +549,9 @@ impl WorldGeneratorState {
       BuilderTab::Planet => self.update(|p| *p = with_biomes_of(PlanetParams::default(), p)),
       BuilderTab::Biomes => self.update(|p| *p = with_biomes_of(p.clone(), &PlanetParams::default())),
       BuilderTab::Lod => self.update_lod(|l| *l = LodParams::default()),
-      BuilderTab::Atmosphere => self.update_sky(|s| *s = SkyParams::default()),
+      // The clouds have their own tab.
+      BuilderTab::Atmosphere => self.update_sky(|s| *s = SkyParams { clouds: s.clouds, ..SkyParams::default() }),
+      BuilderTab::Clouds => self.update_sky(|s| s.clouds = CloudParams::default()),
       BuilderTab::Moon => {}
     }
   }
@@ -1187,12 +1216,16 @@ impl WorldGeneratorUI {
       let save_state = state.clone();
       let (reset_state, reset_tab) = (state.clone(), app_state.clone());
       let water_bar_state = state.clone();
+      let clouds_bar_state = state.clone();
       let plates_bar_state = state.clone();
+      let (map_get, map_set, map_legend) = (state.clone(), state.clone(), state.clone());
+      let (map_show, map_hide, map_legend_tab) = (app_state.clone(), app_state.clone(), app_state.clone());
       let (legend_state, legend_tab) = (state.clone(), app_state.clone());
       let (plates_show, plates_hide) = (app_state.clone(), app_state.clone());
       let primary_click_state = state.clone();
 
       let [sun_and_moon, air] = Self::sky_cards(state);
+      let [clouds, cloud_look] = Self::cloud_cards(state);
       // Shape on the left, surface on the right; land above water.
       let left = vec![
         Self::tab_cards(app_state, BuilderTab::Planet, vec![
@@ -1200,6 +1233,7 @@ impl WorldGeneratorUI {
           accordion("Water", vec![water_disp]),
         ]),
         Self::tab_cards(app_state, BuilderTab::Atmosphere, vec![sun_and_moon]),
+        Self::tab_cards(app_state, BuilderTab::Clouds, vec![clouds]),
         Self::tab_cards(app_state, BuilderTab::Biomes, vec![climate]),
       ];
       let right = vec![
@@ -1209,6 +1243,7 @@ impl WorldGeneratorUI {
         ]),
         Self::tab_cards(app_state, BuilderTab::Lod, vec![Self::lod_card(state)]),
         Self::tab_cards(app_state, BuilderTab::Atmosphere, vec![air]),
+        Self::tab_cards(app_state, BuilderTab::Clouds, vec![cloud_look]),
         Self::tab_cards(app_state, BuilderTab::Biomes, vec![
           accordion("Biomes", vec![terrain_climate_biomes, terrain_biomes, terrain_borders, terrain_albedo_noise]),
         ]),
@@ -1223,6 +1258,7 @@ impl WorldGeneratorUI {
           if |legend_state, legend_tab| legend_tab.viewing(BuilderTab::Planet) && legend_state.show_plates_debug() {
             { Self::plates_color_guide() }
           }
+          { Self::climate_map_keys(&map_legend, &map_legend_tab) }
           // Each tab has its own cards on both sides. Cards show in full; each
           // side's stack scrolls as one.
           div class="fixed left-5 top-[72px] bottom-[72px] flex w-[280px] flex-col gap-2.5" {
@@ -1248,9 +1284,9 @@ impl WorldGeneratorUI {
           div class="fixed inset-x-5 bottom-5 grid grid-cols-[1fr_auto_1fr] items-center gap-2.5 [&_button]:pointer-events-auto" {
             div class="flex justify-start gap-2.5" {
               { button("Save", move |_| save_state.begin_save()) }
+              { button("Reset", move |_| reset_state.reset(reset_tab.tab())) }
             }
             div class="flex justify-center gap-2.5" {
-              { button("Reset", move |_| reset_state.reset(reset_tab.tab())) }
               {
                 let label_state = water_bar_state.clone();
                 let click_state = water_bar_state.clone();
@@ -1259,6 +1295,16 @@ impl WorldGeneratorUI {
                   "Show Water",
                   move || label_state.hide_water_in_terrain(),
                   move |_| click_state.toggle_hide_water(),
+                )
+              }
+              {
+                let label_state = clouds_bar_state.clone();
+                let click_state = clouds_bar_state.clone();
+                two_state_button(
+                  "Hide Clouds",
+                  "Show Clouds",
+                  move || label_state.hide_clouds(),
+                  move |_| click_state.toggle_hide_clouds(),
                 )
               }
               {
@@ -1277,6 +1323,23 @@ impl WorldGeneratorUI {
                     class:hidden={ move || !plates_hide.viewing(BuilderTab::Planet) }
                   { { plates_button } }
                 }
+              }
+              // The climate behind the biomes, on their tab only.
+              span
+                class:contents={ move || map_show.viewing(BuilderTab::Biomes) }
+                class:hidden={ move || !map_hide.viewing(BuilderTab::Biomes) }
+              {
+                { toggle(
+                  "Climate Map",
+                  &[
+                    ("Biomes", GroundView::Biomes),
+                    ("Temperature", GroundView::Temperature),
+                    ("Rain", GroundView::Rain),
+                    ("Clouds", GroundView::Clouds),
+                  ],
+                  move || map_get.climate_map(),
+                  move |map| map_set.set_climate_map(map),
+                ) }
               }
             }
             div class="flex justify-end gap-2.5" {
@@ -1324,6 +1387,59 @@ impl WorldGeneratorUI {
         { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#f4f4f5]", "White", "Convergent (mountains / subduction)") }
         { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#14b8a6]", "Teal", "Divergent (rifts / ridges)") }
         { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#ef4444]", "Red", "Transform (shear fault)") }
+      }
+    }
+  }
+
+  /// The key to each climate map, each showing while its map is up on the
+  /// Biomes tab.
+  fn climate_map_keys(state: &Rc<WorldGeneratorState>, app_state: &Rc<AppState>) -> Element {
+    let keys: Vec<Element> = [GroundView::Temperature, GroundView::Rain, GroundView::Clouds]
+      .into_iter()
+      .map(|map| {
+        let (show, hide) = ((state.clone(), app_state.clone()), (state.clone(), app_state.clone()));
+        html! {
+          div
+            class:contents={ move || show.1.viewing(BuilderTab::Biomes) && show.0.climate_map() == map }
+            class:hidden={ move || !(hide.1.viewing(BuilderTab::Biomes) && hide.0.climate_map() == map) }
+          {
+            { Self::climate_map_key(map) }
+          }
+        }
+      })
+      .collect();
+    html! { div class="contents" { { keys } } }
+  }
+
+  /// Key to a climate map: its colors from one end to the other, with values
+  /// along them.
+  fn climate_map_key(map: GroundView) -> Element {
+    let (title, stops, label): (&str, &[(f32, u32)], fn(f32) -> String) = match map {
+      GroundView::Temperature => ("Temperature", &GroundView::TEMPERATURE_STOPS, |t| format!("{t:.0} °C")),
+      GroundView::Rain => ("Rain and snow a year", &GroundView::RAIN_STOPS, |r| format!("{r:.0} mm")),
+      _ => ("Usually cloudy", &GroundView::CLOUD_STOPS, |c| format!("{:.0} %", c * 100.)),
+    };
+    let (first, last) = (stops[0].0, stops[stops.len() - 1].0);
+    let at = |x: f32| (x - first) / (last - first) * 100.;
+    let gradient = stops.iter().map(|(x, c)| format!("#{c:06x} {:.1}%", at(*x))).collect::<Vec<_>>().join(", ");
+    let ticks: Vec<Element> = stops
+      .iter()
+      .map(|(x, _)| {
+        let style = format!("left: {:.1}%", at(*x));
+        let text = label(*x);
+        html! {
+          span class="absolute -translate-x-1/2 whitespace-nowrap text-[10px] text-white/80" style={ style } { { text } }
+        }
+      })
+      .collect();
+    let bar = format!("background: linear-gradient(to right, {gradient})");
+    html! {
+      div class="fixed left-1/2 top-[72px] z-20 flex w-[420px] -translate-x-1/2 flex-col gap-1.5 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/55 px-4 pb-5 pt-2 backdrop-blur-[10px]" {
+        span class="text-xs font-semibold text-white" { { title } }
+        div class="h-2.5 rounded-full border border-white/30" style={ bar } {}
+        div class="relative mx-0" {
+          { ticks }
+        }
       }
     }
   }
@@ -2077,6 +2193,56 @@ impl WorldGeneratorUI {
     ]
   }
 
+  /// The **Clouds** tab's cards: how many there are, and what they look like.
+  /// Where they form is up to the climate.
+  fn cloud_cards(state: &Rc<WorldGeneratorState>) -> [Element; 2] {
+    let range = |label, (min, max): (f32, f32), step| NumberSpec { label, min: min as f64, max: max as f64, step };
+    let (on_get, on_set) = (state.clone(), state.clone());
+    let switch = html! {
+      div class="mt-2.5 flex items-center justify-between gap-2 text-sm" {
+        span class="text-white/90" { "Clouds" }
+        { toggle(
+          "Clouds",
+          &[("Off", false), ("On", true)],
+          move || on_get.sky().clouds.on,
+          move |on| on_set.update_sky(|s| s.clouds.on = on),
+        ) }
+      }
+    };
+    let amount = vec![
+      Self::sky_slider(state, range("Cover", CloudParams::COVER, 0.05), |s| format!("{:.2} × usual", s.clouds.cover), |s| s.clouds.cover as f64, |s, v| s.clouds.cover = v as f32),
+      Self::sky_slider(state, range("Density", CloudParams::DENSITY, 0.05), |s| format!("{:.2} × real clouds", s.clouds.density), |s| s.clouds.density as f64, |s, v| s.clouds.density = v as f32),
+    ];
+    let shape = vec![
+      Self::sky_slider(state, range("Height", CloudParams::HEIGHT, 10.), |s| format_distance(s.clouds.height as f64), |s| s.clouds.height as f64, |s, v| s.clouds.height = v as f32),
+      Self::sky_slider(state, range("Thickness", CloudParams::THICKNESS, 10.), |s| format_distance(s.clouds.thickness as f64), |s| s.clouds.thickness as f64, |s, v| s.clouds.thickness = v as f32),
+    ];
+    let wind = vec![Self::sky_slider(
+      state,
+      range("Wind Speed", CloudParams::WIND, 0.5),
+      |s| if s.clouds.wind > 0. { format!("{:.1} m/s", s.clouds.wind) } else { "calm".to_owned() },
+      |s| s.clouds.wind as f64,
+      |s, v| s.clouds.wind = v as f32,
+    )];
+    // Settings show only while the clouds are on.
+    let when_on = |children: Vec<Element>| {
+      let (show, hide) = (state.clone(), state.clone());
+      html! {
+        div
+          class="flex-col"
+          class:flex={ move || show.sky().clouds.on }
+          class:hidden={ move || !hide.sky().clouds.on }
+        {
+          { children }
+        }
+      }
+    };
+    [
+      accordion("Amount", vec![switch, when_on(amount)]),
+      accordion("Look and Wind", vec![when_on(vec![section("Shape", shape), section("Wind", wind)])]),
+    ]
+  }
+
   /// One [`SkyParams`] slider, its value written by `show`.
   fn sky_slider(
     state: &Rc<WorldGeneratorState>,
@@ -2387,17 +2553,24 @@ mod tests {
       (BuilderTab::Biomes, with(&[&planet])),
       (BuilderTab::Lod, all.clone()),
       (BuilderTab::Atmosphere, all.clone()),
+      (BuilderTab::Clouds, all.clone()),
       (BuilderTab::Moon, all.clone()),
     ] {
       state.update(|p| *p = all.clone());
       state.update_lod(|l| l.detail += 1.);
-      state.update_sky(|s| s.haze += 1.);
+      state.update_sky(|s| {
+        s.haze += 1.;
+        s.clouds.cover = 0.5;
+      });
       state.reset(tab);
       assert!(state.params() == left, "{tab:?}");
       assert_eq!(state.lod() == LodParams::default(), tab == BuilderTab::Lod, "{tab:?}");
-      assert_eq!(state.sky() == SkyParams::default(), tab == BuilderTab::Atmosphere, "{tab:?}");
+      let sky = state.sky();
+      assert_eq!(SkyParams { clouds: CloudParams::default(), ..sky } == SkyParams::default(), tab == BuilderTab::Atmosphere, "{tab:?}");
+      assert_eq!(sky.clouds == CloudParams::default(), tab == BuilderTab::Clouds, "{tab:?}");
       state.reset(BuilderTab::Lod);
       state.reset(BuilderTab::Atmosphere);
+      state.reset(BuilderTab::Clouds);
     }
   }
 

@@ -9,5 +9,6 @@
 - [World Builder](world-builder.md)
 - [Rendering](rendering.md)
 - [Atmosphere](atmosphere.md)
+- [Clouds](clouds.md)
 - [Movement](movement.md)
 - [Performance](performance.md)

@@ -13,6 +13,7 @@
 //! color and the GPU encodes it.
 
 mod atmosphere;
+mod clouds;
 mod contact;
 mod geometry;
 mod gltf;
@@ -26,6 +27,7 @@ mod textures;
 mod viewport;
 
 pub use atmosphere::Atmosphere;
+pub use clouds::{CloudLayer, USUAL_CLOUDS_SIZE};
 pub use geometry::Geometry;
 pub use material::{Material, MaterialType, ProceduralBump, TextureSource};
 #[allow(unused_imports)]
@@ -39,6 +41,7 @@ use std::cell::RefCell;
 
 use crate::scene::Scene;
 use atmosphere::{with_atmosphere, AtmosphereTables, Sunlight};
+use clouds::{CloudView, Clouds};
 use contact::ContactShading;
 use shadows::Shadows;
 use skin::Skin;
@@ -178,6 +181,8 @@ pub struct Renderer {
   sky_bind_group: GpuBindGroup,
   /// Cascaded shadow maps for the first sun.
   shadows: Shadows,
+  /// See [`Renderer::set_clouds`].
+  clouds: Clouds,
   /// Uploaded textures by source, so shared images upload once.
   textures: RefCell<TextureCache>,
   /// Mip level generation.
@@ -508,7 +513,10 @@ impl Renderer {
     let sky_bind_group = atmosphere.sky_bind_group(&device, &pipeline_cubemap);
     let shadows = Shadows::new(&device);
     let contact = ContactShading::new(&device, &depth_texture);
-    let frame_group = |pipeline| Self::frame_bind_group(&device, pipeline, &frame_buffer, &sampler, &atmosphere, &shadows, &contact);
+    let mut clouds = Clouds::new(&device, surface_format);
+    clouds.bind(&device, &atmosphere, &depth_texture);
+    let frame_group =
+      |pipeline| Self::frame_bind_group(&device, pipeline, &frame_buffer, &sampler, &atmosphere, &shadows, &contact, &clouds);
     let frame_bind_group = frame_group(&pipeline_pbr);
     let frame_bind_group_double_sided = frame_group(&pipeline_pbr_double_sided);
     let frame_bind_group_transparent = frame_group(&pipeline_pbr_transparent);
@@ -589,6 +597,7 @@ impl Renderer {
       atmosphere,
       sky_bind_group,
       shadows,
+      clouds,
       textures: RefCell::new(TextureCache::default()),
       mipmapper,
     })
@@ -603,6 +612,7 @@ impl Renderer {
     atmosphere: &AtmosphereTables,
     shadows: &Shadows,
     contact: &ContactShading,
+    clouds: &Clouds,
   ) -> GpuBindGroup {
     let mut entries = vec![
       GpuBindGroupEntry::new(0, &GpuBufferBinding::new(frame_buffer)),
@@ -613,6 +623,7 @@ impl Renderer {
     ];
     entries.extend(atmosphere.surface_entries());
     entries.push(GpuBindGroupEntry::new(14, &contact.map));
+    entries.push(GpuBindGroupEntry::new(15, &clouds.shade_cube));
     device.create_bind_group(&GpuBindGroupDescriptor::new(
       &iter_to_array(entries.iter().map(JsValue::from)),
       &pipeline.get_bind_group_layout(0),
@@ -626,6 +637,7 @@ impl Renderer {
     self.atmosphere.air = air;
     self.sky_bind_group = self.atmosphere.sky_bind_group(&self.device, &self.pipeline_cubemap);
     self.stars = stars;
+    self.clouds.bind(&self.device, &self.atmosphere, &self.depth_texture);
     self.renew_frame_groups();
   }
 
@@ -634,6 +646,7 @@ impl Renderer {
     let frame_group = |pipeline| {
       Self::frame_bind_group(
         &self.device, pipeline, &self.frame_buffer, &self.sampler, &self.atmosphere, &self.shadows, &self.contact,
+        &self.clouds,
       )
     };
     self.frame_bind_group = frame_group(&self.pipeline_pbr);
@@ -666,6 +679,29 @@ impl Renderer {
   /// Surrounds the planet with `air`, lit by the scene's first sun.
   pub fn set_atmosphere(&mut self, air: Atmosphere) {
     self.atmosphere.air = air;
+  }
+
+  /// Puts a layer of clouds in the air (`None`: clear skies), leaving out those
+  /// within `clear_around` metres of the camera.
+  pub fn set_clouds(&mut self, layer: Option<CloudLayer>, clear_around: f32) {
+    self.clouds.set(layer, clear_around);
+  }
+
+  /// Lets the wind carry the clouds for `seconds`.
+  pub fn pass_clouds(&mut self, seconds: f32) {
+    self.clouds.pass(seconds);
+  }
+
+  /// Where each place usually has clouds, and how tall: see [`CloudLayer`].
+  /// [`USUAL_CLOUDS_SIZE`] texels a face, RGBA (cover, towers), in the planet's
+  /// own frame.
+  /// Whether there are clouds to draw: on, and the climate's usual clouds in.
+  pub fn clouds_ready(&self) -> bool {
+    self.clouds.showing().is_some()
+  }
+
+  pub fn set_usual_clouds(&self, pixels: &[u8]) {
+    self.clouds.set_usual(&self.device.queue(), pixels);
   }
 
   /// Shared trilinear, anisotropic, repeating sampler.
@@ -761,8 +797,9 @@ impl Renderer {
     self.wireframe = on;
   }
 
-  /// Shows the ambient occlusion of every surface alone, as gray: white sees all
-  /// of its surroundings, black none.
+  /// Shows the ambient occlusion of the land and water alone, as gray: white
+  /// sees all of its surroundings, black none. Everything else, the clouds
+  /// included, is drawn as usual.
   pub fn set_occlusion_view(&mut self, on: bool) {
     self.occlusion_view = on;
   }
@@ -840,7 +877,9 @@ impl Renderer {
           data.extend([mesh.metallic, mesh.roughness, mesh.normal_scale, mesh.occlusion_strength]);
           data.extend([e.r, e.g, e.b, mesh.triplanar_scale]);
           let mut bump = mesh.bump.uniforms();
-          bump[7] = if mesh.flat_normals { 1.0 } else { 0.0 };
+          // Flags (`OBJECT_FLAT`, `OBJECT_DEBUG` in `pbr.wgsl`): flat normals,
+          // and whether the debug views show it (the land and water do).
+          bump[7] = f32::from(u8::from(mesh.flat_normals) | u8::from(mesh.wireframe) << 1);
           data.extend(bump);
         }
       }
@@ -852,18 +891,33 @@ impl Renderer {
       }
     }
 
-    self.color_attachment.view(
-      &self
-        .context
-        .get_current_texture()
-        .create_view_with_descriptor(GpuTextureViewDescriptor::new().format(self.surface_format)),
-    );
+    let canvas_view = self
+      .context
+      .get_current_texture()
+      .create_view_with_descriptor(GpuTextureViewDescriptor::new().format(self.surface_format));
+    self.color_attachment.view(&canvas_view);
     self
       .render_pass_descriptor
       .color_attachments(&iter_to_array([JsValue::from(&self.color_attachment)]));
     let command_encoder = self.device.create_command_encoder();
     let size = (self.canvas.width(), self.canvas.height());
+    // Surfaces are shaded by the clouds only once there are any.
+    let layer = self.clouds.showing();
+    self.atmosphere.air.clouds = layer.map(|l| (l.bottom, l.top));
     self.atmosphere.update(&queue, &command_encoder, &sunlight, &viewport.frustum(), size);
+    let moon = suns.get(1).map_or((Vector3::y(), [0.; 3]), |(direction, s)| {
+      (-direction, [s.color.r, s.color.g, s.color.b].map(|c| c * s.intensity))
+    });
+    let air = &self.atmosphere.air;
+    let cloud_view = CloudView {
+      view_proj: viewport.view_proj(),
+      eye: viewport.eye_position(),
+      center: air.center,
+      radius: air.radius,
+      turn: air.turn,
+      moon,
+    };
+    self.clouds.prepare(&queue, &command_encoder, &cloud_view);
     // Pose animated meshes before anything draws them.
     if meshes.iter().any(|(m, _)| m.skin.as_ref().is_some_and(Skin::is_stale)) {
       let pass = command_encoder.begin_compute_pass();
@@ -1037,6 +1091,9 @@ impl Renderer {
     }
 
     pass.end();
+    // Debug views show the surfaces alone.
+    // The debug views are of the land and water alone: the clouds stay.
+    self.clouds.draw(&command_encoder, &canvas_view);
     queue.submit(&iter_to_array([command_encoder.finish()]));
     stats.meshes = meshes.len() as u32;
     stats.culled = visible.iter().filter(|v| !**v).count() as u32;
@@ -1121,6 +1178,7 @@ impl Renderer {
     self.depth_texture = depth_texture;
     self.depth_attachment = depth_attachment;
     self.contact = ContactShading::new(&self.device, &self.depth_texture);
+    self.clouds.bind(&self.device, &self.atmosphere, &self.depth_texture);
     self.renew_frame_groups();
   }
 

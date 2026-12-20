@@ -70,6 +70,25 @@ The sea is frozen where the yearly mean of the air is below **−8 °C**. That's
 freezing, because summer melts the ice where it's only just cold enough. With the
 defaults that is 9 % of the sea, around both poles.
 
+## Usual clouds
+
+The [clouds](clouds.md) move, but where they usually are comes from the
+climate, so that they never change it. The workers ask each place:
+
+- **Humidity:** the rain, as a share of the rain plus what the warmth could
+  evaporate (after Turc). Wet, cool places are humid; hot deserts aren't.
+- **Cover:** none below 8 % humidity, rising to 80 % of the time at 70 %. With
+  the defaults the equator is cloudy two thirds of the time, the desert belts
+  3 %, and the temperate west 79 %.
+- **Towers:** clouds grow tall where it's both warm (from 12 °C, fully at 26 °C)
+  and humid. Elsewhere their tops are flat.
+- **Water:** warm air holds more water, about 7 % more per degree. A cloud at
+  15 °C holds as much as the Density setting says; at the poles a tenth of that,
+  and in the tropics a quarter more.
+
+The answers fill a cube map, 64² texels a face, sent along with the ground
+colors.
+
 ## Cost
 
 A question takes two noise lookups of four octaves each. For the land that adds about

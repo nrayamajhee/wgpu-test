@@ -134,8 +134,10 @@ detail, they cover every world and are remembered in the browser.
 While playing, hold `[` or `]` to turn the time back or forward by 1.5 hours a
 second. The moon moves along with it.
 
+The [clouds](clouds.md) have a tab of their own. They're lit by the same tables
+as the sky, and the air hazes them as it does the ground.
+
 ## Not yet implemented
 
-- Clouds.
 - Shafts of light: mountains shade the ground but not the air.
 - Moonlight in the air: the night sky stays black around a full moon.

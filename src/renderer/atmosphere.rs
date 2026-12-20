@@ -32,10 +32,11 @@ use super::as_bytes;
 use super::shadows::{CameraFrustum, SUN_SOFTNESS};
 use crate::utils::iter_to_array;
 
-/// WGSL shared by every shader that needs the air, to go before its own.
+/// WGSL shared by every shader that needs the air, to go before its own: the
+/// air, and noise.
 macro_rules! with_atmosphere {
   ($file:literal) => {
-    concat!(include_str!("atmosphere.wgsl"), include_str!($file))
+    concat!(include_str!("atmosphere.wgsl"), include_str!("noise.wgsl"), include_str!($file))
   };
 }
 pub(super) use with_atmosphere;
@@ -85,11 +86,14 @@ pub struct Atmosphere {
   pub moon: (Point3<f32>, f32),
   /// The planet's orientation, for the map of its colors and the stars.
   pub turn: UnitQuaternion<f32>,
+  /// Heights (m) of the bottom and top of the clouds, if there are any: what
+  /// surfaces under them are shaded by, and how far the haze tables reach.
+  pub clouds: Option<(f32, f32)>,
 }
 
 impl Default for Atmosphere {
   fn default() -> Self {
-    Self { center: Point3::origin(), radius: 10_000., height: 1_200., density: 1., haze: 1., sunset: 1., moon: (Point3::new(0., 1e6, 0.), 0.), turn: UnitQuaternion::identity() }
+    Self { center: Point3::origin(), radius: 10_000., height: 1_200., density: 1., haze: 1., sunset: 1., moon: (Point3::new(0., 1e6, 0.), 0.), turn: UnitQuaternion::identity(), clouds: None }
   }
 }
 
@@ -133,10 +137,11 @@ impl Atmosphere {
   }
 
   /// How far (m) anything can be and still show above the horizon from
-  /// `altitude`: to the horizon, then on to a peak beyond it.
+  /// `altitude`: to the horizon, then on to a peak or a cloud beyond it.
   fn sight(&self, altitude: f32) -> f32 {
     let to_horizon = |h: f32| ((2. * self.radius + h) * h).max(0.).sqrt();
-    to_horizon(altitude) + to_horizon(self.height / 4.)
+    let highest = self.clouds.map_or(0., |(_, top)| top).max(self.height / 4.);
+    to_horizon(altitude) + to_horizon(highest)
   }
 
   /// How much to brighten the view, as eyes do when it gets dark: from
@@ -189,13 +194,14 @@ impl Atmosphere {
     let [sr, sg, sb] = sun.color;
     let moon = self.moon.0 - self.center;
     let turn = self.turn.inverse();
+    let clouds = self.clouds.unwrap_or((0., 0.));
     [
       c.x, c.y, c.z, self.radius,
       r, g, b, 1. / rayleigh_height,
       mie(Self::MIE_SCATTERING), mie(Self::MIE_EXTINCTION), 1. / haze_height, Self::MIE_LEAN,
       or, og, ob, self.height * 0.25,
       self.height, ozone_half, Self::GROUND_ALBEDO, STARLIGHT,
-      self.sunset, Self::horizon_air(self.radius / rayleigh_height), 0., 0.,
+      self.sunset, Self::horizon_air(self.radius / rayleigh_height), clouds.0, clouds.1,
       s.x, s.y, s.z, SUN_SOFTNESS,
       sr, sg, sb, self.exposure(eye, sun.toward),
       eye.x, eye.y, eye.z, above_air,
@@ -451,6 +457,21 @@ impl AtmosphereTables {
       GpuBindGroupEntry::new(12, &self.sky_view),
       GpuBindGroupEntry::new(13, &self.ground),
     ]
+  }
+
+  /// The air's binding `binding` of `clouds.wgsl`.
+  pub fn cloud_entry(&self, binding: u32) -> GpuBindGroupEntry {
+    match binding {
+      0 => GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&self.buffer)),
+      1 => GpuBindGroupEntry::new(1, &self.sampler),
+      2 => GpuBindGroupEntry::new(2, &self.transmittance),
+      3 => GpuBindGroupEntry::new(3, &self.multiscatter),
+      4 => GpuBindGroupEntry::new(4, &self.irradiance),
+      5 => GpuBindGroupEntry::new(5, &self.ground),
+      15 => GpuBindGroupEntry::new(15, &self.aerial_light),
+      16 => GpuBindGroupEntry::new(16, &self.aerial_clear),
+      _ => panic!("clouds.wgsl has no air at binding {binding}"),
+    }
   }
 
   /// Group 2 of `shader_cube.wgsl`, for its `pipeline`.
