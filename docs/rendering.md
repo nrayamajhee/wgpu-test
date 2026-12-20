@@ -203,6 +203,7 @@ shuttle. The wheel zooms within limits that suit each:
 | Player | 1 m | 5 m | 15 m |
 | Shuttle | 25 m | 35 m | 180 m |
 | World Builder globe | 500 m up | 15.5 km up | 20 km up |
+| Spawn point view | 40 m above the shuttle | 300 m above the shuttle | 10 km up |
 
 - **No spinning when you turn.** On a sphere, "up" changes as you travel. The
   camera rotates its frame by the smallest amount needed to match the new up,

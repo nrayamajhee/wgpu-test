@@ -37,8 +37,8 @@ use nalgebra::{Point3, UnitQuaternion, Vector3};
 use renderer::{Renderer, Viewport, ViewportFlight};
 use scene::Scene;
 use ui::{
-  yield_frame, AppMode, AppState, FpsCounter, FrameSample, LoadingScreen, LoadingState, MainMenu, PerfOverlay, SpawnPrompt,
-  WorldGeneratorState, WorldGeneratorUI,
+  yield_frame, AppMode, AppState, FpsCounter, FrameSample, LoadingScreen, LoadingState, MainMenu,
+  PerfOverlay, SpawnPrompt, WorldGeneratorState, WorldGeneratorUI,
 };
 use world::{take_upload_stats, Planet, PlanetMode, PlanetPreview};
 
@@ -87,9 +87,14 @@ enum LaunchStage {
 /// Height (m) of the spawn view above the shuttle: farther out than the
 /// gameplay camera so the ground turning
 /// below stays in view.
-const SPAWN_VIEW_HEIGHT: f32 = 300.0;
+const SPAWN_VIEW_HEIGHT: f32 = 200.0;
 /// Closest the spawn view zooms to the shuttle (m).
 const SPAWN_VIEW_MIN_HEIGHT: f32 = 40.0;
+/// Farthest the World Builder zooms out, from the planet's centre (m).
+const BUILDER_MAX_DISTANCE: f32 = Planet::RADIUS * 2.0;
+/// Farthest the spawn view zooms out, from the planet's centre (m): half the
+/// builder's greatest height above sea level, so the ground is twice as close.
+const SPAWN_VIEW_MAX_DISTANCE: f32 = Planet::RADIUS * 1.3;
 /// Length (s) of the camera move in to the spawn view.
 const SPAWN_VIEW_SECONDS: f32 = 1.5;
 /// Length (s) of the camera move from the spawn view down to the shuttle.
@@ -131,14 +136,18 @@ fn drag_planet(planet: &mut Planet, scene: &mut Scene, viewport: &Viewport, (dx,
   };
   // Move the ground by as many metres as the cursor covers at its distance.
   let ground = center + below * planet.surface_radius(below);
-  let metres = drag.norm() * viewport.metres_per_pixel((viewport.eye_position().coords - ground).norm());
-  planet.rotate(scene, UnitQuaternion::from_axis_angle(&axis, metres / Planet::RADIUS));
+  let metres =
+    drag.norm() * viewport.metres_per_pixel((viewport.eye_position().coords - ground).norm());
+  planet.rotate(
+    scene,
+    UnitQuaternion::from_axis_angle(&axis, metres / Planet::RADIUS),
+  );
 }
 
 /// The spawn view: [`SPAWN_VIEW_HEIGHT`] straight above the shuttle, looking
 /// down through it at the planet's centre, so the shuttle stays at the centre
 /// of the screen; the screen's up direction is kept. Zoom ranges from
-/// [`SPAWN_VIEW_MIN_HEIGHT`] above the shuttle out to the builder's farthest view.
+/// [`SPAWN_VIEW_MIN_HEIGHT`] above the shuttle out to [`SPAWN_VIEW_MAX_DISTANCE`].
 fn spawn_view(viewport: &Viewport, scene: &Scene) -> Viewport {
   let center = Point3::from(Planet::CENTER);
   let shuttle = scene
@@ -147,10 +156,12 @@ fn spawn_view(viewport: &Viewport, scene: &Scene) -> Viewport {
     .unwrap_or(center + Vector3::y() * Planet::RADIUS);
   let (dir, shuttle_r) = ((shuttle - center).normalize(), (shuttle - center).norm());
   let up = viewport.up() - dir * viewport.up().dot(&dir);
-  let up = up.try_normalize(1e-3).unwrap_or_else(|| dir.cross(&Vector3::x()).normalize());
+  let up = up
+    .try_normalize(1e-3)
+    .unwrap_or_else(|| dir.cross(&Vector3::x()).normalize());
   let mut view = viewport.clone();
   view.set_min_distance(shuttle_r + SPAWN_VIEW_MIN_HEIGHT);
-  view.set_max_distance(Planet::RADIUS * 3.0);
+  view.set_max_distance(SPAWN_VIEW_MAX_DISTANCE);
   view.set_look_at(center + dir * (shuttle_r + SPAWN_VIEW_HEIGHT), center, up);
   view
 }
@@ -261,7 +272,16 @@ async fn async_main() -> Result<(), JsValue> {
     },
   }));
 
-  run_loop(runtime, events, renderer, app_state, loading, world_gen, fps_counter, perf);
+  run_loop(
+    runtime,
+    events,
+    renderer,
+    app_state,
+    loading,
+    world_gen,
+    fps_counter,
+    perf,
+  );
   Ok(())
 }
 
@@ -269,7 +289,7 @@ async fn async_main() -> Result<(), JsValue> {
 fn configure_builder_camera(viewport: &mut Viewport) {
   viewport.reset_orbit(Point3::from(Planet::CENTER));
   // Raise the limit first: gameplay leaves `max_distance` at `RADIUS`, below the builder minimum.
-  viewport.set_max_distance(Planet::RADIUS * 3.0);
+  viewport.set_max_distance(BUILDER_MAX_DISTANCE);
   // Low enough (500 m up) that the orbit LOD reaches full detail beneath the
   // camera, showing erosion gullies on the mountains.
   viewport.set_min_distance(Planet::RADIUS * 1.05);
@@ -363,9 +383,12 @@ async fn launch_world(
 
   // The air ends at the highest peaks: the shuttle starts just above them, in
   // orbit, and drops into the air once slowed.
-  let player = Player::new(Player::NODE, Gravity::new(Planet::CENTER.into(), Planet::RADIUS))
-    .with_environment(Environment::with_top(planet.max_relief().max(10.)))
-    .with_shuttle_start(player_group);
+  let player = Player::new(
+    Player::NODE,
+    Gravity::new(Planet::CENTER.into(), Planet::RADIUS),
+  )
+  .with_environment(Environment::with_top(planet.max_relief().max(10.)))
+  .with_shuttle_start(player_group);
 
   {
     let mut rt = runtime.borrow_mut();
@@ -379,8 +402,13 @@ async fn launch_world(
     place_shuttle_below_camera(scene, viewport, &planet);
     // Move straight in to the spawn view above the shuttle.
     let end = spawn_view(viewport, scene);
-    let mut flight =
-      ViewportFlight::new(viewport.clone(), end, Planet::CENTER.into(), Planet::RADIUS, SPAWN_VIEW_SECONDS);
+    let mut flight = ViewportFlight::new(
+      viewport.clone(),
+      end,
+      Planet::CENTER.into(),
+      Planet::RADIUS,
+      SPAWN_VIEW_SECONDS,
+    );
     flight.apply(viewport);
     *phase = WorldPhase::Playing {
       planet,
@@ -461,7 +489,9 @@ fn run_loop(
       let wireframe = world_gen.show_wireframe();
       match phase {
         // While launching, the builder scene keeps rendering but stops updating.
-        WorldPhase::Builder { launching: true, .. } => {}
+        WorldPhase::Builder {
+          launching: true, ..
+        } => {}
         WorldPhase::Builder { preview, launching } => {
           let ((dx, dy), zoom) = world_gen.take_preview_orbit();
           if dx != 0. || dy != 0. {
@@ -585,13 +615,15 @@ fn run_loop(
           // The menu (main or paused) halts simulation while the world stays rendered behind it.
           let paused = app_state.paused() || app_state.mode() != AppMode::Game;
           viewport.update(&input, paused);
+          // Detail keeps settling while paused: otherwise pausing right after
+          // landing freezes the spawn view's wide patch of fine triangles.
+          let focus = focus_points(scene, viewport);
+          let started = fluid::now();
+          planet.update(scene, &r, &focus);
+          sample.lod_ms = fluid::now() - started;
           if paused {
             *accumulator = 0.;
           } else {
-            let focus = focus_points(scene, viewport);
-            let started = fluid::now();
-            planet.update(scene, &r, &focus);
-            sample.lod_ms = fluid::now() - started;
             let sim_started = fluid::now();
 
             *accumulator = (*accumulator + frame_dt.clamp(0., MAX_FRAME_DT))
@@ -639,7 +671,10 @@ fn run_loop(
       // Shadows reach farther the higher the camera: 1.5 km on the ground, the
       // whole visible disc from orbit (where the nearest ground is far away).
       let altitude = (eye_radius - Planet::RADIUS).max(0.0);
-      r.set_shadow_range((0.6 * altitude - 100.0).max(0.1), (1500.0 + 2.0 * altitude).min(40_000.0));
+      r.set_shadow_range(
+        (0.6 * altitude - 100.0).max(0.1),
+        (1500.0 + 2.0 * altitude).min(40_000.0),
+      );
       r.render(scene, viewport);
       fps_counter.tick();
       let stats = r.stats();

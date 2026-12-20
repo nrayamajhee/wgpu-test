@@ -101,7 +101,8 @@ short status lines show over the globe:
    do. The camera holds still while dragging turns the
    planet itself like a trackball: the ground under the shuttle follows the
    cursor. Two-finger scrolling turns it too; Cmd + scroll (Ctrl + scroll off
-   macOS) or a pinch zooms, from 40 m above the shuttle out to orbit. Press
+   macOS) or a pinch zooms, from 40 m above the shuttle out to 10 km up, half
+   the builder's farthest height. Press
    **Return** or **Confirm Spawn Point** to land there. The button is there
    because the mouse isn't captured by the player controls yet; confirming
    captures it.

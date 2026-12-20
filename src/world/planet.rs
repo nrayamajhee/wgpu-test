@@ -3375,6 +3375,11 @@ impl Planet {
   const ROOT_EDGE: f32 = 1.051_462_2 * Self::RADIUS;
   /// Maximum quadtree split depth (`depth = 7` with `LEAF_SUBDIVISIONS = 4` → ~5.1 m tris).
   pub const MAX_DEPTH: u8 = 7;
+  /// Deepest terrain level in the game (~1.3 m triangles): two levels past the
+  /// builder's, reached only within ~60 m of the player, shuttle or camera.
+  /// From the on-foot camera's farthest zoom (15 m) the horizon is ~600 m away
+  /// and six levels lie before it.
+  pub const GAME_MAX_DEPTH: u8 = 9;
   /// Fixed subdivision inside every quadtree leaf (`4⁴ = 256` triangles, 153
   /// vertices): big leaves, so few of them cover the view.
   pub const LEAF_SUBDIVISIONS: usize = 4;
@@ -3507,7 +3512,7 @@ impl Planet {
     let game = mode == PlanetMode::Game;
     LayerConfig {
       prefix: "planet_q",
-      max_depth: Self::MAX_DEPTH,
+      max_depth: Self::terrain_max_depth(mode),
       leaf_subdivisions: Self::LEAF_SUBDIVISIONS,
       lod: Self::terrain_lod(mode),
       frame_budget_ms: Self::FRAME_BUDGET_MS,
@@ -3528,6 +3533,14 @@ impl Planet {
       with_skirts: true,
       flat_shading: t.flat_shading,
       wireframe: true,
+    }
+  }
+
+  /// Deepest terrain level for `mode`.
+  fn terrain_max_depth(mode: PlanetMode) -> u8 {
+    match mode {
+      PlanetMode::Game => Self::GAME_MAX_DEPTH,
+      PlanetMode::Builder | PlanetMode::Arrival => Self::MAX_DEPTH,
     }
   }
 
@@ -3614,6 +3627,7 @@ impl Planet {
     let game = mode == PlanetMode::Game;
     self.terrain.retune(|c| {
       c.lod = Self::terrain_lod(mode);
+      c.max_depth = Self::terrain_max_depth(mode);
       c.horizon_cull = !game;
       c.with_collider = mode != PlanetMode::Builder;
     });
@@ -4538,6 +4552,21 @@ mod tests {
   }
 
   #[test]
+  fn game_lod_is_finest_underfoot_and_shows_several_levels_to_the_horizon() {
+    let params = PlanetParams::default();
+    let cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), PlanetMode::Game, false);
+    let rule = cfg.lod.rule(&[Vector3::zeros()]);
+    let depth_at = |d: f32| (0..=cfg.max_depth).find(|&k| !cfg.should_split(&rule, k, d)).unwrap();
+    // The camera at its farthest on-foot zoom (15 m) above the player's head.
+    let horizon = (2.0 * Planet::RADIUS * (15.0_f32 + 1.8)).sqrt();
+    assert_eq!(depth_at(0.0), Planet::GAME_MAX_DEPTH);
+    assert_eq!(depth_at(20.0), Planet::GAME_MAX_DEPTH);
+    assert!(depth_at(100.0) < Planet::GAME_MAX_DEPTH, "full detail stays near the player");
+    let levels = depth_at(0.0) - depth_at(horizon) + 1;
+    assert!(levels >= 3, "only {levels} levels within {horizon} m");
+  }
+
+  #[test]
   fn rescue_underground_ignores_small_error_and_pops_out_when_deep() {
     let params = PlanetParams::default();
     let ico = Geometry::from_genmesh(&IcoSphere::new());
@@ -5212,7 +5241,7 @@ mod lod_bench {
     let ico = Geometry::from_genmesh(&IcoSphere::new());
     let roots = QuadtreeLayer::build_roots(&ico, &sampler);
     let config = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), PlanetMode::Builder, false);
-    fn count(node: &QuadNode, s: &TerrainSampler, c: &LayerConfig, rule: &SplitRule, focus: Vector3<f32>, hist: &mut [usize; 9]) {
+    fn count(node: &QuadNode, s: &TerrainSampler, c: &LayerConfig, rule: &SplitRule, focus: Vector3<f32>, hist: &mut [usize; 10]) {
       if c.should_split(rule, node.depth, c.lod_distance(node.center, node.depth, &[focus])) {
         for ch in node.make_children(s).iter() { count(ch, s, c, rule, focus, hist); }
       } else {
@@ -5222,7 +5251,7 @@ mod lod_bench {
     for alt in [1.05_f32, 1.1, 1.3, 2.0, 3.0] {
       let focus = Vector3::from(Planet::CENTER) + Vector3::new(0.3, 0.8, 0.52).normalize() * Planet::RADIUS * alt;
       let rule = config.lod.rule(&[focus]);
-      let mut hist = [0usize; 9];
+      let mut hist = [0usize; 10];
       for r in &roots { count(r, &sampler, &config, &rule, focus, &mut hist); }
       let total: usize = hist.iter().sum();
       println!("alt={alt}R: {total} leaves {hist:?}");
@@ -5327,7 +5356,7 @@ mod lod_bench {
     let ico = Geometry::from_genmesh(&IcoSphere::new());
     let land_cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), PlanetMode::Game, false);
     let water_cfg = Planet::water_config(&params.water, PlanetMode::Game);
-    fn count<S: SurfaceSampler>(node: &QuadNode, s: &S, c: &LayerConfig, rule: &SplitRule, focus: &[Vector3<f32>], hist: &mut [usize; 9]) {
+    fn count<S: SurfaceSampler>(node: &QuadNode, s: &S, c: &LayerConfig, rule: &SplitRule, focus: &[Vector3<f32>], hist: &mut [usize; 10]) {
       if c.should_split(rule, node.depth, c.lod_distance(node.center, node.depth, focus)) {
         for ch in node.make_children(s).iter() { count(ch, s, c, rule, focus, hist); }
       } else {
@@ -5340,7 +5369,7 @@ mod lod_bench {
       let camera = shuttle + Vector3::new(0.0, 0.5, 0.86).normalize() * cam;
       let focus = [shuttle, shuttle, camera];
       for (name, total) in [("land", true), ("water", false)] {
-        let mut hist = [0usize; 9];
+        let mut hist = [0usize; 10];
         if total {
           let rule = land_cfg.lod.rule(&focus);
           for r in &QuadtreeLayer::build_roots(&ico, &sampler) { count(r, &sampler, &land_cfg, &rule, &focus, &mut hist); }

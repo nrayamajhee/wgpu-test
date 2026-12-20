@@ -35,7 +35,7 @@ so physics detail follows rendering detail automatically.
 
 | | Terrain | Water |
 |---|---|---|
-| Deepest level | 7 (about 5 m triangles) | 5 (about 41 m triangles) |
+| Deepest level | 9 in the game (about 1.3 m triangles), 7 in the World Builder (about 5 m) | 5 (about 41 m triangles) |
 | Triangles per leaf | 256 | 64 |
 | Collider | Yes | No |
 | Build time per frame | 3 ms | 1 ms |
@@ -58,6 +58,12 @@ the boundary would split and merge on alternate frames.
 | 0 | 10.5 km | 7.4 km | 9.5 km |
 | 3 | 1.31 km | 920 m | 1.18 km |
 | 6 | 164 m | 115 m | 148 m |
+| 8 | 41 m | 29 m | 37 m |
+
+Only the game uses levels 8 and 9, so the finest triangles stay close around
+the focus points. With the on-foot camera at its farthest zoom (15 m), the
+horizon on level ground is about 600 m away, and six levels lie before it.
+Detail keeps updating while the game is paused.
 
 ### Orbit view
 
@@ -71,7 +77,7 @@ size it aims for grows with distance `d` from the camera as
 | Zoomed in (1.05R) | altitude ÷ 6, the deepest level | 2 | The patch beneath the camera at full detail, falling off sharply around it |
 
 Between the two, both terms blend with the logarithm of the altitude. Either
-way the globe holds about 60 to 400 leaves; in the game, about 130 land and
+way the globe holds about 60 to 400 leaves; in the game, about 150 to 170 land and
 30 water leaves.
 
 ## Streaming without hitches or holes
