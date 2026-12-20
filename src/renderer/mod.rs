@@ -6,6 +6,7 @@
 //!   and reflects the environment cube map.
 //! - **Cube map** (`shader_cube.wgsl`): skybox at infinite depth.
 //! - **Mipmap** (`mipmap.wgsl`): internal, downsamples texture mip levels.
+//! - **Skinning** (`skin.wgsl`): compute, poses animated meshes' vertices.
 //!
 //! The canvas is rendered through an `-srgb` view, so shaders output linear
 //! color and the GPU encodes it.
@@ -14,7 +15,9 @@ mod geometry;
 mod gltf;
 mod material;
 mod mesh;
+mod rig;
 mod shadows;
+mod skin;
 mod textures;
 mod viewport;
 
@@ -22,6 +25,7 @@ pub use geometry::Geometry;
 pub use material::{Material, MaterialType, ProceduralBump, TextureSource};
 #[allow(unused_imports)]
 pub use mesh::{bounding_sphere, interleave_pbr, Floats, Indices, Mesh, CUBEMAP_UNIFORM_SIZE, PBR_UNIFORM_SIZE, PBR_VERTEX_FLOATS};
+pub use rig::{blend_rotations, Layer, Model, Part, Rig};
 pub use textures::{Mipmapper, TextureCache};
 pub use viewport::{Viewport, ViewportFlight};
 
@@ -29,6 +33,7 @@ use std::cell::RefCell;
 
 use crate::scene::Scene;
 use shadows::Shadows;
+use skin::Skin;
 use crate::lights::{Light, MAX_POINT_LIGHTS, MAX_SUNS};
 use crate::utils::iter_to_array;
 use gloo_utils::format::JsValueSerdeExt;
@@ -44,7 +49,7 @@ use web_sys::{
   GpuBindGroupDescriptor, GpuBindGroupEntry, GpuBindGroupLayout, GpuBlendComponent,
   GpuBlendFactor, GpuBlendOperation, GpuBlendState, GpuBuffer, GpuBufferBinding,
   GpuBufferDescriptor, GpuCanvasAlphaMode, GpuCanvasConfiguration, GpuCanvasContext,
-  GpuColorTargetState, GpuCompareFunction, GpuCullMode, GpuDepthStencilState, GpuDevice,
+  GpuColorTargetState, GpuCompareFunction, GpuComputePipeline, GpuCullMode, GpuDepthStencilState, GpuDevice,
   GpuFilterMode, GpuFragmentState, GpuFrontFace, GpuIndexFormat, GpuLoadOp, GpuMipmapFilterMode,
   GpuPrimitiveState, GpuPrimitiveTopology, GpuRenderPassColorAttachment,
   GpuRenderPassDepthStencilAttachment, GpuRenderPassDescriptor, GpuRenderPipeline,
@@ -88,6 +93,10 @@ pub struct Renderer {
   pipeline_pbr_transparent_back: GpuRenderPipeline,
   /// Depth-only pre-pass for the front faces of double-sided transparent meshes.
   pipeline_pbr_transparent_depth: GpuRenderPipeline,
+  /// Depth-only pipeline for the back faces of double-sided transparent meshes.
+  pipeline_pbr_transparent_back_depth: GpuRenderPipeline,
+  /// Group 0 for `pipeline_pbr_transparent_back_depth`.
+  frame_bind_group_transparent_back_depth: GpuBindGroup,
   /// Group 0 for `pipeline_pbr_transparent_depth` (frame uniforms only).
   frame_bind_group_transparent_depth: GpuBindGroup,
   /// Whether pass 2 draws the back faces of double-sided transparent meshes;
@@ -106,6 +115,8 @@ pub struct Renderer {
   stats: RenderStats,
   /// Skybox (cube map) pipeline.
   pipeline_cubemap: GpuRenderPipeline,
+  /// Poses skinned meshes; see [`Skin`].
+  pipeline_skin: GpuComputePipeline,
   /// Depth/stencil target sized to the canvas. Kept alive for `depth_attachment`.
   depth_texture: GpuTexture,
   /// Color attachment; its view is swapped each frame.
@@ -244,13 +255,14 @@ impl Renderer {
   }
 
   /// Depth-only pipeline for `shader`'s `vs_main` (with `fs_depth`, color
-  /// writes masked off): writes the nearest front face's depth.
+  /// writes masked off): writes the depth of the nearest face `cull` leaves.
   fn create_depth_pipeline(
     device: &GpuDevice,
     label: &str,
     shader: &str,
     buffers: &[BufferLayout],
     target: GpuTextureFormat,
+    cull: GpuCullMode,
   ) -> GpuRenderPipeline {
     let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(shader));
     let mut vertex = GpuVertexState::new(&module);
@@ -276,7 +288,7 @@ impl Renderer {
       .primitive(
         GpuPrimitiveState::new()
           .front_face(GpuFrontFace::Ccw)
-          .cull_mode(GpuCullMode::Back)
+          .cull_mode(cull)
           .topology(GpuPrimitiveTopology::TriangleList),
       )
       .depth_stencil(
@@ -388,6 +400,7 @@ impl Renderer {
       include_str!("pbr.wgsl"),
       pbr_buffers,
       surface_format,
+      GpuCullMode::Back,
     );
     let pipeline_pbr_transparent_back = Self::create_pipeline(
       &device,
@@ -396,8 +409,16 @@ impl Renderer {
       pbr_buffers,
       surface_format,
       GpuCullMode::Front,
-      Some((GpuCompareFunction::Greater, false)),
+      Some((GpuCompareFunction::GreaterEqual, false)),
       true,
+    );
+    let pipeline_pbr_transparent_back_depth = Self::create_depth_pipeline(
+      &device,
+      "PBR transparent back depth pipeline",
+      include_str!("pbr.wgsl"),
+      pbr_buffers,
+      surface_format,
+      GpuCullMode::Front,
     );
     // Skybox sits at depth 0 (Reversed-Z far plane): drawn wherever nothing else
     // is, in any order, without writing depth.
@@ -471,6 +492,16 @@ impl Renderer {
       &pipeline_pbr_transparent_depth.get_bind_group_layout(0),
     ));
 
+    let frame_bind_group_transparent_back_depth = device.create_bind_group(&GpuBindGroupDescriptor::new(
+      &iter_to_array([JsValue::from(&GpuBindGroupEntry::new(
+        0,
+        &GpuBufferBinding::new(&frame_buffer),
+      ))]),
+      &pipeline_pbr_transparent_back_depth.get_bind_group_layout(0),
+    ));
+
+    let pipeline_skin = Skin::pipeline(&device);
+
     Ok(Self {
       canvas,
       context,
@@ -482,6 +513,8 @@ impl Renderer {
       pipeline_pbr_transparent_back,
       frame_bind_group_transparent_depth,
       pipeline_pbr_transparent_depth,
+      frame_bind_group_transparent_back_depth,
+      pipeline_pbr_transparent_back_depth,
       transparent_back_faces: false,
       pipeline_wireframe,
       frame_bind_group_wireframe,
@@ -489,6 +522,7 @@ impl Renderer {
       occluder: None,
       stats: RenderStats::default(),
       pipeline_cubemap,
+      pipeline_skin,
       depth_texture,
       color_attachment,
       depth_attachment,
@@ -613,6 +647,10 @@ impl Renderer {
   pub fn pipeline_cubemap(&self) -> &GpuRenderPipeline {
     &self.pipeline_cubemap
   }
+  /// Skinning pipeline.
+  pub fn skin_pipeline(&self) -> &GpuComputePipeline {
+    &self.pipeline_skin
+  }
   /// Uploaded-texture cache.
   pub fn texture_cache(&self) -> &RefCell<TextureCache> {
     &self.textures
@@ -649,8 +687,8 @@ impl Renderer {
   }
 
   /// Draws every triangle edge of the meshes whose material opts in
-  /// ([`Material::with_wireframe`]: the land) over them, to see the
-  /// terrain's level of detail. Each mesh's bind group for it is made on
+  /// ([`Material::with_wireframe`]: land and water) over them, to see the
+  /// planet's level of detail. Each mesh's bind group for it is made on
   /// first use.
   pub fn set_wireframe(&mut self, on: bool) {
     self.wireframe = on;
@@ -659,7 +697,8 @@ impl Renderer {
   /// Whether to draw the back faces of double-sided transparent meshes, e.g.
   /// only while the camera is underwater. Seen from above, the ocean's back
   /// faces are its far side (with a second sun glint) and the undersides of
-  /// seam skirts, which shade dark.
+  /// seam skirts, which shade dark. Also switches to the skirts that hide seams
+  /// from that side ([`Mesh::with_skirts_both_ways`]).
   pub fn set_transparent_back_faces(&mut self, draw: bool) {
     self.transparent_back_faces = draw;
   }
@@ -738,7 +777,16 @@ impl Renderer {
       .render_pass_descriptor
       .depth_stencil_attachment(&self.depth_attachment);
     let command_encoder = self.device.create_command_encoder();
-    // Shadow maps first; the main pass reads them.
+    // Pose animated meshes before anything draws them.
+    if meshes.iter().any(|(m, _)| m.skin.as_ref().is_some_and(Skin::is_stale)) {
+      let pass = command_encoder.begin_compute_pass();
+      pass.set_pipeline(&self.pipeline_skin);
+      for skin in meshes.iter().filter_map(|(m, _)| m.skin.as_ref()) {
+        skin.dispatch(&queue, &pass);
+      }
+      pass.end();
+    }
+    // Shadow maps next; the main pass reads them.
     if let Some((cascades, fresh)) = &cascades {
       stats.shadow_draws = self.shadows.render(&command_encoder, cascades, *fresh, &meshes);
     }
@@ -764,6 +812,16 @@ impl Renderer {
       }
       pass.set_index_buffer(&mesh.index_buffer, GpuIndexFormat::Uint32);
       pass.draw_indexed(mesh.index_count);
+    };
+    // Only the seam skirts for the side the camera is on.
+    let below = self.transparent_back_faces;
+    let draw_seen = |mesh: &Mesh, skirts: bool| {
+      for (slot, buffer) in mesh.vertex_buffers.iter().enumerate() {
+        pass.set_vertex_buffer(slot as u32, Some(buffer));
+      }
+      pass.set_index_buffer(&mesh.index_buffer, GpuIndexFormat::Uint32);
+      let (first, count) = mesh.indices_seen(below, skirts);
+      pass.draw_indexed_with_instance_count_and_first_index(count, 1, first);
     };
     let shown = || meshes.iter().zip(&visible).filter(|(_, v)| **v).map(|(m, _)| m);
 
@@ -794,8 +852,48 @@ impl Renderer {
       stats.drawn += 1;
     }
 
-    // Wireframe overlay of the meshes that opt in (the land), before water so
-    // it shows through it.
+    // Pass 2a: Depth of the back faces of double-sided transparent meshes, so
+    // pass 2b shades only their nearest layer.
+    let back_faces = || shown().filter(|(m, _)| below && m.transparent && m.double_sided && m.bind_groups.len() > 1);
+    for (mesh, _) in back_faces() {
+      bind(&self.pipeline_pbr_transparent_back_depth, Some(&self.frame_bind_group_transparent_back_depth));
+      let group = mesh.back_depth_bind_group.get_or_init(|| {
+        self.create_bind_group(
+          &self.pipeline_pbr_transparent_back_depth.get_bind_group_layout(1),
+          &[GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&mesh.uniform_buffer))],
+        )
+      });
+      pass.set_bind_group(1, Some(group));
+      draw_seen(mesh, true);
+    }
+
+    // Pass 2b: Back faces of double-sided transparent meshes.
+    for (mesh, _) in back_faces() {
+      bind(&self.pipeline_pbr_transparent_back, Some(&self.frame_bind_group_transparent_back));
+      pass.set_bind_group(1, Some(&mesh.bind_groups[1]));
+      draw_seen(mesh, true);
+    }
+
+    // Pass 3a: Depth of the front faces of double-sided transparent meshes, so
+    // pass 3b shades only their nearest layer (no skirts seen through the sea).
+    for (mesh, _) in shown().filter(|(m, _)| m.transparent && m.double_sided && m.bind_groups.len() > 2) {
+      bind(&self.pipeline_pbr_transparent_depth, Some(&self.frame_bind_group_transparent_depth));
+      pass.set_bind_group(1, Some(&mesh.bind_groups[2]));
+      draw_seen(mesh, !below);
+    }
+
+    // Pass 3b: Front faces of all transparent meshes. From below, the back
+    // faces have already filled the seams.
+    for (mesh, _) in shown().filter(|(m, _)| m.transparent) {
+      bind(&self.pipeline_pbr_transparent, Some(&self.frame_bind_group_transparent));
+      pass.set_bind_group(1, Some(&mesh.bind_groups[0]));
+      draw_seen(mesh, !below);
+      stats.drawn += 1;
+    }
+
+    // Wireframe overlay of the meshes that opt in (land and water). Last, so
+    // the water's depth hides the seabed's lines and only the surface on top
+    // has any.
     if self.wireframe {
       bind(&self.pipeline_wireframe, Some(&self.frame_bind_group_wireframe));
       for (mesh, _) in shown().filter(|(m, _)| m.wireframe && m.material_type == MaterialType::Pbr && m.index_count > 0) {
@@ -810,33 +908,10 @@ impl Renderer {
           )
         });
         pass.set_bind_group(1, Some(group));
-        pass.draw(mesh.index_count / 3 * 6);
+        // Two line ends for each index.
+        let (first, count) = mesh.indices_seen(below, true);
+        pass.draw_with_instance_count_and_first_vertex(count * 2, 1, first * 2);
       }
-    }
-
-    // Pass 2: Back faces of double-sided transparent meshes.
-    for (mesh, _) in shown().filter(|(m, _)| {
-      self.transparent_back_faces && m.transparent && m.double_sided && m.bind_groups.len() > 1
-    }) {
-      bind(&self.pipeline_pbr_transparent_back, Some(&self.frame_bind_group_transparent_back));
-      pass.set_bind_group(1, Some(&mesh.bind_groups[1]));
-      draw_mesh(mesh);
-    }
-
-    // Pass 3a: Depth of the front faces of double-sided transparent meshes, so
-    // pass 3b shades only their nearest layer (no skirts seen through the sea).
-    for (mesh, _) in shown().filter(|(m, _)| m.transparent && m.double_sided && m.bind_groups.len() > 2) {
-      bind(&self.pipeline_pbr_transparent_depth, Some(&self.frame_bind_group_transparent_depth));
-      pass.set_bind_group(1, Some(&mesh.bind_groups[2]));
-      draw_mesh(mesh);
-    }
-
-    // Pass 3b: Front faces of all transparent meshes.
-    for (mesh, _) in shown().filter(|(m, _)| m.transparent) {
-      bind(&self.pipeline_pbr_transparent, Some(&self.frame_bind_group_transparent));
-      pass.set_bind_group(1, Some(&mesh.bind_groups[0]));
-      draw_mesh(mesh);
-      stats.drawn += 1;
     }
 
     pass.end();

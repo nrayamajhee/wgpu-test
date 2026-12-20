@@ -11,6 +11,8 @@ use web_sys::{
   GpuTextureViewDescriptor, GpuTextureViewDimension,
 };
 
+use crate::renderer::rig::Part;
+use crate::renderer::skin::Skin;
 use crate::renderer::{
   Color, Geometry, Material, MaterialType, ProceduralBump, Renderer, TextureSource,
 };
@@ -111,8 +113,11 @@ const FLAT_NORMAL: [u8; 4] = [128, 128, 255, 255];
 pub struct Mesh {
   /// Number of vertices.
   pub vertext_count: u32,
-  /// Number of indices passed to `draw_indexed`.
+  /// Number of indices.
   pub index_count: u32,
+  /// Indices at either end used from one side only (see
+  /// [`Self::with_skirts_both_ways`]).
+  pub skirt_indices: u32,
   /// Selects the pipeline.
   pub material_type: MaterialType,
   /// Base color factor, written to uniforms every frame (mutable at runtime).
@@ -159,9 +164,14 @@ pub struct Mesh {
   /// Group 1 of the wireframe overlay (uniforms, indices, positions), made
   /// the first time the overlay draws this mesh.
   pub wireframe_bind_group: OnceCell<GpuBindGroup>,
+  /// Group 1 of the back faces' depth pre-pass (the object uniforms), made the
+  /// first time this mesh is seen from below.
+  pub back_depth_bind_group: OnceCell<GpuBindGroup>,
   /// The uniforms last written to `uniform_buffer`: the renderer skips the
   /// write when nothing changed (most meshes, most frames).
   pub last_uniforms: RefCell<Vec<f32>>,
+  /// Moves the vertices with a skeleton's bones; see [`Mesh::new_skinned`].
+  pub skin: Option<Skin>,
 }
 
 impl Mesh {
@@ -238,6 +248,7 @@ impl Mesh {
     Ok(Self {
       vertext_count: count as u32,
       index_count: geometry.indices.len() as u32,
+      skirt_indices: 0,
       material_type: material.material_type,
       color: material.color,
       metallic: material.metallic,
@@ -256,11 +267,33 @@ impl Mesh {
       uniform_buffer,
       shadow_bind_group,
       wireframe_bind_group: OnceCell::new(),
+      back_depth_bind_group: OnceCell::new(),
       last_uniforms: RefCell::new(Vec::new()),
       bind_groups,
       environment,
       bounds: bounding_sphere(&geometry.vertices),
+      skin: None,
     })
+  }
+
+  /// Uploads `part` of a model. If bones move it, its vertices come out in
+  /// model space once [`Skin::set_pose`] is called, so draw it without
+  /// `part.transform`.
+  ///
+  /// # Errors
+  /// As [`Mesh::new`].
+  pub async fn new_skinned(renderer: &Renderer, part: Part) -> Result<Self, JsValue> {
+    /// Room for limbs to leave the sphere around the modelled pose.
+    const REACH: f32 = 1.2;
+    let mut mesh = Self::new(renderer, &part.geometry, &part.material).await?;
+    if let Some(binding) = part.binding {
+      let source = Self::interleave(&part.geometry, &part.material);
+      mesh.skin = Some(Skin::new(renderer, binding, &source, &mesh.vertex_buffers[0]));
+      let (center, radius) = mesh.bounds;
+      let center = part.transform * nalgebra::Point3::from(center);
+      mesh.bounds = (center.coords.into(), radius * part.transform.scaling() * REACH);
+    }
+    Ok(mesh)
   }
 
   /// Synchronously uploads an untextured PBR mesh (solid/vertex-color only,
@@ -311,6 +344,7 @@ impl Mesh {
     Self {
       vertext_count: (vertices.len() / PBR_VERTEX_FLOATS) as u32,
       index_count: indices.len() as u32,
+      skirt_indices: 0,
       material_type: MaterialType::Pbr,
       color: material.color,
       metallic: material.metallic,
@@ -332,8 +366,24 @@ impl Mesh {
       bounds,
       shadow_bind_group,
       wireframe_bind_group: OnceCell::new(),
+      back_depth_bind_group: OnceCell::new(),
       last_uniforms: RefCell::new(Vec::new()),
+      skin: None,
     }
+  }
+
+  /// Marks the indices as two equally long sets of seam skirts around
+  /// `surface_indices`: the first hides seams seen from above, the last those
+  /// seen from below.
+  pub fn with_skirts_both_ways(mut self, surface_indices: u32) -> Self {
+    self.skirt_indices = (self.index_count - surface_indices) / 2;
+    self
+  }
+
+  /// Indices to draw for the surface seen from above or `below`, with the
+  /// skirts for that side or without any: `(first, count)`.
+  pub fn indices_seen(&self, below: bool, skirts: bool) -> (u32, u32) {
+    index_range(self.index_count, self.skirt_indices, below, skirts)
   }
 
   /// `geometry` and `material`'s per-vertex attributes as one interleaved
@@ -414,6 +464,15 @@ impl Mesh {
       ));
     }
     (uniform_buffer, groups)
+  }
+}
+
+/// See [`Mesh::indices_seen`].
+fn index_range(total: u32, skirt: u32, below: bool, skirts: bool) -> (u32, u32) {
+  match (skirts, below) {
+    (false, _) => (skirt, total - 2 * skirt),
+    (true, false) => (0, total - skirt),
+    (true, true) => (skirt, total - skirt),
   }
 }
 

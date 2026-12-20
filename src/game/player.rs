@@ -4,16 +4,17 @@
 //! resistance); only their controls differ: walking is camera-relative WASD,
 //! flying is thrust along the nose with pitch, yaw and roll.
 
-use std::f32::consts::FRAC_PI_2;
-
-use nalgebra::{vector, Similarity3, Translation3, UnitQuaternion, Vector3};
-use rapier3d::{dynamics::RigidBodyBuilder, geometry::ColliderBuilder};
+use nalgebra::{vector, Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
+use rapier3d::{
+  dynamics::{CoefficientCombineRule, RigidBodyBuilder},
+  geometry::ColliderBuilder,
+};
 use wasm_bindgen::JsValue;
 
 use crate::game::motion::{self, Body, Environment, Gravity, Handling};
-use crate::game::Shuttle;
+use crate::game::{Gait, Shuttle};
 use crate::input::InputState;
-use crate::renderer::{Geometry, Material, Mesh, Renderer, Viewport};
+use crate::renderer::{Mesh, Model, Part, Renderer, Viewport};
 use crate::scene::{Group, Scene};
 
 /// Movement speed level: Shift held = fast.
@@ -75,6 +76,8 @@ pub struct Player {
   shuttle_rates: Vector3<f32>,
   /// Despawned player [`Group`] held while piloting the shuttle.
   stashed_player: Option<Group>,
+  /// Animates the character, if its model can be.
+  gait: Option<Gait>,
 }
 
 impl Player {
@@ -82,18 +85,32 @@ impl Player {
   pub const NODE: &'static str = "player";
   /// Height (m) from soles to crown; the node origin is halfway up.
   pub const HEIGHT: f32 = 2.0;
-  /// Physics capsule radius: it covers the whole body, soles to crown.
+  /// Physics capsule radius.
   const RADIUS: f32 = 0.32;
-  /// Half-height of the physics capsule's cylindrical midsection.
-  const HALF_HEIGHT: f32 = Self::HEIGHT / 2. - Self::RADIUS;
+  /// Gap (m) between the soles and the bottom of the physics capsule. On
+  /// walkable ground the legs carry the body ([`Self::walk_on`]), so the
+  /// capsule never drags over the terrain's triangle edges; it only meets
+  /// walls and steep slopes. Wide enough to clear a [`Self::MAX_SLOPE`] slope.
+  const LEG_GAP: f32 = 0.25;
+  /// Half-height of the physics capsule's cylindrical midsection: from
+  /// [`Self::LEG_GAP`] above the soles up to the crown.
+  const HALF_HEIGHT: f32 = (Self::HEIGHT - Self::LEG_GAP) / 2. - Self::RADIUS;
+  /// Steepest ground that can be walked on, as rise over run (50°). Anything
+  /// steeper is a wall going up and a slide coming down.
+  const MAX_SLOPE: f32 = 1.19;
+  /// How far (m) the soles may be off the ground and still stand on it.
+  const FOOTING: f32 = 0.05;
+  /// Largest bump (m) within a step that the feet glide over.
+  const EVEN_GROUND: f32 = 0.01;
+  /// How fast (1 / s) the body settles onto ground that moved under it, e.g.
+  /// when a terrain patch changes detail.
+  const SETTLE_RATE: f32 = 15.;
 
-  /// The character model: a textured static mesh standing in a T-pose (no
-  /// skeleton or animations yet), scaled to fill the capsule by
-  /// [`Self::fit_model`].
-  const MODEL: &'static str = "gltf/woman_01.glb";
-  /// Turn about +Y that brings the model, which faces +X, round to face the
-  /// player's forward (−Z).
-  const MODEL_YAW: f32 = FRAC_PI_2;
+  /// The character model, scaled to fill the body by [`Self::fit_model`], and
+  /// the turn about +Y that brings it round to face the player's forward
+  /// (−Z). If it has `Idle`, `Walk` and `Run` clips it's animated ([`Gait`]);
+  /// if not, e.g. `("gltf/Character.glb", FRAC_PI_2)`, it stands as modelled.
+  const MODEL: (&'static str, f32) = ("gltf/Soldier.glb", 0.);
   /// Height of `"{node}_head"`, the camera's target on foot, above the node
   /// origin (the capsule's centre): about eye level.
   const HEAD_HEIGHT: f32 = 0.82;
@@ -150,7 +167,14 @@ impl Player {
       facing: -Vector3::z(),
       shuttle_rates: Vector3::zeros(),
       stashed_player: None,
+      gait: None,
     }
+  }
+
+  /// Animates the character with `gait`, from [`Self::group`].
+  pub fn with_gait(mut self, gait: Option<Gait>) -> Self {
+    self.gait = gait;
+    self
   }
 
   /// Uses `environment` for air and water resistance.
@@ -235,7 +259,7 @@ impl Player {
   }
 
   /// Builds a fresh dynamic rigid body for the player at `position`.
-  fn make_body(position: Vector3<f32>) -> rapier3d::dynamics::RigidBody {
+  pub(crate) fn make_body(position: Vector3<f32>) -> rapier3d::dynamics::RigidBody {
     RigidBodyBuilder::dynamic()
       // A fall covers up to a metre a step: sweep it so it can't pass through
       // the thin terrain mesh.
@@ -248,52 +272,97 @@ impl Player {
       .build()
   }
 
-  /// Builds a fresh capsule collider for the player.
-  fn make_collider() -> rapier3d::geometry::Collider {
-    ColliderBuilder::capsule_y(Self::HALF_HEIGHT, Self::RADIUS).build()
+  /// Builds a fresh, frictionless capsule collider for the player.
+  pub(crate) fn make_collider() -> rapier3d::geometry::Collider {
+    ColliderBuilder::capsule_y(Self::HALF_HEIGHT, Self::RADIUS)
+      .translation(vector![0., Self::LEG_GAP / 2., 0.])
+      // [`Self::WALKER`] has the legs' friction. The solver's own would pin
+      // the body to whatever it touches.
+      .friction(0.)
+      .friction_combine_rule(CoefficientCombineRule::Min)
+      .build()
   }
 
-  /// Returns the [`Player::NODE`] group: a dynamic body with a capsule
-  /// collider over the whole 2 m, the character model ([`Self::MODEL`])
-  /// filling it, and an empty `"{node}_head"` at eye level for the camera.
+  /// Returns the [`Player::NODE`] group and what animates it: a dynamic body
+  /// and its collider, the character model ([`Self::MODEL`]) standing 2 m
+  /// tall, and an empty `"{node}_head"` at eye level for the camera.
   ///
   /// # Errors
   /// If the model fails to fetch or parse, or a mesh fails to upload.
-  pub async fn group(renderer: &Renderer) -> Result<Group, JsValue> {
-    let bytes = Renderer::fetch_bytes(Self::MODEL).await?;
-    let parts = Geometry::from_gltf(&bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let mut model = Group::new(format!("{}_model", Self::NODE)).with_transform(Self::fit_model(&parts));
-    for (i, (geometry, material, local)) in parts.into_iter().enumerate() {
-      let mesh = Mesh::new(renderer, &geometry, &material).await?;
-      model.add_child(
-        Group::new(format!("{}_model_{i}", Self::NODE))
-          .with_mesh(mesh)
-          .with_transform(local),
-      );
+  pub async fn group(renderer: &Renderer) -> Result<(Group, Option<Gait>), JsValue> {
+    let bytes = Renderer::fetch_bytes(Self::MODEL.0).await?;
+    let Model { parts, rig } = Model::from_gltf(&bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let fit = Self::fit_model(&parts, Self::MODEL.1);
+    let gait = Gait::new(rig, fit.scaling());
+    let pose = gait.as_ref().map(Gait::pose);
+    let mut model = Group::new(format!("{}_model", Self::NODE)).with_transform(fit);
+    for (i, mut part) in parts.into_iter().enumerate() {
+      let mut transform = part.transform;
+      if pose.is_none() {
+        part.binding = None;
+      }
+      let mesh = Mesh::new_skinned(renderer, part).await?;
+      if let (Some(skin), Some(pose)) = (&mesh.skin, &pose) {
+        // The bones place it.
+        skin.set_pose(pose);
+        transform = Similarity3::identity();
+      }
+      model.add_child(Group::new(Self::part_node(i)).with_mesh(mesh).with_transform(transform));
     }
     let head = Group::new(format!("{}_head", Self::NODE)).with_transform(Similarity3::from_parts(
       Translation3::new(0., Self::HEAD_HEIGHT, 0.),
       UnitQuaternion::identity(),
       1.,
     ));
-    Ok(
-      Group::new(Self::NODE)
-        .with_body(Self::make_body(vector![0., 25., 0.]))
-        .with_collider(Self::make_collider())
-        .with_child(model)
-        .with_child(head),
-    )
+    let group = Group::new(Self::NODE)
+      .with_body(Self::make_body(vector![0., 25., 0.]))
+      .with_collider(Self::make_collider())
+      .with_child(model)
+      .with_child(head);
+    Ok((group, gait))
   }
 
-  /// Places the model's parts (as [`Geometry::from_gltf`] returns them) in
-  /// the capsule: turned to face −Z, scaled to [`Self::HEIGHT`], feet on the
-  /// capsule's bottom, centred on its axis.
-  fn fit_model(parts: &[(Geometry, Material, Similarity3<f32>)]) -> Similarity3<f32> {
-    let turn = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), Self::MODEL_YAW);
+  /// Node of the model's part `i`.
+  fn part_node(i: usize) -> String {
+    format!("{}_model_{i}", Self::NODE)
+  }
+
+  /// Plays the character's animation on for a frame of `dt` seconds, to match
+  /// how it's moving. Call once a frame, after the physics steps.
+  pub fn animate(&mut self, scene: &mut Scene, dt: f32) {
+    /// Soles this close (m) to the ground are on it.
+    const ON_GROUND: f32 = 0.3;
+    if self.in_shuttle() {
+      return;
+    }
+    let (Some(gait), Some(body)) = (&mut self.gait, scene.get_body(&self.node)) else {
+      return;
+    };
+    let (position, velocity) = (*body.translation(), *body.linvel());
+    let grounded = Self::ground_at(scene, &self.node, &self.gravity, position).is_some_and(|(gap, _)| gap < ON_GROUND);
+    let up = self.gravity.up(position);
+    // Falling doesn't move the legs.
+    let speed = if grounded { velocity } else { velocity - up * velocity.dot(&up) }.norm();
+    gait.advance(speed, grounded, dt);
+    let pose = gait.pose();
+    for i in 0.. {
+      let Some(mesh) = scene.get_mesh_mut(&Self::part_node(i)) else {
+        break;
+      };
+      if let Some(skin) = &mesh.skin {
+        skin.set_pose(&pose);
+      }
+    }
+  }
+
+  /// Places the model's `parts` on the body: turned by `yaw` to face −Z,
+  /// scaled to [`Self::HEIGHT`], feet at the soles, centred on its axis.
+  fn fit_model(parts: &[Part], yaw: f32) -> Similarity3<f32> {
+    let turn = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), yaw);
     let (mut lo, mut hi) = (Vector3::repeat(f32::MAX), Vector3::repeat(f32::MIN));
-    for (geometry, _, local) in parts {
-      for v in &geometry.vertices {
-        let p = turn * (local * nalgebra::Point3::from(*v)).coords;
+    for part in parts {
+      for v in &part.geometry.vertices {
+        let p = turn * (part.transform * Point3::from(*v)).coords;
         lo = lo.inf(&p);
         hi = hi.sup(&p);
       }
@@ -347,7 +416,7 @@ impl Player {
   /// Core per-step update using explicit camera `cam_forward` and `cam_right`
   /// basis vectors (used only in player mode; shuttle mode steers and thrusts
   /// along the shuttle's own heading) over timestep `dt` (seconds).
-  fn update_with_basis(
+  pub(crate) fn update_with_basis(
     &mut self,
     scene: &mut Scene,
     cam_forward: Vector3<f32>,
@@ -377,6 +446,14 @@ impl Player {
         dt,
       )
     }
+  }
+
+  /// Whether a body with a collider of `radius` moves so far in a step of `dt`
+  /// that it could pass through the thin terrain, and so has to be swept along
+  /// its path. Sweeping costs a search of every collider each step, so it's
+  /// only for falls and fast flight.
+  fn needs_sweep(velocity: Vector3<f32>, radius: f32, dt: f32) -> bool {
+    velocity.norm() * dt > 0.75 * radius
   }
 
   /// Boards the shuttle if the player is within [`Self::BOARD_DISTANCE`], or
@@ -411,9 +488,77 @@ impl Player {
     }
   }
 
+  /// The ground at `position` (a body centre): how far the soles are above it
+  /// (negative: below) and its slope as the height gained per metre along each
+  /// world axis. `None` if there's none within reach.
+  fn ground_at(
+    scene: &Scene,
+    node: &str,
+    gravity: &Gravity,
+    position: Vector3<f32>,
+  ) -> Option<(f32, Vector3<f32>)> {
+    /// How far (m) below the soles to look.
+    const REACH: f32 = 1.5;
+    let up = gravity.up(position);
+    let (distance, normal) = scene
+      .cast_ray_to_surface(Point3::from(position), -up, Self::HEIGHT / 2. + REACH, Some(node))?;
+    let rise = normal.dot(&up).max(1e-3);
+    Some((distance - Self::HEIGHT / 2., (up * rise - normal) / rise))
+  }
+
+  /// Keeps a body moving at `velocity` on its feet over the next `dt`: they
+  /// follow the ground exactly, so its speed along the ground is untouched by
+  /// the terrain's bumps. Walls (ground rising steeper than
+  /// [`Self::MAX_SLOPE`]) stop only the part of the motion into them.
+  /// `gap` is how far the soles are above the ground now. Returns the new
+  /// velocity, or `None` if the ground drops away and the body should fall.
+  fn walk_on(
+    scene: &Scene,
+    node: &str,
+    gravity: &Gravity,
+    position: Vector3<f32>,
+    velocity: Vector3<f32>,
+    gap: f32,
+    dt: f32,
+  ) -> Option<Vector3<f32>> {
+    let up = gravity.up(position);
+    let mut along = velocity - up * velocity.dot(&up);
+    // Walls the capsule leans on: walk beside them, not up them.
+    for normal in scene.contact_normals(node) {
+      let away = normal - up * normal.dot(&up);
+      let steep = away.norm() > Self::MAX_SLOPE * normal.dot(&up).abs();
+      if let Some(away) = away.try_normalize(1e-3).filter(|_| steep) {
+        along -= away * along.dot(&away).min(0.);
+      }
+    }
+    // Part of the gap to close in this step.
+    let settle = gap * (1. - (-Self::SETTLE_RATE * dt).exp());
+    // Enough turns to slide along a wall into a corner and stop there.
+    for _ in 0..3 {
+      let (next_gap, slope) = Self::ground_at(scene, node, gravity, position + along * dt)?;
+      let climb = gap - next_gap;
+      let limit = along.norm() * dt * Self::MAX_SLOPE + Self::FOOTING;
+      if climb < -limit {
+        return None;
+      }
+      if climb <= limit && (slope.norm() <= Self::MAX_SLOPE || climb <= 0.) {
+        // Positions this far from the planet's centre round to about a
+        // millimetre, so `climb` shakes by that much: on an even slope take
+        // the slope's own, which doesn't.
+        let even = slope.dot(&along) * dt;
+        let climb = if (climb - even).abs() < Self::EVEN_GROUND { even } else { climb };
+        return Some(along + up * ((climb - settle) / dt));
+      }
+      let uphill = slope.try_normalize(1e-6)?;
+      along -= uphill * along.dot(&uphill).max(0.);
+    }
+    Some(-up * settle / dt)
+  }
+
   /// Advances the player capsule: camera-relative WASD pushes it along the
   /// ground, Space jumps, and [`motion::step`] adds gravity and resistance.
-  /// The capsule turns smoothly to face where it walks, upright.
+  /// On walkable ground the feet follow it ([`Self::walk_on`]). The capsule
+  /// turns smoothly to face where it walks, upright.
   #[allow(clippy::too_many_arguments)]
   fn step_player_body(
     scene: &mut Scene,
@@ -426,10 +571,18 @@ impl Player {
     input: &InputState,
     dt: f32,
   ) -> Option<()> {
-    let grounded = scene.has_contact(node);
-    let body = scene.get_body_mut(node)?;
-    let position = *body.translation();
+    let body = scene.get_body(node)?;
+    let (position, last_velocity) = (*body.translation(), *body.linvel());
     let up = gravity.up(position);
+    // Standing: soles on walkable ground. A jump clears it in one step.
+    let footing = Self::ground_at(scene, node, gravity, position)
+      .filter(|(gap, slope)| {
+        // Leaning on a wall can hold the soles up a little.
+        let jumping = last_velocity.dot(&up) > Self::JUMP_SPEED / 2.;
+        let reach = if scene.has_contact(node) && !jumping { Self::LEG_GAP } else { Self::FOOTING };
+        *gap <= reach && slope.norm() <= Self::MAX_SLOPE
+      });
+    let grounded = footing.is_some();
 
     // Project camera forward onto the tangent plane perpendicular to `up`.
     let forward = (cam_forward - up * cam_forward.dot(&up))
@@ -455,13 +608,20 @@ impl Player {
 
     let state = Body {
       position,
-      velocity: *body.linvel(),
+      velocity: last_velocity,
       grounded,
       nose: None,
     };
+    // Legs push along the slope, so walking is as fast on it as on the flat.
+    if let Some((_, slope)) = footing {
+      push /= (1. + slope.norm_squared()).sqrt();
+    }
     let mut velocity = motion::step(&state, push, &Self::WALKER, gravity, environment, dt);
-    if grounded && input.just_pressed("Space") {
+    // A body wedged between steep slopes has no footing but can jump out.
+    if input.just_pressed("Space") && (grounded || scene.has_contact(node)) {
       velocity += up * (Self::JUMP_SPEED - velocity.dot(&up));
+    } else if let Some((gap, _)) = footing {
+      velocity = Self::walk_on(scene, node, gravity, position, velocity, gap, dt).unwrap_or(velocity);
     }
 
     let facing = (*facing_state - up * facing_state.dot(&up))
@@ -469,11 +629,13 @@ impl Player {
       .unwrap_or(forward);
     *facing_state = facing;
     let target_rot = UnitQuaternion::face_towards(&-facing, &up);
+    let body = scene.get_body_mut(node)?;
     let smooth_rot = body
       .rotation()
       .slerp(&target_rot, (Self::PLAYER_ROT_SMOOTH * dt).min(1.));
     body.set_rotation(smooth_rot, true);
     body.set_linvel(velocity, true);
+    body.enable_ccd(Self::needs_sweep(velocity, Self::RADIUS, dt));
     Some(())
   }
 
@@ -525,6 +687,7 @@ impl Player {
     let velocity = motion::step(&state, push, &Self::SHUTTLE, gravity, environment, dt);
     body.set_rotation(attitude, true);
     body.set_linvel(velocity, true);
+    body.enable_ccd(Self::needs_sweep(velocity, Shuttle::RADIUS, dt));
     Some(())
   }
 }
@@ -543,9 +706,8 @@ mod tests {
       .linear_damping(0.)
       .lock_rotations()
       .build();
-    let collider = ColliderBuilder::capsule_y(Player::HALF_HEIGHT, Player::RADIUS).build();
     scene
-      .add_group(Group::new(Player::NODE).with_body(body).with_collider(collider))
+      .add_group(Group::new(Player::NODE).with_body(body).with_collider(Player::make_collider()))
       .unwrap();
     scene
   }
@@ -620,7 +782,8 @@ mod tests {
         .unwrap();
       scene.physics();
     }
-    assert!(scene.has_contact(Player::NODE), "player should be grounded");
+    let soles = scene.get_body(Player::NODE).unwrap().translation().y - Player::HEIGHT / 2.;
+    assert!(soles.abs() < 0.01, "player should stand on the ground, soles at {soles}");
 
     // Press Space to jump.
     input.apply([Event::KeyDown("Space".to_owned())]);
@@ -692,8 +855,10 @@ mod tests {
 
   #[test]
   fn player_is_two_metres_soles_to_crown_and_camera_targets_head() {
-    let collider = 2. * (Player::HALF_HEIGHT + Player::RADIUS);
-    assert!((collider - Player::HEIGHT).abs() < 1e-5, "collider covers the whole body");
+    let collider = 2. * (Player::HALF_HEIGHT + Player::RADIUS) + Player::LEG_GAP;
+    assert!((collider - Player::HEIGHT).abs() < 1e-5, "legs and collider cover the whole body");
+    let clearance = (Player::LEG_GAP + Player::RADIUS) / (1. + Player::MAX_SLOPE.powi(2)).sqrt();
+    assert!(clearance > Player::RADIUS, "the collider clears the steepest walkable slope");
     assert!(Player::HEAD_HEIGHT < Player::HEIGHT / 2., "the camera's head target is inside the body");
     let player = Player::new(Player::NODE, Gravity::new(Vector3::zeros(), 100.));
     assert_eq!(player.camera_target_node(), "player_head");
@@ -702,25 +867,60 @@ mod tests {
   }
 
   #[test]
+  fn walking_into_the_parked_shuttle_stops_beside_it() {
+    let mut scene = scene_with_player(vector![0., 1., 0.]);
+    let ground = RigidBodyBuilder::fixed().translation(vector![0., -0.5, 0.]).build();
+    scene
+      .add_group(Group::new("ground").with_body(ground).with_collider(ColliderBuilder::cuboid(50., 0.5, 50.).build()))
+      .unwrap();
+    let parked = RigidBodyBuilder::fixed().translation(vector![0., Shuttle::RADIUS, -12.]).build();
+    scene
+      .add_group(Group::new("parked").with_body(parked).with_collider(ColliderBuilder::ball(Shuttle::RADIUS).build()))
+      .unwrap();
+    scene.physics();
+    // A big planet, so the ground is as good as flat.
+    let mut player = Player::new(Player::NODE, Gravity::new(vector![0., -10_000., 0.], 10_000.));
+    let mut input = InputState::default();
+    input.apply([Event::KeyDown("KeyW".to_owned())]);
+    for _ in 0..240 {
+      player.update_with_basis(&mut scene, -Vector3::z(), Vector3::x(), &input, Player::DT).unwrap();
+      scene.physics();
+      let soles = scene.get_body(Player::NODE).unwrap().translation().y - Player::HEIGHT / 2.;
+      assert!(soles.abs() < 0.1, "neither climbs nor sinks: {soles}");
+    }
+    let z = scene.get_body(Player::NODE).unwrap().translation().z;
+    assert!((-9.5..-7.).contains(&z), "stopped at its side: {z}");
+  }
+
+  #[test]
   fn the_model_stands_in_the_capsule_facing_forward() {
-    let bytes = std::fs::read(Player::MODEL).expect("model file");
-    let parts = Geometry::from_gltf(&bytes).expect("valid glb");
-    let fit = Player::fit_model(&parts);
-    let placed: Vec<Vector3<f32>> = parts
+    // The one in use and the one it stands in for.
+    for (path, yaw) in [Player::MODEL, ("gltf/Character.glb", std::f32::consts::FRAC_PI_2)] {
+      stands_facing_forward(path, yaw);
+    }
+  }
+
+  fn stands_facing_forward(path: &str, yaw: f32) {
+    let model = Model::from_gltf(&std::fs::read(path).expect("model file")).expect("valid glb");
+    let fit = Player::fit_model(&model.parts, yaw);
+    let placed: Vec<Vector3<f32>> = model
+      .parts
       .iter()
-      .flat_map(|(g, _, local)| g.vertices.iter().map(move |v| (fit * (local * nalgebra::Point3::from(*v))).coords))
+      .flat_map(|p| p.geometry.vertices.iter().map(move |v| (fit * (p.transform * Point3::from(*v))).coords))
       .collect();
     let (lo, hi) = placed.iter().fold((Vector3::repeat(f32::MAX), Vector3::repeat(f32::MIN)), |(lo, hi), p| (lo.inf(p), hi.sup(p)));
     assert!((lo.y + Player::HEIGHT / 2.).abs() < 1e-3, "feet on the capsule's bottom: {}", lo.y);
     assert!((hi.y - Player::HEIGHT / 2.).abs() < 1e-3, "crown at its top: {}", hi.y);
     assert!(((lo.x + hi.x) / 2.).abs() < 1e-3 && ((lo.z + hi.z) / 2.).abs() < 1e-3, "centred");
-    // T-pose: the arms spread sideways (along X), and the chest sticks out
-    // forward (−Z) more than the back does.
-    assert!(hi.x - lo.x > 1.2 && hi.z - lo.z < 0.5, "arms along X: {lo:?} {hi:?}");
-    let chest: Vec<&Vector3<f32>> = placed.iter().filter(|p| (0.35..0.50).contains(&p.y) && p.x.abs() < 0.2).collect();
-    let front = chest.iter().map(|p| -p.z).fold(f32::MIN, f32::max);
-    let back = chest.iter().map(|p| p.z).fold(f32::MIN, f32::max);
-    assert!(front > back, "faces −Z: chest front {front} vs back {back}");
+    // T-pose: the arms spread sideways (along X), and the toes are in front
+    // of the ankles (−Z).
+    assert!(hi.x - lo.x > 1.2 && hi.z - lo.z < 0.6, "arms along X: {lo:?} {hi:?}");
+    let ahead = |heights: std::ops::Range<f32>| {
+      let z: Vec<f32> = placed.iter().filter(|p| heights.contains(&(p.y + Player::HEIGHT / 2.))).map(|p| -p.z).collect();
+      z.iter().copied().fold(f32::MIN, f32::max)
+    };
+    let (toes, shins) = (ahead(0.0..0.06), ahead(0.25..0.35));
+    assert!(toes > shins + 0.03, "{path} faces −Z: toes {toes} vs shins {shins}");
   }
 
 }

@@ -82,32 +82,70 @@ The shuttle's turn rates ease toward their top values (pitch 1.0, turn 1.6,
 roll 1.8 rad/s) and back to zero on release. Turning only points the nose: in
 the air the wings then swing the path after it (at up to 1.2 rad/s in
 sea-level air, so a hard turn skids), but in space the shuttle keeps going the
-way it was, and only thrust changes that. Its collider sweeps between
+way it was, and only thrust changes that. At speed its collider sweeps between
 steps, so orbital speed can't carry it through the ground.
 
 ## The body
 
-The player is a character model, `gltf/woman_01.glb`, scaled to 2 m from
-soles to crown and turned to face forward. It's a static mesh in a T-pose:
-the file has no skeleton or animations yet, so the whole body turns to face
-where it walks. Its material is textured: base color, a combined
-metallic-roughness map and a normal map, each 2048 px. The camera follows an
-empty `player_head` node at eye level.
+The player is an animated character, `gltf/Soldier.glb`, scaled to 2 m from
+soles to crown. The camera follows an empty `player_head` node at eye level.
 
-The model is dense, about 940,000 triangles, and it's drawn in the main pass
-and into each shadow cascade that holds it. A decimated export (Blender's
-Decimate modifier, to around 30,000 triangles) would render and load much
-faster with no visible loss at gameplay distances.
+`Gait` plays the model's `Idle`, `Walk` and `Run` clips together and weights
+them by speed, the way three.js's *skinning blending* example does:
+
+| Speed | Plays |
+|---|---|
+| under 0.2 m/s | Idle |
+| 0.2 to 2 m/s | Idle fading into Walk |
+| 2 to 8 m/s | Walk |
+| 8 to 10.5 m/s | Walk fading into Run |
+| above 10.5 m/s (with Shift) | Run |
+
+The weights follow the speed over about 0.1 s, so no change of gait jumps. Walk
+and Run share one stride, lined up so the same foot leads in both. The legs
+speed up with the body, up to 1.8× the clips' own pace. In the air they slow to
+a fifth.
+
+The clips were made for 1.9 m/s (walk) and 4.9 m/s (run) at this size, and the
+player moves at 7.5 and 11 m/s, so at full speed the feet slip.
+
+Any `.glb` with those three clips can take the model's place
+(`Player::MODEL`). One without them, like `gltf/Character.glb`, is drawn in the
+pose it was modelled in. See [Rendering](rendering.md) for how vertices follow
+the bones.
 
 ## Collisions with the terrain
 
-The player's physics shape is a single capsule over the whole 2 m. Terrain
-patches near the player and shuttle carry triangle-mesh colliders (see
-[Planet LOD](planet-lod.md)). Three things keep bodies on top of them:
+Terrain patches near the player and shuttle carry triangle-mesh colliders (see
+[Planet LOD](planet-lod.md)). The player doesn't slide a physics shape over
+them: every edge between two triangles would bump it. The feet follow the
+ground instead (`Player::walk_on`). Each step a ray finds the ground where the
+body is about to be, and the body rises or falls to meet it, so its speed is
+the same over bumps as on a plain:
 
-- **Swept motion.** The player and shuttle use continuous collision detection
-  (CCD), so a fast fall, up to about a metre per step, can't skip through the
-  thin mesh between physics steps.
+- **Slopes** up to 50° are walked at the same speed along the slope, and
+  standing on one doesn't slide. Steeper ground is a wall going up and a slide
+  coming down.
+- **Walls** stop only the part of the motion into them.
+- **Changing detail.** When a patch under the feet swaps to another level, the
+  small height difference is closed over about 0.1 s.
+- **The collider** is a frictionless capsule from 0.25 m above the soles up to
+  the crown, so on walkable ground it touches nothing. It meets walls, steep
+  slopes and the shuttle.
+
+Physics runs at 60 steps a second whatever the frame rate. Frames draw bodies
+between the last two steps (`Scene::sync_transforms_between`), up to 1/60 s
+behind, so motion stays even when frames and steps don't line up.
+Time is taken from the frame itself (`document.timeline`), not from when the
+game's code got to run, which can be many milliseconds later in a busy frame.
+
+Three things keep bodies on top of them:
+
+- **Swept motion.** A body that moves more than three quarters of its
+  collider's radius in a step uses continuous collision detection (CCD), so a
+  fast fall or flight can't skip through the thin mesh between physics steps.
+  Slower ones don't need it, and it's costly: it searches every collider again
+  each step.
 - **Waiting for ground.** A patch's collider can arrive a few frames after a
   body does, e.g. right after spawning, while the camera lands. A body on
   foot or parked, within 50 m of the ground with no collider below it, is

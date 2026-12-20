@@ -15,6 +15,10 @@ surface on the right:
 | Land | Displacement (strength, mountain height, rift depth, shading), Plate Boundaries (seed, edge twist, boundary size, tilt, plate count, land ratio), Boundary Noise (seed, size, details, persistence, lacunarity), Erosion (strength, gully noise, detail, ridge and crease rounding) | Albedo (biome palette), Albedo Texture (noise), Normal, Roughness, Metallic (Single, 0 by default) |
 | Water | Displacement (strength, wave noise, smooth or flat shading) | Normal, Material (color, roughness, transparency) |
 
+A third card, **Level of Detail**, sits at the top right. It isn't part of a
+world: one setting covers all of them, the game included, and it has its own
+**Reset Detail** (see [The settings](planet-lod.md#the-settings)).
+
 Each card is an accordion: click its heading to fold it away. Open cards
 show in full; when a side's cards don't fit, that side scrolls as one.
 
@@ -29,26 +33,22 @@ restores every land and water setting, and:
 - **Show Plates**, a debug toggle that colours the tectonic plates (the button then reads **Hide Plates**).
 
 The top bar's wireframe button (next to the frame rate) draws the land's
-triangle edges in white, in any mode, to show the level of detail (the
-water, player and shuttle stay shaded): small triangles near the camera, large ones far away, and the skirts
-along patch seams.
+and water's triangle edges in white, in any mode, to show the level of detail
+(the player and shuttle stay shaded): small triangles near the camera, large
+ones far away, and the skirts along patch seams.
 
 The rightmost button is **Launch**. [Terrain Generation](terrain.md) explains
 what each land control does.
 
-## One planet, two tunings
+## The same planet as the game
 
 The builder shows the real planet: the same land and water quadtrees as the
 game (see [Planet LOD](planet-lod.md)), built at startup so the first view is
 already detailed. Startup begins on a black screen and shows each piece as soon
-as it's ready: the skybox, the water, the land, then the menu. In the builder they're tuned for an
-orbit view:
+as it's ready: the skybox, the water, the land, then the menu.
 
-- **A zoom-aware split rule** (see [Orbit view](planet-lod.md#orbit-view)).
-  Zoomed out, detail is low but even across the globe; zoomed in, the ground
-  beneath the camera reaches full detail (about 5 m triangles, enough to see
-  erosion gullies) and falls off sharply around it.
-- **Horizon culling.** Patches behind the planet's horizon never split.
+- **The same level of detail rule.** Detail gets finer as you zoom in, to about
+  5 m triangles at the closest zoom, enough to see erosion gullies.
 - **No colliders,** since nothing walks on the planet yet. Launching keeps
   every patch (see [Launch and return](#launch-and-return)).
 
@@ -103,7 +103,7 @@ short status lines show over the globe:
    cursor. Two-finger scrolling turns it too; Cmd + scroll (Ctrl + scroll off
    macOS) or a pinch zooms, from 40 m above the shuttle out to 10 km up, half
    the builder's farthest height. Press
-   **Return** or **Confirm Spawn Point** to land there. The button is there
+   **↵ Enter** or **Confirm Spawn Point** to land there. The button is there
    because the mouse isn't captured by the player controls yet; confirming
    captures it.
 4. **The shuttle lands** on the chosen spot, at rest, and the player steps

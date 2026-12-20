@@ -6,7 +6,7 @@ full detail only near the player, the shuttle and the camera, and it coarsens
 smoothly with distance. A few hundred patches cover the whole globe at any
 moment.
 
-Terrain and water are two independent copies of the same structure.
+Terrain and water are two copies of the same structure, with the same settings.
 
 ## A quadtree on an icosahedron
 
@@ -27,58 +27,85 @@ patch cache, so no other bookkeeping is needed.
 ## Leaves are fixed-size patches
 
 Only leaves are drawn. Every leaf, at any depth, is the same small triangulated
-patch: terrain leaves have 256 triangles and water leaves 64. The patch shrinks
+patch of 256 triangles. The patch shrinks
 as depth grows. Leaves are deliberately big, so a quarter as many cover the
 view as with 64-triangle leaves at the same detail: fewer patches to build,
-swap and draw, and detail arrives in bigger pieces. Each terrain leaf is one mesh and one static Rapier collider,
-so physics detail follows rendering detail automatically.
+swap and draw, and detail arrives in bigger pieces. Each terrain leaf is one mesh, and within
+300 m of a focus point also one static Rapier collider, so physics detail follows
+rendering detail automatically.
 
 | | Terrain | Water |
 |---|---|---|
-| Deepest level | 9 in the game (about 1.3 m triangles), 7 in the World Builder (about 5 m) | 5 (about 41 m triangles) |
-| Triangles per leaf | 256 | 64 |
+| Deepest level | 12 (about 16 cm triangles); 6 to 13 in the settings | Same |
+| Triangles per leaf | 256 | Same |
 | Collider | Yes | No |
-| Build time per frame | 3 ms | 1 ms |
+| Build time per frame | 2 ms | 2 ms |
 
-Water needs far less detail. It's mostly seen from a distance, and nothing
-stands on it.
+Counted as subdivisions of the whole icosahedron, that's 12 + 4 = 16, since each
+leaf is 4 more subdivisions. The settings go up to 17 (8 cm). Beyond that,
+positions 10 km from the planet's centre round too coarsely for clean normals.
+
+Water lying under land can't be seen, so it stays coarse. Each water patch
+checks the ground at its middle, and only splits if the sea could surface
+somewhere in it.
 
 ## When to split and merge
 
-In the game, a leaf **splits** when the nearest focus point (player, shuttle or
-camera) is closer than 0.7× its edge length. Four sibling leaves **merge** back
-only when they, and their parent, are all farther than 0.9× the parent's edge
-length. (Water uses 0.55× and 0.75×.)
+One rule covers every view, from standing on the ground to looking at the whole
+globe. A patch splits while its edge is longer than what's allowed at its
+distance `d`:
 
-The gap between the two thresholds is deliberate. Without it, a node right at
-the boundary would split and merge on alternate frames.
+```text
+allowed(d) = view / detail × max(1, d / (sharp area × height)) ^ falloff
+```
 
-| Depth | Leaf edge | Splits within | Merges beyond |
-|---:|---:|---:|---:|
-| 0 | 10.5 km | 7.4 km | 9.5 km |
-| 3 | 1.31 km | 920 m | 1.18 km |
-| 6 | 164 m | 115 m | 148 m |
-| 8 | 41 m | 29 m | 37 m |
+`height` is measured above the ground (or the sea). `view` is the same height
+near the ground, but levels off toward the planet's radius from far away:
+`height × R / (height + R)`. Once the whole globe is in view, going higher
+shows no more of it, so triangles stop growing.
 
-Only the game uses levels 8 and 9, so the finest triangles stay close around
-the focus points. With the on-foot camera at its farthest zoom (15 m), the
-horizon on level ground is about 600 m away, and six levels lie before it.
-Detail keeps updating while the game is paused.
+Nothing switches at a set height, so taking off or landing changes detail
+gradually, level by level. Earlier versions had a separate rule for the ground,
+for flight and for orbit, and the ground visibly rebuilt itself at each border.
 
-### Orbit view
+### The settings
 
-The World Builder's orbit camera uses a rule that follows the zoom. The leaf
-size it aims for grows with distance `d` from the camera as
-`size₀ × (d / altitude)^p`, where both terms depend on the camera's altitude:
+The World Builder's **Level of Detail** card, at the top right, sets the rule.
+It's one setting for all worlds, remembered in the browser (`world.lod`), and
+the game uses it too.
 
-| Camera | Size beneath the camera | Falloff `p` | Result |
-|---|---|---|---|
-| Zoomed out (3R from the centre) | altitude ÷ 2.5 | 0.5 | Low detail, even across the whole visible globe |
-| Zoomed in (1.05R) | altitude ÷ 6, the deepest level | 2 | The patch beneath the camera at full detail, falling off sharply around it |
+| Setting | Default | What it does |
+|---|---:|---|
+| Detail | 3.0 | Triangle size everywhere: higher is finer. |
+| Sharp Area | 1.5 × height | How far the finest detail in view reaches before triangles start to grow. |
+| Falloff | 2.5 | How fast they grow past that: 1 keeps them about the same size on screen, 4 drops fastest. |
+| Subdivisions | 16 (16 cm) | The smallest triangles, however close you are. Matters near the ground. |
 
-Between the two, both terms blend with the logarithm of the altitude. Either
-way the globe holds about 60 to 400 leaves; in the game, about 150 to 170 land and
-30 water leaves.
+The steep falloff is what pays for the fine triangles underfoot. However steep
+it is, each level keeps a ring at least half a patch wide, so neighbours are at
+most two levels apart.
+
+Below the sliders, a table shows what the settings come to on foot and 100 m,
+1 km and 10 km up: triangle size straight below and at the horizon, and roughly
+how many land and water patches that takes. Turn on **Wireframe** (top bar) to
+see the triangles themselves.
+
+More patches cost frame time. Each layer stops refining at 4,000, so extreme
+settings slow the app down but can't stall it.
+
+### Focus points
+
+The camera, the player and the shuttle each apply the rule from their own
+height, and a patch gets the finest detail any of them asks for. So the ground
+fills in around the player while the camera is still coming down to them.
+
+- Distances run to a patch's bounding circle, so wherever you stand on a patch,
+  it refines.
+- Patches merge only beyond 1.25× their split distance, and only once they're
+  1.2× finer than needed. Without that gap, one right at the limit would split
+  and merge on alternate frames.
+- Patches behind the planet's horizon never split, allowing for mountains that
+  rise above it.
 
 ## Streaming without hitches or holes
 
@@ -126,15 +153,14 @@ hundred patches in one frame would stutter, so the work is spread out:
 
 ![Detail refining over successive frames as a focus point moves](diagrams/streaming-frames-wireframe.svg)
 
-At launch, the builder's patches carry over. While the camera moves in and the
-spawn point is chosen, the orbit rule keeps refining around the camera, and
-every new land patch gets a collider; a builder patch without one is rebuilt
-with it, within the budget, once a focus point comes as close as its split
-distance. Confirming the spawn point switches the layers to the gameplay rule
-in place, so gameplay detail fills in around the shuttle during the camera's
-move down. A rule change keeps the patch cache (only a collider change empties
-it), and merging back to a parent that isn't cached waits for the budget, so
-the switch never stalls a frame.
+At launch, the builder's patches carry over, and detail follows the camera as it
+moves in. Confirming the spawn point adds the player and the shuttle as focus
+points, so the ground fills in around them during the camera's move down.
+
+Colliders cost more to build than meshes, so only patches within 300 m of a
+focus point have one. A patch without one is rebuilt with it, within the
+budget, once a focus point comes that close. The raycast tree over all
+colliders is refreshed once per frame, after all of that frame's swaps.
 
 ## Seams between levels
 
@@ -152,7 +178,9 @@ Two measures hide the seams:
   surface normal so they shade like the surface above them. Below the surface
   a skirt is hidden: land by depth, and the translucent water by its depth
   pre-pass (see [Rendering](rendering.md#draw-order-and-transparency)), so
-  only the part filling a crack is ever seen. Skirts are visual only and left
+  only the part filling a crack is ever seen. Water can also be seen from
+  below, where hanging skirts would be in plain view: there a second set, rising
+  above the surface, is drawn instead. Skirts are visual only and left
   out of colliders, so nothing can catch on them.
 - **Shared normals.** Normals come from the terrain function itself, by finite
   differences, not from the patch's triangles. Two neighboring leaves compute

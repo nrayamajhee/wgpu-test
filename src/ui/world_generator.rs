@@ -25,7 +25,7 @@ use crate::ui::{
   toggle_icon_button, two_state_button,
   AppState,
 };
-use crate::world::{BumpParams, NoiseParams, Planet, PlanetParams, TerrainParams, WaterParams};
+use crate::world::{LodOutlook, LodParams, BumpParams, NoiseParams, Planet, PlanetParams, TerrainParams, WaterParams};
 
 /// `localStorage` key storing the map of saved worlds (`name -> PlanetParams`).
 const WORLDS_STORAGE_KEY: &str = "world.saves";
@@ -39,6 +39,9 @@ const LEGACY_LAST_WORLD_STORAGE_KEY: &str = "world.last";
 
 /// Name given to the world migrated from [`LEGACY_LAST_WORLD_STORAGE_KEY`].
 const LEGACY_WORLD_NAME: &str = "Last World";
+
+/// `localStorage` key for the level of detail settings, shared by every world.
+const LOD_STORAGE_KEY: &str = "world.lod";
 
 /// Reads one JSON value from browser `localStorage`, or `None` if absent or invalid.
 #[cfg(target_arch = "wasm32")]
@@ -97,6 +100,8 @@ fn generate_id<T>(prefix: &str, existing: &BTreeMap<String, T>, nonce: &Cell<u32
 pub struct WorldGeneratorState {
   ctx: Context,
   params: Rc<Signal<PlanetParams>>,
+  /// How terrain detail is spread: one setting for every world and view.
+  lod: Rc<Signal<LodParams>>,
   /// Saved worlds (`name -> PlanetParams`, water and land together).
   worlds: Rc<Signal<BTreeMap<String, PlanetParams>>>,
   /// Name of the world last loaded or saved (the "current world").
@@ -149,6 +154,7 @@ impl WorldGeneratorState {
       // Start from the last launched world when there is one, so the menu backdrop
       // and the World Builder both show its full water and land configuration.
       params: ctx.create_signal(initial.unwrap_or_default()),
+      lod: ctx.create_signal(read_json::<LodParams>(LOD_STORAGE_KEY).unwrap_or_default().clamped()),
       worlds: ctx.create_signal(worlds),
       active_world: ctx.create_signal(last_name.clone()),
       save_draft: ctx.create_signal(None),
@@ -280,6 +286,20 @@ impl WorldGeneratorState {
   /// Mutates [`PlanetParams`] in place and notifies reactive subscribers.
   pub fn update(&self, f: impl FnOnce(&mut PlanetParams)) {
     self.params.update(f);
+  }
+
+  /// Current level of detail settings (subscribes reactive `fluid` effects).
+  pub fn lod(&self) -> LodParams {
+    self.lod.cloned()
+  }
+
+  /// Changes the level of detail settings and remembers them.
+  pub fn update_lod(&self, f: impl FnOnce(&mut LodParams)) {
+    let mut lod = self.lod.cloned();
+    f(&mut lod);
+    let lod = lod.clamped();
+    write_json(LOD_STORAGE_KEY, &lod);
+    self.lod.set(lod);
   }
 
   /// Saved worlds (`name -> PlanetParams`).
@@ -1005,6 +1025,7 @@ impl WorldGeneratorUI {
           }
           div class="fixed right-5 top-[72px] bottom-[72px] flex w-[280px] flex-col gap-2.5" {
             { card_stack(vec![
+              Self::lod_card(state),
               accordion(
                 "Land",
                 vec![terrain_albedo, terrain_albedo_noise, terrain_normal, terrain_roughness, terrain_metallic],
@@ -1606,8 +1627,86 @@ impl WorldGeneratorUI {
     input_el
   }
 
-  /// Builds one reactive labeled native `<input type="range">` row styled by
-  /// global cross-browser CSS in `src/tailwind.css`.
+  /// The **Level of Detail** card: the settings of [`LodParams`], and what they
+  /// come to at a few heights.
+  fn lod_card(state: &Rc<WorldGeneratorState>) -> Element {
+    let range = |label, (min, max): (f32, f32), step| NumberSpec { label, min: min as f64, max: max as f64, step };
+    let (coarse, fine) = LodParams::FINEST;
+    let spread = vec![
+      Self::lod_slider(state, range("Detail", LodParams::DETAIL, 0.1), |l| format!("{:.1}", l.detail), |l| l.detail as f64, |l, v| l.detail = v as f32),
+      Self::lod_slider(state, range("Sharp Area", LodParams::SHARP_AREA, 0.1), |l| format!("{:.1} × height", l.sharp_area), |l| l.sharp_area as f64, |l, v| l.sharp_area = v as f32),
+      Self::lod_slider(state, range("Falloff", LodParams::FALLOFF, 0.05), |l| format!("{:.2}", l.falloff), |l| l.falloff as f64, |l, v| l.falloff = v as f32),
+      Self::lod_slider(
+        state,
+        range("Subdivisions", (coarse as f32, fine as f32), 1.),
+        |l| format!("{} ({})", l.finest as usize + Planet::LEAF_SUBDIVISIONS, format_distance(Planet::triangle_at(l.finest) as f64)),
+        |l| l.finest as f64,
+        |l, v| l.finest = v.round() as u8,
+      ),
+    ];
+    let row = |name: &'static str, height: f32| {
+      let cell = |show: fn([LodOutlook; 2]) -> String| {
+        let state = state.clone();
+        html! {
+          span class="text-right tabular-nums" {
+            { move || {
+              let reliefs = state.params.with(|p| [p.terrain.displacement_amp, p.water.displacement_amp]);
+              show(reliefs.map(|amp| state.lod().outlook(height, (amp * Planet::RADIUS as f64) as f32)))
+            } }
+          }
+        }
+      };
+      html! {
+        div class="contents" {
+          span { { name } }
+          { cell(|[land, _]| format_distance(land.nearest as f64)) }
+          { cell(|[land, _]| format_distance(land.horizon as f64)) }
+          // Land and water together.
+          { cell(|layers| {
+            let max = Planet::MAX_PATCHES as u32;
+            let total: u32 = layers.iter().map(|l| l.patches.min(max)).sum();
+            let full = if layers.iter().any(|l| l.patches > max) { " max" } else { "" };
+            format!("~{total}{full}")
+          }) }
+        }
+      }
+    };
+    let outlook = html! {
+      div class="mt-2.5 grid grid-cols-[1fr_auto_auto_auto] gap-x-3 gap-y-1 text-xs text-white/90" {
+        span class="text-white/60" { "From" }
+        span class="text-right text-white/60" { "Below" }
+        span class="text-right text-white/60" { "Horizon" }
+        span class="text-right text-white/60" { "Patches" }
+        { vec![row("On foot", 6.), row("100 m up", 100.), row("1 km up", 1_000.), row("10 km up", 10_000.)] }
+      }
+    };
+    let reset_state = state.clone();
+    let reset = html! {
+      div class="mt-2.5 flex" {
+        { button("Reset Detail", move |_| reset_state.update_lod(|l| *l = LodParams::default())) }
+      }
+    };
+    accordion("Level of Detail", vec![section("Spread", spread), section("Triangle Size", vec![outlook, reset])])
+  }
+
+  /// One [`LodParams`] slider, its value written by `show`.
+  fn lod_slider(
+    state: &Rc<WorldGeneratorState>,
+    spec: NumberSpec,
+    show: fn(&LodParams) -> String,
+    get: fn(&LodParams) -> f64,
+    set: fn(&mut LodParams, f64),
+  ) -> Element {
+    let (label, on_label, on_get, on_set) = (spec.label, state.clone(), state.clone(), state.clone());
+    Self::range_row(
+      spec,
+      move || format!("{label}: {}", show(&on_label.lod())),
+      move || get(&on_get.lod()),
+      move |v| on_set.update_lod(|l| set(l, v)),
+    )
+  }
+
+  /// Builds one [`Self::range_row`] editing the [`PlanetParams`].
   fn slider_field(
     state: &Rc<WorldGeneratorState>,
     spec: NumberSpec,
@@ -1617,28 +1716,41 @@ impl WorldGeneratorUI {
   ) -> Element {
     let get = Rc::new(get);
     let get_label = get.clone();
-    let get_sync = get;
-    let state_label = state.clone();
-    let state_input = state.clone();
-    let state_sync = state.clone();
+    let (on_label, on_get, on_set) = (state.clone(), state.clone(), state.clone());
+    let set = Rc::new(set);
     let label = spec.label;
+    Self::range_row(
+      spec,
+      move || format!("{label}: {:.prec$}", get_label(&on_label.params()), prec = decimals),
+      move || get(&on_get.params()),
+      move |v| on_set.update(|p| set(p, v)),
+    )
+  }
 
+  /// Builds one reactive labeled native `<input type="range">` row styled by
+  /// global cross-browser CSS in `src/tailwind.css`.
+  fn range_row(
+    spec: NumberSpec,
+    label: impl Fn() -> String + 'static,
+    get: impl Fn() -> f64 + 'static,
+    set: impl Fn(f64) + 'static,
+  ) -> Element {
     html! {
       label class="mt-2.5 flex flex-col gap-1 text-sm" {
         span class="text-white/90" {
-          { move || format!("{label}: {:.prec$}", get_label(&state_label.params()), prec = decimals) }
+          { move || label() }
         }
         input
           type="range"
           min={ spec.min }
           max={ spec.max }
           step={ spec.step }
-          prop:value={ move || format!("{}", get_sync(&state_sync.params())) }
+          prop:value={ move || format!("{}", get()) }
           @input={ move |e: Event| {
             let Some(target) = e.target() else { return };
             let Ok(input) = target.dyn_into::<HtmlInputElement>() else { return };
             if let Ok(val) = input.value().parse::<f64>() {
-              state_input.update(|p| set(p, val));
+              set(val);
             }
           } }
         {}

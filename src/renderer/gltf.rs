@@ -3,9 +3,10 @@
 use std::rc::Rc;
 
 use gltf::mesh::util::ReadIndices;
-use nalgebra::{Matrix4, Similarity, Similarity3, Translation3, UnitQuaternion, Vector3};
+use nalgebra::{Matrix4, Quaternion, Similarity, Similarity3, Translation3, UnitQuaternion, Vector3};
 
-use crate::renderer::{Color, Geometry, Material, TextureSource};
+use crate::renderer::rig::{Binding, Bone, BonePose, Clip, Keys, Part, Track};
+use crate::renderer::{Color, Geometry, Material, Model, Rig, TextureSource};
 
 /// Embedded buffers and images of a glTF file, indexed like the document.
 struct Sources {
@@ -37,6 +38,20 @@ impl Geometry {
   /// # Errors
   /// If the data isn't valid glTF.
   pub fn from_gltf(data: &[u8]) -> Result<Vec<(Self, Material, Similarity3<f32>)>, gltf::Error> {
+    let model = Model::from_gltf(data)?;
+    Ok(model.parts.into_iter().map(|p| (p.geometry, p.material, p.transform)).collect())
+  }
+}
+
+impl Model {
+  /// Loads a binary glTF (`.glb`) with its skeleton and animations: its parts
+  /// as [`Geometry::from_gltf`] does (and with the same limitations), what
+  /// attaches them to bones, and every animation's node tracks. Morph targets
+  /// are ignored, and cubic keys are read as linear ones.
+  ///
+  /// # Errors
+  /// If the data isn't valid glTF.
+  pub fn from_gltf(data: &[u8]) -> Result<Self, gltf::Error> {
     let gltf::Gltf { document, blob } = gltf::Gltf::from_slice(data)?;
 
     let buffers: Vec<Vec<u8>> = document
@@ -63,14 +78,111 @@ impl Geometry {
       .map(|s| vec![s])
       .unwrap_or_else(|| document.scenes().collect());
 
-    let mut out = Vec::new();
+    let mut parts = Vec::new();
     for scene in scenes {
       for node in scene.nodes() {
-        collect_node(&node, &Matrix4::identity(), &sources, &mut out);
+        collect_node(&node, &Matrix4::identity(), &sources, &mut parts);
       }
     }
-    Ok(out)
+    Ok(Self { parts, rig: load_rig(&document, &sources) })
   }
+}
+
+/// Every node as a bone (with the document's indices), and every animation.
+fn load_rig(document: &gltf::Document, sources: &Sources) -> Rig {
+  let mut bones: Vec<Bone> = document
+    .nodes()
+    .map(|node| {
+      let (t, r, s) = node.transform().decomposed();
+      Bone {
+        name: node.name().unwrap_or_default().to_owned(),
+        parent: None,
+        rest: BonePose { translation: t.into(), rotation: rotation(r), scale: s.into() },
+      }
+    })
+    .collect();
+  for node in document.nodes() {
+    for child in node.children() {
+      bones[child.index()].parent = Some(node.index());
+    }
+  }
+  let clips = document
+    .animations()
+    .map(|animation| {
+      let tracks: Vec<Track> = animation.channels().filter_map(|c| load_track(&c, sources)).collect();
+      Clip {
+        name: animation.name().unwrap_or_default().to_owned(),
+        duration: tracks.iter().filter_map(|t| t.times.last().copied()).fold(0., f32::max),
+        tracks,
+      }
+    })
+    .collect();
+  Rig::new(bones, clips)
+}
+
+/// One animated property of one node. `None` for morph weights or bad data.
+fn load_track(channel: &gltf::animation::Channel<'_>, sources: &Sources) -> Option<Track> {
+  use gltf::animation::{util::ReadOutputs, Interpolation};
+  let reader = channel.reader(|buf| sources.buffers.get(buf.index()).map(|v| v.as_slice()));
+  let times: Vec<f32> = reader.read_inputs()?.collect();
+  // Cubic keys are (in-tangent, value, out-tangent): take the values.
+  let (skip, step) = match channel.sampler().interpolation() {
+    Interpolation::CubicSpline => (1, 3),
+    _ => (0, 1),
+  };
+  let (keys, count) = match reader.read_outputs()? {
+    ReadOutputs::Translations(v) => {
+      let v: Vec<_> = v.skip(skip).step_by(step).map(Vector3::from).collect();
+      let count = v.len();
+      (Keys::Translation(v), count)
+    }
+    ReadOutputs::Rotations(v) => {
+      let v: Vec<_> = v.into_f32().skip(skip).step_by(step).map(rotation).collect();
+      let count = v.len();
+      (Keys::Rotation(v), count)
+    }
+    ReadOutputs::Scales(v) => {
+      let v: Vec<_> = v.skip(skip).step_by(step).map(Vector3::from).collect();
+      let count = v.len();
+      (Keys::Scale(v), count)
+    }
+    ReadOutputs::MorphTargetWeights(_) => return None,
+  };
+  (!times.is_empty() && count == times.len()).then(|| Track {
+    bone: channel.target().node().index(),
+    times,
+    keys,
+  })
+}
+
+/// A glTF `[x, y, z, w]` rotation.
+fn rotation([x, y, z, w]: [f32; 4]) -> UnitQuaternion<f32> {
+  UnitQuaternion::new_normalize(Quaternion::new(w, x, y, z))
+}
+
+/// What attaches `primitive` to `skin`'s joints. `None` if its vertices don't
+/// say which joints move them.
+fn load_binding(primitive: &gltf::Primitive<'_>, skin: &gltf::Skin<'_>, sources: &Sources) -> Option<Binding> {
+  let buffer = |buf: gltf::Buffer<'_>| sources.buffers.get(buf.index()).map(|v| v.as_slice());
+  let reader = primitive.reader(buffer);
+  let joints: Vec<usize> = skin.joints().map(|j| j.index()).collect();
+  let vertex_joints: Vec<[u16; 4]> = reader.read_joints(0)?.into_u16().collect();
+  // Exporters that keep only four joints a vertex leave sums short of 1, which
+  // would pull those vertices toward the model's origin.
+  let vertex_weights: Vec<[f32; 4]> = reader
+    .read_weights(0)?
+    .into_f32()
+    .map(|w| {
+      let sum: f32 = w.iter().sum();
+      if sum > 1e-6 { w.map(|x| x / sum) } else { [1., 0., 0., 0.] }
+    })
+    .collect();
+  let inverse_bind = match skin.reader(buffer).read_inverse_bind_matrices() {
+    Some(matrices) => matrices.map(Matrix4::from).collect(),
+    None => vec![Matrix4::identity(); joints.len()],
+  };
+  (vertex_joints.len() == vertex_weights.len() && inverse_bind.len() == joints.len())
+    .then_some(Binding { joints, inverse_bind, vertex_joints, vertex_weights })
 }
 
 /// Recursively appends `node`'s primitives (and its children's) to `out`,
@@ -79,7 +191,7 @@ fn collect_node(
   node: &gltf::Node<'_>,
   parent_transform: &Matrix4<f32>,
   sources: &Sources,
-  out: &mut Vec<(Geometry, Material, Similarity3<f32>)>,
+  out: &mut Vec<Part>,
 ) {
   let local = Matrix4::from_column_slice(node.transform().matrix().as_flattened());
   let transform = parent_transform * local;
@@ -89,7 +201,8 @@ fn collect_node(
     let similarity = Similarity::from_parts(t, r, s);
     for primitive in mesh.primitives() {
       if let Some((geometry, material)) = load_primitive(&primitive, sources) {
-        out.push((geometry, material, similarity));
+        let binding = node.skin().and_then(|skin| load_binding(&primitive, &skin, sources));
+        out.push(Part { geometry, material, transform: similarity, binding });
       }
     }
   }

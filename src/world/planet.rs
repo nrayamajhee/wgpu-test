@@ -11,7 +11,7 @@ use std::rc::Rc;
 use genmesh::generators::IcoSphere;
 use nalgebra::{vector, Isometry3, Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
 use noise::{Fbm, MultiFractal, NoiseFn, OpenSimplex, SuperSimplex};
-use rapier3d::geometry::ColliderBuilder;
+use rapier3d::geometry::{Collider, ColliderBuilder};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
 
@@ -24,8 +24,11 @@ use crate::renderer::{
 use crate::scene::{Group, Scene};
 
 mod jobs;
+mod lod;
 pub use jobs::run_leaf_worker;
+pub use lod::{LodOutlook, LodParams};
 use jobs::LeafWorkers;
+use lod::LodRule;
 
 /// Reusable [`Fbm<OpenSimplex>`] noise configuration (`Seed`, `Size`, `Details`,
 /// `Persistence`, `Lacunarity`) shared across terrain and water displacement and normal maps.
@@ -675,6 +678,12 @@ trait SurfaceSampler {
   /// normal estimation to avoid unnecessary color/PBR work).
   fn radius(&self, dir: Vector3<f32>) -> f32 {
     self.sample(dir).0
+  }
+
+  /// Whether a patch `reach` m around `dir` lies wholly inside something solid,
+  /// where nobody can see it.
+  fn buried(&self, _dir: Vector3<f32>, _reach: f32) -> bool {
+    false
   }
 
   /// Evaluates the continuous smooth outward surface normal at unit direction
@@ -1878,8 +1887,8 @@ struct WaterSampler {
   amp_norm: f64,
   amp: f64,
   color: [f32; 3],
-  /// Land heights for the shore mask; `None` when there are no waves to mask.
-  land: Option<TerrainSampler>,
+  /// Land heights, for the shore mask and to tell which water is under land.
+  land: TerrainSampler,
 }
 
 impl WaterSampler {
@@ -1887,6 +1896,8 @@ impl WaterSampler {
   /// shallow (median depth about 40 m under ±100 m of relief), so this
   /// leaves most of it at full strength and fades the shelves.
   const SHORE_DEPTH: f32 = 20.0;
+  /// Steepest average slope down to the sea that [`Self::buried`] allows for.
+  const STEEPEST_SHORE: f32 = 0.5;
   /// Share of the depth a trough may sink to, keeping the seabed covered.
   const TROUGH_LIMIT: f32 = 0.8;
 
@@ -1898,7 +1909,7 @@ impl WaterSampler {
       amp_norm,
       amp: p.displacement_amp,
       color: p.linear_color(),
-      land: (p.displacement_amp > 0.).then(|| TerrainSampler::from_params(land)),
+      land: TerrainSampler::from_params(land),
     }
   }
 
@@ -1916,11 +1927,18 @@ impl SurfaceSampler for WaterSampler {
     let n = self.noise.get([dir.x as f64, dir.y as f64, dir.z as f64]) / self.amp_norm;
     let wave = (self.amp * Planet::RADIUS as f64) as f32;
     let mut disp = wave * n as f32;
-    if let Some(land) = &self.land {
-      disp = Self::shore_mask(disp, Planet::RADIUS - land.radius(dir));
+    // Without waves there's nothing to mask (the land is costly to sample).
+    if wave > 0. {
+      disp = Self::shore_mask(disp, Planet::RADIUS - self.land.radius(dir));
     }
     let radius = (Planet::RADIUS + disp).max(1.0);
     (radius, self.color, [1.0, 1.0])
+  }
+
+  /// Under land: waves stop at the coast, so water lies at sea level there and
+  /// only ground dropping to it somewhere in the patch could show it.
+  fn buried(&self, dir: Vector3<f32>, reach: f32) -> bool {
+    self.land.radius(dir) - Planet::RADIUS > 1. + reach * Self::STEEPEST_SHORE
   }
 }
 
@@ -2020,20 +2038,6 @@ impl AlbedoJob {
   }
 }
 
-/// Where a [`Planet`] is shown, which sets its quadtree tuning.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PlanetMode {
-  /// World Builder: viewed from the orbit camera ([`LodMode::Orbit`], horizon
-  /// culling); no colliders.
-  Builder,
-  /// The launch camera flight down to the shuttle: builder tuning (so detail
-  /// follows the descending camera smoothly), but new land patches get
-  /// colliders, ready for gameplay.
-  Arrival,
-  /// Gameplay: detail concentrates around the player; terrain has colliders.
-  Game,
-}
-
 /// World Builder view of the planet: the same land and water quadtrees as
 /// gameplay ([`Planet`] in builder mode), built at startup and refined
 /// around the orbit camera.
@@ -2074,10 +2078,10 @@ impl PlanetPreview {
   /// Builds the builder planet for `params`. Nothing is in the scene yet:
   /// call [`Self::preload_water`] and [`Self::preload_land`] before the first
   /// [`Self::update`].
-  pub fn new(params: &PlanetParams) -> Self {
+  pub fn new(params: &PlanetParams, lod: LodParams) -> Self {
     let t = &params.terrain;
     let land_albedo = generate_albedo_map(Planet::NORMAL_MAP_SIZE, &t.albedo_noise, t.albedo_strength);
-    let planet = Planet::build(params, land_albedo.clone(), PlanetMode::Builder, false);
+    let planet = Planet::build(params, land_albedo.clone(), lod, false);
     Self {
       params: params.clone(),
       show_plates_debug: false,
@@ -2119,6 +2123,11 @@ impl PlanetPreview {
   /// Shows or hides the land.
   pub fn set_terrain_visible(&mut self, scene: &mut Scene, visible: bool) {
     self.planet.terrain.set_visible(scene, visible);
+  }
+
+  /// See [`Planet::set_lod`].
+  pub fn set_lod(&mut self, lod: LodParams) {
+    self.planet.set_lod(lod);
   }
 
   /// Applies updated [`PlanetParams`] and the plate debug toggle. Nothing is
@@ -2166,7 +2175,12 @@ impl PlanetPreview {
 
   /// Advances any albedo regeneration, starts a land resample once its inputs
   /// are ready, and refines both layers around `focus_points` within the frame budget.
-  pub fn update(&mut self, scene: &mut Scene, renderer: &Renderer, focus_points: &[Vector3<f32>]) {
+  pub fn update(
+    &mut self,
+    scene: &mut Scene,
+    renderer: &Renderer,
+    focus_points: &[Vector3<f32>],
+  ) {
     let workers = self.workers();
     match self.albedo_job.take() {
       Some(AlbedoBuild::Frames(mut job)) => {
@@ -2204,7 +2218,7 @@ impl PlanetPreview {
       self.planet.water.resample(
         WaterSampler::from_params(w, t),
         Planet::water_spec(w, t),
-        Planet::water_config(w, PlanetMode::Builder),
+        Planet::water_config(w, self.planet.lod),
       );
     }
     if self.terrain_pending && self.albedo_job.is_none() && due(self.last_resample_ms[0]) {
@@ -2215,7 +2229,7 @@ impl PlanetPreview {
       self.planet.terrain.resample(
         Planet::terrain_sampler(t, debug),
         Planet::terrain_spec(t, debug),
-        Planet::terrain_config(t, self.land_albedo.clone(), PlanetMode::Builder, debug),
+        Planet::terrain_config(t, self.land_albedo.clone(), self.planet.lod, false, debug),
       );
     }
     self.planet.update(scene, renderer, focus_points);
@@ -2236,10 +2250,10 @@ impl PlanetPreview {
     self.planet.build_queue()
   }
 
-  /// Hands the planet over for the launch camera flight ([`PlanetMode::Arrival`]):
-  /// both layers become visible and keep their patches. Only land still
-  /// showing the plate debug view or awaiting a settings change is resampled.
-  /// Switch to [`PlanetMode::Game`] with [`Planet::set_mode`] once the flight lands.
+  /// Hands the planet over to the game: both layers become visible and keep
+  /// their patches, and land near the focus points gets colliders. Only land
+  /// still showing the plate debug view or awaiting a settings change is
+  /// resampled.
   pub fn into_planet(mut self, scene: &mut Scene) -> Planet {
     let albedo_changed = self.albedo_job.is_some();
     match self.albedo_job.take() {
@@ -2258,17 +2272,17 @@ impl PlanetPreview {
       planet.water.resample(
         WaterSampler::from_params(w, t),
         Planet::water_spec(w, t),
-        Planet::water_config(w, PlanetMode::Builder),
+        Planet::water_config(w, planet.lod),
       );
     }
     if self.show_plates_debug || self.terrain_pending || albedo_changed {
       planet.terrain.resample(
         Planet::terrain_sampler(t, false),
         Planet::terrain_spec(t, false),
-        Planet::terrain_config(t, self.land_albedo, PlanetMode::Builder, false),
+        Planet::terrain_config(t, self.land_albedo, planet.lod, true, false),
       );
     }
-    planet.set_mode(PlanetMode::Arrival);
+    planet.terrain.retune(|c| c.with_collider = true);
     planet
   }
 
@@ -2278,18 +2292,13 @@ impl PlanetPreview {
 struct LayerConfig {
   /// Prefix for scene node IDs (`"{prefix}_{key:x}"`).
   prefix: &'static str,
-  /// Maximum quadtree split depth for this layer.
-  max_depth: u8,
   /// Fixed subdivision inside each leaf (`4^leaf_subdivisions` triangles).
   leaf_subdivisions: usize,
-  /// How far each detail level reaches from the focus points.
-  lod: LodMode,
+  /// How detail spreads around the focus points.
+  lod: LodParams,
   /// Time (ms) each frame may spend building new leaves; at least one split
   /// always runs so refinement never stalls.
   frame_budget_ms: f64,
-  /// Never splits nodes hidden behind the planet's horizon from every focus
-  /// point (allowing for [`Self::max_relief`]).
-  horizon_cull: bool,
   /// Highest peak / deepest trench (metres) the surface can reach.
   max_relief: f32,
   /// PBR metallic factor (`0` dielectric, `1` metal).
@@ -2312,121 +2321,6 @@ struct LayerConfig {
   with_skirts: bool,
   /// Uses faceted per-triangle normals when `true`, smooth analytic normals when `false`.
   flat_shading: bool,
-  /// Draws the layer's patches in the wireframe overlay (the land only).
-  wireframe: bool,
-}
-
-/// How a layer picks its detail level from the distance to the focus points.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum LodMode {
-  /// Gameplay: split while `distance < edge × split_factor`, merge beyond
-  /// `parent_edge × merge_factor`. Detail falls off in proportion to distance.
-  Proportional { split_factor: f32, merge_factor: f32 },
-  /// World Builder orbit camera (the first focus point): the target edge grows
-  /// with distance `d` as `edge₀ × (d / altitude)^p`. Zoomed out, `p` is small,
-  /// so detail is low but even across the globe; zoomed in, the patch under
-  /// the camera reaches the finest level and `p = 2` makes detail fall off
-  /// sharply around it.
-  Orbit,
-}
-
-impl LodMode {
-  /// Camera altitude (m) for the fully zoomed-in rule.
-  const ORBIT_ALT_IN: f32 = 0.05 * Planet::RADIUS;
-  /// Camera altitude (m) for the fully zoomed-out rule.
-  const ORBIT_ALT_OUT: f32 = 2.0 * Planet::RADIUS;
-  /// `altitude / edge₀` zoomed in: 500 m up, the nadir patch is ~83 m, the
-  /// finest level (16 × ~5 m triangles across).
-  const ORBIT_K_IN: f32 = 6.0;
-  /// `altitude / edge₀` zoomed out.
-  const ORBIT_K_OUT: f32 = 2.5;
-  /// Falloff exponent zoomed in (sharp) and zoomed out (near uniform).
-  const ORBIT_P_IN: f32 = 2.0;
-  const ORBIT_P_OUT: f32 = 0.5;
-  /// Merge hysteresis: merge only beyond this multiple of the split distance.
-  const ORBIT_MERGE_RATIO: f32 = 1.26;
-
-  /// The split rule for this frame's `focus_points`.
-  fn rule(&self, focus_points: &[Vector3<f32>]) -> SplitRule {
-    match *self {
-      Self::Proportional { split_factor, merge_factor } => SplitRule {
-        reach: split_factor,
-        edge_ref: 1.0,
-        exponent: 1.0,
-        merge_ratio: merge_factor / split_factor,
-      },
-      Self::Orbit => {
-        let eye = focus_points.first().copied().unwrap_or_else(Vector3::zeros);
-        let altitude = ((eye - Vector3::from(Planet::CENTER)).norm() - Planet::RADIUS)
-          .max(Self::ORBIT_ALT_IN);
-        let t = ((altitude / Self::ORBIT_ALT_IN).ln()
-          / (Self::ORBIT_ALT_OUT / Self::ORBIT_ALT_IN).ln())
-        .clamp(0.0, 1.0);
-        let k = Self::ORBIT_K_IN * (Self::ORBIT_K_OUT / Self::ORBIT_K_IN).powf(t);
-        let p = Self::ORBIT_P_IN + (Self::ORBIT_P_OUT - Self::ORBIT_P_IN) * t;
-        SplitRule {
-          reach: altitude,
-          edge_ref: altitude / k,
-          exponent: 1.0 / p,
-          merge_ratio: Self::ORBIT_MERGE_RATIO,
-        }
-      }
-    }
-  }
-}
-
-/// One frame's split rule: a node with edge `e` splits while closer than
-/// `reach × (e / edge_ref)^exponent` and merges beyond `merge_ratio` times that.
-#[derive(Clone, Copy, Debug)]
-struct SplitRule {
-  reach: f32,
-  edge_ref: f32,
-  exponent: f32,
-  merge_ratio: f32,
-}
-
-impl SplitRule {
-  /// Distance within which a node at `depth` splits.
-  fn split_distance(&self, depth: u8) -> f32 {
-    let edge = Planet::ROOT_EDGE / (1u32 << depth) as f32;
-    self.reach * (edge / self.edge_ref).powf(self.exponent)
-  }
-}
-
-impl LayerConfig {
-  /// Whether a leaf at `depth` and distance `dist` should split into 4 children.
-  fn should_split(&self, rule: &SplitRule, depth: u8, dist: f32) -> bool {
-    depth < self.max_depth && dist < rule.split_distance(depth)
-  }
-
-  /// Whether a parent at `parent_depth` should merge its 4 leaf children back.
-  fn should_merge(&self, rule: &SplitRule, parent_depth: u8, parent_dist: f32) -> bool {
-    parent_dist > rule.split_distance(parent_depth) * rule.merge_ratio
-  }
-
-  /// Distance from `center` (a node at `depth`) to the nearest focus point that
-  /// can see it; `f32::INFINITY` when [`Self::horizon_cull`] hides it from all.
-  fn lod_distance(&self, center: Vector3<f32>, depth: u8, focus_points: &[Vector3<f32>]) -> f32 {
-    if !self.horizon_cull {
-      return Planet::min_dist(center, focus_points);
-    }
-    let planet_center = Vector3::from(Planet::CENTER);
-    let node_dir = (center - planet_center).normalize();
-    let node_angle = Planet::ROOT_EDGE / (1u32 << depth) as f32 / Planet::RADIUS;
-    let mut best = f32::INFINITY;
-    for &p in focus_points {
-      let rel = p - planet_center;
-      let r = rel.norm();
-      // Ground can occlude down to the lowest possible surface, and peaks up to
-      // the highest can rise into view past the horizon.
-      let (lowest, highest) = (Planet::RADIUS - self.max_relief, Planet::RADIUS + self.max_relief);
-      let limit = (lowest / r).min(1.0).acos() + (lowest / highest).acos() + node_angle;
-      if node_dir.dot(&(rel / r)).clamp(-1.0, 1.0).acos() <= limit {
-        best = best.min((center - p).norm());
-      }
-    }
-    best
-  }
 }
 
 thread_local! {
@@ -2487,7 +2381,7 @@ struct QuadNode {
   key: u64,
   /// Root icosahedron face index (`0..20`).
   root_face: u8,
-  /// Quadtree depth (`0..=Planet::MAX_DEPTH`).
+  /// Quadtree depth (up to [`LodParams::finest`]).
   depth: u8,
   /// Bit-packed 2-bit child indices along the path from the root face.
   path: u64,
@@ -2498,6 +2392,8 @@ struct QuadNode {
   uv_axes: [Vector3<f32>; 2],
   /// Approximate world-space centre used for LOD distance checks.
   center: Vector3<f32>,
+  /// Nothing of it can be seen ([`SurfaceSampler::buried`]), so it never splits.
+  buried: bool,
   /// Four child triangles when split, `None` when this node is a leaf.
   children: Option<Box<[QuadNode; 4]>>,
   /// Whether this node's `Group` is currently inserted in `Scene`.
@@ -2537,24 +2433,36 @@ impl QuadNode {
     uv_axes: [Vector3<f32>; 2],
     sampler: &S,
   ) -> Self {
-    let planet_center = Vector3::from(Planet::CENTER);
-    let avg_dir = (corners[0] + corners[1] + corners[2]).normalize();
-    let (r, _, _) = sampler.sample(avg_dir);
-    Self {
+    let mut node = Self {
       key: Self::pack_key(root_face, depth, path),
       root_face,
       depth,
       path,
       corners,
       uv_axes,
-      center: planet_center + avg_dir * r,
+      center: Vector3::zeros(),
+      buried: false,
       children: None,
       in_scene: false,
       generation: 0,
       stash: None,
       has_collider: false,
       pending_children: None,
-    }
+    };
+    node.place(sampler);
+    node
+  }
+
+  /// Works out where the node lies on `sampler`'s surface.
+  fn place<S: SurfaceSampler>(&mut self, sampler: &S) {
+    let dir = (self.corners[0] + self.corners[1] + self.corners[2]).normalize();
+    self.center = Vector3::from(Planet::CENTER) + dir * sampler.radius(dir);
+    self.buried = sampler.buried(dir, self.edge_length() * 0.577);
+  }
+
+  /// Whether `rule` wants this leaf split into 4 children.
+  fn should_split(&self, rule: &LodRule) -> bool {
+    !self.buried && rule.should_split(self.center, self.depth)
   }
 
   /// Scene node id for this quadtree patch.
@@ -2564,7 +2472,7 @@ impl QuadNode {
 
   /// Approximate chord edge length of this triangle in world units.
   fn edge_length(&self) -> f32 {
-    Planet::ROOT_EDGE / (1u32 << self.depth) as f32
+    Planet::edge_at(self.depth)
   }
 
   /// Splits `[a, b, c]` at edge midpoints into 4 CCW outward child triangles.
@@ -2624,6 +2532,8 @@ struct LeafJob {
   uv_tile_scale: f32,
   subdivisions: u32,
   skirt_drop: f32,
+  /// Adds skirts rising from the edges too (see [`LeafData::raise_skirts`]).
+  seen_from_below: bool,
   smooth: bool,
 }
 
@@ -2648,13 +2558,14 @@ impl LeafJob {
       uv_tile_scale: config.uv_tile_scale,
       subdivisions: config.leaf_subdivisions as u32,
       skirt_drop,
+      seen_from_below: config.with_skirts && config.double_sided,
       smooth: !config.flat_shading,
     }
   }
 
   /// Builds the patch geometry with `sampler`.
   fn run<S: SurfaceSampler>(&self, sampler: &S) -> LeafData {
-    Planet::subdivide_leaf(
+    let mut data = Planet::subdivide_leaf(
       self.corners.map(Vector3::from),
       self.uv_axes.map(Vector3::from),
       self.uv_tile_scale,
@@ -2662,7 +2573,11 @@ impl LeafJob {
       self.subdivisions as usize,
       self.skirt_drop,
       self.smooth,
-    )
+    );
+    if self.seen_from_below {
+      data.raise_skirts(self.skirt_drop);
+    }
+    data
   }
 }
 
@@ -2698,7 +2613,7 @@ struct LeafBuilds {
 
 impl LeafBuilds {
   /// Built patches kept waiting for use before the oldest are dropped.
-  const MAX_READY: usize = 512;
+  const MAX_READY: usize = 2048;
   /// Frames a sent build may go unwanted before it's cancelled. Not one:
   /// a frame whose budget runs out skips part of the tree.
   const CANCEL_AFTER: u32 = 30;
@@ -2816,6 +2731,19 @@ pub(super) enum LeafCollider {
 }
 
 impl LeafCollider {
+  /// The static collider, with its vertices around the patch's own middle
+  /// rather than the planet's centre: 10 km out, positions round to about a
+  /// millimetre, and contacts with small triangles turn to noise.
+  fn build(self) -> Collider {
+    let (mut vertices, indices) = self.into_parts();
+    let sum: Vector3<f32> = vertices.iter().map(|v| v.coords / vertices.len() as f32).sum();
+    let middle = sum.map(f32::round);
+    for v in &mut vertices {
+      *v -= middle;
+    }
+    ColliderBuilder::trimesh(vertices, indices).translation(middle).build()
+  }
+
   fn into_parts(self) -> (Vec<Point3<f32>>, Vec<[u32; 3]>) {
     match self {
       Self::Rust(v, i) => (v, i),
@@ -2828,6 +2756,31 @@ impl LeafCollider {
 }
 
 impl LeafData {
+  /// Adds a second set of skirts, rising `height` above the edges, for a
+  /// surface that's also seen from below: hanging ones would stand in front of
+  /// it there, while these are hidden behind it. Each side draws only its own
+  /// set ([`Mesh::with_skirts_both_ways`]), so the indices go hanging skirts,
+  /// surface, rising skirts.
+  fn raise_skirts(&mut self, height: f32) {
+    let (surface_vertices, surface_indices) = (self.collider_vertices.len(), self.collider_indices.len() * 3);
+    let g = &mut self.geometry;
+    let skirt_vertices = surface_vertices..g.vertices.len();
+    for i in skirt_vertices.clone() {
+      // A hanging vertex is `height` below its edge; its mirror is as far above.
+      let hanging = Vector3::from(g.vertices[i]);
+      g.vertices.push((hanging + hanging.normalize() * 2. * height).into());
+    }
+    g.normals.extend_from_within(skirt_vertices.clone());
+    g.tangents.extend_from_within(skirt_vertices.clone());
+    self.uvs.extend_from_within(skirt_vertices.clone());
+    self.colors.extend_from_within(skirt_vertices.clone());
+    self.pbr.extend_from_within(skirt_vertices.clone());
+    let mirror = |i: u32| if (i as usize) < surface_vertices { i } else { i + skirt_vertices.len() as u32 };
+    let rising: Vec<u32> = g.indices[surface_indices..].iter().map(|&i| mirror(i)).collect();
+    g.indices.rotate_left(surface_indices);
+    g.indices.extend(rising);
+  }
+
   /// Packs the patch for upload (on a worker, before posting it).
   fn pack(self) -> PackedLeaf {
     let g = &self.geometry;
@@ -2859,6 +2812,8 @@ struct LeafData {
 /// LRU cache of detached quadtree leaf [`Group`]s keyed by bit-packed `u64` node key.
 struct LeafCache {
   entries: VecDeque<(u64, Group)>,
+  /// Cached keys, and whether each patch has a collider.
+  keys: HashMap<u64, bool>,
   capacity: usize,
 }
 
@@ -2866,31 +2821,36 @@ impl LeafCache {
   fn new(capacity: usize) -> Self {
     Self {
       entries: VecDeque::with_capacity(capacity),
+      keys: HashMap::with_capacity(capacity),
       capacity,
     }
   }
 
   fn push(&mut self, key: u64, group: Group) {
-    if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
-      self.entries.remove(pos);
-    }
+    self.take(key);
     if self.entries.len() >= self.capacity {
-      self.entries.pop_front();
+      if let Some((oldest, _)) = self.entries.pop_front() {
+        self.keys.remove(&oldest);
+      }
     }
+    self.keys.insert(key, group.collider.is_some());
     self.entries.push_back((key, group));
   }
 
   fn take(&mut self, key: u64) -> Option<Group> {
+    self.keys.remove(&key)?;
     let pos = self.entries.iter().position(|(k, _)| *k == key)?;
     self.entries.remove(pos).map(|(_, g)| g)
   }
 
-  fn contains(&self, key: u64) -> bool {
-    self.entries.iter().any(|(k, _)| *k == key)
+  /// Whether `key` is cached, with a collider if one is needed.
+  fn has(&self, key: u64, needs_collider: bool) -> bool {
+    self.keys.get(&key).is_some_and(|&has| has || !needs_collider)
   }
 
   fn clear(&mut self) {
     self.entries.clear();
+    self.keys.clear();
   }
 }
 
@@ -2928,17 +2888,20 @@ struct UpdateCtx<'a, S: SurfaceSampler> {
   generation: u32,
   renderer: &'a Renderer,
   focus_points: &'a [Vector3<f32>],
-  /// This frame's split rule (see [`LodMode::rule`]).
-  rule: SplitRule,
+  /// This frame's split rule.
+  rule: LodRule,
+  /// Whether the layer has room for more patches ([`Planet::MAX_PATCHES`]).
+  has_room: bool,
   /// Whether jobs go to the workers (off for synchronous preloads).
   use_workers: bool,
 }
 
 impl<S: SurfaceSampler> UpdateCtx<'_, S> {
-  /// World-space surface point above `node`'s center, from the current sampler.
-  fn surface_center(&self, node: &QuadNode) -> Vector3<f32> {
-    let dir = (node.corners[0] + node.corners[1] + node.corners[2]).normalize();
-    Vector3::from(Planet::CENTER) + dir * self.sampler.radius(dir)
+  /// Whether `node`'s patch needs a collider: only near the focus points,
+  /// where the bodies are (building one costs more than the mesh upload).
+  fn needs_collider(&self, node: &QuadNode) -> bool {
+    self.config.with_collider
+      && Planet::min_dist(node.center, self.focus_points) - node.edge_length() * 0.577 < Planet::COLLIDER_REACH
   }
 }
 
@@ -3039,8 +3002,9 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     }
   }
 
-  /// Synchronously populates the 20 root faces and splits all quadtree nodes
-  /// around `focus_points` down to their target depth.
+  /// Synchronously populates the 20 root faces and splits them around
+  /// `focus_points` to a coarse level ([`LodParams::for_preload`]); later updates
+  /// refine it on the workers.
   fn preload(&mut self, scene: &mut Scene, renderer: &Renderer, focus_points: &[Vector3<f32>]) {
     self.show_roots(scene, renderer);
     self.update_pass(scene, renderer, focus_points, BuildBudget::unlimited(), false);
@@ -3071,6 +3035,25 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     self.update_pass(scene, renderer, focus_points, budget, true);
   }
 
+  /// The split rule for `focus_points`, each at its height above the surface
+  /// (or above sea level, over a sea).
+  fn lod_rule(sampler: &S, config: &LayerConfig, lod: LodParams, focus_points: &[Vector3<f32>]) -> LodRule {
+    let eyes = focus_points.iter().map(|&point| {
+      let offset = point - Vector3::from(Planet::CENTER);
+      let up = offset.try_normalize(1e-6).unwrap_or_else(Vector3::y);
+      (point, offset.norm() - sampler.radius(up).max(Planet::RADIUS))
+    });
+    LodRule::new(lod, config.max_relief, eyes)
+  }
+
+  /// Patches the surface is made of.
+  fn leaf_count(&self) -> usize {
+    fn count(node: &QuadNode) -> usize {
+      node.children.as_ref().map_or(1, |children| children.iter().map(count).sum())
+    }
+    self.roots.iter().map(count).sum()
+  }
+
   /// One refine/coarsen pass; `use_workers` false builds every patch inline.
   fn update_pass(
     &mut self,
@@ -3083,13 +3066,15 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     if focus_points.is_empty() || !self.visible {
       return;
     }
+    let lod = if use_workers { self.config.lod } else { self.config.lod.for_preload() };
     let ctx = UpdateCtx {
       sampler: &self.sampler,
       config: &self.config,
       generation: self.generation,
       renderer,
       focus_points,
-      rule: self.config.lod.rule(focus_points),
+      rule: Self::lod_rule(&self.sampler, &self.config, lod, focus_points),
+      has_room: self.leaf_count() < Planet::MAX_PATCHES,
       use_workers,
     };
     // Nearest first, so the frame's build budget goes to the detail closest
@@ -3122,16 +3107,10 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
   }
 
   /// Changes the tuning (LOD rule, colliders) for the same surface without
-  /// rebuilding: patches stay on screen, and ones missing a collider that the
-  /// new tuning wants get it once a focus point comes near.
+  /// rebuilding: patches stay on screen and in the cache, and ones missing a
+  /// collider that the new tuning wants get it once a focus point comes near.
   fn retune(&mut self, change: impl FnOnce(&mut LayerConfig)) {
-    let with_collider = self.config.with_collider;
     change(&mut self.config);
-    // Cached patches stay valid for a new split rule; only a collider change
-    // makes them unusable.
-    if self.config.with_collider != with_collider {
-      self.cache.clear();
-    }
   }
 
   /// Indices of `children` ordered by distance to the nearest focus point.
@@ -3144,7 +3123,7 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
 
   /// Caches a detached leaf group, unless it was built for an older generation.
   fn cache_if_current(cache: &mut LeafCache, node: &QuadNode, ctx: &UpdateCtx<'_, S>, group: Group) {
-    if node.generation == ctx.generation && node.has_collider == ctx.config.with_collider {
+    if node.generation == ctx.generation {
       cache.push(node.key, group);
     }
   }
@@ -3170,11 +3149,9 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
         if !all_leaves {
           return false;
         }
-        let parent_dist = config.lod_distance(node.center, node.depth, ctx.focus_points);
-        config.should_merge(&ctx.rule, node.depth, parent_dist)
-          && children.iter().all(|c| {
-            config.should_merge(&ctx.rule, node.depth, config.lod_distance(c.center, node.depth, ctx.focus_points))
-          })
+        node.buried
+          || ctx.rule.should_merge(node.center, node.depth)
+            && children.iter().all(|c| ctx.rule.should_merge(c.center, node.depth))
       });
       if !can_merge {
         return;
@@ -3182,7 +3159,8 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
 
       // Merging back to a cached parent is free; otherwise its patch is
       // requested and the merge waits until it's built.
-      let cached = cache.contains(node.key);
+      let with_collider = ctx.needs_collider(node);
+      let cached = cache.has(node.key, with_collider);
       if !cached {
         builds.request(node, ctx, budget);
       }
@@ -3190,9 +3168,9 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
         cache.take(node.key)
       } else if builds.has(node.key) && budget.allows() {
         builds.take(node.key).map(|data| {
-          node.center = ctx.surface_center(node);
+          node.place(ctx.sampler);
           budget.spent = true;
-          Self::finalize_leaf(node, data, config, ctx.renderer)
+          Self::finalize_leaf(node, data, config, with_collider, ctx.renderer)
         })
       } else {
         None
@@ -3201,7 +3179,7 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
         return;
       };
       node.generation = ctx.generation;
-      node.has_collider = config.with_collider;
+      node.has_collider = parent_group.collider.is_some();
       if let Some(children) = node.children.take() {
         for child in children.into_iter() {
           if child.in_scene {
@@ -3219,27 +3197,24 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
 
     // A stale leaf (built before the last resample), or a nearby one missing
     // its collider (built before the last retune), is rebuilt in place.
-    let dist = config.lod_distance(node.center, node.depth, ctx.focus_points);
     let stale = node.generation != ctx.generation;
-    let needs_collider = config.with_collider
-      && !node.has_collider
-      && dist < ctx.rule.split_distance(node.depth);
-    if node.in_scene && (stale || needs_collider) {
+    let with_collider = ctx.needs_collider(node);
+    if node.in_scene && (stale || with_collider && !node.has_collider) {
       builds.request(node, ctx, budget);
       if builds.has(node.key) && budget.allows() {
         if let Some(data) = builds.take(node.key) {
-          node.center = ctx.surface_center(node);
-          let group = Self::finalize_leaf(node, data, config, ctx.renderer);
+          node.place(ctx.sampler);
+          let group = Self::finalize_leaf(node, data, config, with_collider, ctx.renderer);
           let _ = scene.take_group(&node.node_name(prefix));
           node.in_scene = Planet::add_leaf(scene, group).is_ok();
           node.generation = ctx.generation;
-          node.has_collider = config.with_collider;
+          node.has_collider = with_collider;
           budget.spent = true;
         }
       }
     }
 
-    if !config.should_split(&ctx.rule, node.depth, dist) {
+    if !ctx.has_room || !node.should_split(&ctx.rule) {
       node.pending_children = None;
       return;
     }
@@ -3247,7 +3222,7 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     let mut children = node.pending_children.take().unwrap_or_else(|| node.make_children(ctx.sampler));
     let mut all_ready = true;
     for child in children.iter() {
-      if !cache.contains(child.key) {
+      if !cache.has(child.key, ctx.needs_collider(child)) {
         builds.request(child, ctx, budget);
         all_ready &= builds.has(child.key);
       }
@@ -3259,15 +3234,15 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     let mut child_groups = Vec::with_capacity(4);
     for child in children.iter_mut() {
       child.generation = ctx.generation;
-      child.has_collider = config.with_collider;
-      match cache.take(child.key) {
-        Some(cached) => child_groups.push(cached),
-        None => {
-          let data = builds.take(child.key).expect("checked ready above");
-          budget.spent = true;
-          child_groups.push(Self::finalize_leaf(child, data, config, ctx.renderer));
-        }
-      }
+      let with_collider = ctx.needs_collider(child);
+      let cached = cache.has(child.key, with_collider).then(|| cache.take(child.key)).flatten();
+      let group = cached.unwrap_or_else(|| {
+        let data = builds.take(child.key).expect("checked ready above");
+        budget.spent = true;
+        Self::finalize_leaf(child, data, config, with_collider, ctx.renderer)
+      });
+      child.has_collider = group.collider.is_some();
+      child_groups.push(group);
     }
 
     if node.in_scene {
@@ -3300,14 +3275,20 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     renderer: &Renderer,
   ) -> Group {
     let data = LeafJob::new(node, config).run(sampler).pack();
-    Self::finalize_leaf(node, data, config, renderer)
+    Self::finalize_leaf(node, data, config, config.with_collider, renderer)
   }
 
   /// Turns built patch geometry into a scene group: GPU mesh, plus a collider
-  /// when the layer wants one.
-  fn finalize_leaf(node: &QuadNode, data: PackedLeaf, config: &LayerConfig, renderer: &Renderer) -> Group {
+  /// with `with_collider`.
+  fn finalize_leaf(
+    node: &QuadNode,
+    data: PackedLeaf,
+    config: &LayerConfig,
+    with_collider: bool,
+    renderer: &Renderer,
+  ) -> Group {
     let started = now_ms();
-    let group = Self::leaf_group(node, data, config, renderer);
+    let group = Self::leaf_group(node, data, config, with_collider, renderer);
     UPLOADS.with(|u| {
       let (n, ms) = u.get();
       u.set((n + 1, ms + now_ms() - started));
@@ -3315,7 +3296,13 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     group
   }
 
-  fn leaf_group(node: &QuadNode, data: PackedLeaf, config: &LayerConfig, renderer: &Renderer) -> Group {
+  fn leaf_group(
+    node: &QuadNode,
+    data: PackedLeaf,
+    config: &LayerConfig,
+    with_collider: bool,
+    renderer: &Renderer,
+  ) -> Group {
     // Per-vertex colors, surface and UVs are in the packed vertices.
     let mut material = Material::vertex_color(Vec::new())
       .with_flat_normals(config.flat_shading)
@@ -3324,12 +3311,15 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
       .with_roughness(config.roughness)
       .with_alpha(config.alpha)
       .with_double_sided(config.double_sided)
-      .with_wireframe(config.wireframe)
+      .with_wireframe(true)
       .with_triplanar(config.uv_tile_scale / Planet::RADIUS);
     if let Some(albedo_map) = &config.albedo_map {
       material = material.with_base_color_texture(albedo_map.clone());
     }
-    let mesh = Mesh::new_packed(renderer, &data.vertices, &data.indices, data.bounds, &material);
+    let mut mesh = Mesh::new_packed(renderer, &data.vertices, &data.indices, data.bounds, &material);
+    if config.with_skirts && config.double_sided {
+      mesh = mesh.with_skirts_both_ways(3 * 4u32.pow(config.leaf_subdivisions as u32));
+    }
     let group = Group::new(node.node_name(config.prefix))
       .with_mesh(mesh)
       .with_transform(Similarity3::from_parts(
@@ -3341,9 +3331,8 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     // the planet's rotation, via `Scene::sync_static_colliders`). A fixed body
     // would pin the patch in world space instead: patches built after the
     // planet turned would appear unturned.
-    if config.with_collider {
-      let (vertices, indices) = data.collider.into_parts();
-      group.with_collider(ColliderBuilder::trimesh(vertices, indices).build())
+    if with_collider {
+      group.with_collider(data.collider.build())
     } else {
       group
     }
@@ -3352,7 +3341,7 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
 
 /// Manages the planet during gameplay via two 20-root **Icosphere Triangle Quadtrees**:
 /// - **Terrain**: opaque, coupled with Rapier `trimesh` colliders and downward
-///   seam skirts, refining down to ~5 m triangles near the camera/player/shuttle.
+///   seam skirts. How detail spreads is set by [`LodParams`].
 /// - **Water**: render-only (no collision), smooth-shaded, double-sided,
 ///   subtly transparent PBR dielectric with high-frequency wave displacement.
 pub struct Planet {
@@ -3364,6 +3353,8 @@ pub struct Planet {
   /// spawn point; see [`Self::rotate`]). Patches are built in the planet's own
   /// frame and placed under the [`Self::FRAME`] node, which carries it.
   rotation: UnitQuaternion<f32>,
+  /// How detail is spread over both layers.
+  lod: LodParams,
 }
 
 impl Planet {
@@ -3373,32 +3364,17 @@ impl Planet {
   pub const CENTER: [f32; 3] = [0., -Self::RADIUS - 10., 0.];
   /// Chord edge length of an icosahedron face on a sphere of [`Self::RADIUS`].
   const ROOT_EDGE: f32 = 1.051_462_2 * Self::RADIUS;
-  /// Maximum quadtree split depth (`depth = 7` with `LEAF_SUBDIVISIONS = 4` → ~5.1 m tris).
-  pub const MAX_DEPTH: u8 = 7;
-  /// Deepest terrain level in the game (~1.3 m triangles): two levels past the
-  /// builder's, reached only within ~60 m of the player, shuttle or camera.
-  /// From the on-foot camera's farthest zoom (15 m) the horizon is ~600 m away
-  /// and six levels lie before it.
-  pub const GAME_MAX_DEPTH: u8 = 9;
+  /// Most patches a layer splits into: past it, refining stops until others
+  /// merge, so extreme detail settings can't stall the app.
+  pub const MAX_PATCHES: usize = 4_000;
   /// Fixed subdivision inside every quadtree leaf (`4⁴ = 256` triangles, 153
   /// vertices): big leaves, so few of them cover the view.
   pub const LEAF_SUBDIVISIONS: usize = 4;
-  /// Split a leaf when `distance < edge_length * SPLIT_FACTOR`. Half the old
-  /// 64-triangle leaves' 1.4, so triangles near the camera stay the same size.
-  const SPLIT_FACTOR: f32 = 0.7;
-  /// Merge 4 leaf siblings back to parent when all are beyond `parent_edge * MERGE_FACTOR`.
-  const MERGE_FACTOR: f32 = 0.9;
-  /// Time (ms) per frame the terrain layer may spend building leaves.
-  const FRAME_BUDGET_MS: f64 = 3.0;
-  /// Water quadtree max depth (coarser than terrain since water is render-only).
-  pub const WATER_MAX_DEPTH: u8 = 5;
-  /// Water leaf subdivision (`4³ = 64` triangles, 45 vertices per leaf).
-  pub const WATER_LEAF_SUBDIVISIONS: usize = 3;
-  /// Water split/merge hysteresis factors (tighter range than terrain).
-  const WATER_SPLIT_FACTOR: f32 = 0.55;
-  const WATER_MERGE_FACTOR: f32 = 0.75;
-  /// Time (ms) per frame the water layer may spend building leaves.
-  const WATER_FRAME_BUDGET_MS: f64 = 1.0;
+  /// Patches have colliders within this distance (m) of a focus point: over
+  /// two seconds' flight at the shuttle's top speed in air.
+  const COLLIDER_REACH: f32 = 300.;
+  /// Time (ms) per frame each layer may spend building leaves.
+  const FRAME_BUDGET_MS: f64 = 2.0;
   /// Maximum detached leaf `Group`s retained in each layer's LRU cache.
   const CACHE_CAPACITY: usize = 256;
   /// Depth below the terrain surface required before popping a fallen body back out,
@@ -3445,14 +3421,17 @@ impl Planet {
   /// Gameplay planet for `params`, using the already generated albedo texture.
   #[cfg(test)]
   fn from_params_with_textures(params: &PlanetParams, land_albedo_map: TextureSource) -> Self {
-    Self::build(params, land_albedo_map, PlanetMode::Game, false)
+    let mut planet = Self::build(params, land_albedo_map, LodParams::default(), false);
+    planet.terrain.retune(|c| c.with_collider = true);
+    planet
   }
 
-  /// Planet for `params` tuned for `mode`; `plates_debug` colors land by plate.
+  /// Planet for `params` with detail spread by `lod`, without colliders;
+  /// `plates_debug` colors land by plate.
   fn build(
     params: &PlanetParams,
     land_albedo_map: TextureSource,
-    mode: PlanetMode,
+    lod: LodParams,
     plates_debug: bool,
   ) -> Self {
     let (t, w) = (&params.terrain, &params.water);
@@ -3462,7 +3441,7 @@ impl Planet {
       Self::terrain_sampler(t, plates_debug),
       Some(Self::terrain_spec(t, plates_debug)),
       0,
-      Self::terrain_config(t, land_albedo_map, mode, plates_debug),
+      Self::terrain_config(t, land_albedo_map, lod, false, plates_debug),
       Self::CACHE_CAPACITY,
     );
     let water = QuadtreeLayer::new(
@@ -3470,14 +3449,25 @@ impl Planet {
       WaterSampler::from_params(w, t),
       Some(Self::water_spec(w, t)),
       1,
-      Self::water_config(w, mode),
+      Self::water_config(w, lod),
       Self::CACHE_CAPACITY,
     );
     Self {
       terrain,
       water,
       rotation: UnitQuaternion::identity(),
+      lod,
     }
+  }
+
+  /// Approximate edge length (m) of a patch at `depth`.
+  fn edge_at(depth: u8) -> f32 {
+    Self::ROOT_EDGE / (1u32 << depth) as f32
+  }
+
+  /// Edge length (m) of the triangles in a land patch at `depth`.
+  pub fn triangle_at(depth: u8) -> f32 {
+    Self::edge_at(depth) / (1u32 << Self::LEAF_SUBDIVISIONS) as f32
   }
 
   /// What the workers need to rebuild [`Self::terrain_sampler`].
@@ -3506,17 +3496,15 @@ impl Planet {
   fn terrain_config(
     t: &TerrainParams,
     land_albedo_map: TextureSource,
-    mode: PlanetMode,
+    lod: LodParams,
+    with_collider: bool,
     plates_debug: bool,
   ) -> LayerConfig {
-    let game = mode == PlanetMode::Game;
     LayerConfig {
       prefix: "planet_q",
-      max_depth: Self::terrain_max_depth(mode),
       leaf_subdivisions: Self::LEAF_SUBDIVISIONS,
-      lod: Self::terrain_lod(mode),
+      lod,
       frame_budget_ms: Self::FRAME_BUDGET_MS,
-      horizon_cull: !game,
       max_relief: (Self::RADIUS as f64 * t.displacement_amp) as f32,
       metallic: 1.0,
       roughness: 1.0,
@@ -3529,40 +3517,9 @@ impl Planet {
         t.effective_bump()
       },
       uv_tile_scale: t.uv_scale,
-      with_collider: mode != PlanetMode::Builder,
+      with_collider,
       with_skirts: true,
       flat_shading: t.flat_shading,
-      wireframe: true,
-    }
-  }
-
-  /// Deepest terrain level for `mode`.
-  fn terrain_max_depth(mode: PlanetMode) -> u8 {
-    match mode {
-      PlanetMode::Game => Self::GAME_MAX_DEPTH,
-      PlanetMode::Builder | PlanetMode::Arrival => Self::MAX_DEPTH,
-    }
-  }
-
-  /// Terrain split rule for `mode`.
-  fn terrain_lod(mode: PlanetMode) -> LodMode {
-    match mode {
-      PlanetMode::Game => LodMode::Proportional {
-        split_factor: Self::SPLIT_FACTOR,
-        merge_factor: Self::MERGE_FACTOR,
-      },
-      PlanetMode::Builder | PlanetMode::Arrival => LodMode::Orbit,
-    }
-  }
-
-  /// Water split rule for `mode`.
-  fn water_lod(mode: PlanetMode) -> LodMode {
-    match mode {
-      PlanetMode::Game => LodMode::Proportional {
-        split_factor: Self::WATER_SPLIT_FACTOR,
-        merge_factor: Self::WATER_MERGE_FACTOR,
-      },
-      PlanetMode::Builder | PlanetMode::Arrival => LodMode::Orbit,
     }
   }
 
@@ -3620,33 +3577,24 @@ impl Planet {
     ((t.pending.len() + w.pending.len()) as u32, (t.ready.len() + w.ready.len()) as u32, workers as u32)
   }
 
-  /// Switches both layers to `mode`'s tuning in place, without rebuilding
-  /// (see [`QuadtreeLayer::retune`]). Called with [`PlanetMode::Game`] when
-  /// the launch camera flight lands.
-  pub fn set_mode(&mut self, mode: PlanetMode) {
-    let game = mode == PlanetMode::Game;
-    self.terrain.retune(|c| {
-      c.lod = Self::terrain_lod(mode);
-      c.max_depth = Self::terrain_max_depth(mode);
-      c.horizon_cull = !game;
-      c.with_collider = mode != PlanetMode::Builder;
-    });
-    self.water.retune(|c| {
-      c.lod = Self::water_lod(mode);
-      c.horizon_cull = !game;
-    });
+  /// Changes how detail is spread, in place: patches split and merge into the
+  /// new shape within the frame budget (see [`QuadtreeLayer::retune`]).
+  pub fn set_lod(&mut self, lod: LodParams) {
+    if lod == self.lod {
+      return;
+    }
+    self.lod = lod;
+    self.terrain.retune(|c| c.lod = lod);
+    self.water.retune(|c| c.lod = lod);
   }
 
   /// Water layer tuning.
-  fn water_config(w: &WaterParams, mode: PlanetMode) -> LayerConfig {
-    let game = mode == PlanetMode::Game;
+  fn water_config(w: &WaterParams, lod: LodParams) -> LayerConfig {
     LayerConfig {
       prefix: "water_q",
-      max_depth: Self::WATER_MAX_DEPTH,
-      leaf_subdivisions: Self::WATER_LEAF_SUBDIVISIONS,
-      lod: Self::water_lod(mode),
-      frame_budget_ms: Self::WATER_FRAME_BUDGET_MS,
-      horizon_cull: !game,
+      leaf_subdivisions: Self::LEAF_SUBDIVISIONS,
+      lod,
+      frame_budget_ms: Self::FRAME_BUDGET_MS,
       max_relief: (Self::RADIUS as f64 * w.displacement_amp) as f32,
       metallic: 0.,
       roughness: w.roughness,
@@ -3659,7 +3607,6 @@ impl Planet {
       // Thin skirts close the cracks where coarse and fine patches meet.
       with_skirts: true,
       flat_shading: w.flat_shading,
-      wireframe: false,
     }
   }
 
@@ -3676,7 +3623,12 @@ impl Planet {
   /// Splits nearby quadtree leaves and merges distant sibling leaves around
   /// `focus_points` for both terrain and water layers. Call once per frame
   /// before [`Scene::physics`].
-  pub fn update(&mut self, scene: &mut Scene, renderer: &Renderer, focus_points: &[Vector3<f32>]) {
+  pub fn update(
+    &mut self,
+    scene: &mut Scene,
+    renderer: &Renderer,
+    focus_points: &[Vector3<f32>],
+  ) {
     let local: Vec<Vector3<f32>> = focus_points.iter().map(|&p| self.to_planet_frame(p)).collect();
     let focus_points = local.as_slice();
     // Hand finished worker builds to their layers.
@@ -3698,6 +3650,14 @@ impl Planet {
     self
       .water
       .update_with_budget(scene, renderer, focus_points, water_budget);
+    scene.refresh_queries();
+  }
+
+  /// Whether a world-space point is below the water's surface, waves included.
+  pub fn is_underwater(&self, point: Point3<f32>) -> bool {
+    let offset = point - Point3::from(Self::CENTER);
+    let up = self.rotation.inverse() * offset.try_normalize(1e-6).unwrap_or_else(Vector3::y);
+    offset.norm() < self.water.sampler.radius(up)
   }
 
   /// Evaluates the exact terrain surface radius from [`Planet::CENTER`] along
@@ -3769,23 +3729,6 @@ impl Planet {
       .map(|p| (point - p).norm_squared())
       .fold(f32::INFINITY, f32::min)
       .sqrt()
-  }
-
-  /// Whether a terrain leaf at `depth` and distance `dist` should split into 4 children.
-  #[cfg(test)]
-  fn should_split(depth: u8, dist: f32) -> bool {
-    if depth >= Self::MAX_DEPTH {
-      return false;
-    }
-    let edge = Self::ROOT_EDGE / (1u32 << depth) as f32;
-    dist < edge * Self::SPLIT_FACTOR
-  }
-
-  /// Whether a terrain parent at `parent_depth` should merge its 4 leaf children back.
-  #[cfg(test)]
-  fn should_merge(parent_depth: u8, parent_dist: f32) -> bool {
-    let edge = Self::ROOT_EDGE / (1u32 << parent_depth) as f32;
-    parent_dist > edge * Self::MERGE_FACTOR
   }
 
   /// Smooth normals for the `(n + 1)(n + 2) / 2` surface `vertices` of a patch
@@ -4115,14 +4058,14 @@ mod tests {
       }
       let start = std::time::Instant::now();
       for (corners, axes) in &leaves {
-        std::hint::black_box(Planet::subdivide_leaf(*corners, *axes, w.uv_scale, &sampler, Planet::WATER_LEAF_SUBDIVISIONS, 0.0, true));
+        std::hint::black_box(Planet::subdivide_leaf(*corners, *axes, w.uv_scale, &sampler, Planet::LEAF_SUBDIVISIONS, 0.0, true));
       }
       println!("{name}: {:.0} us per water leaf", start.elapsed().as_secs_f64() * 1e6 / leaves.len() as f64);
     }
   }
 
   #[test]
-  fn water_quadtree_has_low_depth_high_frequency_waves_and_no_skirts() {
+  fn water_patches_carry_waves_within_their_strength() {
     let mut params = PlanetParams::default();
     // A 10 m swell.
     params.water.displacement_amp = 0.001;
@@ -4136,14 +4079,14 @@ mod tests {
       roots[0].uv_axes,
       params.water.uv_scale,
       &sampler,
-      Planet::WATER_LEAF_SUBDIVISIONS,
+      Planet::LEAF_SUBDIVISIONS,
       0.0,
       true,
     );
-    assert_eq!(data.geometry.vertices.len(), 45);
-    assert_eq!(data.geometry.indices.len(), 64 * 3);
-    assert_eq!(data.geometry.tangents.len(), 45);
-    assert_eq!(data.uvs.len(), 45);
+    assert_eq!(data.geometry.vertices.len(), 153);
+    assert_eq!(data.geometry.indices.len(), 256 * 3);
+    assert_eq!(data.geometry.tangents.len(), 153);
+    assert_eq!(data.uvs.len(), 153);
 
     let max_expected = (Planet::RADIUS as f64 * params.water.displacement_amp * 1.6) as f32;
     let mut min_r = f32::INFINITY;
@@ -4245,7 +4188,7 @@ mod tests {
     let sampler = TerrainSampler::from_params(&params.terrain);
     let ico = Geometry::from_genmesh(&IcoSphere::new());
     let root = &QuadtreeLayer::build_roots(&ico, &sampler)[0];
-    let cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), PlanetMode::Game, false);
+    let cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), LodParams::default(), true, false);
     let data = LeafJob::new(root, &cfg).run(&sampler);
     let (first, count, tris) = (data.geometry.vertices[0], data.geometry.vertices.len(), data.collider_indices.len());
     let packed = data.pack();
@@ -4537,102 +4480,196 @@ mod tests {
     assert_eq!(w_dec, water_map);
   }
 
-  #[test]
-  fn split_and_merge_thresholds_have_hysteresis() {
-    for depth in 0..Planet::MAX_DEPTH {
-      let edge = Planet::ROOT_EDGE / (1u32 << depth) as f32;
-      // Splits inside SPLIT_FACTOR edges, merges beyond MERGE_FACTOR, and
-      // neither in between.
-      assert!(Planet::should_split(depth, edge * 0.6));
-      assert!(!Planet::should_split(depth, edge * 0.8));
-      assert!(!Planet::should_merge(depth, edge * 0.8));
-      assert!(Planet::should_merge(depth, edge * 1.0));
+  /// `(depth, distance)` of every land patch for a camera `height` m up.
+  fn land_leaves(lod: LodParams, height: f32) -> Vec<(u8, f32)> {
+    let params = PlanetParams::default();
+    let sampler = TerrainSampler::from_params(&params.terrain);
+    let cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), lod, false, false);
+    let dir = Vector3::new(0.3, 0.8, 0.52).normalize();
+    let eye = Vector3::from(Planet::CENTER) + dir * (sampler.radius(dir).max(Planet::RADIUS) + height);
+    let rule = QuadtreeLayer::lod_rule(&sampler, &cfg, lod, &[eye]);
+    fn visit(node: &QuadNode, s: &TerrainSampler, rule: &LodRule, eye: Vector3<f32>, out: &mut Vec<(u8, f32)>) {
+      if node.should_split(rule) {
+        assert!(!rule.should_merge(node.center, node.depth), "splits and merges depth {}", node.depth);
+        for child in node.make_children(s).iter() {
+          visit(child, s, rule, eye, out);
+        }
+      } else {
+        out.push((node.depth, (node.center - eye).norm()));
+      }
     }
-    assert!(!Planet::should_split(Planet::MAX_DEPTH, 0.));
+    let mut leaves = Vec::new();
+    for root in QuadtreeLayer::build_roots(&Geometry::from_genmesh(&IcoSphere::new()), &sampler) {
+      visit(&root, &sampler, &rule, eye, &mut leaves);
+    }
+    leaves
   }
 
   #[test]
-  fn game_lod_is_finest_underfoot_and_shows_several_levels_to_the_horizon() {
-    let params = PlanetParams::default();
-    let cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), PlanetMode::Game, false);
-    let rule = cfg.lod.rule(&[Vector3::zeros()]);
-    let depth_at = |d: f32| (0..=cfg.max_depth).find(|&k| !cfg.should_split(&rule, k, d)).unwrap();
+  fn detail_changes_gradually_all_the_way_up() {
+    let lod = LodParams::default();
+    let finest = |leaves: &[(u8, f32)]| leaves.iter().map(|l| l.0).max().unwrap();
+    let mut last = land_leaves(lod, 2.0);
+    assert_eq!(finest(&last), lod.finest, "full detail on the ground");
+    let mut height = 2.0;
+    while height < 20_000.0 {
+      height *= 1.15;
+      let next = land_leaves(lod, height);
+      let (a, b) = (finest(&last), finest(&next));
+      assert!(b == a || b + 1 == a, "depth {a} to {b} at {height} m");
+      let ratio = next.len() as f32 / last.len() as f32;
+      // The even area below changes level as one: four patches for one.
+      assert!((0.5..2.0).contains(&ratio), "{} to {} patches at {height} m", last.len(), next.len());
+      assert!(next.len() < 1_400, "{} patches at {height} m", next.len());
+      last = next;
+    }
+  }
+
+  #[test]
+  fn detail_is_even_across_the_view_from_above() {
+    for height in [500.0, 1_000.0, 3_000.0, 10_000.0, 20_000.0] {
+      let leaves = land_leaves(LodParams::default(), height);
+      let finest = leaves.iter().map(|l| l.0).max().unwrap();
+      // Out to the sides of a 16:9 view looking straight down.
+      let coarsest = leaves.iter().filter(|l| l.1 < height * 1.6).map(|l| l.0).min().unwrap_or(finest);
+      assert!(finest - coarsest <= 1, "depths {coarsest} to {finest} in view {height} m up");
+    }
+  }
+
+  #[test]
+  fn ground_detail_is_finest_underfoot_and_drops_before_the_horizon() {
     // The camera at its farthest on-foot zoom (15 m) above the player's head.
-    let horizon = (2.0 * Planet::RADIUS * (15.0_f32 + 1.8)).sqrt();
-    assert_eq!(depth_at(0.0), Planet::GAME_MAX_DEPTH);
-    assert_eq!(depth_at(20.0), Planet::GAME_MAX_DEPTH);
-    assert!(depth_at(100.0) < Planet::GAME_MAX_DEPTH, "full detail stays near the player");
-    let levels = depth_at(0.0) - depth_at(horizon) + 1;
-    assert!(levels >= 3, "only {levels} levels within {horizon} m");
+    let height = 15.0 + 1.8;
+    let horizon = (2.0 * Planet::RADIUS * height).sqrt();
+    let leaves = land_leaves(LodParams::default(), height);
+    let mut depths: Vec<u8> = leaves.iter().filter(|l| l.1 < horizon).map(|l| l.0).collect();
+    depths.sort();
+    depths.dedup();
+    assert!(depths.len() >= 3, "levels to the horizon: {depths:?}");
+    let finest = LodParams::default().finest;
+    let reach = leaves.iter().filter(|l| l.0 == finest).map(|l| l.1).fold(0.0, f32::max);
+    assert!(reach < horizon / 3.0, "full detail reaches {reach} of {horizon} m");
+  }
+
+  #[test]
+  fn water_skirts_hang_below_and_rise_above_the_surface() {
+    let params = PlanetParams::default();
+    let sampler = WaterSampler::from_params(&params.water, &params.terrain);
+    let roots = QuadtreeLayer::build_roots(&Geometry::from_genmesh(&IcoSphere::new()), &sampler);
+    let config = Planet::water_config(&params.water, LodParams::default());
+    let job = LeafJob::new(&roots[0], &config);
+    let data = job.run(&sampler);
+    let g = &data.geometry;
+    let count = g.vertices.len();
+    assert!([g.normals.len(), g.tangents.len(), data.uvs.len(), data.colors.len(), data.pbr.len()].iter().all(|&n| n == count));
+
+    let surface = data.collider_indices.len() * 3;
+    let skirts = (g.indices.len() - surface) / 2;
+    assert!(skirts > 0);
+    assert_eq!(g.indices[skirts..skirts + surface], *data.collider_indices.as_flattened(), "the surface sits in the middle");
+    // How far a skirt's far edge is from the surface edge it starts at.
+    let offsets = |indices: &[u32]| -> Vec<f32> {
+      let radius = |i: u32| Vector3::from(g.vertices[i as usize]).norm();
+      // Every other triangle pair starts `[top, bottom, ..]`.
+      indices.chunks_exact(12).map(|quad| radius(quad[1]) - radius(quad[0])).collect()
+    };
+    assert!(offsets(&g.indices[..skirts]).iter().all(|o| (o + job.skirt_drop).abs() < 0.01), "hanging first");
+    assert!(offsets(&g.indices[skirts + surface..]).iter().all(|o| (o - job.skirt_drop).abs() < 0.01), "rising last");
+
+    // Nothing sees the land from below: one set is enough.
+    let land = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), LodParams::default(), true, false);
+    assert!(!LeafJob::new(&roots[0], &land).seen_from_below);
+  }
+
+  #[test]
+  fn neighbouring_patches_are_at_most_two_levels_apart() {
+    // The skirts are sized for three (see `LeafJob::new`).
+    struct Ball;
+    impl SurfaceSampler for Ball {
+      fn sample(&self, _: Vector3<f32>) -> (f32, [f32; 3], [f32; 2]) {
+        (Planet::RADIUS, [0.; 3], [1.; 2])
+      }
+    }
+    let sampler = Ball;
+    let roots = QuadtreeLayer::build_roots(&Geometry::from_genmesh(&IcoSphere::new()), &sampler);
+    let holds = |node: &QuadNode, p: Vector3<f32>| {
+      let [a, b, c] = node.corners;
+      a.cross(&b).dot(&p) >= 0. && b.cross(&c).dot(&p) >= 0. && c.cross(&a).dot(&p) >= 0.
+    };
+    // Depth of the leaf at `p`, and that leaf's corners.
+    let leaf_at = |p: Vector3<f32>, rule: &LodRule| {
+      let mut node = QuadNode::new(0, 0, 0, roots.iter().find(|r| holds(r, p))?.corners, roots[0].uv_axes, &sampler);
+      while node.should_split(rule) {
+        node = node.make_children(&sampler).into_iter().find(|c| holds(c, p))?;
+      }
+      Some((node.depth, node.corners))
+    };
+    let dir = Vector3::new(0.3, 0.8, 0.52).normalize();
+    let side = dir.cross(&Vector3::x()).normalize();
+    for falloff in [LodParams::default().falloff, LodParams::FALLOFF.1] {
+      for height in [2., 10., 100., 1_000., 10_000.] {
+        let lod = LodParams { falloff, finest: 13, ..Default::default() };
+        let eye = Vector3::from(Planet::CENTER) + dir * (Planet::RADIUS + height);
+        let rule = LodRule::new(lod, 0., [(eye, height)].into_iter());
+        let mut checked = 0;
+        for i in 0..4_000 {
+          // Points around the eye, closer together near it.
+          let turn = UnitQuaternion::from_axis_angle(&nalgebra::Unit::new_normalize(dir), i as f32 * 2.399_963);
+          let p = (dir + turn * side * (i as f32 / 4_000.).powi(6) * 3.).normalize();
+          let Some((depth, [a, b, c])) = leaf_at(p, &rule) else { continue };
+          let middle = (a + b + c) / 3.;
+          for edge in [(a + b) / 2., (b + c) / 2., (c + a) / 2.] {
+            let Some((other, _)) = leaf_at((edge + (edge - middle) * 0.02).normalize(), &rule) else { continue };
+            assert!(depth.abs_diff(other) <= 2, "depths {depth} and {other} touch {height} m up with falloff {falloff}");
+            checked += 1;
+          }
+        }
+        assert!(checked > 6_000, "checked {checked}");
+      }
+    }
+  }
+
+  #[test]
+  fn the_smallest_triangles_still_have_clean_normals() {
+    // Flat water: every normal should point straight up, whatever the depth.
+    let sampler = WaterSampler::from_params(&WaterParams { displacement_amp: 0., ..Default::default() }, &TerrainParams::default());
+    let roots = QuadtreeLayer::build_roots(&Geometry::from_genmesh(&IcoSphere::new()), &sampler);
+    for root in &roots {
+      let (mut corners, mut worst) = (root.corners, 0f32);
+      for depth in 1..=LodParams::FINEST.1 {
+        corners = QuadNode::split_corners(corners)[if depth % 3 == 0 { 3 } else { depth as usize % 3 }];
+        let data = Planet::subdivide_leaf(corners, root.uv_axes, 1., &sampler, Planet::LEAF_SUBDIVISIONS, 0., true);
+        worst = data.geometry.vertices.iter().zip(&data.geometry.normals)
+          .map(|(v, n)| Vector3::from(*v).normalize().cross(&Vector3::from(*n)).norm().asin().to_degrees())
+          .fold(0., f32::max);
+      }
+      assert!(worst < 1.5, "normals {worst}° off at the deepest level");
+    }
+  }
+
+  #[test]
+  fn the_panels_patch_estimate_is_close() {
+    let relief = (Planet::RADIUS as f64 * PlanetParams::default().terrain.displacement_amp) as f32;
+    let sharper = LodParams { detail: 4.0, sharp_area: 2.0, falloff: 1.3, finest: 10 };
+    for lod in [LodParams::default(), sharper] {
+      for height in [6.0, 1_000.0, 10_000.0] {
+        let (real, estimate) = (land_leaves(lod, height).len() as f32, lod.outlook(height, relief).patches as f32);
+        assert!((0.6..1.6).contains(&(estimate / real)), "{estimate} for {real} patches at {height} m with {lod:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn stored_lod_settings_are_kept_in_range() {
+    let wild = LodParams { detail: 1e9, sharp_area: f32::NAN, falloff: 0.0, finest: 200 }.clamped();
+    assert_eq!(wild, LodParams { detail: 5.0, sharp_area: LodParams::default().sharp_area, falloff: 1.0, finest: 13 });
+    assert_eq!(LodParams::default().clamped(), LodParams::default());
   }
 
   #[test]
   fn rescue_underground_ignores_small_error_and_pops_out_when_deep() {
     let params = PlanetParams::default();
-    let ico = Geometry::from_genmesh(&IcoSphere::new());
-    let planet = Planet {
-      terrain: QuadtreeLayer::new(
-        &ico,
-        TerrainSampler::from_params(&params.terrain),
-        None,
-        0,
-        LayerConfig {
-          prefix: "planet_q",
-          max_depth: Planet::MAX_DEPTH,
-          leaf_subdivisions: Planet::LEAF_SUBDIVISIONS,
-          lod: LodMode::Proportional {
-            split_factor: Planet::SPLIT_FACTOR,
-            merge_factor: Planet::MERGE_FACTOR,
-          },
-          frame_budget_ms: Planet::FRAME_BUDGET_MS,
-          horizon_cull: false,
-          max_relief: 1000.0,
-          metallic: 1.0,
-          roughness: 1.0,
-          alpha: 1.,
-          double_sided: false,
-          albedo_map: None,
-          bump: params.terrain.effective_bump(),
-          uv_tile_scale: params.terrain.uv_scale,
-          with_collider: true,
-          with_skirts: true,
-          flat_shading: false,
-          wireframe: true,
-        },
-        16,
-      ),
-      water: QuadtreeLayer::new(
-        &ico,
-        WaterSampler::from_params(&params.water, &params.terrain),
-        None,
-        1,
-        LayerConfig {
-          prefix: "water_q",
-          max_depth: Planet::WATER_MAX_DEPTH,
-          leaf_subdivisions: Planet::WATER_LEAF_SUBDIVISIONS,
-          lod: LodMode::Proportional {
-            split_factor: Planet::WATER_SPLIT_FACTOR,
-            merge_factor: Planet::WATER_MERGE_FACTOR,
-          },
-          frame_budget_ms: Planet::WATER_FRAME_BUDGET_MS,
-          horizon_cull: false,
-          max_relief: 100.0,
-          metallic: 0.,
-          roughness: params.water.roughness,
-          alpha: params.water.alpha,
-          double_sided: true,
-          albedo_map: None,
-          bump: params.water.effective_bump(),
-          uv_tile_scale: params.water.uv_scale,
-          with_collider: false,
-          with_skirts: false,
-          flat_shading: false,
-          wireframe: false,
-        },
-        16,
-      ),
-      rotation: UnitQuaternion::identity(),
-    };
+    let planet = Planet::from_params_with_textures(&params, generate_albedo_map(8, &params.terrain.albedo_noise, 0.3));
     let center = Vector3::from(Planet::CENTER);
     let up = Vector3::y();
     let surface_r = planet.surface_radius(up);
@@ -5233,28 +5270,72 @@ mod lod_bench {
   use super::*;
   use std::time::Instant;
 
+  /// Patches per depth from the ground to high orbit, for a few settings.
   #[test]
   #[ignore]
-  fn builder_leaf_counts() {
+  fn lod_leaf_counts() {
     let params = PlanetParams::default();
-    let sampler = TerrainSampler::from_params(&params.terrain);
+    let land = TerrainSampler::from_params(&params.terrain);
+    let water = WaterSampler::from_params(&params.water, &params.terrain);
     let ico = Geometry::from_genmesh(&IcoSphere::new());
-    let roots = QuadtreeLayer::build_roots(&ico, &sampler);
-    let config = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), PlanetMode::Builder, false);
-    fn count(node: &QuadNode, s: &TerrainSampler, c: &LayerConfig, rule: &SplitRule, focus: Vector3<f32>, hist: &mut [usize; 10]) {
-      if c.should_split(rule, node.depth, c.lod_distance(node.center, node.depth, &[focus])) {
-        for ch in node.make_children(s).iter() { count(ch, s, c, rule, focus, hist); }
+    fn count<S: SurfaceSampler>(node: &QuadNode, s: &S, rule: &LodRule, hist: &mut [usize; 14]) {
+      if node.should_split(rule) {
+        for ch in node.make_children(s).iter() { count(ch, s, rule, hist); }
       } else {
         hist[node.depth as usize] += 1;
       }
     }
-    for alt in [1.05_f32, 1.1, 1.3, 2.0, 3.0] {
-      let focus = Vector3::from(Planet::CENTER) + Vector3::new(0.3, 0.8, 0.52).normalize() * Planet::RADIUS * alt;
-      let rule = config.lod.rule(&[focus]);
-      let mut hist = [0usize; 10];
-      for r in &roots { count(r, &sampler, &config, &rule, focus, &mut hist); }
-      let total: usize = hist.iter().sum();
-      println!("alt={alt}R: {total} leaves {hist:?}");
+    let dir = Vector3::new(0.3, 0.8, 0.52).normalize();
+    let ground = Vector3::from(Planet::CENTER) + dir * land.radius(dir).max(Planet::RADIUS);
+    let default = LodParams::default();
+    for lod in [
+      default,
+      LodParams { falloff: 2.0, ..default },
+      LodParams { falloff: 4.0, ..default },
+      LodParams { detail: 4.0, ..default },
+      LodParams { finest: 13, ..default },
+    ] {
+      println!("{lod:?}");
+      let land_cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), lod, true, false);
+      let water_cfg = Planet::water_config(&params.water, lod);
+      for height in [2.0_f32, 6.0, 17.0, 60.0, 80.0, 300.0, 1_000.0, 2_000.0, 5_000.0, 10_000.0, 20_000.0] {
+        let focus = [ground + dir * height];
+        let (mut l, mut w) = ([0usize; 14], [0usize; 14]);
+        let rule = QuadtreeLayer::lod_rule(&land, &land_cfg, land_cfg.lod, &focus);
+        for r in &QuadtreeLayer::build_roots(&ico, &land) { count(r, &land, &rule, &mut l); }
+        let rule = QuadtreeLayer::lod_rule(&water, &water_cfg, water_cfg.lod, &focus);
+        for r in &QuadtreeLayer::build_roots(&ico, &water) { count(r, &water, &rule, &mut w); }
+        let about = lod.outlook(height, land_cfg.max_relief);
+        println!("  {height} m: land {} (~{}) {l:?} | water {} {w:?}", l.iter().sum::<usize>(), about.patches, w.iter().sum::<usize>());
+      }
+    }
+  }
+
+  /// Patches on foot beside the parked shuttle, with every focus point.
+  #[test]
+  #[ignore]
+  fn on_foot_patch_counts() {
+    let params = PlanetParams::default();
+    let land = TerrainSampler::from_params(&params.terrain);
+    let water = WaterSampler::from_params(&params.water, &params.terrain);
+    let ico = Geometry::from_genmesh(&IcoSphere::new());
+    fn count<S: SurfaceSampler>(node: &QuadNode, s: &S, rule: &LodRule) -> usize {
+      if node.should_split(rule) { node.make_children(s).iter().map(|ch| count(ch, s, rule)).sum() } else { 1 }
+    }
+    for dir in [Vector3::new(0.3, 0.8, 0.52), Vector3::new(0.1, 1., 0.), Vector3::new(-0.6, 0.5, 0.3)] {
+      let dir = dir.normalize();
+      let side = dir.cross(&Vector3::x()).normalize();
+      let ground = Vector3::from(Planet::CENTER) + dir * land.radius(dir).max(Planet::RADIUS);
+      let (eye, player, shuttle) = (ground + dir * 4. - side * 8., ground + dir, ground + dir * 5. + side * 25.);
+      let land_cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), LodParams::default(), true, false);
+      let water_cfg = Planet::water_config(&params.water, LodParams::default());
+      for (name, focus) in [("eye", vec![eye]), ("eye + player", vec![eye, player]), ("all three", vec![eye, player, shuttle])] {
+        let rule = QuadtreeLayer::lod_rule(&land, &land_cfg, land_cfg.lod, &focus);
+        let l: usize = QuadtreeLayer::build_roots(&ico, &land).iter().map(|r| count(r, &land, &rule)).sum();
+        let rule = QuadtreeLayer::lod_rule(&water, &water_cfg, water_cfg.lod, &focus);
+        let w: usize = QuadtreeLayer::build_roots(&ico, &water).iter().map(|r| count(r, &water, &rule)).sum();
+        println!("{name}: land {l} water {w}, ground {:.0} m", land.radius(dir) - Planet::RADIUS);
+      }
     }
   }
 
@@ -5269,20 +5350,20 @@ mod lod_bench {
     let params = PlanetParams::default();
     let sampler = TerrainSampler::from_params(&params.terrain);
     let ico = Geometry::from_genmesh(&IcoSphere::new());
-    let cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), PlanetMode::Game, false);
+    let cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), LodParams::default(), true, false);
     let up = Vector3::y();
     let ground = Vector3::from(Planet::CENTER) + up * sampler.radius(up).max(Planet::RADIUS);
     let focus = [ground + up * 2., ground + up * 6.];
-    let rule = cfg.lod.rule(&focus);
-    fn collect(node: QuadNode, s: &TerrainSampler, c: &LayerConfig, rule: &SplitRule, focus: &[Vector3<f32>], out: &mut Vec<QuadNode>) {
-      if c.should_split(rule, node.depth, c.lod_distance(node.center, node.depth, focus)) {
-        for ch in *node.make_children(s) { collect(ch, s, c, rule, focus, out); }
+    let rule = QuadtreeLayer::lod_rule(&sampler, &cfg, cfg.lod, &focus);
+    fn collect(node: QuadNode, s: &TerrainSampler, rule: &LodRule, out: &mut Vec<QuadNode>) {
+      if node.should_split(rule) {
+        for ch in *node.make_children(s) { collect(ch, s, rule, out); }
       } else {
         out.push(node);
       }
     }
     let mut nodes = Vec::new();
-    for r in QuadtreeLayer::build_roots(&ico, &sampler) { collect(r, &sampler, &cfg, &rule, &focus, &mut nodes); }
+    for r in QuadtreeLayer::build_roots(&ico, &sampler) { collect(r, &sampler, &rule, &mut nodes); }
     let n = nodes.len() as f64;
 
     let start = Instant::now();
@@ -5349,42 +5430,6 @@ mod lod_bench {
 
   #[test]
   #[ignore]
-  fn game_leaf_counts() {
-    let params = PlanetParams::default();
-    let sampler = TerrainSampler::from_params(&params.terrain);
-    let water_sampler = WaterSampler::from_params(&params.water, &params.terrain);
-    let ico = Geometry::from_genmesh(&IcoSphere::new());
-    let land_cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), PlanetMode::Game, false);
-    let water_cfg = Planet::water_config(&params.water, PlanetMode::Game);
-    fn count<S: SurfaceSampler>(node: &QuadNode, s: &S, c: &LayerConfig, rule: &SplitRule, focus: &[Vector3<f32>], hist: &mut [usize; 10]) {
-      if c.should_split(rule, node.depth, c.lod_distance(node.center, node.depth, focus)) {
-        for ch in node.make_children(s).iter() { count(ch, s, c, rule, focus, hist); }
-      } else {
-        hist[node.depth as usize] += 1;
-      }
-    }
-    let up = Vector3::y();
-    let shuttle = Vector3::from(Planet::CENTER) + up * (sampler.radius(up).max(Planet::RADIUS) + 17.0);
-    for cam in [8.0_f32, 50.0, 500.0, 2_000.0, 10_000.0] {
-      let camera = shuttle + Vector3::new(0.0, 0.5, 0.86).normalize() * cam;
-      let focus = [shuttle, shuttle, camera];
-      for (name, total) in [("land", true), ("water", false)] {
-        let mut hist = [0usize; 10];
-        if total {
-          let rule = land_cfg.lod.rule(&focus);
-          for r in &QuadtreeLayer::build_roots(&ico, &sampler) { count(r, &sampler, &land_cfg, &rule, &focus, &mut hist); }
-        } else {
-          let rule = water_cfg.lod.rule(&focus);
-          for r in &QuadtreeLayer::build_roots(&ico, &water_sampler) { count(r, &water_sampler, &water_cfg, &rule, &focus, &mut hist); }
-        }
-        let n: usize = hist.iter().sum();
-        println!("camera {cam} m {name}: {n} leaves {hist:?}");
-      }
-    }
-  }
-
-  #[test]
-  #[ignore]
   fn one_frame_jobs() {
     let params = PlanetParams::default();
     let t = Instant::now();
@@ -5419,7 +5464,7 @@ mod lod_bench {
       for root in roots.iter().take(20) {
         let mut stack = vec![(root.corners, root.uv_axes, 0u8)];
         while let Some((c, uv, d)) = stack.pop() {
-          if d == Planet::MAX_DEPTH { leaves.push((c, uv)); if leaves.len() % 20 == 0 { break; } continue; }
+          if d == LodParams::default().finest { leaves.push((c, uv)); if leaves.len() % 20 == 0 { break; } continue; }
           let kids = QuadNode::split_corners(c);
           stack.push((kids[0], uv, d + 1));
           stack.push((kids[3], uv, d + 1));
@@ -5958,3 +6003,231 @@ mod relief {
 
 }
 
+
+/// Walking on real terrain patches: the player, physics and LOD together,
+/// without the GPU.
+#[cfg(test)]
+mod walking {
+  use super::*;
+  use crate::game::{motion::Gravity, Player};
+  use crate::input::{Event, InputState};
+
+  const DT: f32 = 1. / 60.;
+
+  /// What a walk felt like, after the first second (getting up to speed).
+  #[derive(Debug, Default)]
+  struct Walk {
+    /// Share of steps touching the ground.
+    grounded: f32,
+    /// Along-ground speed (m/s): slowest step, mean, fastest step.
+    speed: (f32, f32, f32),
+    /// Steps slower than 80 % of the mean.
+    stuck: usize,
+    /// Highest the soles got above the exact ground (m), and its mean.
+    hop: (f32, f32),
+    /// Largest and mean change in vertical speed between steps (m/s).
+    jolt: (f32, f32),
+    /// Steps held for missing ground.
+    held: usize,
+    /// Highest the soles got in the first second, set down from 0.1 m up.
+    landing: f32,
+  }
+
+  /// Ground collider patches around `focus`, as the game would show them.
+  struct Ground {
+    planet: Planet,
+    ico: Geometry,
+    shown: HashMap<String, ()>,
+    swaps: bool,
+  }
+
+  impl Ground {
+    fn new(swaps: bool) -> Self {
+      let params = PlanetParams::default();
+      let planet = Planet::from_params_with_textures(&params, generate_albedo_map(8, &params.terrain.albedo_noise, 0.3));
+      let ico = Geometry::from_genmesh(&IcoSphere::new());
+      Self { planet, ico, shown: HashMap::new(), swaps }
+    }
+
+    fn update(&mut self, scene: &mut Scene, focus: &[Vector3<f32>]) {
+      fn collect(node: QuadNode, s: &TerrainSampler, rule: &LodRule, focus: &[Vector3<f32>], out: &mut Vec<QuadNode>) {
+        if node.should_split(rule) {
+          for ch in *node.make_children(s) { collect(ch, s, rule, focus, out); }
+        } else if Planet::min_dist(node.center, focus) < 120. + node.edge_length() {
+          out.push(node);
+        }
+      }
+      if !self.swaps && !self.shown.is_empty() { return; }
+      let sampler = &self.planet.terrain.sampler;
+      let cfg = Planet::terrain_config(&PlanetParams::default().terrain, TextureSource::Url(String::new()), LodParams::default(), true, false);
+      let rule = QuadtreeLayer::lod_rule(sampler, &cfg, cfg.lod, focus);
+      let mut nodes = Vec::new();
+      for r in QuadtreeLayer::build_roots(&self.ico, sampler) { collect(r, sampler, &rule, focus, &mut nodes); }
+      let want: HashMap<String, QuadNode> = nodes.into_iter().map(|n| (n.node_name("t"), n)).collect();
+      self.shown.retain(|name, _| {
+        let keep = want.contains_key(name);
+        if !keep { scene.take_group(name); }
+        keep
+      });
+      for (name, node) in want {
+        if self.shown.contains_key(&name) { continue; }
+        let d = LeafJob::new(&node, &cfg).run(sampler);
+        let group = Group::new(name.clone())
+          .with_transform(Similarity3::from_parts(Translation3::from(Planet::CENTER), UnitQuaternion::identity(), 1.))
+          .with_collider(d.pack().collider.build());
+        Planet::add_leaf(scene, group).unwrap();
+        self.shown.insert(name, ());
+      }
+      scene.refresh_queries();
+    }
+  }
+
+  /// Walks `seconds` from `dir` in a straight line.
+  fn walk(dir: Vector3<f32>, heading: f32, run: bool, seconds: f32, swaps: bool) -> Walk {
+    let mut ground = Ground::new(swaps);
+    let center = Vector3::from(Planet::CENTER);
+    let start = center + dir * (ground.planet.surface_radius(dir) + Player::HEIGHT / 2. + 0.1);
+    let mut scene = Scene::new();
+    scene
+      .add_group(Group::new(Player::NODE).with_body(Player::make_body(start)).with_collider(Player::make_collider()))
+      .unwrap();
+    let mut player = Player::new(Player::NODE, Gravity::new(center, Planet::RADIUS));
+    let side = dir.cross(&Vector3::x()).normalize();
+    let forward = UnitQuaternion::from_axis_angle(&nalgebra::Unit::new_normalize(dir), heading) * side;
+    let mut input = InputState::default();
+    let mut w = Walk { speed: (f32::INFINITY, 0., 0.), ..Default::default() };
+    let (mut speeds, mut hops, mut jolts) = (vec![], vec![], vec![]);
+    let mut last_v = 0.;
+    let steps = (seconds / DT) as usize;
+    let mut last = start;
+    for step in 0..steps {
+      if step == 30 {
+        input.apply([Event::KeyDown("KeyW".to_owned())]);
+        if run { input.apply([Event::KeyDown("ShiftLeft".to_owned())]); }
+      }
+      if step % 6 == 0 { ground.update(&mut scene, &[last, last + dir * 2.]); }
+      let up = (last - center).normalize();
+      let right = forward.cross(&up).normalize();
+      player.update_with_basis(&mut scene, forward, right, &input, DT).unwrap();
+      let held = ground.planet.hold_until_ground_loaded(&mut scene, Player::NODE);
+      scene.physics();
+      let pos = *scene.get_body(Player::NODE).unwrap().translation();
+      let moved = (pos - last) / DT;
+      let up = (pos - center).normalize();
+      let v_up = moved.dot(&up);
+      let speed = (moved - up * v_up).norm();
+      let hop = (pos - center).norm() - Player::HEIGHT / 2. - ground.planet.surface_radius(up);
+      last = pos;
+      w.landing = w.landing.max(if step < 90 { hop } else { 0. });
+      if step >= 90 {
+        w.grounded += (hop < 0.1) as u8 as f32;
+        w.held += held as usize;
+        speeds.push(speed);
+        hops.push(hop);
+        jolts.push((v_up - last_v).abs());
+      }
+      last_v = v_up;
+    }
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+    let max = |v: &[f32]| v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    w.grounded /= speeds.len() as f32;
+    w.speed = (speeds.iter().copied().fold(f32::INFINITY, f32::min), mean(&speeds), max(&speeds));
+    w.stuck = speeds.iter().filter(|s| **s < 0.8 * w.speed.1).count();
+    w.hop = (max(&hops), mean(&hops));
+    w.jolt = (max(&jolts), mean(&jolts));
+    w
+  }
+
+  /// Straight walks over dry land that's never steeper than `max_grade`
+  /// along the way: `(start, heading)`.
+  fn routes(count: usize, max_grade: f32) -> Vec<(Vector3<f32>, f32)> {
+    let sampler = TerrainSampler::from_params(&PlanetParams::default().terrain);
+    let mut out = Vec::new();
+    for i in 0..4000 {
+      let y = 1. - 2. * (i as f32 + 0.5) / 4000.;
+      let (a, s) = (i as f32 * 2.399963, (1. - y * y).sqrt());
+      let dir = Vector3::new(s * a.cos(), y, s * a.sin());
+      let heading = i as f32;
+      let side = dir.cross(&Vector3::x()).normalize();
+      let forward = UnitQuaternion::from_axis_angle(&nalgebra::Unit::new_normalize(dir), heading) * side;
+      let heights: Vec<f32> =
+        (0..=80).map(|m| sampler.radius((dir + forward * (m as f32 / Planet::RADIUS)).normalize())).collect();
+      if heights.iter().all(|r| *r > Planet::RADIUS + 5.)
+        && heights.windows(2).all(|w| (w[1] - w[0]).abs() < max_grade)
+        // Not a plain: some rise or fall on the way.
+        && heights.iter().any(|r| (r - heights[0]).abs() > 80. * max_grade * 0.2)
+      {
+        out.push((dir, heading));
+      }
+    }
+    let step = (out.len() / count).max(1);
+    out.into_iter().step_by(step).take(count).collect()
+  }
+
+  #[test]
+  fn walking_straight_over_hills_is_steady() {
+    let routes = routes(6, 0.5);
+    assert_eq!(routes.len(), 6);
+    for (i, (dir, heading)) in routes.into_iter().enumerate() {
+      // With patches changing detail underfoot, as in the game.
+      let w = walk(dir, heading, i % 2 == 1, 6., true);
+      assert_eq!((w.held, w.stuck), (0, 0), "never stuck: {w:?}");
+      assert!(w.grounded > 0.99, "feet stay on the ground: {w:?}");
+      assert!(w.speed.0 > 0.85 * w.speed.1 && w.speed.2 < 1.1 * w.speed.1, "even speed: {w:?}");
+      assert!(w.hop.0 < 0.15, "no hops: {w:?}");
+      assert!(w.landing < 0.15, "not thrown up when set down: {w:?}");
+      assert!(w.jolt.1 < 0.3, "no bouncing: {w:?}");
+    }
+  }
+
+  #[test]
+  fn a_long_fall_lands_on_the_ground() {
+    let (dir, _) = routes(1, 0.5)[0];
+    let mut ground = Ground::new(false);
+    let center = Vector3::from(Planet::CENTER);
+    let surface = center + dir * ground.planet.surface_radius(dir);
+    let mut body = Player::make_body(surface + dir * 60.);
+    // About as fast as a fall gets in air: a metre a step.
+    body.set_linvel(-dir * 60., true);
+    let mut scene = Scene::new();
+    scene.add_group(Group::new(Player::NODE).with_body(body).with_collider(Player::make_collider())).unwrap();
+    ground.update(&mut scene, &[surface]);
+    let mut player = Player::new(Player::NODE, Gravity::new(center, Planet::RADIUS));
+    let forward = dir.cross(&Vector3::x()).normalize();
+    let mut lowest = f32::MAX;
+    for _ in 0..180 {
+      player.update_with_basis(&mut scene, forward, forward.cross(&dir), &InputState::default(), DT).unwrap();
+      scene.physics();
+      let offset = scene.get_body(Player::NODE).unwrap().translation() - center;
+      lowest = lowest.min(offset.norm() - Player::HEIGHT / 2. - ground.planet.surface_radius(offset.normalize()));
+    }
+    assert!(lowest > -0.6, "sank {lowest} m");
+    let offset = scene.get_body(Player::NODE).unwrap().translation() - center;
+    let rest = offset.norm() - Player::HEIGHT / 2. - ground.planet.surface_radius(offset.normalize());
+    assert!(rest.abs() < 0.1, "stands on it: {rest}");
+  }
+
+  #[test]
+  fn standing_on_a_slope_does_not_slide() {
+    let (dir, _) = routes(1, 0.5)[0];
+    let mut ground = Ground::new(false);
+    let center = Vector3::from(Planet::CENTER);
+    let start = center + dir * (ground.planet.surface_radius(dir) + Player::HEIGHT / 2. + 0.3);
+    let mut scene = Scene::new();
+    scene
+      .add_group(Group::new(Player::NODE).with_body(Player::make_body(start)).with_collider(Player::make_collider()))
+      .unwrap();
+    ground.update(&mut scene, &[start]);
+    let mut player = Player::new(Player::NODE, Gravity::new(center, Planet::RADIUS));
+    let input = InputState::default();
+    let forward = dir.cross(&Vector3::x()).normalize();
+    let mut settled = start;
+    for step in 0..240 {
+      player.update_with_basis(&mut scene, forward, forward.cross(&dir), &input, DT).unwrap();
+      scene.physics();
+      if step == 60 { settled = *scene.get_body(Player::NODE).unwrap().translation(); }
+    }
+    let moved = (scene.get_body(Player::NODE).unwrap().translation() - settled).norm();
+    assert!(moved < 0.01, "slid {moved} m in 3 s");
+  }
+}

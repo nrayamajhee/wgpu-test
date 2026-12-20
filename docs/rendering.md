@@ -34,7 +34,7 @@ pass each. The frame itself is one render pass in four steps:
    depth.
 
 The water is double-sided so it looks right from below. Back faces are drawn
-only while the camera is below sea level: from above they would be the far
+only while the camera is below the waves: from above they would be the far
 side of the ocean (with a second sun glint). Drawing them before the front
 faces means the far side of a wave never blends on top of the near side.
 
@@ -42,7 +42,9 @@ The pre-pass means only the nearest water surface at each pixel is shaded.
 Without it, every water layer behind it would blend in too: the seam skirts
 hanging below patch edges showed through the translucent surface as dark
 lines. Now a skirt only shows where it fills a real crack, and there it
-shades like the surface. The seabed and terrain behind the water are opaque
+shades like the surface. From below, hanging skirts would stand in front of the
+surface, so water patches also have a set rising above it. Only the set behind
+the surface is drawn, and the back faces get a depth pre-pass of their own. The seabed and terrain behind the water are opaque
 and drawn first, so they still show through.
 
 ## Lighting
@@ -152,15 +154,28 @@ attached to their casters.
 ## Wireframe overlay
 
 The top bar's wireframe button (next to the frame rate, in any mode) draws
-every edge of the land's triangles as a white line over the shaded surface,
-to show the terrain's level of detail. Only meshes whose material opts in
-(`Material::with_wireframe`) are drawn, and only the land patches do: the
-water, player and shuttle stay shaded. The line shader reads each mesh's own index and position buffers
+every edge of the land's and water's triangles as a white line over the shaded
+surface, to show the level of detail. Only meshes whose material opts in
+(`Material::with_wireframe`) are drawn: the player and shuttle stay shaded. The line shader reads each mesh's own index and position buffers
 (both also bound as storage), so no line buffers are built: vertex `v` is one
 end of edge `(v mod 6) / 2` of triangle `v / 6`. Lines are depth tested
 against the surface and nudged 0.1 % of their distance toward the camera, so
 hidden edges stay hidden and visible ones don't flicker. They are drawn
-before the water, which tints those below sea level.
+last, so the water hides the seabed's lines and only the surface on top shows
+its own.
+
+## Animated meshes
+
+A skinned mesh's vertices each follow up to four bones. Rather than teach the
+shading, shadow and wireframe shaders about bones, a compute pass
+(`skin.wgsl`) runs first each frame and writes the posed positions, normals and
+tangents into the mesh's own vertex buffer. Every later pass reads that buffer
+as usual.
+
+The pose is made on the CPU (`Rig::pose`): each playing clip gives every bone a
+position, rotation and scale, these are averaged by the clips' weights, and
+the bones' matrices are multiplied down the tree. Only those matrices (49 for
+the player) are uploaded each frame.
 
 ## Planet surfaces
 

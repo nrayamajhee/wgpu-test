@@ -40,7 +40,7 @@ use ui::{
   yield_frame, AppMode, AppState, FpsCounter, FrameSample, LoadingScreen, LoadingState, MainMenu,
   PerfOverlay, SpawnPrompt, WorldGeneratorState, WorldGeneratorUI,
 };
-use world::{take_upload_stats, Planet, PlanetMode, PlanetPreview};
+use world::{take_upload_stats, LodParams, Planet, PlanetPreview};
 
 use fluid::{on_animation_frame, Context};
 use gloo_console::log;
@@ -237,7 +237,7 @@ async fn async_main() -> Result<(), JsValue> {
   loading.reveal_scene();
 
   loading.step("Loading Water").await;
-  let mut preview = PlanetPreview::new(&world_gen.params());
+  let mut preview = PlanetPreview::new(&world_gen.params(), world_gen.lod());
   preview.preload_water(&mut scene, &renderer, &focus);
   render(&mut scene, &mut renderer, &mut viewport);
 
@@ -290,8 +290,7 @@ fn configure_builder_camera(viewport: &mut Viewport) {
   viewport.reset_orbit(Point3::from(Planet::CENTER));
   // Raise the limit first: gameplay leaves `max_distance` at `RADIUS`, below the builder minimum.
   viewport.set_max_distance(BUILDER_MAX_DISTANCE);
-  // Low enough (500 m up) that the orbit LOD reaches full detail beneath the
-  // camera, showing erosion gullies on the mountains.
+  // Low enough (500 m up) to show erosion gullies on the mountains.
   viewport.set_min_distance(Planet::RADIUS * 1.05);
   viewport.set_distance(Planet::RADIUS * 2.55);
 }
@@ -305,6 +304,7 @@ fn return_to_builder(
   phase: &mut WorldPhase,
   renderer: &Renderer,
   params: &world::PlanetParams,
+  lod: LodParams,
 ) {
   let previous = std::mem::replace(
     phase,
@@ -323,7 +323,7 @@ fn return_to_builder(
   *phase = WorldPhase::Builder {
     preview: Some({
       let focus = [viewport.eye_position().coords];
-      let mut preview = PlanetPreview::new(params);
+      let mut preview = PlanetPreview::new(params, lod);
       preview.preload_water(scene, renderer, &focus);
       preview.preload_land(scene, renderer, &focus);
       preview
@@ -333,16 +333,16 @@ fn return_to_builder(
 }
 
 /// Collects world-space positions that require high-detail terrain sectors
-/// (player, shuttle and camera).
+/// (camera, player and shuttle).
 fn focus_points(scene: &Scene, viewport: &Viewport) -> Vec<Vector3<f32>> {
   let mut pts = Vec::with_capacity(3);
+  pts.push(viewport.eye_position().coords);
   if let Some(t) = scene.world_transform(Player::NODE) {
     pts.push(t.isometry.translation.vector);
   }
   if let Some(t) = scene.world_transform(Shuttle::NODE) {
     pts.push(t.isometry.translation.vector);
   }
-  pts.push(viewport.eye_position().coords);
   pts
 }
 
@@ -371,14 +371,14 @@ async fn launch_world(
     preview.into_planet(scene)
   };
 
-  let (player_group, shuttle_group) = {
+  let (player_group, gait, shuttle_group) = {
     let r = renderer.borrow();
     loading.step("Loading Player").await;
-    let player_group = Player::group(&r).await?;
+    let (player_group, gait) = Player::group(&r).await?;
 
     loading.step("Loading Shuttle").await;
     let shuttle_group = Shuttle::new(&r).await?;
-    (player_group, shuttle_group)
+    (player_group, gait, shuttle_group)
   };
 
   // The air ends at the highest peaks: the shuttle starts just above them, in
@@ -388,6 +388,7 @@ async fn launch_world(
     Gravity::new(Planet::CENTER.into(), Planet::RADIUS),
   )
   .with_environment(Environment::with_top(planet.max_relief().max(10.)))
+  .with_gait(gait)
   .with_shuttle_start(player_group);
 
   {
@@ -422,6 +423,12 @@ async fn launch_world(
   Ok(())
 }
 
+/// When the browser began the current frame (ms): the same for the whole frame,
+/// and evenly spaced from one to the next.
+fn frame_time_ms() -> f64 {
+  gloo_utils::document().timeline().current_time().unwrap_or_else(fluid::now)
+}
+
 /// Starts the per-frame animation loop driving either the quadtree World
 /// Builder preview (`Water` -> `Terrain`) or the 60 Hz fixed-timestep gameplay
 /// simulation.
@@ -444,11 +451,17 @@ fn run_loop(
 
   let mut input = InputState::default();
   let mut last_time_ms = fluid::now();
+  let mut last_frame_ms = frame_time_ms();
 
   on_animation_frame(
     move |_| {
       let now_ms = fluid::now();
-      let frame_dt = ((now_ms - last_time_ms) / 1000.) as f32;
+      // Motion goes by the frame's own time. This callback can start many
+      // milliseconds into the frame; going by that would draw things too far
+      // ahead in late frames, which looks like a hitch.
+      let frame_ms = frame_time_ms();
+      let frame_dt = ((frame_ms - last_frame_ms) / 1000.) as f32;
+      last_frame_ms = frame_ms;
       let mut sample = FrameSample {
         interval_ms: now_ms - last_time_ms,
         ..Default::default()
@@ -481,7 +494,7 @@ fn run_loop(
 
       // **Create** from a paused game: discard the running world and reopen the builder.
       if matches!(phase, WorldPhase::Playing { .. }) && app_state.generating() {
-        return_to_builder(scene, viewport, phase, &r, &world_gen.params());
+        return_to_builder(scene, viewport, phase, &r, &world_gen.params(), world_gen.lod());
         app_state.discard_world();
       }
 
@@ -511,6 +524,7 @@ fn run_loop(
             preview.set_terrain_visible(scene, true);
             let params = world_gen.params();
             preview.sync(&params, show_plates);
+            preview.set_lod(world_gen.lod());
             // Land detail follows the orbit camera.
             let started = fluid::now();
             preview.update(scene, &r, &[viewport.eye_position().coords]);
@@ -550,11 +564,8 @@ fn run_loop(
                 viewport.zoom_log(zoom);
               }
               if app_state.take_spawn_confirm() {
-                // The planet's orientation is final: move its colliders to it,
-                // and switch to gameplay detail now so it fills in around the
-                // shuttle during the move down rather than after it.
+                // The planet's orientation is final: move its colliders to it.
                 scene.sync_static_colliders();
-                planet.set_mode(PlanetMode::Game);
                 // Set the shuttle down on the chosen spot and the player on
                 // foot beside it; physics starts once the camera lands.
                 player.spawn_beside_shuttle(scene, |dir| planet.surface_radius(dir));
@@ -578,8 +589,8 @@ fn run_loop(
             }
             None => {}
           }
-          // The orbit rule reads the camera as the first focus point; gameplay
-          // detail also follows the shuttle.
+          // Once the player is set down, detail fills in around them too, so
+          // it's there before the camera lands.
           let mut focus = vec![viewport.eye_position().coords];
           if matches!(launch, Some(LaunchStage::Landing(_))) {
             focus = focus_points(scene, viewport);
@@ -628,7 +639,6 @@ fn run_loop(
 
             *accumulator = (*accumulator + frame_dt.clamp(0., MAX_FRAME_DT))
               .min(FIXED_DT * MAX_STEPS_PER_FRAME as f32);
-            let mut stepped = false;
             while *accumulator >= FIXED_DT {
               player.update(scene, viewport, &input, FIXED_DT);
               // Nothing on foot (or parked) falls through ground still loading.
@@ -642,11 +652,10 @@ fn run_loop(
               // Edge events (F, Space) should fire at most once per render frame.
               input.clear_edge_events();
               *accumulator -= FIXED_DT;
-              stepped = true;
             }
-            if stepped {
-              scene.sync_transforms();
-            }
+            // Draw where things are now, between the last two steps.
+            scene.sync_transforms_between(*accumulator / FIXED_DT);
+            player.animate(scene, frame_dt.clamp(0., MAX_FRAME_DT));
             sample.sim_ms = fluid::now() - sim_started;
             let active = player.active_node();
             if let Some(target) = scene.world_transform(player.camera_target_node()) {
@@ -657,9 +666,9 @@ fn run_loop(
         }
       }
 
-      // The ocean's back faces only matter from below the sea surface.
-      let eye_radius = (viewport.eye_position() - Point3::from(Planet::CENTER)).norm();
-      r.set_transparent_back_faces(eye_radius < Planet::RADIUS + 1.0);
+      // Below the waves, the water is drawn from its underside.
+      let underwater = matches!(&*phase, WorldPhase::Playing { planet, .. } if planet.is_underwater(viewport.eye_position()));
+      r.set_transparent_back_faces(underwater);
       r.set_wireframe(wireframe);
       // Playing: the planet's occluder and queue (set in the match arms above
       // for the builder and launch).
@@ -670,6 +679,7 @@ fn run_loop(
       r.set_occluder(occluder);
       // Shadows reach farther the higher the camera: 1.5 km on the ground, the
       // whole visible disc from orbit (where the nearest ground is far away).
+      let eye_radius = (viewport.eye_position() - Point3::from(Planet::CENTER)).norm();
       let altitude = (eye_radius - Planet::RADIUS).max(0.0);
       r.set_shadow_range(
         (0.6 * altitude - 100.0).max(0.1),

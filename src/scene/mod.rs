@@ -11,7 +11,7 @@ pub use group::Group;
 use std::collections::HashMap;
 
 use crate::lights::Light;
-use crate::renderer::Mesh;
+use crate::renderer::{blend_rotations, Mesh};
 use nalgebra::{vector, Isometry3, Point3, Similarity3, Vector3};
 use rapier3d::{
   dynamics::RigidBodyHandle,
@@ -76,6 +76,11 @@ pub struct Scene {
   ccd_solver: CCDSolver,
   /// Rapier: spatial queries (raycasts).
   query_pipeline: QueryPipeline,
+  /// Colliders were added or removed since [`Self::query_pipeline`] was built.
+  queries_stale: bool,
+  /// Each body's pose at the end of the last two physics steps, older first,
+  /// for drawing between them; see [`Scene::sync_transforms_between`].
+  step_poses: HashMap<RigidBodyHandle, (Isometry3<f32>, Isometry3<f32>)>,
 }
 
 impl Default for Scene {
@@ -106,6 +111,8 @@ impl Scene {
       multibody_joint_set: MultibodyJointSet::new(),
       ccd_solver: CCDSolver::new(),
       query_pipeline: QueryPipeline::new(),
+      queries_stale: false,
+      step_poses: HashMap::new(),
     }
   }
 
@@ -202,6 +209,7 @@ impl Scene {
       self.r_handles.insert(name.clone(), handle);
     }
     if let Some(handle) = c_handle {
+      self.queries_stale = true;
       self.c_handles.insert(name.clone(), handle);
     }
 
@@ -222,8 +230,34 @@ impl Scene {
       }
     }
     let group = self.take_node_recursive(id)?;
-    self.query_pipeline.update(&self.collider_set);
     Some(group)
+  }
+
+  /// Rebuilds the raycast tree if colliders came or went since the last
+  /// physics step. It covers every collider, so call this once after a batch
+  /// of changes. Until then raycasts miss new colliders and skip removed ones.
+  pub fn refresh_queries(&mut self) {
+    if self.queries_stale {
+      self.rebuild_queries();
+    }
+  }
+
+  /// Brings the raycast tree up to date after a physics step. Only colliders on
+  /// bodies can have moved; the hundreds of terrain ones haven't, so unless
+  /// some came or went it's enough to move those few within the tree.
+  fn update_queries(&mut self) {
+    if self.queries_stale {
+      self.rebuild_queries();
+      return;
+    }
+    let moved: Vec<ColliderHandle> =
+      self.rigid_body_set.iter().flat_map(|(_, body)| body.colliders().iter().copied()).collect();
+    self.query_pipeline.update_incremental(&self.collider_set, &moved, &[], true);
+  }
+
+  fn rebuild_queries(&mut self) {
+    self.query_pipeline.update(&self.collider_set);
+    self.queries_stale = false;
   }
 
   /// Recursively extracts node `id` and its children into a [`Group`].
@@ -233,6 +267,7 @@ impl Scene {
     let mesh = self.meshes.remove(id);
     let light = self.lights.remove(id);
     let mut collider = self.c_handles.remove(id).and_then(|h| {
+      self.queries_stale = true;
       self
         .collider_set
         .remove(h, &mut self.island_manager, &mut self.rigid_body_set, false)
@@ -324,15 +359,35 @@ impl Scene {
     depth
   }
 
-  /// Copies rigid body positions back into node transforms.
-  /// Parents are processed before children so nested bodies stay correct.
+  /// Copies rigid body positions back into node transforms, e.g. after
+  /// placing a body by hand.
   pub fn sync_transforms(&mut self) {
+    self.step_poses.clear();
+    self.sync_transforms_between(1.);
+  }
+
+  /// Copies rigid body poses into node transforms, `alpha` of the way from
+  /// the previous physics step (0) to the latest (1). Physics runs at a fixed
+  /// rate and frames don't: drawing the latest step as it is would show some
+  /// steps for two frames and skip others, which looks like stuttering.
+  /// Parents are processed before children so nested bodies stay correct.
+  pub fn sync_transforms_between(&mut self, alpha: f32) {
     let mut ids: Vec<String> = self.r_handles.keys().cloned().collect();
     ids.sort_by_key(|id| self.depth(id));
 
     for id in ids {
-      let Some(body) = self.r_handles.get(&id).and_then(|h| self.rigid_body_set.get(*h)) else {
+      let Some(&handle) = self.r_handles.get(&id) else {
         continue;
+      };
+      let Some(body) = self.rigid_body_set.get(handle) else {
+        continue;
+      };
+      let pose = match self.step_poses.get(&handle) {
+        Some((previous, _)) if alpha < 1. => Isometry3::from_parts(
+          previous.translation.vector.lerp(body.translation(), alpha).into(),
+          blend_rotations(&previous.rotation, body.rotation(), alpha),
+        ),
+        _ => *body.position(),
       };
       let parent_world = self
         .nodes
@@ -342,13 +397,14 @@ impl Scene {
         .unwrap_or_else(Similarity3::identity);
       let local_scale = self.transforms.get(&id).map(|t| t.scaling()).unwrap_or(1.);
       let world =
-        Similarity3::from_isometry(*body.position(), parent_world.scaling() * local_scale);
+        Similarity3::from_isometry(pose, parent_world.scaling() * local_scale);
       self.transforms.insert(id, parent_world.inverse() * world);
     }
   }
 
   /// Advances the physics simulation by one step (zero gravity).
-  /// Call [`Scene::sync_transforms`] afterwards to update the scene graph.
+  /// Call [`Scene::sync_transforms`] or [`Scene::sync_transforms_between`]
+  /// afterwards to update the scene graph.
   pub fn physics(&mut self) {
     self.physics_pipeline.step(
       &vector![0., 0., 0.],
@@ -365,7 +421,13 @@ impl Scene {
       &(),
       &(),
     );
-    self.query_pipeline.update(&self.collider_set);
+    let last = std::mem::take(&mut self.step_poses);
+    for (handle, body) in self.rigid_body_set.iter() {
+      let now = *body.position();
+      let previous = last.get(&handle).map_or(now, |(_, pose)| *pose);
+      self.step_poses.insert(handle, (previous, now));
+    }
+    self.update_queries();
   }
 
   /// Sets node `key`'s transform relative to its parent (meshes follow at the
@@ -398,7 +460,7 @@ impl Scene {
         collider.set_position(pose);
       }
     }
-    self.query_pipeline.update(&self.collider_set);
+    self.rebuild_queries();
   }
 
   /// Whether node `key` exists.
@@ -451,6 +513,25 @@ impl Scene {
       .any(|pair| pair.has_any_active_contact)
   }
 
+  /// Unit normals of the surfaces touching node `key`'s collider, pointing at it.
+  pub fn contact_normals(&self, key: &str) -> Vec<Vector3<f32>> {
+    let Some(&handle) = self.c_handles.get(key) else {
+      return Vec::new();
+    };
+    self
+      .narrow_phase
+      .contact_pairs_with(handle)
+      .flat_map(|pair| {
+        let sign = if pair.collider1 == handle { -1. } else { 1. };
+        pair
+          .manifolds
+          .iter()
+          .filter(|m| !m.data.solver_contacts.is_empty())
+          .map(move |m| m.data.normal * sign)
+      })
+      .collect()
+  }
+
   /// Casts a ray from `origin` along `direction` up to `max_distance`,
   /// ignoring `exclude_node`'s collider. Returns the hit distance along
   /// `direction`, if any.
@@ -477,6 +558,33 @@ impl Scene {
         filter,
       )
       .map(|(_, toi)| toi)
+  }
+
+  /// The surface hit by a ray from `origin` along unit `direction` within
+  /// `max_distance`, ignoring `exclude_node`'s collider: its distance and its
+  /// unit normal, turned to face the ray.
+  pub fn cast_ray_to_surface(
+    &self,
+    origin: Point3<f32>,
+    direction: Vector3<f32>,
+    max_distance: f32,
+    exclude_node: Option<&str>,
+  ) -> Option<(f32, Vector3<f32>)> {
+    let filter = match exclude_node.and_then(|id| self.c_handles.get(id).copied()) {
+      Some(handle) => QueryFilter::default().exclude_collider(handle),
+      None => QueryFilter::default(),
+    };
+    let (_, hit) = self.query_pipeline.cast_ray_and_get_normal(
+      &self.rigid_body_set,
+      &self.collider_set,
+      &Ray::new(origin, direction),
+      max_distance,
+      true,
+      filter,
+    )?;
+    let normal = hit.normal.try_normalize(1e-6)?;
+    let facing = if normal.dot(&direction) > 0. { -normal } else { normal };
+    Some((hit.time_of_impact, facing))
   }
 
   /// Sweeps a sphere of `radius` from `origin` along unit `direction` up to
@@ -508,5 +616,63 @@ impl Scene {
         filter,
       )
       .map(|(_, hit)| hit.time_of_impact)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use rapier3d::prelude::{ColliderBuilder, RigidBodyBuilder};
+
+  #[test]
+  fn raycasts_follow_moving_bodies_among_static_colliders() {
+    let mut scene = Scene::new();
+    let tile = |i: i32| Group::new(format!("tile{i}")).with_collider(ColliderBuilder::cuboid(0.5, 0.5, 0.5).translation(vector![i as f32, -0.5, 0.]).build());
+    for i in -60..60 {
+      scene.add_group(tile(i)).unwrap();
+    }
+    let body = RigidBodyBuilder::dynamic().translation(vector![-50., 1.5, 0.]).linvel(vector![20., 0., 0.]).build();
+    scene.add_group(Group::new("a").with_body(body).with_collider(ColliderBuilder::ball(0.4).build())).unwrap();
+    for step in 0..240 {
+      if step == 100 {
+        scene.take_group("tile7");
+      }
+      if step == 160 {
+        scene.add_group(tile(7)).unwrap();
+      }
+      scene.physics();
+      let x = scene.get_body("a").unwrap().translation().x;
+      let down = |scene: &Scene, x: f32, skip| scene.cast_ray(Point3::new(x, 5., 0.), -Vector3::y(), 20., skip);
+      let hit = down(&scene, x, None).expect("the ball");
+      assert!((hit - 3.1).abs() < 1e-2, "step {step}: ball at {x}, hit {hit}");
+      assert!((down(&scene, x, Some("a")).expect("the tile below") - 5.).abs() < 1e-3);
+      let there = down(&scene, 7., Some("a")).is_some();
+      assert_eq!(there, !(100..160).contains(&step), "step {step}");
+    }
+  }
+
+  #[test]
+  fn drawing_between_steps_moves_evenly() {
+    let mut scene = Scene::new();
+    let body = RigidBodyBuilder::dynamic().linvel(vector![6., 0., 0.]).additional_mass(1.).build();
+    scene.add_group(Group::new("a").with_body(body)).unwrap();
+    let x = |scene: &Scene| scene.world_transform("a").unwrap().isometry.translation.x;
+    scene.physics();
+    scene.physics();
+    let drawn: Vec<f32> = [0., 0.25, 0.5, 1.]
+      .into_iter()
+      .map(|alpha| {
+        scene.sync_transforms_between(alpha);
+        x(&scene)
+      })
+      .collect();
+    for (got, want) in drawn.iter().zip([0.1, 0.125, 0.15, 0.2]) {
+      assert!((got - want).abs() < 1e-4, "{drawn:?}");
+    }
+    // A body placed by hand is drawn there, not slid to it.
+    scene.get_body_mut("a").unwrap().set_translation(vector![50., 0., 0.], true);
+    scene.sync_transforms();
+    scene.sync_transforms_between(0.3);
+    assert_eq!(x(&scene), 50.);
   }
 }

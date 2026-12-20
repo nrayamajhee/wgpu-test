@@ -44,6 +44,16 @@ rendering (hundreds of wasm-to-JavaScript calls per frame, each validated by
 the browser) and uploading new patches while the camera moves. Those are what
 the renderer and the worker pipeline are built to cut.
 
+That only holds for optimized code. Without optimization each vector operation
+is a chain of function calls, and the same frame takes six times as long: on
+foot 12.7 ms, with frames up to 34 ms whenever a new patch arrived, which
+showed as hiccups while walking. So `[profile.dev]` in `Cargo.toml`, which
+`trunk serve` builds, optimizes lightly (and dependencies fully).
+
+Two things keep a physics step from searching every terrain collider: the
+raycast tree only moves the bodies within it (`Scene::update_queries`), and
+swept collision is only on for bodies going fast enough to need it.
+
 ## Who does what
 
 ```text

@@ -1,26 +1,20 @@
-# glTF Assets
+# 3D model credits
 
-## Car Concept
+## Space Shuttle Discovery
 
-**Source:** https://github.khronos.org/glTF-Assets/model/CarConcept
+**File:** `Space Shuttle Discovery.glb`
 
-**Author:** Eric Chadwick
+"[Discovery Space Shuttle](https://sketchfab.com/3d-models/discovery-space-shuttle-23c579b845e841c9b6c6d59bd5725bb6)"
+by [rsatenza](https://sketchfab.com/rsatenza) on Sketchfab, licensed under
+[Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/).
 
-**Description:** Concept car with Khronos logos and material variants. Showcases
-Clearcoat, Emissive, Iridescence, Transmission, Variants, Texture Transform,
-Draco, and KTX extensions.
+**Changes:** the file is as downloaded. The game scales it to the real
+shuttle's length (37.2 m) when it loads.
 
-**License:** [Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/legalcode)
+## Soldier
 
-> You are free to share and adapt this asset for any purpose, provided appropriate
-> credit is given to the author and source.
+**File:** `Soldier.glb`
 
-## Woman 01
-
-**File:** `woman_01.glb`, exported from Blender (`Woman_01.blend`, only the
-`Woman_01` object) as glTF Binary with its textures embedded as JPEG: base
-color, metallic-roughness (combined by the exporter) and normal, each
-downscaled from 8192/4096 px to 2048 px. A static mesh (no skeleton or
-animations) used as the player character.
-
-**Source and license:** not recorded yet.
+From the [three.js examples](https://threejs.org/examples/#webgl_animation_skinning_blending),
+which credit it to [mixamo.com](https://www.mixamo.com). Adobe's Mixamo terms
+apply.

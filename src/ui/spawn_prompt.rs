@@ -10,8 +10,8 @@ use crate::ui::{button, AppState};
 
 /// Prompt shown while choosing where the shuttle spawns
 /// ([`AppState::choosing_spawn`]): a hint at the top (drag to turn the planet
-/// under the shuttle), and **Confirm Spawn Point** at the bottom (or Return). The button is there because
-/// the mouse isn't captured by the player controls yet.
+/// under the shuttle), and **Confirm Spawn Point** at the bottom (or
+/// the Enter key). The button is there because the mouse isn't captured by the player controls yet.
 pub struct SpawnPrompt;
 
 impl SpawnPrompt {
@@ -29,7 +29,12 @@ impl SpawnPrompt {
           class:hidden={ move || !hide.choosing_spawn() }
         {
           p class="select-none text-center text-lg font-medium text-white [text-shadow:0_1px_8px_rgba(0,0,0,0.6)]" {
-            "Drag to turn the planet under the shuttle. Press Return to confirm the spawn point."
+            "Drag to turn the planet under the shuttle. Press "
+            kbd class="mx-1 inline-flex items-center gap-1 rounded-ui border border-glass-border bg-glass px-2 py-0.5 font-sans text-base" {
+              span { "↵" }
+              "Enter"
+            }
+            " to confirm the spawn point."
           }
           span class="pointer-events-auto" { { confirm } }
         }

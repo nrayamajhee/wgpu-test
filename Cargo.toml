@@ -39,7 +39,9 @@ version = "0.3.69"
 features = [
   "Performance",
   "Navigator",
+  "AnimationTimeline",
   "Document",
+  "DocumentTimeline",
   "Window",
   "HtmlCanvasElement",
   "HtmlImageElement",
@@ -89,6 +91,10 @@ features = [
   "GpuTextureViewDimension",
   "GpuTextureDimension",
   "GpuCommandBuffer",
+  "GpuComputePassEncoder",
+  "GpuComputePipeline",
+  "GpuComputePipelineDescriptor",
+  "GpuProgrammableStage",
   "GpuCanvasAlphaMode",
   "GpuRenderPassDepthStencilAttachment",
   "GpuRenderPassDescriptor",
@@ -134,3 +140,11 @@ features = [
   "EventTarget",
   "Storage"
 ]
+
+# `trunk serve` builds this profile. Unoptimized, the vector math in physics and
+# level of detail takes most of a frame, and walking stutters.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
