@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use fluid::{listen, ListenerOptions};
 use fluid_macro::html;
-use gloo_utils::{body, document};
+use gloo_utils::{body, document, window};
 use web_sys::{Element, Event};
 
 /// Inline SVG icon markup (24×24 stroke icons drawn in `currentColor`).
@@ -31,6 +31,10 @@ pub mod icons {
   pub const DICE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="9" r="0.6" fill="currentColor"/><circle cx="15" cy="15" r="0.6" fill="currentColor"/><circle cx="15" cy="9" r="0.6" fill="currentColor"/><circle cx="9" cy="15" r="0.6" fill="currentColor"/><circle cx="12" cy="12" r="0.6" fill="currentColor"/></svg>"#;
   /// A triangle mesh: wireframe view off (outline only).
   pub const WIREFRAME: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M12 3.5L21 19.5H3z"/><path d="M7.5 11.5h9M12 19.5L7.5 11.5M12 19.5l4.5-8"/></svg>"#;
+  /// A ball on the ground: ambient occlusion view off.
+  pub const OCCLUSION: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" class="h-4 w-4" aria-hidden="true"><circle cx="12" cy="10.5" r="7"/><path d="M3 20.5h18"/></svg>"#;
+  /// The same ball, shaded toward the ground: ambient occlusion view on.
+  pub const OCCLUSION_ON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" class="h-4 w-4" aria-hidden="true"><circle cx="12" cy="10.5" r="7"/><path d="M5 10.5a7 7 0 0 0 14 0z" fill="currentColor" fill-opacity="0.6" stroke="none"/><path d="M3 20.5h18"/></svg>"#;
   /// The same mesh, filled: wireframe view on.
   pub const WIREFRAME_ON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M12 3.5L21 19.5H3z" fill="currentColor" fill-opacity="0.35"/><path d="M7.5 11.5h9M12 19.5L7.5 11.5M12 19.5l4.5-8"/></svg>"#;
   /// Downward chevron (an open accordion; turned to point right when closed).
@@ -51,7 +55,7 @@ fn popup_element() -> Option<Element> {
     }
     let el = document().create_element("div").ok()?;
     el.set_class_name(
-      "pointer-events-none fixed z-[60] hidden -translate-x-1/2 -translate-y-full whitespace-nowrap rounded-[var(--radius-ui)] border border-white/15 bg-black/80 px-2 py-1 text-xs font-semibold text-white shadow-lg backdrop-blur-[10px]",
+      "pointer-events-none fixed z-[60] hidden whitespace-nowrap rounded-[var(--radius-ui)] border border-white/15 bg-black/80 px-2 py-1 text-xs font-semibold text-white shadow-lg backdrop-blur-[10px]",
     );
     let _ = el.set_attribute("role", "tooltip");
     body().append_child(&el).ok()?;
@@ -60,20 +64,32 @@ fn popup_element() -> Option<Element> {
   })
 }
 
-/// Shows the shared popup with `text`, centered just above `target`.
+/// Where (left, top) a popup of `size` goes for the box `[left, top, width,
+/// height]` in a window of `window`: centered above it, or below it if there's no
+/// room, and never past the window's edges.
+fn popup_place([left, top, width, height]: [f64; 4], size: (f64, f64), window: (f64, f64)) -> (f64, f64) {
+  /// Distance (px) from the box, and at least this much from the window's edges.
+  const GAP: f64 = 6.;
+  let x = (left + (width - size.0) / 2.).min(window.0 - size.0 - GAP).max(GAP);
+  let above = top - GAP - size.1;
+  let y = if above >= GAP { above } else { top + height + GAP };
+  (x, y)
+}
+
+/// Shows the shared popup with `text` by `target` (see [`popup_place`]). Its size
+/// depends on the text, so it's measured once shown, before the browser paints it.
 fn show_popup(target: &Element, text: &str) {
   let Some(el) = popup_element() else { return };
   let rect = target.get_bounding_client_rect();
   el.set_text_content(Some(text));
-  let _ = el.set_attribute(
-    "style",
-    &format!(
-      "left: {}px; top: {}px;",
-      rect.left() + rect.width() * 0.5,
-      rect.top() - 6.0
-    ),
-  );
+  // At the corner, where the window's edge can't squeeze it.
+  let _ = el.set_attribute("style", "left: 0; top: 0;");
   let _ = el.class_list().remove_1("hidden");
+  let own = el.get_bounding_client_rect();
+  let side = |side: Result<wasm_bindgen::JsValue, _>| side.ok().and_then(|s| s.as_f64()).unwrap_or(f64::MAX);
+  let screen = (side(window().inner_width()), side(window().inner_height()));
+  let (x, y) = popup_place([rect.left(), rect.top(), rect.width(), rect.height()], (own.width(), own.height()), screen);
+  let _ = el.set_attribute("style", &format!("left: {x}px; top: {y}px;"));
 }
 
 /// Hides the shared popup.
@@ -85,8 +101,8 @@ fn hide_popup() {
   });
 }
 
-/// Attaches a floating text popup (tooltip) to `target`: shown above it on hover
-/// or keyboard focus, hidden on leave, blur, press, or click.
+/// Attaches a floating text popup (tooltip) to `target`: shown above it (below, at
+/// the top of the window) on hover or keyboard focus, hidden on leave, blur, press, or click.
 ///
 /// Register it before `target`'s own click action (see [`icon_button`]): an
 /// action that removes `target` (deleting a save row) also drops its later
@@ -215,63 +231,50 @@ pub fn link_button(label: impl Into<String>, href: &str) -> Element {
   }
 }
 
-/// Sleek two-option segmented toggle control (for example `[Smooth] [Flat]`).
+/// Segmented toggle control (for example `[Smooth] [Flat]`): one button per
+/// `(label, value)` of `options`, side by side and equally wide, of which one is
+/// pressed.
 ///
-/// Renders two side-by-side `<button type="button">` segments inside a dark
-/// translucent pill container with `role="group"` and reactive `aria-pressed`
-/// state. Clicking the left segment invokes `on_change(false)` and clicking
-/// the right segment invokes `on_change(true)`; active styling reactively
-/// follows any `fluid` signals read by `is_on` (including preset loads and
-/// resets).
-pub fn toggle(
+/// Clicking a segment invokes `on_change` with its value. The pressed one is
+/// that of `selected`, and follows any `fluid` signals it reads (including preset
+/// loads and resets).
+pub fn toggle<T: Copy + PartialEq + 'static>(
   aria_label: &str,
-  off_label: &str,
-  on_label: &str,
-  is_on: impl Fn() -> bool + 'static,
-  on_change: impl Fn(bool) + 'static,
+  options: &[(&str, T)],
+  selected: impl Fn() -> T + 'static,
+  on_change: impl Fn(T) + 'static,
 ) -> Element {
-  let is_on = Rc::new(is_on);
+  let selected = Rc::new(selected);
   let on_change = Rc::new(on_change);
-
-  let off_active = is_on.clone();
-  let off_inactive = is_on.clone();
-  let off_pressed = is_on.clone();
-  let set_off = on_change.clone();
-
-  let on_active = is_on.clone();
-  let on_inactive = is_on.clone();
-  let on_pressed = is_on;
-  let set_on = on_change;
-
-  let off_text = off_label.to_owned();
-  let on_text = on_label.to_owned();
-
+  let segment = |&(label, value): &(&str, T)| {
+    let is_on = {
+      let selected = selected.clone();
+      move || selected() == value
+    };
+    let (active, inactive, pressed) = (is_on.clone(), is_on.clone(), is_on);
+    let on_change = on_change.clone();
+    let label = label.to_owned();
+    html! {
+      button
+        type="button"
+        class="rounded-[4px] border px-2.5 py-1.5 text-xs font-semibold leading-none backdrop-blur-none transition-colors active:translate-y-0"
+        class:"border-white/25 bg-white/25 text-white shadow-sm hover:bg-white/30"={ move || active() }
+        class:"border-transparent bg-transparent text-white/65 hover:bg-white/10 hover:text-white/90"={ move || !inactive() }
+        aria-pressed={ move || if pressed() { "true" } else { "false" } }
+        @click={ move |_| on_change(value) }
+      {
+        { label }
+      }
+    }
+  };
+  let segments: Vec<Element> = options.iter().map(segment).collect();
   html! {
     div
       role="group"
       aria-label={ aria_label }
-      class="grid grid-cols-2 gap-1 rounded-[var(--radius-ui)] border border-white/15 bg-black/25 p-0.5"
+      class="grid auto-cols-fr grid-flow-col gap-1 rounded-[var(--radius-ui)] border border-white/15 bg-black/25 p-0.5"
     {
-      button
-        type="button"
-        class="rounded-[4px] border px-2.5 py-1.5 text-xs font-semibold leading-none backdrop-blur-none transition-colors active:translate-y-0"
-        class:"border-white/25 bg-white/25 text-white shadow-sm hover:bg-white/30"={ move || !off_active() }
-        class:"border-transparent bg-transparent text-white/65 hover:bg-white/10 hover:text-white/90"={ move || off_inactive() }
-        aria-pressed={ move || if !off_pressed() { "true" } else { "false" } }
-        @click={ move |_| set_off(false) }
-      {
-        { off_text }
-      }
-      button
-        type="button"
-        class="rounded-[4px] border px-2.5 py-1.5 text-xs font-semibold leading-none backdrop-blur-none transition-colors active:translate-y-0"
-        class:"border-white/25 bg-white/25 text-white shadow-sm hover:bg-white/30"={ move || on_active() }
-        class:"border-transparent bg-transparent text-white/65 hover:bg-white/10 hover:text-white/90"={ move || !on_inactive() }
-        aria-pressed={ move || if on_pressed() { "true" } else { "false" } }
-        @click={ move |_| set_on(true) }
-      {
-        { on_text }
-      }
+      { segments }
     }
   }
 }
@@ -323,5 +326,23 @@ pub fn section(title: &str, children: Vec<Element>) -> Element {
       }
       { children }
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn popups_stay_on_screen() {
+    let window = (1000., 600.);
+    let size = (120., 24.);
+    let button = |x: f64, y: f64| [x, y, 32., 32.];
+    // Centered above, where there's room.
+    assert_eq!(popup_place(button(500., 300.), size, window), (456., 270.));
+    // Below at the top, and pushed in at the sides.
+    assert_eq!(popup_place(button(500., 16.), size, window), (456., 54.));
+    assert_eq!(popup_place(button(960., 16.), size, window).0, 1000. - 120. - 6.);
+    assert_eq!(popup_place(button(2., 300.), size, window).0, 6.);
   }
 }

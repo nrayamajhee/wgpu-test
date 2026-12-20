@@ -23,9 +23,9 @@ use web_sys::{
 use crate::ui::{
   accordion, breadcrumb, button, card_stack, icon_button, icons, section, toggle,
   toggle_icon_button, two_state_button,
-  AppState,
+  AppState, BuilderTab,
 };
-use crate::world::{LodOutlook, LodParams, BumpParams, NoiseParams, Planet, PlanetParams, SkyParams, TerrainParams, WaterParams};
+use crate::world::{Biomes, ClimateBiome, Finish, TectonicParams, LodOutlook, LodParams, BumpParams, NoiseParams, Planet, PlanetParams, SkyParams};
 
 /// `localStorage` key storing the map of saved worlds (`name -> PlanetParams`).
 const WORLDS_STORAGE_KEY: &str = "world.saves";
@@ -107,7 +107,7 @@ pub struct WorldGeneratorState {
   lod: Rc<Signal<LodParams>>,
   /// The air, and where the sun stands.
   sky: Rc<Signal<SkyParams>>,
-  /// Where the camera is (world), whose local time the Atmosphere card shows.
+  /// Where the camera is (world), whose local time the Atmosphere tab shows.
   view_place: Rc<Signal<[f32; 3]>>,
   /// Saved worlds (`name -> PlanetParams`, water and land together).
   worlds: Rc<Signal<BTreeMap<String, PlanetParams>>>,
@@ -120,6 +120,10 @@ pub struct WorldGeneratorState {
   hide_water_in_terrain: Rc<Signal<bool>>,
   show_plates_debug: Rc<Signal<bool>>,
   show_wireframe: Rc<Signal<bool>>,
+  /// The same while the LOD tab is open, which starts with it on.
+  show_lod_wireframe: Rc<Signal<bool>>,
+  /// Whether surfaces show their ambient occlusion alone.
+  show_occlusion: Rc<Signal<bool>>,
   launch_requested: Cell<bool>,
   seed_nonce: Cell<u32>,
   id_nonce: Cell<u32>,
@@ -171,6 +175,8 @@ impl WorldGeneratorState {
       hide_water_in_terrain: ctx.create_signal(false),
       show_plates_debug: ctx.create_signal(false),
       show_wireframe: ctx.create_signal(false),
+      show_lod_wireframe: ctx.create_signal(true),
+      show_occlusion: ctx.create_signal(false),
       launch_requested: Cell::new(false),
       seed_nonce: Cell::new(1),
       id_nonce: Cell::new(0),
@@ -330,7 +336,7 @@ impl WorldGeneratorState {
   pub fn move_sun(&self, dt: f32, hours_per_second: f32) {
     let mut sky = self.sky.cloned();
     sky.advance(dt);
-    sky.sun_hours = (sky.sun_hours + hours_per_second * dt).rem_euclid(24.);
+    sky.pass(hours_per_second * dt);
     if sky != self.sky.cloned() {
       self.sky.set(sky);
     }
@@ -341,7 +347,7 @@ impl WorldGeneratorState {
     self.sky().local_time(self.view_place.cloned().into())
   }
 
-  /// Tells the Atmosphere card where the camera is.
+  /// Tells the Atmosphere tab where the camera is.
   pub fn set_view_place(&self, place: nalgebra::Vector3<f32>) {
     if self.view_place.cloned() != <[f32; 3]>::from(place) {
       self.view_place.set(place.into());
@@ -479,22 +485,46 @@ impl WorldGeneratorState {
   }
 
   /// Whether every triangle edge is drawn over the scene (a debug view, in
-  /// any mode), e.g. to see the terrain's level of detail.
-  pub fn show_wireframe(&self) -> bool {
-    self.show_wireframe.value()
+  /// any mode), e.g. to see the terrain's level of detail. The LOD tab
+  /// (`in_lod`) has its own switch, so it leaves the other as it was.
+  pub fn show_wireframe(&self, in_lod: bool) -> bool {
+    self.wireframe_switch(in_lod).value()
   }
 
-  /// Toggles the wireframe overlay.
-  pub fn toggle_wireframe(&self) {
-    self.show_wireframe.update(|shown| *shown = !*shown);
+  /// Toggles the wireframe overlay, as [`Self::show_wireframe`].
+  pub fn toggle_wireframe(&self, in_lod: bool) {
+    self.wireframe_switch(in_lod).update(|shown| *shown = !*shown);
   }
 
-  /// Restores every land and water setting to its default.
-  pub fn reset(&self) {
-    self.update(|p| {
-      p.water = WaterParams::default();
-      p.terrain = TerrainParams::default();
-    });
+  fn wireframe_switch(&self, in_lod: bool) -> &Signal<bool> {
+    if in_lod { &self.show_lod_wireframe } else { &self.show_wireframe }
+  }
+
+  /// Gets ready for another tab: the LOD tab always opens with the wireframe on.
+  pub fn change_tab(&self) {
+    self.show_lod_wireframe.set_if_changed(true);
+  }
+
+  /// Whether surfaces show how much of their surroundings they see, in place of
+  /// color and light (a debug view, in any mode).
+  pub fn show_occlusion(&self) -> bool {
+    self.show_occlusion.value()
+  }
+
+  /// Toggles the ambient occlusion view.
+  pub fn toggle_occlusion(&self) {
+    self.show_occlusion.update(|shown| *shown = !*shown);
+  }
+
+  /// Restores the settings on `tab` to their defaults, and no others.
+  pub fn reset(&self, tab: BuilderTab) {
+    match tab {
+      BuilderTab::Planet => self.update(|p| *p = with_biomes_of(PlanetParams::default(), p)),
+      BuilderTab::Biomes => self.update(|p| *p = with_biomes_of(p.clone(), &PlanetParams::default())),
+      BuilderTab::Lod => self.update_lod(|l| *l = LodParams::default()),
+      BuilderTab::Atmosphere => self.update_sky(|s| *s = SkyParams::default()),
+      BuilderTab::Moon => {}
+    }
   }
 
   /// Requests a launch into full gameplay with the current settings, saving
@@ -535,6 +565,27 @@ impl WorldGeneratorState {
   pub fn take_launch_request(&self) -> bool {
     self.launch_requested.replace(false)
   }
+}
+
+/// `planet` with the settings on the Biomes tab taken from `other`: the climate,
+/// where the biomes lie and their colors. How rough and metallic each biome is
+/// belongs to the Planet tab.
+fn with_biomes_of(mut planet: PlanetParams, other: &PlanetParams) -> PlanetParams {
+  planet.climate = other.climate.clone();
+  let (land, from) = (&mut planet.terrain, &other.terrain);
+  let mut biomes = from.biomes.clone();
+  for (finish, (_, own)) in biomes.finishes_mut().zip(land.biomes.finishes()) {
+    *finish = Finish { color: finish.color, ..*own };
+  }
+  land.biomes = biomes;
+  land.drainage = from.drainage;
+  land.border_noise = from.border_noise.clone();
+  land.border_strength = from.border_strength;
+  land.band_transition = from.band_transition;
+  land.albedo_enabled = from.albedo_enabled;
+  land.albedo_noise = from.albedo_noise.clone();
+  land.albedo_strength = from.albedo_strength;
+  planet
 }
 
 /// Specification for one numeric range slider in [`WorldGeneratorUI`].
@@ -584,24 +635,53 @@ impl WorldGeneratorUI {
         move |_| on_fullscreen.toggle_fullscreen(),
       );
       // Debug: every triangle edge drawn over the scene, in any mode.
-      let wire_state = state.clone();
-      let on_wire = state.clone();
+      let (wire_state, wire_tab) = (state.clone(), app_state.clone());
+      let (on_wire, on_wire_tab) = (state.clone(), app_state.clone());
       let wireframe_button = toggle_icon_button(
         icons::WIREFRAME,
         icons::WIREFRAME_ON,
         "Wireframe",
-        move || wire_state.show_wireframe(),
-        move |_| on_wire.toggle_wireframe(),
+        move || wire_state.show_wireframe(wire_tab.viewing(BuilderTab::Lod)),
+        move |_| on_wire.toggle_wireframe(on_wire_tab.viewing(BuilderTab::Lod)),
+      );
+      // Debug: ambient occlusion in place of color and light, in any mode.
+      let occlusion_state = state.clone();
+      let on_occlusion = state.clone();
+      let occlusion_button = toggle_icon_button(
+        icons::OCCLUSION,
+        icons::OCCLUSION_ON,
+        "Ambient Occlusion",
+        move || occlusion_state.show_occlusion(),
+        move |_| on_occlusion.toggle_occlusion(),
       );
       let launching = app_state.clone();
       let launching_wire = app_state.clone();
+      let launching_occlusion = app_state.clone();
+      let (tabs_show, tabs_hide) = (app_state.clone(), app_state.clone());
+      let (tab_state, on_tab, on_tab_views) = (app_state.clone(), app_state.clone(), state.clone());
       let top_bar = html! {
         header class="pointer-events-none fixed inset-x-0 top-0 z-30 flex h-16 items-center justify-between px-5" {
           { breadcrumb(app_state) }
+          // What to look at and set, in the middle.
+          div
+            class="pointer-events-auto absolute left-1/2 -translate-x-1/2"
+            class:block={ move || tabs_show.generating() }
+            class:hidden={ move || !tabs_hide.generating() }
+          {
+            {
+              toggle("Show", &BuilderTab::ALL, move || tab_state.tab(), move |tab| {
+                if tab != on_tab.tab() {
+                  on_tab_views.change_tab();
+                  on_tab.open_tab(tab);
+                }
+              })
+            }
+          }
           div class="ml-auto flex items-center gap-3" {
             { fps_element }
             // Buttons appear last: hidden while a world launches.
             span class="pointer-events-auto" class:hidden={ move || launching_wire.launching() } { { wireframe_button } }
+            span class="pointer-events-auto" class:hidden={ move || launching_occlusion.launching() } { { occlusion_button } }
             span class="pointer-events-auto" class:hidden={ move || launching.launching() } { { fullscreen_button } }
           }
         }
@@ -759,13 +839,25 @@ impl WorldGeneratorUI {
       );
 
       // Tier 2: ridged noise inside the boundary mask (bumps and holes).
-      let terrain_ridge_controls = Self::noise_controls(
+      let mut terrain_ridge_controls = Self::noise_controls(
         state,
         NoiseDomain::Planet,
         |p| &p.terrain.tectonics.ridge,
         |p| &mut p.terrain.tectonics.ridge,
       );
-      let terrain_ridges = section("Boundary Noise", terrain_ridge_controls);
+      terrain_ridge_controls.push(Self::slider(
+        state,
+        SliderSpec {
+          label: "Contrast",
+          min: 0.0,
+          max: TectonicParams::MAX_CONTRAST as f64,
+          step: 0.1,
+          decimals: 1,
+          get: |p| p.terrain.tectonics.ridge_contrast as f64,
+          set: |p, v| p.terrain.tectonics.ridge_contrast = v.clamp(0.0, TectonicParams::MAX_CONTRAST as f64) as f32,
+        },
+      ));
+      let terrain_ridges = section("Mountain Noise", terrain_ridge_controls);
 
       // Erosion filter: branching gullies carved into the boundary relief.
       // Strength first, then the gully noise and shaping.
@@ -800,6 +892,18 @@ impl WorldGeneratorUI {
             decimals: 1,
             get: |p| p.terrain.tectonics.erosion.detail as f64,
             set: |p, v| p.terrain.tectonics.erosion.detail = v.clamp(0.5, 3.0) as f32,
+          },
+        ),
+        Self::slider(
+          state,
+          SliderSpec {
+            label: "Gully Weight",
+            min: 0.0,
+            max: 1.0,
+            step: 0.05,
+            decimals: 2,
+            get: |p| p.terrain.tectonics.erosion.gully_weight as f64,
+            set: |p, v| p.terrain.tectonics.erosion.gully_weight = v.clamp(0.0, 1.0) as f32,
           },
         ),
         Self::slider(
@@ -931,7 +1035,57 @@ impl WorldGeneratorUI {
         ),
       );
 
-      let terrain_albedo = section("Albedo", Self::terrain_palette_controls(state));
+      let [temperature, rain, variation] = Self::climate_controls(state);
+      let climate = accordion(
+        "Climate",
+        vec![section("Temperature", temperature), section("Rain and Snow", rain), section("Variation", variation)],
+      );
+      let terrain_climate_biomes = section("Biomes by Climate", Self::climate_biome_controls(state));
+      let mut biome_controls = Self::shape_biome_controls(state);
+      biome_controls.push(Self::slider(
+        state,
+        SliderSpec {
+          label: "Drainage",
+          min: 0.,
+          max: 1.,
+          step: 0.05,
+          decimals: 2,
+          get: |p| p.terrain.drainage as f64,
+          set: |p, v| p.terrain.drainage = v.clamp(0., 1.) as f32,
+        },
+      ));
+      let terrain_biomes = section("Biomes by Shape", biome_controls);
+      let mut border_controls = Self::noise_controls(
+        state,
+        NoiseDomain::Planet,
+        |p| &p.terrain.border_noise,
+        |p| &mut p.terrain.border_noise,
+      );
+      border_controls.insert(0, Self::slider(
+        state,
+        SliderSpec {
+          label: "Wander",
+          min: 0.,
+          max: 1.,
+          step: 0.05,
+          decimals: 2,
+          get: |p| p.terrain.border_strength as f64,
+          set: |p, v| p.terrain.border_strength = v.clamp(0., 1.) as f32,
+        },
+      ));
+      border_controls.insert(1, Self::slider(
+        state,
+        SliderSpec {
+          label: "Blend",
+          min: 0.,
+          max: 30.,
+          step: 0.5,
+          decimals: 1,
+          get: |p| p.terrain.band_transition as f64,
+          set: |p, v| p.terrain.band_transition = v.clamp(0., 30.) as f32,
+        },
+      ));
+      let terrain_borders = section("Biome Borders", border_controls);
 
       let mut terrain_rough_layered = Self::biome_pbr_sliders(
         state,
@@ -1031,29 +1185,48 @@ impl WorldGeneratorUI {
       let form_state = state.clone();
 
       let save_state = state.clone();
-      let reset_state = state.clone();
+      let (reset_state, reset_tab) = (state.clone(), app_state.clone());
       let water_bar_state = state.clone();
       let plates_bar_state = state.clone();
-      let legend_state = state.clone();
+      let (legend_state, legend_tab) = (state.clone(), app_state.clone());
+      let (plates_show, plates_hide) = (app_state.clone(), app_state.clone());
       let primary_click_state = state.clone();
+
+      let [sun_and_moon, air] = Self::sky_cards(state);
+      // Shape on the left, surface on the right; land above water.
+      let left = vec![
+        Self::tab_cards(app_state, BuilderTab::Planet, vec![
+          accordion("Land", vec![terrain_disp, terrain_boundaries, terrain_ridges, terrain_erosion]),
+          accordion("Water", vec![water_disp]),
+        ]),
+        Self::tab_cards(app_state, BuilderTab::Atmosphere, vec![sun_and_moon]),
+        Self::tab_cards(app_state, BuilderTab::Biomes, vec![climate]),
+      ];
+      let right = vec![
+        Self::tab_cards(app_state, BuilderTab::Planet, vec![
+          accordion("Land", vec![terrain_normal, terrain_roughness, terrain_metallic]),
+          accordion("Water", vec![water_normal, water_material]),
+        ]),
+        Self::tab_cards(app_state, BuilderTab::Lod, vec![Self::lod_card(state)]),
+        Self::tab_cards(app_state, BuilderTab::Atmosphere, vec![air]),
+        Self::tab_cards(app_state, BuilderTab::Biomes, vec![
+          accordion("Biomes", vec![terrain_climate_biomes, terrain_biomes, terrain_borders, terrain_albedo_noise]),
+        ]),
+      ];
 
       let ui = html! {
         div
           class="pointer-events-none fixed inset-0 z-20"
-          class:block={ move || overlay_show.generating() }
-          class:hidden={ move || !overlay_hide.generating() }
+          class:block={ move || overlay_show.show_settings() }
+          class:hidden={ move || !overlay_hide.show_settings() }
         {
-          if |legend_state| legend_state.show_plates_debug() {
+          if |legend_state, legend_tab| legend_tab.viewing(BuilderTab::Planet) && legend_state.show_plates_debug() {
             { Self::plates_color_guide() }
           }
-          // Land and water each get their own card, land above water, on
-          // both sides: shape on the left, surface on the right.
-          // Cards show in full; each side's stack scrolls as one.
+          // Each tab has its own cards on both sides. Cards show in full; each
+          // side's stack scrolls as one.
           div class="fixed left-5 top-[72px] bottom-[72px] flex w-[280px] flex-col gap-2.5" {
-            { card_stack(vec![
-              accordion("Land", vec![terrain_disp, terrain_boundaries, terrain_ridges, terrain_erosion]),
-              accordion("Water", vec![water_disp]),
-            ]) }
+            { left }
             div class="min-h-0 flex-1" {}
             // Saved presets (and the save-name form) share one scrollable card.
             div
@@ -1070,22 +1243,14 @@ impl WorldGeneratorUI {
             }
           }
           div class="fixed right-5 top-[72px] bottom-[72px] flex w-[280px] flex-col gap-2.5" {
-            { card_stack(vec![
-              Self::lod_card(state),
-              Self::sky_card(state),
-              accordion(
-                "Land",
-                vec![terrain_albedo, terrain_albedo_noise, terrain_normal, terrain_roughness, terrain_metallic],
-              ),
-              accordion("Water", vec![water_normal, water_material]),
-            ]) }
+            { right }
           }
           div class="fixed inset-x-5 bottom-5 grid grid-cols-[1fr_auto_1fr] items-center gap-2.5 [&_button]:pointer-events-auto" {
             div class="flex justify-start gap-2.5" {
               { button("Save", move |_| save_state.begin_save()) }
             }
             div class="flex justify-center gap-2.5" {
-              { button("Reset", move |_| reset_state.reset()) }
+              { button("Reset", move |_| reset_state.reset(reset_tab.tab())) }
               {
                 let label_state = water_bar_state.clone();
                 let click_state = water_bar_state.clone();
@@ -1099,12 +1264,19 @@ impl WorldGeneratorUI {
               {
                 let label_state = plates_bar_state.clone();
                 let click_state = plates_bar_state.clone();
-                two_state_button(
+                let plates_button = two_state_button(
                   "Show Plates",
                   "Hide Plates",
                   move || label_state.show_plates_debug(),
                   move |_| click_state.toggle_plates_debug(),
-                )
+                );
+                // The plates are the planet's shape: shown on its tab only.
+                html! {
+                  span
+                    class:contents={ move || plates_show.viewing(BuilderTab::Planet) }
+                    class:hidden={ move || !plates_hide.viewing(BuilderTab::Planet) }
+                  { { plates_button } }
+                }
               }
             }
             div class="flex justify-end gap-2.5" {
@@ -1116,6 +1288,20 @@ impl WorldGeneratorUI {
 
       (top_bar, ui)
     })
+  }
+
+  /// One side's `cards` on `tab`, shown while it's open.
+  fn tab_cards(app_state: &Rc<AppState>, tab: BuilderTab, cards: Vec<Element>) -> Element {
+    let (show, hide) = (app_state.clone(), app_state.clone());
+    html! {
+      div
+        class="min-h-0 flex-col"
+        class:flex={ move || show.tab() == tab }
+        class:hidden={ move || hide.tab() != tab }
+      {
+        { card_stack(cards) }
+      }
+    }
   }
 
   /// Renders the on-screen color guide explaining plate interiors and tectonic
@@ -1229,95 +1415,212 @@ impl WorldGeneratorUI {
     }
   }
 
-  /// Display names for the 6 elevation-band biome stops.
-  const BIOME_LABELS: [&'static str; 6] = [
-    "Ocean Deep",
-    "Underwater",
-    "Shoreline",
-    "Green",
-    "Highland",
-    "Snowcap",
-  ];
-
-  /// Six elevation-band biome palette rows (`Label`, altitude `<input type="number">`,
-  /// and `<input type="color">`).
-  fn terrain_palette_controls(state: &Rc<WorldGeneratorState>) -> Vec<Element> {
-    let mut rows = Vec::with_capacity(Self::BIOME_LABELS.len());
-    for (idx, title) in Self::BIOME_LABELS.into_iter().enumerate() {
-      let st_alt = state.clone();
-      let st_alt_sync = state.clone();
-      let st_col = state.clone();
-      let st_col_sync = state.clone();
-
-      let alt_input = html! {
-        input
-          type="number"
-          min="-100"
-          max="100"
-          step="1"
-          title="Elevation (% of displacement strength: -100 to 100)"
-          class="w-20 rounded-[var(--radius-ui)] border border-white/15 bg-black/30 px-2 py-1 text-sm text-white focus:border-white/30 focus:outline-none"
-          @input={ move |e: Event| {
-            let Some(target) = e.target() else { return };
-            let Ok(input) = target.dyn_into::<HtmlInputElement>() else { return };
-            if let Ok(val) = input.value().parse::<f32>() {
-              if val.is_finite() {
-                st_alt.update(|p| p.terrain.palette[idx].altitude = val.clamp(-100., 100.));
-              }
-            }
-          } }
-        {}
-      };
-      if let Ok(alt) = alt_input.clone().dyn_into::<HtmlInputElement>() {
-        create_effect(move || {
-          let val = ((st_alt_sync.params().terrain.palette[idx].altitude as f64) * 1e4).round()
-            / 1e4;
-          let matches = alt
-            .value()
-            .parse::<f64>()
-            .map(|cur| (cur - val).abs() <= 1e-4)
-            .unwrap_or(false);
-          if !matches {
-            alt.set_value(&format!("{val}"));
-          }
-        });
-      }
-
-      let row = html! {
+  /// One row per biome that goes by the shape of the land: its name, where it
+  /// begins (elevation, or steepness for the cliff face) and its color.
+  fn shape_biome_controls(state: &Rc<WorldGeneratorState>) -> Vec<Element> {
+    const ELEVATION: &str = "Begins at this elevation (% of displacement strength, 0 = sea level)";
+    let start = |min, hint, get: fn(&PlanetParams) -> f32, get_mut: fn(&mut PlanetParams) -> &mut f32| {
+      Self::place_input(state, (min, if min < 0. { 100. } else { 90. }), hint, get, get_mut)
+    };
+    let row = |idx: usize, input: Element, unit: &str| {
+      let name = Biomes::SHAPE_NAMES[idx];
+      let color = Self::color_input(state, move |p| p.terrain.biomes.by_shape()[idx].finish.color, move |p, rgb| {
+        p.terrain.biomes.by_shape_mut()[idx].finish.color = rgb;
+      });
+      html! {
         div class="mt-2 flex items-center gap-1.5 text-sm" {
-          span class="flex-1 text-white/90" { { title } }
-          { alt_input }
-          input
-            type="color"
-            prop:value={ move || rgb_to_hex(st_col_sync.params().terrain.palette[idx].color) }
-            @input={ move |e: Event| {
-              let Some(target) = e.target() else { return };
-              let Ok(input) = target.dyn_into::<HtmlInputElement>() else { return };
-              if let Some(rgb) = hex_to_rgb(&input.value()) {
-                st_col.update(|p| p.terrain.palette[idx].color = rgb);
-              }
-            } }
-          {}
+          span class="flex-1 text-white/90" { { name } }
+          { input }
+          span class="w-3 text-white/50" { { unit } }
+          { color }
         }
-      };
-
-      rows.push(row);
-    }
-    rows
+      }
+    };
+    let inland = html! {
+      div class="mt-2 flex items-center gap-1.5 text-sm" {
+        span class="flex-1 text-white/90" { "Inland" }
+        {
+          start(
+            -100.,
+            "The beach ends and the climate's biomes begin at this elevation (% of displacement strength)",
+            |p| p.terrain.biomes.inland,
+            |p| &mut p.terrain.biomes.inland,
+          )
+        }
+        span class="mr-11 w-3 text-white/50" { "%" }
+      }
+    };
+    vec![
+      row(0, start(-100., ELEVATION, |p| p.terrain.biomes.ocean_deep.start, |p| &mut p.terrain.biomes.ocean_deep.start), "%"),
+      row(1, start(-100., ELEVATION, |p| p.terrain.biomes.underwater.start, |p| &mut p.terrain.biomes.underwater.start), "%"),
+      row(2, start(-100., ELEVATION, |p| p.terrain.biomes.shoreline.start, |p| &mut p.terrain.biomes.shoreline.start), "%"),
+      inland,
+      row(
+        3,
+        start(
+          -100.,
+          "Tundra above this elevation (% of displacement strength) is bare rock",
+          |p| p.terrain.biomes.highland.start,
+          |p| &mut p.terrain.biomes.highland.start,
+        ),
+        "%",
+      ),
+      row(
+        4,
+        start(
+          0.,
+          "Covers ground steeper than this, above the sea",
+          |p| p.terrain.biomes.cliff_face.start,
+          |p| &mut p.terrain.biomes.cliff_face.start,
+        ),
+        "°",
+      ),
+    ]
   }
 
-  /// Six per-biome range sliders editing one PBR channel (`roughness` or
-  /// `metallic`) on each [`BiomeStop`](crate::world::BiomeStop).
+  /// One row per biome that goes by climate: its name, the temperature and rain
+  /// it's most at home in, and its color.
+  fn climate_biome_controls(state: &Rc<WorldGeneratorState>) -> Vec<Element> {
+    let heading = html! {
+      div class="mt-2 flex items-center gap-1.5 text-xs text-white/50" {
+        span class="flex-1" { "At home at" }
+        span class="w-14" { "°C" }
+        span class="w-16" { "mm/year" }
+        span class="w-11" {}
+      }
+    };
+    let row = |(idx, name): (usize, &'static str)| {
+      let place = |class, range, hint, get: fn(&ClimateBiome) -> f32, get_mut: fn(&mut ClimateBiome) -> &mut f32| {
+        Self::place_input_sized(
+          state,
+          class,
+          range,
+          hint,
+          move |p| get(p.terrain.biomes.by_climate()[idx]),
+          move |p, v| *get_mut(p.terrain.biomes.by_climate_mut()[idx]) = v,
+        )
+      };
+      let temperature =
+        place("w-14", (-60., 60.), "Yearly mean temperature it's most at home in", |b| b.temperature, |b| &mut b.temperature);
+      let rain =
+        place("w-16", (0., 5_000.), "Rain and snow it's most at home in", |b| b.precipitation, |b| &mut b.precipitation);
+      let color = Self::color_input(state, move |p| p.terrain.biomes.by_climate()[idx].finish.color, move |p, rgb| {
+        p.terrain.biomes.by_climate_mut()[idx].finish.color = rgb;
+      });
+      html! {
+        div class="mt-2 flex items-center gap-1.5 text-sm" {
+          span class="flex-1 text-white/90" { { name } }
+          { temperature }
+          { rain }
+          { color }
+        }
+      }
+    };
+    std::iter::once(heading).chain(Biomes::CLIMATE_NAMES.into_iter().enumerate().map(row)).collect()
+  }
+
+  /// [`Self::place_input_sized`] at the usual width, for a setting that can be
+  /// borrowed.
+  fn place_input(
+    state: &Rc<WorldGeneratorState>,
+    range: (f32, f32),
+    hint: &str,
+    get: fn(&PlanetParams) -> f32,
+    get_mut: fn(&mut PlanetParams) -> &mut f32,
+  ) -> Element {
+    Self::place_input_sized(state, "w-20", range, hint, get, move |p, v| *get_mut(p) = v)
+  }
+
+  /// A number field for where a biome is: no label, `hint` on hover.
+  fn place_input_sized(
+    state: &Rc<WorldGeneratorState>,
+    width: &str,
+    (min, max): (f32, f32),
+    hint: &str,
+    get: impl Fn(&PlanetParams) -> f32 + 'static,
+    set: impl Fn(&mut PlanetParams, f32) + 'static,
+  ) -> Element {
+    let spec = NumberSpec { label: "", min: min as f64, max: max as f64, step: if max > 1_000. { 50. } else { 1. } };
+    // Rounded: an f32 made into an f64 has digits nobody typed.
+    let get = move |p: &PlanetParams| (get(p) as f64 * 1e3).round() / 1e3;
+    let field = Self::number_input(state, spec, get, move |p, v| set(p, (v as f32).clamp(min, max)));
+    field.set_class_name(&field.class_name().replace("w-24", width));
+    let _ = field.set_attribute("title", hint);
+    field
+  }
+
+  /// A color picker for an sRGB setting.
+  fn color_input(
+    state: &Rc<WorldGeneratorState>,
+    get: impl Fn(&PlanetParams) -> [u8; 3] + 'static,
+    set: impl Fn(&mut PlanetParams, [u8; 3]) + 'static,
+  ) -> Element {
+    let (on_set, on_sync) = (state.clone(), state.clone());
+    html! {
+      input
+        type="color"
+        prop:value={ move || rgb_to_hex(get(&on_sync.params())) }
+        @input={ move |e: Event| {
+          let Some(target) = e.target() else { return };
+          let Ok(input) = target.dyn_into::<HtmlInputElement>() else { return };
+          if let Some(rgb) = hex_to_rgb(&input.value()) {
+            on_set.update(|p| set(p, rgb));
+          }
+        } }
+      {}
+    }
+  }
+
+  /// The settings of [`PlanetParams::climate`]: temperature, then rain, then how both
+  /// vary from place to place.
+  fn climate_controls(state: &Rc<WorldGeneratorState>) -> [Vec<Element>; 3] {
+    let slider = |label, (min, max): (f64, f64), step, decimals, get, set| {
+      Self::slider(state, SliderSpec { label, min, max, step, decimals, get, set })
+    };
+    let temperature = vec![
+      slider("Sun Strength", (0.5, 1.5), 0.01, 2, |p| p.climate.sun_strength as f64, |p, v| p.climate.sun_strength = v as f32),
+      slider("Axial Tilt °", (0., 90.), 0.5, 1, |p| p.climate.axial_tilt as f64, |p, v| p.climate.axial_tilt = v as f32),
+      slider("Peaks Colder °C", (0., 100.), 1., 0, |p| p.climate.peak_cooling as f64, |p, v| p.climate.peak_cooling = v as f32),
+      slider("Sea Freezes °C", (-40., 5.), 0.5, 1, |p| p.climate.sea_freezes as f64, |p, v| p.climate.sea_freezes = v as f32),
+    ];
+    let rain = vec![
+      slider("Equator mm", (0., 5_000.), 50., 0, |p| p.climate.equator_rain as f64, |p, v| p.climate.equator_rain = v as f32),
+      slider("Desert Belts mm", (0., 2_000.), 10., 0, |p| p.climate.desert_rain as f64, |p, v| p.climate.desert_rain = v as f32),
+      slider("Desert Latitude °", (5., 80.), 1., 0, |p| p.climate.desert_latitude as f64, |p, v| p.climate.desert_latitude = v as f32),
+      slider("Recovers Within °", (1., 60.), 1., 0, |p| p.climate.recovery as f64, |p, v| p.climate.recovery = v as f32),
+      slider("Beyond mm", (0., 3_000.), 50., 0, |p| p.climate.temperate_rain as f64, |p, v| p.climate.temperate_rain = v as f32),
+    ];
+    let mut variation = vec![
+      slider(
+        "Temperature ±°C",
+        (0., 20.),
+        0.5,
+        1,
+        |p| p.climate.temperature_variation as f64,
+        |p, v| p.climate.temperature_variation = v as f32,
+      ),
+      slider("Rain ±mm", (0., 1_500.), 25., 0, |p| p.climate.rain_variation as f64, |p, v| p.climate.rain_variation = v as f32),
+    ];
+    variation.extend(Self::noise_controls(
+      state,
+      NoiseDomain::Planet,
+      |p| &p.climate.variation,
+      |p| &mut p.climate.variation,
+    ));
+    [temperature, rain, variation]
+  }
+
+  /// One range slider per biome, editing its `roughness` or `metallic`.
   fn biome_pbr_sliders(
     state: &Rc<WorldGeneratorState>,
     min: f64,
     max: f64,
-    get: fn(&crate::world::BiomeStop) -> f64,
-    set: fn(&mut crate::world::BiomeStop, f64),
+    get: fn(&Finish) -> f64,
+    set: fn(&mut Finish, f64),
   ) -> Vec<Element> {
-    let mut rows = Vec::with_capacity(Self::BIOME_LABELS.len());
-    for (idx, label) in Self::BIOME_LABELS.into_iter().enumerate() {
-      rows.push(Self::slider_field(
+    let names = Biomes::SHAPE_NAMES.into_iter().chain(Biomes::CLIMATE_NAMES);
+    let row = |(idx, label)| {
+      Self::slider_field(
         state,
         NumberSpec {
           label,
@@ -1326,11 +1629,15 @@ impl WorldGeneratorUI {
           step: 0.02,
         },
         2,
-        move |p| get(&p.terrain.palette[idx]),
-        move |p, v| set(&mut p.terrain.palette[idx], v),
-      ));
-    }
-    rows
+        move |p| p.terrain.biomes.finishes().nth(idx).map_or(0., |(_, finish)| get(finish)),
+        move |p, v| {
+          if let Some(finish) = p.terrain.biomes.finishes_mut().nth(idx) {
+            set(finish, v);
+          }
+        },
+      )
+    };
+    names.enumerate().map(row).collect()
   }
 
   /// `Enabled: [Off] [On]` toggle row followed by `controls`, which are shown only
@@ -1378,8 +1685,7 @@ impl WorldGeneratorUI {
         span class="text-white/90" { { label } }
         { toggle(
           aria_label,
-          off_label,
-          on_label,
+          &[(off_label, false), (on_label, true)],
           move || get(&st_get.params()),
           move |on| st_set.update(|p| set(p, on)),
         ) }
@@ -1422,8 +1728,7 @@ impl WorldGeneratorUI {
         span class="text-white/90" { "Shading" }
         { toggle(
           aria_label,
-          "Smooth",
-          "Flat",
+          &[("Smooth", false), ("Flat", true)],
           move || get(&st_get.params()),
           move |flat| st_set.update(|p| set(p, flat)),
         ) }
@@ -1727,18 +2032,12 @@ impl WorldGeneratorUI {
         { vec![row("On foot", 6.), row("100 m up", 100.), row("1 km up", 1_000.), row("10 km up", 10_000.)] }
       }
     };
-    let reset_state = state.clone();
-    let reset = html! {
-      div class="mt-2.5 flex" {
-        { button("Reset Detail", move |_| reset_state.update_lod(|l| *l = LodParams::default())) }
-      }
-    };
-    accordion("Level of Detail", vec![section("Spread", spread), section("Triangle Size", vec![outlook, reset])])
+    accordion("Level of Detail", vec![section("Spread", spread), section("Triangle Size", vec![outlook])])
   }
 
-  /// The **Atmosphere** card: the settings of [`SkyParams`]. The time is the
-  /// time under the camera, which is where the player lands.
-  fn sky_card(state: &Rc<WorldGeneratorState>) -> Element {
+  /// The **Sun and Moon** and **Air** cards: the settings of [`SkyParams`]. The time
+  /// is the time under the camera, which is where the player lands.
+  fn sky_cards(state: &Rc<WorldGeneratorState>) -> [Element; 2] {
     let range = |label, (min, max): (f32, f32), step| NumberSpec { label, min: min as f64, max: max as f64, step };
     let (on_label, on_get, on_set) = (state.clone(), state.clone(), state.clone());
     let time = Self::range_row(
@@ -1757,19 +2056,25 @@ impl WorldGeneratorUI {
       |s| s.day_minutes as f64,
       |s, v| s.day_minutes = v as f32,
     );
-    let air = vec![
+    let moon = Self::sky_slider(
+      state,
+      range("Moon", (0., SkyParams::MONTH), 0.01),
+      |s| s.moon_phase().to_owned(),
+      |s| s.moon_days as f64,
+      |s, v| s.moon_days = v.min(SkyParams::MONTH as f64 - 0.01) as f32,
+    );
+    let amount = vec![
       Self::sky_slider(state, range("Height", SkyParams::HEIGHT, 50.), |s| format_distance(s.height as f64), |s| s.height as f64, |s, v| s.height = v as f32),
       Self::sky_slider(state, range("Air", SkyParams::DENSITY, 0.1), |s| format!("{:.1} × Earth", s.density), |s| s.density as f64, |s, v| s.density = v as f32),
+    ];
+    let color = vec![
       Self::sky_slider(state, range("Haze", SkyParams::HAZE, 0.1), |s| format!("{:.1} × clear day", s.haze), |s| s.haze as f64, |s, v| s.haze = v as f32),
       Self::sky_slider(state, range("Sunset Color", SkyParams::SUNSET, 0.05), |s| format!("{:.2} × Earth", s.sunset), |s| s.sunset as f64, |s, v| s.sunset = v as f32),
     ];
-    let reset_state = state.clone();
-    let reset = html! {
-      div class="mt-2.5 flex" {
-        { button("Reset Atmosphere", move |_| reset_state.update_sky(|s| *s = SkyParams::default())) }
-      }
-    };
-    accordion("Atmosphere", vec![section("Sun", vec![time, day]), section("Air", air), section("Defaults", vec![reset])])
+    [
+      accordion("Sun and Moon", vec![section("Sun", vec![time, day]), section("Moon", vec![moon])]),
+      accordion("Air", vec![section("Amount", amount), section("Color", color)]),
+    ]
   }
 
   /// One [`SkyParams`] slider, its value written by `show`.
@@ -1995,7 +2300,7 @@ mod tests {
     state.update(|p| p.water.displacement.seed = defaults.water.displacement.seed + 1);
     assert_ne!(state.params().water.displacement.seed, defaults.water.displacement.seed);
     assert_eq!(state.params().terrain.tectonics.ridge.size, 32.0);
-    state.reset();
+    state.reset(BuilderTab::Planet);
     assert_eq!(state.params(), defaults);
     assert!(state.load_world("Earth"));
     assert_eq!(state.params().water.roughness, 0.25);
@@ -2005,9 +2310,17 @@ mod tests {
     assert!(!state.show_plates_debug());
     state.toggle_plates_debug();
     assert!(state.show_plates_debug());
-    assert!(!state.show_wireframe());
-    state.toggle_wireframe();
-    assert!(state.show_wireframe());
+    // The LOD tab opens with the wireframe on, whatever it is elsewhere.
+    assert!(!state.show_wireframe(false) && state.show_wireframe(true));
+    state.toggle_wireframe(true);
+    assert!(!state.show_wireframe(false) && !state.show_wireframe(true));
+    state.change_tab();
+    assert!(!state.show_wireframe(false) && state.show_wireframe(true));
+    state.toggle_wireframe(false);
+    assert!(state.show_wireframe(false));
+    assert!(!state.show_occlusion());
+    state.toggle_occlusion();
+    assert!(state.show_occlusion());
 
     // Launching an unchanged world reuses it; a changed one is saved fresh.
     assert_eq!(state.last_world(), None);
@@ -2024,7 +2337,7 @@ mod tests {
     assert_eq!(state.worlds()["Earth"].water.alpha, defaults.water.alpha, "Earth untouched");
 
     // The menu launches a world by name.
-    state.reset();
+    state.reset(BuilderTab::Planet);
     assert!(state.launch_world("Earth"));
     assert!(state.take_launch_request());
     assert_eq!(state.params().water.roughness, 0.25);
@@ -2035,6 +2348,57 @@ mod tests {
     assert_eq!(state.active_world(), None);
     assert_eq!(state.last_world(), None);
     assert!(!state.delete_world("Earth"));
+  }
+
+  #[test]
+  fn reset_keeps_to_its_own_tab() {
+    let ctx = Context::new();
+    let state = WorldGeneratorState::new(&ctx);
+    let defaults = PlanetParams::default();
+    let planet = |p: &mut PlanetParams| {
+      p.terrain.displacement_amp *= 2.;
+      p.terrain.roughness_layered = !p.terrain.roughness_layered;
+      p.terrain.biomes.desert.finish.roughness = 0.123;
+      p.terrain.biomes.highland.finish.metallic = 0.321;
+      p.water.alpha = 0.5;
+    };
+    let biomes = |p: &mut PlanetParams| {
+      p.climate.axial_tilt += 10.;
+      p.terrain.biomes.desert.finish.color = [1, 2, 3];
+      p.terrain.biomes.highland.start += 5.;
+      p.terrain.biomes.tundra.temperature += 5.;
+      p.terrain.biomes.inland += 1.;
+      p.terrain.drainage += 0.1;
+      p.terrain.border_strength += 0.1;
+      p.terrain.border_noise.seed += 1;
+      p.terrain.band_transition += 1.;
+      p.terrain.albedo_enabled = !p.terrain.albedo_enabled;
+      p.terrain.albedo_noise.seed += 1;
+      p.terrain.albedo_strength += 0.1;
+    };
+    let with = |changes: &[&dyn Fn(&mut PlanetParams)]| {
+      let mut p = defaults.clone();
+      changes.iter().for_each(|change| change(&mut p));
+      p
+    };
+    let all = with(&[&planet, &biomes]);
+    for (tab, left) in [
+      (BuilderTab::Planet, with(&[&biomes])),
+      (BuilderTab::Biomes, with(&[&planet])),
+      (BuilderTab::Lod, all.clone()),
+      (BuilderTab::Atmosphere, all.clone()),
+      (BuilderTab::Moon, all.clone()),
+    ] {
+      state.update(|p| *p = all.clone());
+      state.update_lod(|l| l.detail += 1.);
+      state.update_sky(|s| s.haze += 1.);
+      state.reset(tab);
+      assert!(state.params() == left, "{tab:?}");
+      assert_eq!(state.lod() == LodParams::default(), tab == BuilderTab::Lod, "{tab:?}");
+      assert_eq!(state.sky() == SkyParams::default(), tab == BuilderTab::Atmosphere, "{tab:?}");
+      state.reset(BuilderTab::Lod);
+      state.reset(BuilderTab::Atmosphere);
+    }
   }
 
   #[test]

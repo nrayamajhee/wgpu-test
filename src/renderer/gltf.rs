@@ -32,8 +32,10 @@ impl Geometry {
   /// - Only embedded buffers/images; external URIs load as empty.
   /// - One UV set per primitive (the base color texture's, else the normal
   ///   map's, else `TEXCOORD_0`).
-  /// - Sampler settings and `alphaMode` are ignored (textures repeat, and
-  ///   everything is opaque).
+  /// - Sampler settings are ignored (textures repeat).
+  /// - `alphaMode` `BLEND` is drawn like `MASK`, with one cutoff for both:
+  ///   see-through texels are left out, the rest is opaque
+  ///   ([`Material::double_sided`]).
   ///
   /// # Errors
   /// If the data isn't valid glTF.
@@ -277,6 +279,7 @@ fn load_primitive(primitive: &gltf::Primitive<'_>, sources: &Sources) -> Option<
   if let Some(t) = gltf_material.emissive_texture() {
     material = material.with_emissive_texture(texture(t.texture().source().index()));
   }
+  material.double_sided = gltf_material.alpha_mode() != gltf::material::AlphaMode::Opaque;
   let [r, g, b] = gltf_material.emissive_factor();
   material = material.with_emissive(Color::rgb(r, g, b));
   Some((geometry, material))

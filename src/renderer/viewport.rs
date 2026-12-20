@@ -32,6 +32,10 @@ pub struct Viewport {
   /// Minimum distance terrain-collision zoom-in will pull to; if the surface is
   /// closer than this, the camera stops zooming in and may dip below the surface.
   collision_min_distance: f32,
+  /// See [`Viewport::lock_axis`].
+  axis_limit: Option<f32>,
+  /// See [`Viewport::set_surface`].
+  surface_radius: f32,
   /// Size the projection was built for; see [`Viewport::fit`].
   size: (u32, u32),
 }
@@ -39,8 +43,10 @@ pub struct Viewport {
 impl Viewport {
   /// Vertical field of view: 72°.
   const FOV: f32 = PI * 0.4;
+  /// Most the view turns (radians) for each pixel dragged.
+  const ORBIT_RATE: f32 = 0.002;
   /// Near clip plane distance in metres (far plane is at infinity via Reversed-Z).
-  const NEAR: f32 = 0.1;
+  pub(super) const NEAR: f32 = 0.1;
   /// Radius of the sphere swept for camera terrain-collision avoidance,
   /// keeping the near plane well clear of the ground surface.
   const COLLISION_RADIUS: f32 = 0.45;
@@ -79,23 +85,72 @@ impl Viewport {
       min_distance: 0.,
       max_distance: f32::INFINITY,
       collision_min_distance: Self::DEFAULT_COLLISION_MIN_DISTANCE,
+      axis_limit: None,
+      surface_radius: 0.,
       size,
     }
   }
 
-  /// Tracks `target`'s position and aligns the orbit frame's up axis (`+Y`)
-  /// with `target`'s up axis via minimal-twist parallel transport (ignoring
-  /// target yaw so turning/flipping the character doesn't spin the camera).
-  pub fn follow(&mut self, target: Isometry3<f32>) {
-    self.target.translation = target.translation;
+  /// Moves the orbit center to `target` and aligns the orbit frame's up axis
+  /// (`+Y`) with `up`, the way away from the planet there, by the smallest turn
+  /// (parallel transport). How the target itself is turned doesn't matter: the
+  /// camera neither spins with a character nor rolls with the shuttle.
+  pub fn follow(&mut self, target: Vector3<f32>, up: Vector3<f32>) {
+    self.target.translation = target.into();
     let current_up = self.target.rotation * Vector3::y();
-    let desired_up = target.rotation * Vector3::y();
+    let desired_up = up;
     if let Some(delta) = UnitQuaternion::rotation_between(&current_up, &desired_up) {
       self.target.rotation = delta * self.target.rotation;
     } else if current_up.dot(&desired_up) < 0. {
       let axis = Unit::new_normalize(self.target.rotation * Vector3::x());
       self.target.rotation = UnitQuaternion::from_axis_angle(&axis, PI) * self.target.rotation;
     }
+  }
+
+  /// Keeps the target's up axis up: the camera looks at most `limit` radians up or
+  /// down, so it can't pass over the zenith (or a planet's pole) and end up upside
+  /// down, nor tilt sideways. `None` frees it: it then turns about its own axes,
+  /// like a trackball, and no direction is special.
+  pub fn lock_axis(&mut self, limit: Option<f32>) {
+    self.axis_limit = limit;
+  }
+
+  /// Says the target is a ball of `radius` metres, whose ground should move with
+  /// the cursor when dragged from close up. 0 for anything else.
+  pub fn set_surface(&mut self, radius: f32) {
+    self.surface_radius = radius;
+  }
+
+  /// Which way is up for the target, in the world.
+  pub fn up_axis(&self) -> Vector3<f32> {
+    self.target.rotation * Vector3::y()
+  }
+
+  /// Where the camera looks, as angles (radians) in the target's frame: around
+  /// its up axis, and above the horizon.
+  pub fn angles(&self) -> (f32, f32) {
+    self.angles_of(self.forward())
+  }
+
+  /// The [angles](Self::angles) of the world direction `d`.
+  pub fn angles_of(&self, d: Vector3<f32>) -> (f32, f32) {
+    let d = self.target.rotation.inverse() * d.normalize();
+    (f32::atan2(-d.x, -d.z), d.y.clamp(-1., 1.).asin())
+  }
+
+  /// Looks at the target from where the camera's [angles](Self::angles) are
+  /// `around` and `elevation`, from as far as now.
+  pub fn set_angles(&mut self, around: f32, elevation: f32) {
+    let looking = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), around)
+      * UnitQuaternion::from_axis_angle(&Vector3::x_axis(), elevation);
+    self.view.rotation = looking.inverse();
+  }
+
+  /// Turns the whole camera, orbit center and all, about the world-space point
+  /// `center`, e.g. along with a world turned the same way.
+  pub fn turn_about(&mut self, center: Point3<f32>, turn: UnitQuaternion<f32>) {
+    let offset = self.target.translation.vector - center.coords;
+    self.target = Isometry3::from_parts((center.coords + turn * offset).into(), turn * self.target.rotation);
   }
 
   /// World-to-camera rotation (combines target orientation and orbit rotation).
@@ -150,8 +205,8 @@ impl Viewport {
     self.collision_min_distance = distance;
   }
 
-  /// Re-centers the orbit on `center` with a world-up frame and the default
-  /// viewing angle, restoring default terrain-collision behavior (used when
+  /// Re-centers the orbit on `center` with a world-up frame, unlocked, and the
+  /// default viewing angle, restoring default terrain-collision behavior (used when
   /// returning from gameplay to the World Builder). Keeps the current distance
   /// limits; set them afterwards as needed.
   pub fn reset_orbit(&mut self, center: Point3<f32>) {
@@ -159,14 +214,8 @@ impl Viewport {
     let eye: Point3<f32> = [0., 1.8, 5.].into();
     self.view = Isometry3::look_at_rh(&eye, &Point3::origin(), &Vector3::y());
     self.collision_min_distance = Self::DEFAULT_COLLISION_MIN_DISTANCE;
-    self.clamp_distance();
-  }
-
-  /// Returns to the default viewing angle (slightly above and behind the
-  /// target, in the target's frame) at the current distance.
-  pub fn reset_view_angle(&mut self) {
-    let eye: Point3<f32> = [0., 1.8, 5.].into();
-    self.view = Isometry3::look_at_rh(&eye, &Point3::origin(), &Vector3::y());
+    self.axis_limit = None;
+    self.surface_radius = 0.;
     self.clamp_distance();
   }
 
@@ -178,7 +227,7 @@ impl Viewport {
     }
     let (dx, dy) = input.mouse_delta();
     if dx != 0 || dy != 0 {
-      self.orbit(dx, dy);
+      self.orbit_by(dx as f32, dy as f32);
     }
     let wheel = input.wheel();
     if wheel != 0. {
@@ -186,14 +235,34 @@ impl Viewport {
     }
   }
 
-  /// Directly orbits by pixel-equivalent deltas `(dx, dy)` (e.g. preview drag or auto-spin).
+  /// Orbits by a drag of `(dx, dy)` pixels: what's under the cursor follows it.
+  /// With the [axis locked](Self::lock_axis), `dx` turns around the target's up axis
+  /// and `dy` goes over it, up to the limit. Else both turn about the camera's own.
   pub fn orbit_by(&mut self, dx: f32, dy: f32) {
-    let pitch = dy * 0.002;
-    let yaw = dx * 0.002;
-    let axis = Unit::new_normalize(self.view.rotation.conjugate() * Vector3::x());
-    let q_ver = UnitQuaternion::from_axis_angle(&axis, pitch);
-    let q_hor = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), yaw);
-    self.view.rotation *= q_ver * q_hor;
+    let (yaw_rate, pitch_rate) = self.orbit_rates();
+    let (yaw, pitch) = (dx * yaw_rate, dy * pitch_rate);
+    if let Some(limit) = self.axis_limit {
+      let (around, elevation) = self.angles();
+      // Pitching lowers the gaze.
+      self.set_angles(around - yaw, (elevation - pitch).clamp(-limit, limit));
+    } else {
+      let turn = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), pitch)
+        * UnitQuaternion::from_axis_angle(&Vector3::y_axis(), yaw);
+      self.view.rotation = UnitQuaternion::new_normalize((turn * self.view.rotation).into_inner());
+    }
+  }
+
+  /// Radians per pixel around the target and over it. Close above a
+  /// [surface](Self::set_surface) the ground moves with the cursor, not faster.
+  fn orbit_rates(&self) -> (f32, f32) {
+    if self.surface_radius <= 0. {
+      return (Self::ORBIT_RATE, Self::ORBIT_RATE);
+    }
+    let height = (self.desired_distance - self.surface_radius).max(1.);
+    let rate = self.metres_per_pixel(height) / self.surface_radius;
+    // Near the poles of a locked axis it takes a larger turn to move the ground as far.
+    let across = if self.axis_limit.is_some() { self.angles().1.cos().max(1e-3) } else { 1. };
+    ((rate / across).min(Self::ORBIT_RATE), rate.min(Self::ORBIT_RATE))
   }
 
   /// Scales the orbit distance by `exp(amount)` (`> 0` out, `< 0` in),
@@ -253,17 +322,6 @@ impl Viewport {
     self.set_effective_distance(effective);
   }
 
-  /// Orbits by mouse movement in pixels: `dy` pitches about the camera's
-  /// X axis, `dx` yaws about the target's up (`+Y`) axis.
-  fn orbit(&mut self, dx: i32, dy: i32) {
-    let pitch = dy as f32 * 0.002;
-    let yaw = dx as f32 * 0.002;
-    let axis = Unit::new_normalize(self.view.rotation.conjugate() * Vector3::x());
-    let q_ver = UnitQuaternion::from_axis_angle(&axis, pitch);
-    let q_hor = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), yaw);
-    self.view.rotation *= q_ver * q_hor;
-  }
-
   /// World-space length covered by one screen pixel at `distance` from the eye.
   pub fn metres_per_pixel(&self, distance: f32) -> f32 {
     distance * 2.0 * (Self::FOV * 0.5).tan() / self.size.1.max(1) as f32
@@ -279,11 +337,13 @@ impl Viewport {
     self.target.translation.vector.into()
   }
 
-  /// Places the eye at `eye` looking at `look_at` with `up` roughly up,
-  /// orbiting `look_at` with a world-aligned frame.
+  /// Places the eye at `eye` looking at `look_at`, orbiting it with `up` as the
+  /// target's up axis.
   pub fn set_look_at(&mut self, eye: Point3<f32>, look_at: Point3<f32>, up: Vector3<f32>) {
     self.target = Isometry3::translation(look_at.x, look_at.y, look_at.z);
-    self.view = Isometry3::look_at_rh(&Point3::from(eye - look_at), &Point3::origin(), &up);
+    self.follow(look_at.coords, up.normalize());
+    let offset = self.target.rotation.inverse() * (eye - look_at);
+    self.view = Isometry3::look_at_rh(&Point3::from(offset), &Point3::origin(), &Vector3::y());
     self.desired_distance = (eye - look_at).norm();
   }
 
@@ -394,11 +454,9 @@ impl ViewportFlight {
 }
 
 #[cfg(test)]
-mod tests {
-  use super::*;
-  use nalgebra::Translation3;
-
-  fn test_viewport() -> Viewport {
+impl Viewport {
+  /// A viewport without a canvas.
+  pub(crate) fn for_tests() -> Self {
     let target = Isometry3::identity();
     let size = (800, 600);
     let proj = Viewport::projection(size);
@@ -412,8 +470,19 @@ mod tests {
       min_distance: 0.,
       max_distance: f32::INFINITY,
       collision_min_distance: Viewport::DEFAULT_COLLISION_MIN_DISTANCE,
+      axis_limit: None,
+      surface_radius: 0.,
       size,
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn test_viewport() -> Viewport {
+    Viewport::for_tests()
   }
 
   #[test]
@@ -456,37 +525,119 @@ mod tests {
     );
   }
 
-  #[test]
-  fn follow_tracks_target_up_without_spinning_on_target_yaw() {
-    let mut vp = test_viewport();
-    // Tilt target so its up (+Y) points along +X (equator of the planet).
-    let tilt = UnitQuaternion::rotation_between(&Vector3::y(), &Vector3::x()).unwrap();
-    vp.follow(Isometry3::from_parts(Translation3::new(100., 0., 0.), tilt));
-
-    // Camera's screen-up in world space should now match +X.
-    let cam_up = vp.camera_rotation().inverse() * Vector3::y();
-    assert!((cam_up - Vector3::x()).norm() < 1e-5, "expected cam_up +X, got {cam_up:?}");
-
-    // Flipping the target 180° around its own up (+X) should not spin the camera.
-    let forward_before = vp.forward();
-    let flipped = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), PI) * tilt;
-    vp.follow(Isometry3::from_parts(Translation3::new(100., 0., 0.), flipped));
-    assert!(
-      (vp.forward() - forward_before).norm() < 1e-5,
-      "camera should not spin when target yaws"
-    );
+  /// The camera's up and how far the gaze is above the horizon (radians).
+  fn pose(vp: &Viewport, up: Vector3<f32>) -> (f32, f32) {
+    (vp.up().dot(&up), vp.forward().dot(&up).clamp(-1., 1.).asin())
   }
 
   #[test]
-  fn orbit_yaws_around_target_up() {
+  fn follow_matches_up_by_the_smallest_turn() {
     let mut vp = test_viewport();
-    let tilt = UnitQuaternion::rotation_between(&Vector3::y(), &Vector3::x()).unwrap();
-    vp.follow(Isometry3::from_parts(Translation3::new(100., 0., 0.), tilt));
+    let (forward, right) = (vp.forward(), vp.right());
+    // Up points along +X, as on the equator of the planet.
+    vp.follow(Vector3::new(100., 0., 0.), Vector3::x());
+    assert!((vp.up() - Vector3::x()).norm() < 1e-5, "{:?}", vp.up());
+    assert!((vp.forward() - forward).norm() < 1e-5, "no spin: {:?}", vp.forward());
+    assert!((vp.right() - right).norm() > 1.);
+    // And straight to the opposite side.
+    vp.follow(Vector3::new(-100., 0., 0.), -Vector3::x());
+    assert!((vp.up() + Vector3::x()).norm() < 1e-5, "{:?}", vp.up());
+  }
 
-    vp.orbit(500, 0);
-    // Pure horizontal orbit must keep camera up aligned with target up (+X).
-    let cam_up = vp.camera_rotation().inverse() * Vector3::y();
-    assert!((cam_up - Vector3::x()).norm() < 1e-5, "orbit tilted cam_up to {cam_up:?}");
+  #[test]
+  fn dragging_sideways_keeps_up_up() {
+    let mut vp = test_viewport();
+    vp.lock_axis(Some(1.5));
+    vp.follow(Vector3::new(100., 0., 0.), Vector3::x());
+    vp.orbit_by(500., 0.);
+    assert!((vp.up() - Vector3::x()).norm() < 1e-5, "{:?}", vp.up());
+  }
+
+  #[test]
+  fn a_locked_axis_stops_short_of_the_zenith_and_stays_level() {
+    const LIMIT: f32 = PI * 85. / 180.;
+    for up in [Vector3::y(), Vector3::x(), -Vector3::y(), Vector3::new(0.3, -0.8, 0.5).normalize()] {
+      let mut vp = test_viewport();
+      vp.lock_axis(Some(LIMIT));
+      vp.follow(up * 100., up);
+      // Straight on past the top, in one go and bit by bit, then past the bottom.
+      for (drag, steps, sign) in [(5_000., 1, -1.), (30., 300, -1.), (-5_000., 1, 1.), (-30., 300, 1.)] {
+        for _ in 0..steps {
+          vp.orbit_by(17., drag);
+          let (upright, elevation) = pose(&vp, up);
+          assert!(upright > 0.08, "never upside down: {upright}");
+          assert!(elevation.abs() < LIMIT + 1e-3, "{elevation}");
+          assert!(vp.right().dot(&up).abs() < 1e-4, "level");
+        }
+        let (_, elevation) = pose(&vp, up);
+        assert!((elevation - sign * LIMIT).abs() < 1e-2, "{elevation}");
+      }
+      // It comes straight back from the end.
+      vp.orbit_by(0., 100.);
+      assert!((pose(&vp, up).1 - LIMIT + 0.2).abs() < 1e-2);
+    }
+  }
+
+  #[test]
+  fn a_free_camera_goes_over_the_top_and_turns_alike_everywhere() {
+    let mut vp = test_viewport();
+    vp.orbit_by(0., 1_000.);
+    assert!(vp.up().y < 0.);
+    // Over the pole and upside down too, a drag moves the view the way it went.
+    for _ in 0..200 {
+      let (right, up, eye) = (vp.right(), vp.up(), vp.eye_position());
+      let mut sideways = vp.clone();
+      sideways.orbit_by(10., 0.);
+      let moved = (sideways.eye_position() - eye).normalize();
+      assert!(moved.dot(&right) < -0.99, "{moved:?}");
+      vp.orbit_by(0., 20.);
+      let moved = (vp.eye_position() - eye).normalize();
+      assert!(moved.dot(&up) > 0.99, "{moved:?}");
+      assert!((vp.right() - right).norm() < 1e-3, "no spin");
+    }
+  }
+
+  #[test]
+  fn looking_at_something_makes_up_its_axis() {
+    let (mut vp, up) = (test_viewport(), Vector3::new(0.3, 0.5, -0.8).normalize());
+    let (eye, center) = (Point3::new(3., 20., 5.), Point3::new(1., -2., 0.));
+    vp.set_look_at(eye, center, up);
+    assert!((vp.eye_position() - eye).norm() < 1e-3 && (vp.up_axis() - up).norm() < 1e-5);
+    assert!(vp.forward().angle(&(center - eye)) < 1e-3 && vp.right().dot(&up).abs() < 1e-5);
+  }
+
+  #[test]
+  fn the_ground_follows_the_cursor_from_close_up() {
+    let radius = 6_000.;
+    let views = [(200., 0.), (200., 1.2), (3_000., -0.5)].into_iter().flat_map(|(h, l)| [(h, l, None), (h, l, Some(1.5))]);
+    for (height, latitude, limit) in views {
+      let mut vp = test_viewport();
+      vp.reset_orbit(Point3::origin());
+      vp.set_surface(radius);
+      let (s, c) = f32::sin_cos(latitude);
+      vp.set_look_at(Point3::new(0., s, c) * (radius + height), Point3::origin(), Vector3::y());
+      vp.lock_axis(limit);
+      for drag in [(10., 0.), (0., 10.)] {
+        let mut moved = vp.clone();
+        moved.orbit_by(drag.0, drag.1);
+        let metres = (vp.eye_position().coords.normalize() - moved.eye_position().coords.normalize()).norm() * radius;
+        let cursor = 10. * vp.metres_per_pixel(height);
+        assert!((metres / cursor - 1.).abs() < 0.02, "{height} m up: {metres} m for {cursor} m");
+      }
+    }
+  }
+
+  #[test]
+  fn turning_the_camera_with_the_world_keeps_the_picture() {
+    let mut vp = test_viewport();
+    let center = Point3::new(0., -50., 0.);
+    vp.follow(Vector3::new(3., 40., 8.), Vector3::new(0.2, 1., 0.1).normalize());
+    let turn = UnitQuaternion::from_euler_angles(0.4, 2., -0.7);
+    let thing = Point3::new(4., 38., 1.);
+    let on_screen = |vp: &Viewport, p: Point3<f32>| vp.view_proj().transform_point(&p);
+    let before = on_screen(&vp, thing);
+    vp.turn_about(center, turn);
+    assert!((on_screen(&vp, center + turn * (thing - center)) - before).norm() < 1e-3);
   }
 
   #[test]
@@ -505,8 +656,8 @@ mod tests {
 
     let mut vp = test_viewport();
     // Place target at y = 3.0 above the ground and pitch camera down so ray hits ground.
-    vp.follow(Isometry3::translation(0., 3., 0.));
-    vp.orbit(0, -300); // pitch down: eye goes below target toward ground
+    vp.follow(Vector3::new(0., 3., 0.), Vector3::y());
+    vp.orbit_by(0., -300.); // pitch down: eye goes below target toward ground
     vp.resolve_collision(&scene, None);
 
     let dist = vp.view.translation.vector.norm();
@@ -519,7 +670,7 @@ mod tests {
 
     // Move target very close to ground (y = 0.5) so hit distance < collision_min_distance:
     // camera must stop zooming in at collision_min_distance (allowing it below ground).
-    vp.follow(Isometry3::translation(0., 0.5, 0.));
+    vp.follow(Vector3::new(0., 0.5, 0.), Vector3::y());
     vp.resolve_collision(&scene, None);
     let clamped_dist = vp.view.translation.vector.norm();
     assert!(

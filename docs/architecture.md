@@ -49,9 +49,9 @@ stateDiagram-v2
 
 Launching runs asynchronously with status lines over the scene. It keeps the
 same planet without rebuilding it and loads the player and shuttle, which
-hovers above the zenith. The camera flies from orbit down to the shuttle, the
-player turns the planet under it like a trackball to pick the spawn point, and
-confirming switches the planet to gameplay tuning (colliders, gameplay split
+hovers straight below the camera. The camera flies from orbit down to the
+shuttle, the player orbits the planet, with the shuttle following below, to
+pick the spawn point, and confirming switches the planet to gameplay tuning (colliders, gameplay split
 rule), sets the shuttle down on that spot with the player on foot beside it,
 and starts the simulation. Choosing **Create** while paused tears the game down and rebuilds
 the preview from the same settings, so you can edit the world and relaunch it.
@@ -94,8 +94,11 @@ where the camera faces.
 
 ## The planet sits below the origin
 
-The planet's center is placed 10,010 m below the origin, so its north pole
-sits just under `(0, 0, 0)` and play starts there. Floats are most precise near
-zero, and a 32-bit float has about 1 mm of resolution at 10 km. Keeping the action near the origin avoids
+The planet's center is placed 6,388 m below the origin, so its north pole
+sits just under `(0, 0, 0)`. Play always starts there: when you confirm a spawn point
+elsewhere, the whole world (planet, sun, moon, stars, shuttle and camera) is
+turned about the planet's center in one go to bring that point to the top. Nothing
+changes on screen. Floats are most precise near
+zero, and a 32-bit float has about 0.5 mm of resolution at 6.4 km. Keeping the action near the origin avoids
 visible jitter. This same precision limit also caps how fine the shader's
 bump detail can get (see [Rendering](rendering.md)).

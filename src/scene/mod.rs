@@ -484,6 +484,11 @@ impl Scene {
     Some(world)
   }
 
+  /// Mutable light of node `key`, e.g. to change its strength.
+  pub fn light_mut(&mut self, key: &str) -> Option<&mut Light> {
+    self.lights.get_mut(key)
+  }
+
   /// Mutable mesh of node `key`, e.g. to change its color.
   pub fn get_mesh_mut(&mut self, key: &str) -> Option<&mut Mesh> {
     self.meshes.get_mut(key)
@@ -574,6 +579,28 @@ impl Scene {
       Some(handle) => QueryFilter::default().exclude_collider(handle),
       None => QueryFilter::default(),
     };
+    self.cast_ray_filtered(origin, direction, max_distance, filter)
+  }
+
+  /// As [`Self::cast_ray_to_surface`], but only the terrain or anything else that
+  /// can't move.
+  pub fn cast_ray_to_fixed(
+    &self,
+    origin: Point3<f32>,
+    direction: Vector3<f32>,
+    max_distance: f32,
+  ) -> Option<(f32, Vector3<f32>)> {
+    self.cast_ray_filtered(origin, direction, max_distance, QueryFilter::only_fixed())
+  }
+
+  /// The surface hit by a ray, of the colliders that pass `filter`.
+  fn cast_ray_filtered(
+    &self,
+    origin: Point3<f32>,
+    direction: Vector3<f32>,
+    max_distance: f32,
+    filter: QueryFilter,
+  ) -> Option<(f32, Vector3<f32>)> {
     let (_, hit) = self.query_pipeline.cast_ray_and_get_normal(
       &self.rigid_body_set,
       &self.collider_set,

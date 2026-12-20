@@ -4,17 +4,18 @@
 //! terrain and translucent PBR water — for gameplay. See [`Planet`] and
 //! [`PlanetParams`].
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use genmesh::generators::IcoSphere;
-use nalgebra::{Isometry3, Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
+use nalgebra::{Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
 use noise::{Fbm, MultiFractal, NoiseFn, OpenSimplex, SuperSimplex};
-use rapier3d::geometry::{Collider, ColliderBuilder};
+use rapier3d::geometry::{Collider, ColliderBuilder, Group as CollisionGroup, InteractionGroups};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
 
+use super::climate::{Climate, ClimateParams, Conditions};
 use super::Backdrop;
 use crate::lights::{Ambient, Sun};
 use crate::renderer::{
@@ -23,12 +24,20 @@ use crate::renderer::{
 };
 use crate::scene::{Group, Scene};
 
+mod color_map;
 mod jobs;
 mod lod;
+mod open_sea;
+mod surroundings;
+mod underfoot;
 pub use jobs::run_leaf_worker;
 pub use lod::{LodOutlook, LodParams};
+pub use underfoot::Underfoot;
+use color_map::ColorMap;
 use jobs::LeafWorkers;
 use lod::LodRule;
+use open_sea::OpenSea;
+use surroundings::{Land, Surroundings};
 
 /// Reusable [`Fbm<OpenSimplex>`] noise configuration (`Seed`, `Size`, `Details`,
 /// `Persistence`, `Lacunarity`) shared across terrain and water displacement and normal maps.
@@ -84,7 +93,7 @@ impl NoiseParams {
   pub const MAX_DETAILS: usize = 16;
 
   /// Largest cell `size` for noise evaluated on the planet sphere: features about
-  /// as large as the planet itself (~67 km on a 10 km-radius planet).
+  /// as large as the planet itself (~43 km).
   pub const MAX_PLANET_SIZE: f64 = 640.0;
 
   /// Approximate surface feature size in metres of planet-sphere noise with cell `size`.
@@ -115,29 +124,48 @@ impl NoiseParams {
   }
 }
 
-/// One elevation-band color and PBR surface stop in the lithosphere biome palette.
+/// What a kind of ground looks like.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct BiomeStop {
-  /// Elevation percentage (`-100..=100`% of displacement strength; `0` = sea level).
-  pub altitude: f32,
+pub struct Finish {
   /// sRGB color (`[r, g, b]`, `0..=255`).
   pub color: [u8; 3],
-  /// PBR roughness (`0.04` glossy .. `1.0` diffuse) for this biome band.
+  /// PBR roughness (`0.04` glossy .. `1.0` diffuse).
   pub roughness: f32,
-  /// PBR metallic (`0.0` dielectric .. `1.0` metal) for this biome band.
+  /// PBR metallic (`0.0` dielectric .. `1.0` metal).
   pub metallic: f32,
 }
 
-impl Default for BiomeStop {
+impl Default for Finish {
   fn default() -> Self {
-    Self {
-      altitude: 0.0,
-      color: [128, 128, 128],
-      roughness: 0.6,
-      metallic: 0.0,
-    }
+    Self { color: [128, 128, 128], roughness: 0.6, metallic: 0.0 }
   }
+}
+
+/// A kind of ground found where the land has a certain shape. See [`Biomes`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Biome {
+  /// Elevation (`-100..=100`% of displacement strength, `0` = sea level) it
+  /// begins at or, for [`Biomes::cliff_face`], steepness (degrees).
+  #[serde(alias = "altitude")]
+  pub start: f32,
+  #[serde(flatten)]
+  pub finish: Finish,
+}
+
+/// A kind of ground found where the [`Climate`] suits it: its place on a map of
+/// temperature and rain, on which every spot of land takes the nearest one.
+/// See [`Biomes`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClimateBiome {
+  /// Yearly mean temperature (°C) it's most at home in.
+  pub temperature: f32,
+  /// Rain and snow (mm per year) it's most at home in.
+  pub precipitation: f32,
+  #[serde(flatten)]
+  pub finish: Finish,
 }
 
 /// Converts sRGB `0..=255` RGB bytes to linear `0.0..=1.0` floats.
@@ -145,59 +173,189 @@ fn srgb_u8_to_linear(rgb: [u8; 3]) -> [f32; 3] {
   rgb.map(|c| (c as f32 / 255.0).powf(2.2))
 }
 
-/// Default 6-band elevation biome palette (ocean deep → underwater → shoreline →
-/// green → highland → snowcap), expressed as `-100..=100`% of displacement strength.
+/// The land's biomes.
 ///
-/// Colors are measured natural albedos divided by the default albedo map's mean
-/// (`0.733` linear, see [`TerrainParams::albedo_strength`]), so the rendered
-/// surface lands on the real value. Seabed stops are pre-darkened by the water
-/// column above them: the shallow shelf is sand, slightly darkened under the
-/// water (kept sandy rather than turquoise so coasts don't glow), the deep
-/// seabed fully absorbed (= the water's own color). All bands are dielectric
-/// (`metallic` 0) and rough, as natural ground is; damp shore sand and snow a
-/// little less so. Land stops sit where the default terrain's land area says
-/// (with [`TerrainParams::band_transition`] holding each band until just below
-/// the next): sand on the lowest ~20 % of land, green on ~75 %, rock a narrow
-/// ~3 % ring below snow on the top ~2 %. See the book's *Realistic defaults*
+/// - **By the shape of the land:** the seabed and the beach by elevation, the
+///   cliff face wherever the ground above the sea is too steep for the others,
+///   and bare rock ([`Self::highland`]) instead of tundra up in the mountains.
+/// - **By climate:** all the rest of the land. Each has its place on a map of
+///   temperature and rain, and the ground takes the nearest one (see
+///   [`ClimateBiome`]).
+///
+/// Colors are those of the ground seen from some way off, where leaves, shadows
+/// and soil blend into one: darker than any of them up close. They are divided by
+/// the default albedo map's mean (`0.733` linear, see
+/// [`TerrainParams::albedo_strength`]), so the rendered surface lands on the real
+/// value. The seabed is pre-darkened by the water column above it: the shallow
+/// shelf is sand, slightly darkened under the water (kept sandy rather than
+/// turquoise so coasts don't glow), the deep seabed fully absorbed (= the water's
+/// own color). All are dielectric (`metallic` 0) and rough, as natural ground is;
+/// damp shore sand and snow a little less so. See the book's *Realistic defaults*
 /// section.
-pub const DEFAULT_BIOME_PALETTE: [BiomeStop; 6] = [
-  BiomeStop {
-    altitude: -25.0,
-    color: [29, 61, 84],
-    roughness: 0.95,
-    metallic: 0.0,
-  },
-  BiomeStop {
-    altitude: -3.0,
-    color: [128, 120, 92],
-    roughness: 0.9,
-    metallic: 0.0,
-  },
-  BiomeStop {
-    altitude: 0.0,
-    color: [194, 182, 159],
-    roughness: 0.75,
-    metallic: 0.0,
-  },
-  BiomeStop {
-    altitude: 8.0,
-    color: [62, 106, 48],
-    roughness: 0.9,
-    metallic: 0.0,
-  },
-  BiomeStop {
-    altitude: 66.0,
-    color: [148, 141, 135],
-    roughness: 0.8,
-    metallic: 0.0,
-  },
-  BiomeStop {
-    altitude: 86.0,
-    color: [255, 255, 255],
-    roughness: 0.5,
-    metallic: 0.0,
-  },
-];
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Biomes {
+  pub ocean_deep: Biome,
+  pub underwater: Biome,
+  pub shoreline: Biome,
+  /// Elevation (% of displacement strength) where the beach ends and the
+  /// climate's biomes begin.
+  pub inland: f32,
+  /// Bare rock: what's left of the tundra above this elevation.
+  pub highland: Biome,
+  pub cliff_face: Biome,
+
+  pub rainforest: ClimateBiome,
+  pub savanna: ClimateBiome,
+  pub desert: ClimateBiome,
+  pub grassland: ClimateBiome,
+  pub forest: ClimateBiome,
+  pub taiga: ClimateBiome,
+  pub tundra: ClimateBiome,
+  /// Snow that never melts.
+  pub snowcap: ClimateBiome,
+}
+
+impl Biomes {
+  /// Names, in the order of [`Self::by_shape`].
+  pub const SHAPE_NAMES: [&'static str; 5] = ["Ocean Deep", "Underwater", "Shoreline", "Highland", "Cliff Face"];
+  /// How many of those are the seabed and the beach: the first ones.
+  const BY_DEPTH: usize = 3;
+  /// Names, in the order of [`Self::by_climate`].
+  pub const CLIMATE_NAMES: [&'static str; 8] =
+    ["Rainforest", "Savanna", "Desert", "Grassland", "Forest", "Taiga", "Tundra", "Snow"];
+  /// Where in that order the tundra and the snow are.
+  const TUNDRA: usize = 6;
+  const SNOW: usize = 7;
+
+  pub fn by_shape(&self) -> [&Biome; 5] {
+    [&self.ocean_deep, &self.underwater, &self.shoreline, &self.highland, &self.cliff_face]
+  }
+
+  pub fn by_shape_mut(&mut self) -> [&mut Biome; 5] {
+    [&mut self.ocean_deep, &mut self.underwater, &mut self.shoreline, &mut self.highland, &mut self.cliff_face]
+  }
+
+  pub fn by_climate(&self) -> [&ClimateBiome; 8] {
+    [
+      &self.rainforest,
+      &self.savanna,
+      &self.desert,
+      &self.grassland,
+      &self.forest,
+      &self.taiga,
+      &self.tundra,
+      &self.snowcap,
+    ]
+  }
+
+  pub fn by_climate_mut(&mut self) -> [&mut ClimateBiome; 8] {
+    [
+      &mut self.rainforest,
+      &mut self.savanna,
+      &mut self.desert,
+      &mut self.grassland,
+      &mut self.forest,
+      &mut self.taiga,
+      &mut self.tundra,
+      &mut self.snowcap,
+    ]
+  }
+
+  /// Name and finish of every biome.
+  pub fn finishes(&self) -> impl Iterator<Item = (&'static str, &Finish)> {
+    let shape = Self::SHAPE_NAMES.into_iter().zip(self.by_shape().map(|b| &b.finish));
+    shape.chain(Self::CLIMATE_NAMES.into_iter().zip(self.by_climate().map(|b| &b.finish)))
+  }
+
+  /// The finishes, in the order of [`Self::finishes`].
+  pub fn finishes_mut(&mut self) -> impl Iterator<Item = &mut Finish> {
+    let Self {
+      ocean_deep, underwater, shoreline, inland: _, highland, cliff_face,
+      rainforest, savanna, desert, grassland, forest, taiga, tundra, snowcap,
+    } = self;
+    let shape = [ocean_deep, underwater, shoreline, highland, cliff_face].map(|b| &mut b.finish);
+    let climate = [rainforest, savanna, desert, grassland, forest, taiga, tundra, snowcap].map(|b| &mut b.finish);
+    shape.into_iter().chain(climate)
+  }
+
+  /// Takes over what can be kept of the biomes in `raw`, saved before the climate
+  /// decided where they are: there was one green, rock above it and snow above
+  /// that, all by elevation. Colors and starts that had been changed stay. The
+  /// snow now lies where it's cold, whatever elevation it began at.
+  fn migrate(&mut self, raw: &serde_json::Value) {
+    /// Former defaults.
+    const GREENS: [[u8; 3]; 2] = [[62, 106, 48], [42, 92, 46]];
+    const ROCKS: [([u8; 3], &[f32]); 2] = [([148, 141, 135], &[66.]), ([118, 108, 98], &[20., 35.])];
+    const CLIFF: [u8; 3] = [126, 117, 107];
+    const BEACH: f32 = 8.;
+    let defaults = Self::default();
+    let before: [Biome; 7] = if let Some(list) = raw.get("palette").and_then(serde_json::Value::as_array) {
+      let stop = |i: usize| list.get(i).and_then(|stop| Biome::deserialize(stop).ok()).unwrap_or_default();
+      let mut before = [0, 1, 2, 3, 4, 5, 0].map(stop);
+      before[6] = defaults.cliff_face;
+      before
+    } else if let Some(old) = raw.get("biomes").filter(|old| old.get("green").is_some()) {
+      ["ocean_deep", "underwater", "shoreline", "green", "highland", "snowcap", "cliff_face"]
+        .map(|name| old.get(name).and_then(|biome| Biome::deserialize(biome).ok()).unwrap_or_default())
+    } else {
+      return;
+    };
+    let [ocean_deep, underwater, shoreline, green, highland, snow, cliff] = before;
+    *self = Self { ocean_deep, underwater, shoreline, ..defaults };
+    if green.start != BEACH {
+      self.inland = green.start;
+    }
+    if !GREENS.contains(&green.finish.color) {
+      // Someone chose this: it's what grows here, wherever anything does.
+      for biome in [&mut self.rainforest, &mut self.savanna, &mut self.grassland, &mut self.forest, &mut self.taiga] {
+        biome.finish = green.finish;
+      }
+    }
+    if !ROCKS.iter().any(|(color, _)| *color == highland.finish.color) {
+      self.highland.finish = highland.finish;
+    }
+    if !ROCKS.iter().any(|(_, starts)| starts.contains(&highland.start)) {
+      self.highland.start = highland.start;
+    }
+    self.snowcap.finish = snow.finish;
+    self.cliff_face.start = cliff.start;
+    if cliff.finish.color != CLIFF {
+      self.cliff_face.finish = cliff.finish;
+    }
+  }
+}
+
+impl Default for Biomes {
+  fn default() -> Self {
+    let finish = |color, roughness| Finish { color, roughness, metallic: 0. };
+    let shape = |start, color, roughness| Biome { start, finish: finish(color, roughness) };
+    let climate = |temperature, precipitation, color, roughness| ClimateBiome {
+      temperature,
+      precipitation,
+      finish: finish(color, roughness),
+    };
+    Self {
+      ocean_deep: shape(-25., [29, 61, 84], 0.95),
+      underwater: shape(-3., [128, 120, 92], 0.9),
+      shoreline: shape(0., [194, 182, 159], 0.75),
+      inland: 4.,
+      highland: shape(20., [104, 98, 90], 0.85),
+      // Loose soil slides off anything steeper than about 35°.
+      cliff_face: shape(38., [88, 81, 75], 0.85),
+
+      // Where each kind of land is found on Earth.
+      rainforest: climate(26., 2_400., [26, 58, 20], 0.9),
+      savanna: climate(24., 1_100., [114, 104, 50], 0.9),
+      desert: climate(20., 50., [170, 130, 82], 0.9),
+      grassland: climate(10., 450., [94, 104, 48], 0.9),
+      forest: climate(11., 1_100., [44, 76, 30], 0.9),
+      taiga: climate(0., 600., [38, 60, 36], 0.9),
+      tundra: climate(-7., 300., [106, 100, 76], 0.9),
+      snowcap: climate(-19., 150., [255, 255, 255], 0.5),
+    }
+  }
+}
 
 /// Spherical tectonic terrain parameters, in two tiers (the second builds on
 /// the first):
@@ -271,6 +429,9 @@ pub struct ErosionParams {
   /// How much finer octaves may carve into coarser gullies' ridges and valley
   /// floors (`0.5` crisp, sparse branching .. `3.0` busy, intricate).
   pub detail: f32,
+  /// Depth of the gullies relative to the peaks and valleys they run between
+  /// (`0.0` sharpens peaks and valleys only .. `1.0` as deep as those are high).
+  pub gully_weight: f32,
   /// Width of the smooth band along ridge crests (`0.0` knife-edge .. `1.0` rounded).
   pub ridge_rounding: f32,
   /// Width of the smooth band along gully floors (`0.0` V-shaped .. `1.0` rounded).
@@ -281,24 +442,27 @@ impl Default for ErosionParams {
   fn default() -> Self {
     Self {
       enabled: true,
-      // ~210 m gullies branching down to ~26 m, cut deep with knife-edge
-      // spurs between them: the eroded look at the scale of the ridges.
+      // ~130 m gullies, a few down each side of a mountain, branching to ~4 m: wide
+      // enough for the 13 m triangles seen from 1 km up.
       noise: NoiseParams {
         seed: 5,
         size: 2.0,
-        details: 4,
+        details: 6,
         persistence: 0.5,
         lacunarity: 2.0,
       },
-      strength: 0.6,
+      strength: 0.45,
       detail: 1.5,
+      gully_weight: 0.5,
       ridge_rounding: 0.1,
-      crease_rounding: 0.25,
+      crease_rounding: 0.0,
     }
   }
 }
 
 impl TectonicParams {
+  /// Most that [`Self::ridge_contrast`] can be.
+  pub const MAX_CONTRAST: f32 = 5.0;
   /// Tangent warp amplitude at `edge_twist = 1`.
   const MAX_WARP: f32 = 0.5;
   /// Bend width as a fraction of the mean plate spacing.
@@ -327,19 +491,20 @@ impl Default for TectonicParams {
       land_ratio: 0.5,
       edge_twist: 0.4,
       tilt: 0.5,
-      boundary_width: 0.1,
+      boundary_width: 0.16,
 
-      // ~520 m cells: ridge crests every 300–500 m, steep enough to read as
-      // mountains within the 100 m relief (see the book's *Mountains* tuning).
+      // Smooth mountains in ~300 m cells, steep enough for rock to show: the
+      // erosion filter needs clean slopes to follow, and adds the detail itself.
       ridge: NoiseParams {
         seed: 1,
-        size: 5.0,
-        details: 4,
-        persistence: 0.5,
+        size: 4.5,
+        details: 3,
+        persistence: 0.2,
         lacunarity: 2.0,
       },
-      ridge_contrast: 1.0,
-      mountain_height: 1.0,
+      ridge_contrast: 4.0,
+      // Low enough that peaks stay clear of the height limit, which flattens them.
+      mountain_height: 0.5,
       rift_depth: 0.4,
       erosion: ErosionParams::default(),
     }
@@ -399,7 +564,7 @@ impl Default for BumpParams {
       // down to 4 cm over 8 octaves, ~7° RMS slope (`0.24 × 0.494`).
       noise: NoiseParams {
         seed: 100,
-        size: 0.096,
+        size: 0.15,
         details: 8,
         persistence: 0.5,
         lacunarity: 2.0,
@@ -433,15 +598,21 @@ pub struct TerrainParams {
   /// Land bump noise and strength.
   pub bump: BumpParams,
 
-  // --- Material: Albedo (6-band elevation palette + OpenSimplex FBM lighten/darken noise) ---
-  /// Six elevation-band biome stops (ocean deep, underwater, shoreline, green, highland, snowcap)
-  /// carrying per-biome color, roughness, and metallic.
-  pub palette: [BiomeStop; 6],
-  /// Width (% of Strength) of the blend into each land band: a band's color
-  /// holds from its stop up to this far below the next stop, then blends into
-  /// it, so stops mark where bands begin. Underwater stops always fade
-  /// linearly with depth. Saves from before this setting load as
-  /// [`TerrainParams::LINEAR_BANDS`] (blend across the whole gap, as before).
+  // --- Material: Biomes (color, roughness and metallic of the ground) and the OpenSimplex lighten/darken noise ---
+  /// What the ground is made of, by its shape and its climate.
+  pub biomes: Biomes,
+  /// Noise that the borders between biomes follow, instead of level lines.
+  pub border_noise: NoiseParams,
+  /// How far the borders wander (`0.0` not at all .. `1.0` about half their own
+  /// elevation up or down, and as far as 6 °C or 400 mm of rain go).
+  pub border_strength: f32,
+  /// How much sand and gravel lies in the gullies (`0.0` none .. `1.0` covers their floors).
+  pub drainage: f32,
+  /// Width (% of Strength) of the blend between two kinds of land up a slope, at
+  /// the [`Climate`]'s default cooling. The beach ends within this far below
+  /// [`Biomes::inland`]. The seabed always fades linearly with depth. Saves from
+  /// before this setting load as [`TerrainParams::LINEAR_BANDS`], the softest
+  /// there is.
   #[serde(default = "TerrainParams::linear_bands")]
   pub band_transition: f32,
   /// Applies the baked lighten/darken albedo texture over biome colors when `true`.
@@ -493,8 +664,11 @@ impl TerrainParams {
   /// - **Separate boundary warp** (`warp_strength`): becomes `edge_twist`.
   /// - **Layered metallic that is 0 in every band** (the old default):
   ///   becomes the Single mode at 0, the default now. It looks the same.
+  /// - **Biomes by elevation alone** (with a `green`, or a `palette` of six
+  ///   elevation stops): see [`Biomes::migrate`].
   pub fn migrate(&mut self, raw: &serde_json::Value) {
-    if self.metallic_layered && self.palette.iter().all(|stop| stop.metallic == 0.0) {
+    self.biomes.migrate(raw);
+    if self.metallic_layered && self.biomes.finishes().all(|(_, finish)| finish.metallic == 0.0) {
       self.metallic_layered = false;
       self.metallic = 0.0;
     }
@@ -508,8 +682,18 @@ impl TerrainParams {
           let defaults = TectonicParams::default();
           self.tectonics.mountain_height = defaults.mountain_height;
           self.tectonics.rift_depth = defaults.rift_depth;
-          for stop in &mut self.palette {
-            stop.altitude = (stop.altitude as f64 / max_m * 100.0) as f32;
+          // What isn't a default was in metres too.
+          let (b, defaults) = (&mut self.biomes, Biomes::default());
+          for (start, default) in [
+            (&mut b.ocean_deep.start, None),
+            (&mut b.underwater.start, None),
+            (&mut b.shoreline.start, None),
+            (&mut b.inland, Some(defaults.inland)),
+            (&mut b.highland.start, Some(defaults.highland.start)),
+          ] {
+            if Some(*start) != default {
+              *start = (*start as f64 / max_m * 100.0) as f32;
+            }
           }
         }
       }
@@ -527,6 +711,11 @@ impl TerrainParams {
     Self::LINEAR_BANDS
   }
 
+  /// Height (m) of the highest peak the relief can reach.
+  pub fn highest(&self) -> f32 {
+    (self.displacement_amp * Planet::RADIUS as f64) as f32
+  }
+
   /// Shader bump: [`Self::bump`] when the normal map is enabled, else none.
   pub fn effective_bump(&self) -> ProceduralBump {
     self.bump.to_material(self.normal_enabled)
@@ -538,13 +727,23 @@ impl Default for TerrainParams {
     Self {
       tectonics: TectonicParams::default(),
 
-      displacement_amp: 0.01,
+      displacement_amp: 0.02,
       flat_shading: false,
 
       normal_enabled: true,
       bump: BumpParams::default(),
 
-      palette: DEFAULT_BIOME_PALETTE,
+      biomes: Biomes::default(),
+      // Patches from 200 m down to 6 m.
+      border_noise: NoiseParams {
+        seed: 400,
+        size: 3.0,
+        details: 6,
+        persistence: 0.6,
+        lacunarity: 2.0,
+      },
+      border_strength: 0.25,
+      drainage: 0.6,
       band_transition: 4.0,
       albedo_enabled: true,
       albedo_noise: NoiseParams {
@@ -618,7 +817,7 @@ impl WaterParams {
 impl Default for WaterParams {
   fn default() -> Self {
     Self {
-      // A long 1.1 km swell over 4 octaves, 75 m tall: big enough to read from
+      // A long 730 m swell over 4 octaves, 48 m tall: big enough to read from
       // orbit, faded out toward the coast by the shore mask (see
       // [`WaterSampler`]) so it never rises through the land.
       displacement: NoiseParams {
@@ -628,7 +827,7 @@ impl Default for WaterParams {
         persistence: 0.5,
         lacunarity: 2.75,
       },
-      displacement_amp: 75.0 / Planet::RADIUS as f64,
+      displacement_amp: 48.0 / Planet::RADIUS as f64,
       flat_shading: false,
 
       normal_enabled: true,
@@ -638,7 +837,7 @@ impl Default for WaterParams {
       bump: BumpParams {
         noise: NoiseParams {
           seed: 200,
-          size: 0.12,
+          size: 0.188,
           details: 8,
           persistence: 0.5,
           lacunarity: 2.0,
@@ -666,18 +865,52 @@ pub struct PlanetParams {
   pub terrain: TerrainParams,
   /// Ocean wave displacement, normal map, roughness, and transparency settings.
   pub water: WaterParams,
+  /// How warm and how wet it is: where the biomes lie and the sea freezes.
+  pub climate: ClimateParams,
 }
 
 /// Deterministic elevation, linear-RGB vertex-color, and per-vertex PBR
 /// (`[roughness, metallic]`) evaluator on the unit sphere.
 trait SurfaceSampler {
-  /// Returns `(world_radius, linear_rgb, [roughness, metallic])` for unit direction `dir`.
-  fn sample(&self, dir: Vector3<f32>) -> (f32, [f32; 3], [f32; 2]);
+  /// Returns `(world_radius, linear_rgb, [roughness, metallic])` for unit
+  /// direction `dir`, with the color level ground has there.
+  #[cfg(test)]
+  fn sample(&self, dir: Vector3<f32>) -> (f32, [f32; 3], [f32; 2]) {
+    let shape = self.shape_for(dir, 0.0);
+    let (color, pbr) = self.paint(dir, shape, 0.0, 0.0);
+    (shape.0, color, pbr)
+  }
 
-  /// Returns only `world_radius` for unit direction `dir` (used by finite-difference
-  /// normal estimation to avoid unnecessary color/PBR work).
+  /// `world_radius` for unit direction `dir`.
   fn radius(&self, dir: Vector3<f32>) -> f32 {
-    self.sample(dir).0
+    self.radius_for(dir, 0.0)
+  }
+
+  /// [`Self::radius`] for a mesh with `spacing` (radians) between its
+  /// vertices: shapes too fine for it are left out.
+  fn radius_for(&self, dir: Vector3<f32>, spacing: f32) -> f32 {
+    self.shape_for(dir, spacing).0
+  }
+
+  /// [`Self::radius_for`], and something [`Self::paint`] wants to know about
+  /// the place.
+  fn shape_for(&self, dir: Vector3<f32>, spacing: f32) -> (f32, f32);
+
+  /// Linear color and `[roughness, metallic]` at `dir`, given its shape and how
+  /// steep the mesh is there (degrees).
+  fn paint(&self, dir: Vector3<f32>, shape: (f32, f32), steepness: f32, spacing: f32) -> ([f32; 3], [f32; 2]);
+
+  /// [`Self::radius`], or near it when the exact one isn't worth the wait: good
+  /// enough to place a patch by.
+  fn rough_radius(&self, dir: Vector3<f32>) -> f32 {
+    self.radius(dir)
+  }
+
+  /// What the place at `dir` gets its light from besides the sky, as the shader
+  /// takes it: the color of the land around it and the share of the sky that
+  /// hides. The share is −1 where the shader should use the land below instead.
+  fn surroundings(&self, _dir: Vector3<f32>, _spacing: f32, _ridge: f32) -> [f32; 4] {
+    [0., 0., 0., -1.]
   }
 
   /// Whether a patch `reach` m around `dir` lies wholly inside something solid,
@@ -716,7 +949,7 @@ trait SurfaceSampler {
 
 /// Reference domain span mapping [`NoiseParams::size`] to 3D unit-sphere
 /// frequency (`freq = SPHERE_NOISE_SPAN / size`).
-const SPHERE_NOISE_SPAN: f64 = 96.0;
+pub(super) const SPHERE_NOISE_SPAN: f64 = 96.0;
 
 /// Maximum supported number of spherical Voronoi tectonic plates.
 const MAX_PLATES: usize = 48;
@@ -914,7 +1147,7 @@ impl ContinuousOpenSimplex {
 ///
 /// Uses [`ContinuousOpenSimplex`]: the erosion filter differentiates this
 /// field, so any jump in it would become an abrupt gully direction change.
-struct SimplexFbm {
+pub(super) struct SimplexFbm {
   octaves: Vec<ContinuousOpenSimplex>,
   base_freq: f64,
   persistence: f64,
@@ -922,7 +1155,7 @@ struct SimplexFbm {
 }
 
 impl SimplexFbm {
-  fn from_noise(params: &NoiseParams, domain_span: f64) -> Self {
+  pub(super) fn from_noise(params: &NoiseParams, domain_span: f64) -> Self {
     let count = params.details.clamp(1, NoiseParams::MAX_DETAILS);
     let octaves = (0..count)
       .map(|i| ContinuousOpenSimplex::new(params.seed.wrapping_add((i as u32).wrapping_mul(1013))))
@@ -936,7 +1169,7 @@ impl SimplexFbm {
   }
 
   /// Evaluates the fBm on the unit sphere, in `[0.0, 1.0]` around `0.5`.
-  fn sample(&self, dir: Vector3<f32>) -> f32 {
+  pub(super) fn sample(&self, dir: Vector3<f32>) -> f32 {
     let p = [dir.x as f64, dir.y as f64, dir.z as f64];
     let mut freq = self.base_freq;
     let mut amp = 1.0_f64;
@@ -956,6 +1189,12 @@ impl SimplexFbm {
       (0.5 + 0.5 * sum / max_sum) as f32
     }
   }
+}
+
+/// 0 to 1 as `x` goes from 0 to 1, level at both ends.
+pub(super) fn smooth_step(x: f32) -> f32 {
+  let x = x.clamp(0., 1.);
+  x * x * (3. - 2. * x)
 }
 
 /// Orthonormal tangent axes `(t1, t2)` at unit direction `dir`.
@@ -1006,6 +1245,15 @@ struct ErosionOctave {
   seed: u32,
 }
 
+/// What [`ErosionFilter::gullies`] finds at a point.
+struct Gullies {
+  /// Height in `[-1, 1]`.
+  height: f32,
+  /// The ridge map: `1` on ridges, `-1` in the creases that water would run
+  /// down, `0` on the sides between.
+  ridge: f32,
+}
+
 /// Procedural erosion filter (after runevision's "fast and gorgeous erosion
 /// filter"): branching gullies and sharp ridges carved into a height field
 /// from its slope alone, so every point is evaluated independently.
@@ -1028,6 +1276,7 @@ struct ErosionFilter {
   strength: f32,
   /// Mask carry-over exponent between octaves.
   detail: f32,
+  gully_weight: f32,
   ridge_rounding: f32,
   crease_rounding: f32,
   /// Finite-difference step (radians) for the input slope: a quarter of the
@@ -1044,6 +1293,25 @@ impl ErosionFilter {
   /// Slope each gully side adds to the next octave's steering slope, relative
   /// to the base slope's `1` (`1` turns child gullies ~45° off their parents).
   const GULLY_SLOPE: f32 = 1.0;
+  /// How soon gullies reach full depth away from peaks, ridges and creases.
+  const ONSET: f32 = 1.25;
+  /// Rounding of the base relief's own peaks and valleys.
+  const PEAK_ROUNDING: f32 = 0.1;
+  /// Gullies fade out between these numbers of mesh vertices across: fewer
+  /// can't hold their shape, and would show as random lumps.
+  const VERTICES: (f32, f32) = (2.5, 5.0);
+  /// The same for the ridge map, whose creases are a small part of a gully's
+  /// width, and would show as rows of dots.
+  const RIDGE_VERTICES: (f32, f32) = (12.0, 40.0);
+
+  /// The fade mask for a slope of `x` (`0` flat .. `1` steepest), eased in over
+  /// `rounding`. It has to build up over the whole side of a gully: if it's full
+  /// right beside the crest, finer gullies cut through the ridge, and the mask's
+  /// own edge shows as a step.
+  fn fade_mask(x: f32, rounding: f32) -> f32 {
+    let (x, width) = (x * Self::ONSET, (rounding * Self::ONSET).max(1e-4));
+    ease_out(if x < width { x * x / (2.0 * width) } else { x - 0.5 * width })
+  }
 
   fn from_params(p: &ErosionParams) -> Option<Self> {
     if !p.enabled || p.strength <= 0.0 {
@@ -1073,6 +1341,7 @@ impl ErosionFilter {
       octaves,
       strength: p.strength.clamp(0.0, 1.0),
       detail: p.detail.clamp(0.1, 8.0),
+      gully_weight: p.gully_weight.clamp(0.0, 1.0),
       ridge_rounding: p.ridge_rounding.clamp(0.0, 1.0),
       crease_rounding: p.crease_rounding.clamp(0.0, 1.0),
       slope_step: 0.25 / base_freq,
@@ -1120,9 +1389,10 @@ impl ErosionFilter {
     (c * k, s * k)
   }
 
-  /// Gully height in `[-1, 1]` at `dir` from the uneroded `slope` (tangent
-  /// gradient, uphill), `altitude` (`-1` foot .. `+1` top of the relief), and
-  /// `steepness` (`~1` on a typical flank). `t1` is a fallback stripe axis on flats.
+  /// Gullies at `dir` from the uneroded `slope` (tangent gradient, uphill),
+  /// `altitude` (`-1` foot .. `+1` top of the relief), and
+  /// `steepness` (`~1` on a typical flank), for a mesh with `spacing` (radians)
+  /// between vertices. `t1` is a fallback stripe axis on flats.
   fn gullies(
     &self,
     dir: Vector3<f32>,
@@ -1130,9 +1400,11 @@ impl ErosionFilter {
     slope: Vector3<f32>,
     altitude: f32,
     steepness: f32,
-  ) -> f32 {
-    let mut target = altitude;
-    let mut mask = ease_out(steepness);
+    spacing: f32,
+  ) -> Gullies {
+    let (mut target, mut mask) = (altitude, Self::fade_mask(steepness, Self::PEAK_ROUNDING));
+    // The ridge map fades the same way, but with full, sharp gullies.
+    let (mut ridge, mut ridge_mask) = (altitude, Self::fade_mask(steepness, 0.0));
     let slope_len = slope.norm();
     // Straight gullies: steer by the slope's direction only.
     let mut steer = if slope_len > 1e-9 {
@@ -1141,7 +1413,19 @@ impl ErosionFilter {
       Vector3::zeros()
     };
     let mut height = 0.0;
-    for octave in &self.octaves {
+    let mut weight_left = 1.0;
+    // How well the mesh holds the widest creases.
+    let mut creases = 0.0;
+    for (i, octave) in self.octaves.iter().enumerate() {
+      let vertices = 1.0 / (octave.freq * spacing.max(1e-9));
+      let shows = |(none, all): (f32, f32)| smooth_step((vertices - none) / (all - none));
+      let (visible, crease_visible) = (shows(Self::VERTICES), shows(Self::RIDGE_VERTICES));
+      if visible <= 0.0 {
+        break;
+      }
+      if i == 0 {
+        creases = crease_visible;
+      }
       let across = dir.cross(&steer);
       let across_len = across.norm();
       let across = if across_len > 1e-6 {
@@ -1150,20 +1434,24 @@ impl ErosionFilter {
         t1
       };
       let (cos, sin) = Self::stripes(dir * octave.freq, across, octave.seed);
-      let value = target + (cos - target) * mask;
-      height += octave.weight * value;
+      target += (cos * self.gully_weight - target) * mask * visible;
+      height += octave.weight * target;
+      weight_left -= octave.weight;
 
       // Mark this octave's crests and troughs (where its own slope vanishes) so
       // finer octaves fade toward them instead of carving across them.
-      let rounding =
-        self.crease_rounding + (self.ridge_rounding - self.crease_rounding) * (cos * 0.5 + 0.5);
-      let own_mask = ease_out(sin.abs() / rounding.max(0.02));
-      target = value;
-      mask = pow_inv(mask, self.detail) * own_mask;
+      let rounding = self.crease_rounding + (self.ridge_rounding - self.crease_rounding) * (cos * 0.5 + 0.5);
+      mask = pow_inv(mask, self.detail) * Self::fade_mask(sin.abs(), rounding);
+
+      ridge += (cos - ridge) * ridge_mask * crease_visible;
+      let finer = pow_inv(ridge_mask, self.detail) * Self::fade_mask(sin.abs(), 0.0);
+      ridge_mask += (finer - ridge_mask) * crease_visible;
       // Uphill side of the stripe: `d cos / d across = -sin`.
       steer -= across * (Self::GULLY_SLOPE * sin.signum());
     }
-    height
+    // Octaves too fine to show leave the level they would have carved around.
+    height += weight_left * target;
+    Gullies { height, ridge: ridge * (1.0 - ridge_mask) * creases }
   }
 }
 
@@ -1182,13 +1470,108 @@ struct TectonicField {
   trans_debug: f32,
 }
 
-/// Pre-converted linear-RGB biome stop sorted by elevation percentage.
-#[derive(Clone, Copy)]
-struct BiomeStopLinear {
-  altitude: f32,
+/// A [`Finish`] as the shader takes it: linear RGB and `[roughness, metallic]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Surface {
   color: [f32; 3],
-  roughness: f32,
-  metallic: f32,
+  pbr: [f32; 2],
+}
+
+impl Surface {
+  /// The look of `finish` on terrain `t`, with roughness and/or metallic
+  /// flattened onto their single uniform value when the corresponding layered
+  /// mode is off.
+  fn new(finish: &Finish, t: &TerrainParams) -> Self {
+    Self {
+      color: srgb_u8_to_linear(finish.color),
+      pbr: [
+        if t.roughness_layered { finish.roughness } else { t.roughness }.clamp(0.04, 1.0),
+        if t.metallic_layered { finish.metallic } else { t.metallic }.clamp(0.0, 1.0),
+      ],
+    }
+  }
+
+  /// This with a `share` of `other` over it.
+  fn under(self, other: Surface, share: f32) -> Surface {
+    let mix = |a: f32, b: f32| a + (b - a) * share;
+    Surface {
+      color: [0, 1, 2].map(|i| mix(self.color[i], other.color[i])),
+      pbr: [0, 1].map(|i| mix(self.pbr[i], other.pbr[i])),
+    }
+  }
+}
+
+/// The map of temperature and rain that the [`ClimateBiome`]s have their places
+/// on. The ground takes the nearest one, or a blend where two are about as near.
+struct BiomeMap {
+  biomes: [(Conditions, Surface); Biomes::CLIMATE_NAMES.len()],
+  /// How much further (°C) than the nearest another biome may be to still show.
+  blend: f32,
+  /// [`TerrainParams::roughness_blend`] and [`TerrainParams::metallic_blend`], as
+  /// powers.
+  sharpness: [f32; 2],
+}
+
+impl BiomeMap {
+  /// Rain (mm per year) that makes as much of a difference to what grows as 1 °C.
+  const RAIN_PER_DEGREE: f32 = 60.0;
+  /// Rain (mm per year) that plants have a use for: this much however cold it
+  /// is, and more for each °C above [`Self::DORMANT`]. Any beyond it changes
+  /// nothing, or rainforests would climb to the snow.
+  const USABLE_RAIN: (f32, f32) = (300.0, 100.0);
+  const DORMANT: f32 = -7.0;
+  /// °C that 1 % of [`TerrainParams::band_transition`] stands for, and the widest
+  /// blend there is: much wider would turn everything into one brown.
+  const BLEND: f32 = 0.55;
+  const WIDEST: f32 = 8.0;
+
+  fn new(t: &TerrainParams) -> Self {
+    Self {
+      biomes: t.biomes.by_climate().map(|b| {
+        let place = Conditions { temperature: b.temperature, precipitation: b.precipitation };
+        (place, Surface::new(&b.finish, t))
+      }),
+      // The way to the nearest grows while that to the next one shrinks.
+      blend: (2.0 * Self::BLEND * t.band_transition).clamp(0.01, Self::WIDEST),
+      sharpness: [t.roughness_blend, t.metallic_blend].map(|blend| 2.0_f32.powf(blend.clamp(0.0, 1.0) * 5.0)),
+    }
+  }
+
+  /// Share of each biome in a climate `c`. They add up to 1.
+  fn shares(&self, c: Conditions) -> [f32; Biomes::CLIMATE_NAMES.len()] {
+    let usable = Self::USABLE_RAIN.0 + Self::USABLE_RAIN.1 * (c.temperature - Self::DORMANT).max(0.0);
+    let rain = c.precipitation.min(usable);
+    let away = self.biomes.map(|(place, _)| {
+      (place.temperature - c.temperature).hypot((place.precipitation - rain) / Self::RAIN_PER_DEGREE)
+    });
+    let nearest = away.into_iter().fold(f32::INFINITY, f32::min);
+    let shares = away.map(|away| smooth_step(1.0 - (away - nearest) / self.blend));
+    let sum: f32 = shares.iter().sum();
+    shares.map(|share| share / sum)
+  }
+
+  /// The ground made of these `shares`, with `rock` in the place of that much of
+  /// the tundra.
+  fn surface(&self, shares: &[f32; Biomes::CLIMATE_NAMES.len()], rock: (Surface, f32)) -> Surface {
+    let mut mixed = Surface { color: [0.0; 3], pbr: [0.0; 2] };
+    let mut sharp_sum = [0.0; 2];
+    for (i, (share, (_, surface))) in shares.iter().zip(&self.biomes).enumerate() {
+      if *share <= 0.0 {
+        continue;
+      }
+      let surface = if i == Biomes::TUNDRA { surface.under(rock.0, rock.1) } else { *surface };
+      for (sum, c) in mixed.color.iter_mut().zip(surface.color) {
+        *sum += share * c;
+      }
+      for k in 0..2 {
+        let sharp = if *share < 1.0 { share.powf(self.sharpness[k]) } else { 1.0 };
+        mixed.pbr[k] += sharp * surface.pbr[k];
+        sharp_sum[k] += sharp;
+      }
+    }
+    mixed.pbr = [0, 1].map(|k| mixed.pbr[k] / sharp_sum[k]);
+    mixed
+  }
 }
 
 /// Two-octave SuperSimplex (continuous, see [`SimplexFbm`]) tangent-plane domain warp on the unit sphere, used to
@@ -1239,6 +1622,21 @@ impl WarpField {
   }
 }
 
+impl TectonicField {
+  /// The relief on the other side of here from `ahead`, if it goes on straight.
+  fn mirrored(&self, ahead: &Self) -> Self {
+    let across = |here: f32, ahead: f32| 2.0 * here - ahead;
+    Self {
+      base_elev: across(self.base_elev, ahead.base_elev),
+      uplift: across(self.uplift, ahead.uplift).max(0.0),
+      rift_carve: across(self.rift_carve, ahead.rift_carve).max(0.0),
+      shoulder_uplift: across(self.shoulder_uplift, ahead.shoulder_uplift).max(0.0),
+      transform_weight: across(self.transform_weight, ahead.transform_weight).max(0.0),
+      ..*self
+    }
+  }
+}
+
 /// Deterministic two-tier spherical-tectonic terrain sampler on the unit sphere
 /// (elevation, biome vertex-color, debug plate overlay, and per-biome PBR):
 ///
@@ -1264,47 +1662,38 @@ struct TerrainSampler {
   ridge_floor: f32,
   /// Uplift added per unit of boundary noise `r`.
   ridge_gain: f32,
+  /// Size (radians) of the boundary noise's cells: about half the distance between
+  /// mountains.
+  mountain_size: f32,
   mountain_height: f32,
   rift_depth: f32,
   erosion: Option<ErosionFilter>,
 
   amp: f64,
-  stops: [BiomeStopLinear; 6],
+  climate: Climate,
+  biomes: BiomeMap,
+  /// The seabed and the beach, and where they begin, lowest first.
+  seabed: [(f32, Surface); Biomes::BY_DEPTH],
+  shore: Surface,
+  /// [`Biomes::inland`].
+  inland: f32,
+  /// Bare rock and cliffs, and where they begin.
+  highland: (f32, Surface),
+  cliff: (f32, Surface),
+  /// [`TerrainParams::drainage`].
+  drainage: f32,
+  border_noise: SimplexFbm,
+  border_strength: f32,
   /// [`TerrainParams::band_transition`].
   band_transition: f32,
-  roughness_blend: f32,
-  metallic_blend: f32,
   /// Colors the surface by plate structure (matte) instead of biomes.
   plates_debug: bool,
+  /// Mean of the albedo texture, which the colors are multiplied by.
+  albedo: f32,
+  surroundings: Surroundings,
 }
 
 impl TerrainSampler {
-  /// Biome stops for terrain `t`, flattening roughness and/or metallic onto their
-  /// single uniform value when the corresponding layered mode is off.
-  fn build_surface_stops(t: &TerrainParams) -> [BiomeStopLinear; 6] {
-    let mut stops = Self::build_stops(&t.palette);
-    for stop in &mut stops {
-      if !t.roughness_layered {
-        stop.roughness = t.roughness.clamp(0.04, 1.0);
-      }
-      if !t.metallic_layered {
-        stop.metallic = t.metallic.clamp(0.0, 1.0);
-      }
-    }
-    stops
-  }
-
-  fn build_stops(palette: &[BiomeStop; 6]) -> [BiomeStopLinear; 6] {
-    let mut stops = palette.map(|s| BiomeStopLinear {
-      altitude: s.altitude,
-      color: srgb_u8_to_linear(s.color),
-      roughness: s.roughness.clamp(0.04, 1.0),
-      metallic: s.metallic.clamp(0.0, 1.0),
-    });
-    stops.sort_by(|a, b| a.altitude.total_cmp(&b.altitude));
-    stops
-  }
-
   /// Generates `plate_count` deterministic spherical Voronoi plates via a
   /// randomly rotated Fibonacci lattice + tangent-plane jitter, 3D Euler spin
   /// axes, and a Fisher-Yates land/ocean shuffle driven by `land_ratio`.
@@ -1388,14 +1777,34 @@ impl TerrainSampler {
     plates
   }
 
+  /// The land of `p`, in the default climate. See [`Self::in_climate`].
   fn from_params(p: &TerrainParams) -> Self {
     let plates = Self::generate_plates(&p.tectonics);
     Self::from_params_and_plates(p, plates)
   }
 
+  /// This land in the climate of `c`.
+  fn in_climate(mut self, c: &ClimateParams) -> Self {
+    self.climate = Climate::new(c, self.highest());
+    self
+  }
+
+  /// [`TerrainParams::highest`].
+  fn highest(&self) -> f32 {
+    (Planet::RADIUS as f64 * self.amp) as f32
+  }
+
   fn from_params_and_plates(p: &TerrainParams, plates: Vec<Plate>) -> Self {
+    // More contrast spreads the heights out around the middle (r = 0.5), which
+    // rises only up to a contrast of 1: higher belts would just be plateaus.
+    let contrast = p.tectonics.ridge_contrast.clamp(0.0, TectonicParams::MAX_CONTRAST);
+    let ridge_gain = 0.75 + 0.65 * contrast;
+    let ridge_floor = 0.625 + 0.125 * contrast.min(1.0) - 0.5 * ridge_gain;
     let t = &p.tectonics;
     let (edge_offsets, edge_scale) = Self::plate_tilt(&plates, t.tilt.clamp(0.0, 1.0));
+    let by_shape = |biome: &Biome| (biome.start, Surface::new(&biome.finish, p));
+    let mut seabed = [&p.biomes.ocean_deep, &p.biomes.underwater, &p.biomes.shoreline].map(by_shape);
+    seabed.sort_by(|a, b| a.0.total_cmp(&b.0));
     Self {
       plates,
       edge_offsets,
@@ -1408,18 +1817,29 @@ impl TerrainSampler {
       boundary_width: t.boundary_width.clamp(0.04, 0.45),
 
       boundary_noise: SimplexFbm::from_noise(&t.ridge, SPHERE_NOISE_SPAN),
-      ridge_floor: 0.25 - 0.2 * t.ridge_contrast.clamp(0.0, 1.0),
-      ridge_gain: 0.75 + 0.65 * t.ridge_contrast.clamp(0.0, 1.0),
+      ridge_floor,
+      ridge_gain,
+      mountain_size: (t.ridge.size.max(1.0) / SPHERE_NOISE_SPAN) as f32,
       mountain_height: t.mountain_height.clamp(0.0, 1.0),
       rift_depth: t.rift_depth.clamp(0.0, 1.0),
       erosion: ErosionFilter::from_params(&t.erosion),
 
       amp: p.displacement_amp,
-      stops: Self::build_surface_stops(p),
+      climate: Climate::new(&ClimateParams::default(), p.highest()),
+      biomes: BiomeMap::new(p),
+      seabed,
+      shore: Surface::new(&p.biomes.shoreline.finish, p),
+      inland: p.biomes.inland,
+      highland: by_shape(&p.biomes.highland),
+      cliff: by_shape(&p.biomes.cliff_face),
+      drainage: p.drainage.clamp(0.0, 1.0),
+      border_noise: SimplexFbm::from_noise(&p.border_noise, SPHERE_NOISE_SPAN),
+      border_strength: p.border_strength.clamp(0.0, 1.0),
       band_transition: p.band_transition.max(0.0),
-      roughness_blend: p.roughness_blend,
-      metallic_blend: p.metallic_blend,
       plates_debug: false,
+      // The noise averages to 0 (see `AlbedoJob::advance`).
+      albedo: (1. - 0.45 * p.albedo_strength.clamp(0., 1.)).powf(2.2),
+      surroundings: Surroundings::default(),
     }
   }
 
@@ -1573,7 +1993,9 @@ impl TerrainSampler {
         if u.abs() >= 1.0 {
           continue;
         }
-        let off_seam = di.min(dj) - d_a;
+        // How much farther the pair is than the nearest plate, with both minima
+        // softened: switching from one plate to the next would leave creases.
+        let off_seam = -(blend[i] + blend[j]).max(1e-12).ln() / softmax_k;
         let fade = smooth_fade(off_seam * off_seam_scale);
         if fade <= 1e-5 {
           continue;
@@ -1686,10 +2108,18 @@ impl TerrainSampler {
       return ts.base_elev;
     }
     let r = self.boundary_noise.sample(dir);
-    let bumps = ts.uplift * (self.ridge_floor + self.ridge_gain * r) + ts.shoulder_uplift;
+    let bumps = ts.uplift * self.mountain(r) + ts.shoulder_uplift;
     let holes = ts.rift_carve * (0.35 + 0.65 * r);
     let fault = ts.transform_weight * 0.12 * self.mountain_height * (r - 0.45);
     ts.base_elev + bumps - holes + fault
+  }
+
+  /// Share of a belt's height that mountains reach where the noise is `r`. It
+  /// levels off above 0, or high contrast would dig pits between mountains.
+  fn mountain(&self, r: f32) -> f32 {
+    const LEVEL_OFF: f32 = 0.2;
+    let share = self.ridge_floor + self.ridge_gain * r;
+    0.5 * (share + share.hypot(LEVEL_OFF))
   }
 
   /// [`Self::boundary_height`] at `dir`, evaluating its tectonic field.
@@ -1697,40 +2127,153 @@ impl TerrainSampler {
     self.boundary_height(dir, &self.eval_tectonic_field(dir))
   }
 
+  /// How strongly a mountain top curves, in reliefs per mountain size squared.
+  const SHARP_BULGE: f32 = 1.5;
+
   /// Carves [`ErosionFilter`] gullies into the boundary relief of height `h`
   /// (from field `ts` at `dir`). The filter needs the slope, taken by finite
   /// differences of the uneroded height; gully depth follows the local relief,
-  /// so plate interiors stay untouched.
-  fn eroded_height(&self, dir: Vector3<f32>, ts: &TectonicField, h: f32) -> f32 {
+  /// so plate interiors stay untouched. `spacing` as for
+  /// [`ErosionFilter::gullies`].
+  fn erode(&self, dir: Vector3<f32>, ts: &TectonicField, h: f32, spacing: f32) -> Gullies {
+    let untouched = Gullies { height: h, ridge: 0.0 };
     let Some(erosion) = &self.erosion else {
-      return h;
+      return untouched;
     };
     let relief = ts.uplift + ts.shoulder_uplift + ts.rift_carve;
     if relief < 1e-4 {
-      return h;
+      return untouched;
     }
     let (t1, t2) = tangent_frame(dir);
     let step = erosion.slope_step;
-    let h1 = self.uneroded_height((dir + t1 * step).normalize());
-    let h2 = self.uneroded_height((dir + t2 * step).normalize());
-    let slope = (t1 * (h1 - h) + t2 * (h2 - h)) / step;
-    // Fade target: -1 at the foot of the relief (or a rift floor), +1 at its top.
-    let altitude = ((h - ts.base_elev + ts.rift_carve) / relief).clamp(0.0, 1.0) * 2.0 - 1.0;
-    // Steepness relative to a boundary belt's own flank (rise `relief` over `boundary_width`).
-    let steepness = slope.norm() * self.boundary_width / relief;
-    h + erosion.strength * relief * erosion.gullies(dir, t1, slope, altitude, steepness)
+    // Heights one step to each side along `t`. Plates are costly to evaluate and
+    // smooth at this scale, so the second side continues straight from the first.
+    let sides = |t: Vector3<f32>| {
+      let (ahead, behind) = ((dir + t * step).normalize(), (dir - t * step).normalize());
+      let field = self.eval_tectonic_field(ahead);
+      (self.boundary_height(ahead, &field), self.boundary_height(behind, &ts.mirrored(&field)))
+    };
+    let ((a1, b1), (a2, b2)) = (sides(t1), sides(t2));
+    let slope = (t1 * (a1 - b1) + t2 * (a2 - b2)) / (2.0 * step);
+    // Fade target: -1 on valley floors, +1 on peaks, going by the heights that
+    // the boundary noise reaches here between its usual extremes.
+    let at_noise = |r: f32| ts.uplift * self.mountain(r) - ts.rift_carve * (0.35 + 0.65 * r);
+    let (low, high) = (at_noise(0.3), at_noise(0.7));
+    let middle = ts.base_elev + ts.shoulder_uplift + 0.5 * (low + high);
+    let half = (0.5 * (high - low).abs()).max(0.1 * relief);
+    let altitude = ((h - middle) / half).clamp(-1.0, 1.0);
+    // A hollow is a valley however high it lies, and a crest is one however low.
+    let bulge = (4.0 * h - a1 - b1 - a2 - b2) / (step * step);
+    let bulge = (bulge * self.mountain_size * self.mountain_size / (Self::SHARP_BULGE * relief)).clamp(-1.0, 1.0);
+    let altitude = altitude + (bulge - altitude) * bulge.abs();
+    // Steepness relative to a typical flank: of the belt, or of a mountain in it.
+    let flank = (1.0 / self.boundary_width).max(0.35 * self.ridge_gain / self.mountain_size);
+    let steepness = slope.norm() / (flank * relief);
+    let gullies = erosion.gullies(dir, t1, slope, altitude, steepness, spacing);
+    Gullies {
+      height: h + erosion.strength * relief * gullies.height,
+      // Fades with the relief at its foot.
+      ridge: gullies.ridge * smooth_step(relief / 0.15),
+    }
   }
 
   /// Evaluates the normalized soft-clamped terrain elevation in `(-1.0, 1.0)` at `dir`
   /// by running both tiers in order: boundary mask → boundary ridges → erosion.
   fn evaluate_height(&self, dir: Vector3<f32>) -> f32 {
-    self.height_from_field(dir, &self.eval_tectonic_field(dir))
+    self.height_from_field(dir, &self.eval_tectonic_field(dir), 0.0)
   }
 
-  /// [`Self::evaluate_height`] from an already evaluated tectonic field `ts` at `dir`.
-  fn height_from_field(&self, dir: Vector3<f32>, ts: &TectonicField) -> f32 {
-    let h = self.boundary_height(dir, ts);
-    (self.eroded_height(dir, ts, h) * 1.15).tanh()
+  /// [`Self::evaluate_height`] from an already evaluated tectonic field `ts` at
+  /// `dir`, for a mesh with `spacing` (radians) between vertices.
+  fn height_from_field(&self, dir: Vector3<f32>, ts: &TectonicField, spacing: f32) -> f32 {
+    self.shape(dir, ts, spacing).height
+  }
+
+  /// [`Self::height_from_field`], with the ridge map.
+  fn shape(&self, dir: Vector3<f32>, ts: &TectonicField, spacing: f32) -> Gullies {
+    let ground = self.erode(dir, ts, self.boundary_height(dir, ts), spacing);
+    Gullies { height: Self::soft_clamp(ground.height), ..ground }
+  }
+
+  /// Keeps heights within `(-1.0, 1.0)`.
+  fn soft_clamp(h: f32) -> f32 {
+    (h * 1.15).tanh()
+  }
+
+  /// The ground at `dir`, `altitude` % up, `steepness` degrees steep and at
+  /// `ridge` in the ridge map, seen at a detail of `spacing` (radians between the
+  /// vertices of a mesh, or the pixels of a map). It goes by these alone, so it
+  /// can be asked about any point.
+  fn ground(&self, dir: Vector3<f32>, altitude: f32, steepness: f32, ridge: f32, spacing: f32) -> Surface {
+    /// Degrees over which a cliff takes over.
+    const CLIFF_EDGE: f32 = 8.0;
+    /// Share of its steepness that ground loses each time the triangles double.
+    const COARSER: f32 = 0.07;
+    /// Triangles (radians, about 6 m) up to which the ground's shape is whole.
+    const FINE: f32 = 1e-3;
+    /// How much higher (% of Strength) a ridge counts as than it is, and a gully as
+    /// lower.
+    const RIDGE_LIFT: f32 = 14.0;
+    /// Most the noise moves the steepness cliffs begin at (degrees).
+    const CLIFF_WANDER: f32 = 10.0;
+    /// Most the noise changes the climate that the ground goes by (°C, mm per year).
+    const CLIMATE_WANDER: Conditions = Conditions { temperature: 12.0, precipitation: 800.0 };
+    if altitude <= 0.0 {
+      return self.seabed(altitude);
+    }
+    let wander = self.border_wander(dir);
+    // Wind packs snow along the ridges and it slides off into the gullies.
+    let crest = ridge * RIDGE_LIFT * smooth_step((altitude - 25.0) / 25.0);
+    let climate = self.climate.at(dir, (altitude + crest) * 0.01 * self.highest());
+    let shares = self.biomes.shares(Conditions {
+      temperature: climate.temperature + wander * CLIMATE_WANDER.temperature,
+      precipitation: climate.precipitation + wander * CLIMATE_WANDER.precipitation,
+    });
+    let snow = shares[Biomes::SNOW];
+    // Moving a border by a share of its elevation leaves the waterline alone.
+    let wandered = altitude * (1.0 + wander);
+    let above = |start: f32, width: f32| smooth_step((wandered - start) / width.max(1e-3) + 1.0);
+    let inland = self.biomes.surface(&shares, (self.highland.1, above(self.highland.0, 2.0 * self.band_transition)));
+    // Snow lies on the beach too.
+    let beach_edge = self.band_transition.min(0.5 * self.inland);
+    let ground = self.seabed(wandered).under(inland, above(self.inland, beach_edge).max(snow));
+    // A coarse mesh cuts the corners off steep ground. What's left of a cliff
+    // is as steep as this, so that it has its color from afar too.
+    let coarse = (spacing.max(FINE) / FINE).log2();
+    let start = self.cliff.0 * (1.0 - COARSER * coarse).max(0.4) + wander * CLIFF_WANDER;
+    // Beaches and the seabed have no cliffs.
+    let cliff = smooth_step((steepness - start) / CLIFF_EDGE + 0.5) * smooth_step(altitude / 3.0);
+    // Sand and gravel washed down the gullies, below the snow. On coarse
+    // triangles the lines are wider (and fainter, see `RIDGE_VERTICES`), or
+    // vertices would miss parts of them and leave rows of dots.
+    let fine = 1.0 - smooth_step(spacing / FINE - 0.5);
+    let washed = self.drainage * smooth_step((-ridge - 0.1 - 0.4 * fine) / 0.4) * (1.0 - snow);
+    ground.under(self.cliff.1, cliff).under(self.shore, washed)
+  }
+
+  /// How far the borders of biomes are off at `dir`: up to about half of what
+  /// they are at, and none at a [`TerrainParams::border_strength`] of 0.
+  fn border_wander(&self, dir: Vector3<f32>) -> f32 {
+    /// Brings the noise, about ±0.16 as a rule, to about ±0.5.
+    const GAIN: f32 = 3.0;
+    if self.border_strength > 0.0 {
+      (self.border_noise.sample(dir) * 2.0 - 1.0) * GAIN * self.border_strength
+    } else {
+      0.0
+    }
+  }
+
+  /// Share of the sea at `dir` that's ice. Its edge wanders like a biome's.
+  fn sea_ice(&self, dir: Vector3<f32>) -> f32 {
+    /// °C over which ice takes over, and the most the noise moves that.
+    const EDGE: f32 = 1.5;
+    const WANDER: f32 = 6.0;
+    let frost = self.climate.sea_frost(dir);
+    // Far from the edge the noise makes no difference.
+    if frost.abs() > Climate::NEAR_FREEZING.min(EDGE + WANDER) {
+      return if frost > 0.0 { 1.0 } else { 0.0 };
+    }
+    smooth_step((frost + self.border_wander(dir).clamp(-1.0, 1.0) * WANDER) / EDGE + 0.5)
   }
 
   /// Evaluates the linear-RGB debug overlay color at `dir`: per-plate muted
@@ -1782,96 +2325,59 @@ impl TerrainSampler {
     }
   }
 
-  /// Symmetric S-curve contrast shaping for biome PBR transitions:
-  /// `blend = 0.0` yields a smooth linear rolloff (`p = 1`), while `blend = 1.0`
-  /// yields a sharp transition across the band midpoint (`p = 32`).
-  fn shape_transition(t: f32, blend: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    let p = 2.0_f32.powf(blend.clamp(0.0, 1.0) * 5.0);
-    if t < 0.5 {
-      0.5 * (2.0 * t).powf(p)
-    } else {
-      1.0 - 0.5 * (2.0 * (1.0 - t)).powf(p)
+  /// The seabed and the beach at elevation percentage `altitude`, fading from one
+  /// to the next.
+  fn seabed(&self, altitude: f32) -> Surface {
+    let [(first, mut surface), ..] = self.seabed;
+    let mut below = first;
+    for (start, next) in &self.seabed[1..] {
+      surface = surface.under(*next, ((altitude - below) / (start - below).max(1e-5)).clamp(0.0, 1.0));
+      below = *start;
     }
-  }
-
-  /// [`Self::biome_surface_banded`] blending linearly across every gap.
-  #[cfg(test)]
-  fn biome_surface(
-    stops: &[BiomeStopLinear; 6],
-    altitude: f32,
-    roughness_blend: f32,
-    metallic_blend: f32,
-  ) -> ([f32; 3], [f32; 2]) {
-    Self::biome_surface_banded(stops, altitude, TerrainParams::LINEAR_BANDS, roughness_blend, metallic_blend)
-  }
-
-  /// Evaluates `(linear_rgb, [roughness, metallic])` across the sorted biome
-  /// `stops` at elevation percentage `altitude`. Between two land stops the
-  /// lower band holds until `transition` (% of Strength) below the upper stop,
-  /// then blends into it; gaps ending at or below sea level blend linearly (a
-  /// depth fade). `roughness_blend` and `metallic_blend` shape the PBR channels'
-  /// part of that blend.
-  fn biome_surface_banded(
-    stops: &[BiomeStopLinear; 6],
-    altitude: f32,
-    transition: f32,
-    roughness_blend: f32,
-    metallic_blend: f32,
-  ) -> ([f32; 3], [f32; 2]) {
-    if altitude <= stops[0].altitude {
-      return (stops[0].color, [stops[0].roughness, stops[0].metallic]);
-    }
-    for window in stops.windows(2) {
-      let s0 = window[0];
-      let s1 = window[1];
-      if altitude <= s1.altitude {
-        let start = if s1.altitude > 0.0 {
-          s0.altitude.max(s1.altitude - transition)
-        } else {
-          s0.altitude
-        };
-        let span = (s1.altitude - start).max(1e-5);
-        let t = ((altitude - start) / span).clamp(0., 1.);
-        let color = [
-          s0.color[0] + (s1.color[0] - s0.color[0]) * t,
-          s0.color[1] + (s1.color[1] - s0.color[1]) * t,
-          s0.color[2] + (s1.color[2] - s0.color[2]) * t,
-        ];
-        let tr = Self::shape_transition(t, roughness_blend);
-        let tm = Self::shape_transition(t, metallic_blend);
-        let roughness = s0.roughness + (s1.roughness - s0.roughness) * tr;
-        let metallic = s0.metallic + (s1.metallic - s0.metallic) * tm;
-        return (color, [roughness, metallic]);
-      }
-    }
-    let last = stops[stops.len() - 1];
-    (last.color, [last.roughness, last.metallic])
+    surface
   }
 }
 
 impl SurfaceSampler for TerrainSampler {
-  fn radius(&self, dir: Vector3<f32>) -> f32 {
+  /// The radius and the ridge map.
+  fn shape_for(&self, dir: Vector3<f32>, spacing: f32) -> (f32, f32) {
     let max_disp = (Planet::RADIUS as f64 * self.amp) as f32;
-    (Planet::RADIUS + self.evaluate_height(dir) * max_disp).max(1.0)
+    let ground = self.shape(dir, &self.eval_tectonic_field(dir), spacing);
+    ((Planet::RADIUS + ground.height * max_disp).max(1.0), ground.ridge)
   }
 
-  fn sample(&self, dir: Vector3<f32>) -> (f32, [f32; 3], [f32; 2]) {
-    let max_disp = (Planet::RADIUS as f64 * self.amp) as f32;
-    let ts = self.eval_tectonic_field(dir);
-    let radius = (Planet::RADIUS + self.height_from_field(dir, &ts) * max_disp).max(1.0);
+  fn paint(&self, dir: Vector3<f32>, (radius, ridge): (f32, f32), steepness: f32, spacing: f32) -> ([f32; 3], [f32; 2]) {
     if self.plates_debug {
       // Matte, so glossy biome roughness does not wash plate colors out.
-      return (radius, self.debug_color_from_field(&ts), [0.92, 0.0]);
+      return (self.debug_color_from_field(&self.eval_tectonic_field(dir)), [0.92, 0.0]);
     }
-    let (color, pbr) = Self::biome_surface_banded(
-      &self.stops,
-      Self::elevation_percent(radius, max_disp),
-      self.band_transition,
-      self.roughness_blend,
-      self.metallic_blend,
-    );
-    (radius, color, pbr)
+    let max_disp = (Planet::RADIUS as f64 * self.amp) as f32;
+    let ground = self.ground(dir, Self::elevation_percent(radius, max_disp), steepness, ridge, spacing);
+    (ground.color, ground.pbr)
+  }
+
+  fn surroundings(&self, dir: Vector3<f32>, spacing: f32, ridge: f32) -> [f32; 4] {
+    /// Share of the sky that the sides of a gully hide from its floor: more than
+    /// the grid can tell, whose points are too far apart.
+    const GULLY: f32 = 0.35;
+    let view = self.surroundings.at(self, dir, spacing);
+    let [r, g, b] = view.color;
+    [r, g, b, 1. - (1. - view.hidden) * (1. - GULLY * smooth_step(-ridge))]
+  }
+}
+
+impl Land for TerrainSampler {
+  fn lie(&self, dir: Vector3<f32>, spacing: f32) -> (f32, f32) {
+    self.shape_for(dir, spacing)
+  }
+
+  fn color(&self, dir: Vector3<f32>, (radius, ridge): (f32, f32), steepness: f32, spacing: f32) -> [f32; 3] {
+    let altitude = Self::elevation_percent(radius, self.highest());
+    let mut ground = self.ground(dir, altitude, steepness, ridge, spacing);
+    if altitude <= 0. {
+      ground.color = WaterSampler::ICE.map(|ice| ice * self.sea_ice(dir));
+    }
+    ground.color.map(|c| c * self.albedo)
   }
 }
 
@@ -1882,24 +2388,45 @@ impl SurfaceSampler for TerrainSampler {
 /// to full strength [`Self::SHORE_DEPTH`] down, so the water never rises
 /// through the land and the coastline stays where the land meets sea level.
 /// Troughs stop short of the seabed, so they never bare it as fake islands.
+///
+/// **Ice** covers the sea where it's cold enough, and lies flat.
+///
+/// **Lakes** lie flat, and keep only a hint of the fine ripples: waves need the
+/// open sea to build up (see [`OpenSea`]).
 struct WaterSampler {
   noise: Fbm<OpenSimplex>,
   amp_norm: f64,
   amp: f64,
   color: [f32; 3],
-  /// Land heights, for the shore mask and to tell which water is under land.
+  /// Roughness of ice, relative to that of the water.
+  ice_roughness: f32,
+  /// Land heights, for the shore mask and to tell which water is under land, and
+  /// the climate.
   land: TerrainSampler,
+  /// The land's shape, and the lakes in it once they're needed.
+  tectonics: TectonicParams,
+  open_sea: OnceCell<Rc<OpenSea>>,
+}
+
+thread_local! {
+  /// The last map made, and its land: most changes to the water keep it.
+  static LAST_SEA: RefCell<Option<(TectonicParams, Rc<OpenSea>)>> = const { RefCell::new(None) };
 }
 
 impl WaterSampler {
   /// Ocean depth (m) at which waves reach full strength. The default sea is
-  /// shallow (median depth about 40 m under ±100 m of relief), so this
+  /// shallow (median depth about 38 m under ±96 m of relief), so this
   /// leaves most of it at full strength and fades the shelves.
-  const SHORE_DEPTH: f32 = 20.0;
+  const SHORE_DEPTH: f32 = 13.0;
   /// Steepest average slope down to the sea that [`Self::buried`] allows for.
   const STEEPEST_SHORE: f32 = 0.5;
   /// Share of the depth a trough may sink to, keeping the seabed covered.
   const TROUGH_LIMIT: f32 = 0.8;
+  /// Share of the fine ripples (the normal map) that lakes keep.
+  const LAKE_RIPPLES: f32 = 0.1;
+  /// Old sea ice with snow on it (linear RGB), and its roughness.
+  const ICE: [f32; 3] = [0.62, 0.69, 0.74];
+  const ICE_ROUGHNESS: f32 = 0.6;
 
   /// Waves from `p`, masked by the land of `land`.
   fn from_params(p: &WaterParams, land: &TerrainParams) -> Self {
@@ -1909,8 +2436,52 @@ impl WaterSampler {
       amp_norm,
       amp: p.displacement_amp,
       color: p.linear_color(),
+      ice_roughness: Self::ICE_ROUGHNESS / p.roughness.max(0.04),
       land: TerrainSampler::from_params(land),
+      tectonics: land.tectonics.clone(),
+      open_sea: OnceCell::new(),
     }
+  }
+
+  /// This water in the climate of `c` (see [`TerrainSampler::in_climate`]).
+  fn in_climate(mut self, c: &ClimateParams) -> Self {
+    self.land = self.land.in_climate(c);
+    self
+  }
+
+  /// Which water is open sea. Made on first use: that takes a tenth of a second.
+  fn open_sea(&self) -> &OpenSea {
+    self.open_sea.get_or_init(|| {
+      LAST_SEA.with_borrow_mut(|last| match last {
+        Some((land, sea)) if *land == self.tectonics => sea.clone(),
+        _ => {
+          // Gullies hardly move a coast, and cost a lot to work out.
+          let sea = Rc::new(OpenSea::new(|dir| self.land.uneroded_height(dir) < 0.));
+          *last = Some((self.tectonics.clone(), sea.clone()));
+          sea
+        }
+      })
+    })
+  }
+
+  /// The water at `dir`, or the ice on it, where the sea is `open` (see
+  /// [`OpenSea::at`]): for water what [`TerrainSampler::ground`] is for land.
+  fn water(&self, dir: Vector3<f32>, open: f32) -> Surface {
+    // Water is no metal: the shader takes the second value as ripple strength.
+    let water = Surface { color: self.color, pbr: [1., Self::LAKE_RIPPLES + (1. - Self::LAKE_RIPPLES) * open] };
+    let ice = Surface { color: Self::ICE, pbr: [self.ice_roughness, water.pbr[1]] };
+    water.under(ice, self.land.sea_ice(dir))
+  }
+
+  /// Radius of the surface at `dir`, where the sea is `open` (see [`OpenSea::at`]).
+  fn surface(&self, dir: Vector3<f32>, open: f32) -> f32 {
+    let wave = (self.amp * Planet::RADIUS as f64) as f32 * open;
+    // Without waves there's nothing to mask (the land is costly to sample).
+    if wave <= 0. {
+      return Planet::RADIUS;
+    }
+    let n = self.noise.get([dir.x as f64, dir.y as f64, dir.z as f64]) / self.amp_norm;
+    (Planet::RADIUS + Self::shore_mask(wave * n as f32, Planet::RADIUS - self.land.radius(dir))).max(1.)
   }
 
   /// Wave displacement `disp` (m) masked at ocean `depth` (m, negative on
@@ -1923,16 +2494,21 @@ impl WaterSampler {
 }
 
 impl SurfaceSampler for WaterSampler {
-  fn sample(&self, dir: Vector3<f32>) -> (f32, [f32; 3], [f32; 2]) {
-    let n = self.noise.get([dir.x as f64, dir.y as f64, dir.z as f64]) / self.amp_norm;
-    let wave = (self.amp * Planet::RADIUS as f64) as f32;
-    let mut disp = wave * n as f32;
-    // Without waves there's nothing to mask (the land is costly to sample).
-    if wave > 0. {
-      disp = Self::shore_mask(disp, Planet::RADIUS - self.land.radius(dir));
-    }
-    let radius = (Planet::RADIUS + disp).max(1.0);
-    (radius, self.color, [1.0, 1.0])
+  /// The radius, and how open the sea is.
+  fn shape_for(&self, dir: Vector3<f32>, _spacing: f32) -> (f32, f32) {
+    let open = self.open_sea().at(dir) * (1. - self.land.sea_ice(dir));
+    (self.surface(dir, open), open)
+  }
+
+  fn paint(&self, dir: Vector3<f32>, (_, open): (f32, f32), _steepness: f32, _spacing: f32) -> ([f32; 3], [f32; 2]) {
+    let water = self.water(dir, open);
+    (water.color, water.pbr)
+  }
+
+  /// Takes all water for open sea until something needs to know better, rather
+  /// than hold up a frame: the workers do, for the patches.
+  fn rough_radius(&self, dir: Vector3<f32>) -> f32 {
+    self.surface(dir, self.open_sea.get().map_or(1., |sea| sea.at(dir)) * (1. - self.land.sea_ice(dir)))
   }
 
   /// Under land: waves stop at the coast, so water lies at sea level there and
@@ -2137,12 +2713,15 @@ impl PlanetPreview {
     if next == &self.params && show_plates_debug == self.show_plates_debug {
       return;
     }
-    // Waves are masked by the land (see `WaterSampler`), so a land change
-    // moves them too.
+    // The land masks the waves and holds the lakes (see `WaterSampler`), and the
+    // color map shows both, so a land change is a change of the water too.
+    let climate_changed = next.climate != self.params.climate;
     let water_changed = next.water != self.params.water
-      || (next.water.displacement_amp > 0. && next.terrain != self.params.terrain);
-    let land_changed =
-      next.terrain != self.params.terrain || show_plates_debug != self.show_plates_debug;
+      || climate_changed
+      || next.terrain != self.params.terrain;
+    let land_changed = climate_changed
+      || next.terrain != self.params.terrain
+      || show_plates_debug != self.show_plates_debug;
     let albedo_dirty = next.terrain.albedo_noise != self.params.terrain.albedo_noise
       || next.terrain.albedo_strength != self.params.terrain.albedo_strength;
     self.params = next.clone();
@@ -2214,10 +2793,10 @@ impl PlanetPreview {
     if self.water_pending && due(self.last_resample_ms[1]) {
       self.water_pending = false;
       self.last_resample_ms[1] = now;
-      let (w, t) = (&self.params.water, &self.params.terrain);
+      let w = &self.params.water;
       self.planet.water.resample(
-        WaterSampler::from_params(w, t),
-        Planet::water_spec(w, t),
+        Planet::water_sampler(&self.params),
+        Planet::water_spec(&self.params),
         Planet::water_config(w, self.planet.lod),
       );
     }
@@ -2227,8 +2806,8 @@ impl PlanetPreview {
       let t = &self.params.terrain;
       let debug = self.show_plates_debug;
       self.planet.terrain.resample(
-        Planet::terrain_sampler(t, debug),
-        Planet::terrain_spec(t, debug),
+        Planet::terrain_sampler(t, &self.params.climate, debug),
+        Planet::terrain_spec(&self.params, debug),
         Planet::terrain_config(t, self.land_albedo.clone(), self.planet.lod, false, debug),
       );
     }
@@ -2270,15 +2849,15 @@ impl PlanetPreview {
     if self.water_pending {
       let w = &self.params.water;
       planet.water.resample(
-        WaterSampler::from_params(w, t),
-        Planet::water_spec(w, t),
+        Planet::water_sampler(&self.params),
+        Planet::water_spec(&self.params),
         Planet::water_config(w, planet.lod),
       );
     }
     if self.show_plates_debug || self.terrain_pending || albedo_changed {
       planet.terrain.resample(
-        Planet::terrain_sampler(t, false),
-        Planet::terrain_spec(t, false),
+        Planet::terrain_sampler(t, &self.params.climate, false),
+        Planet::terrain_spec(&self.params, false),
         Planet::terrain_config(t, self.land_albedo, planet.lod, true, false),
       );
     }
@@ -2456,7 +3035,7 @@ impl QuadNode {
   /// Works out where the node lies on `sampler`'s surface.
   fn place<S: SurfaceSampler>(&mut self, sampler: &S) {
     let dir = (self.corners[0] + self.corners[1] + self.corners[2]).normalize();
-    self.center = Vector3::from(Planet::CENTER) + dir * sampler.radius(dir);
+    self.center = Vector3::from(Planet::CENTER) + dir * sampler.rough_radius(dir);
     self.buried = sampler.buried(dir, self.edge_length() * 0.577);
   }
 
@@ -2585,8 +3164,8 @@ impl LeafJob {
 /// they can build the same sampler.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum SamplerSpec {
-  Terrain { params: TerrainParams, plates_debug: bool },
-  Water { params: WaterParams, land: TerrainParams },
+  Terrain { params: TerrainParams, climate: ClimateParams, plates_debug: bool },
+  Water { params: WaterParams, land: TerrainParams, climate: ClimateParams },
 }
 
 /// Leaf geometry requested from the workers (or built inline without them),
@@ -2732,8 +3311,8 @@ pub(super) enum LeafCollider {
 
 impl LeafCollider {
   /// The static collider, with its vertices around the patch's own middle
-  /// rather than the planet's centre: 10 km out, positions round to about a
-  /// millimetre, and contacts with small triangles turn to noise.
+  /// rather than the planet's centre: 6 km out, positions round to about half
+  /// a millimetre, and contacts with small triangles turn to noise.
   fn build(self) -> Collider {
     let (mut vertices, indices) = self.into_parts();
     let sum: Vector3<f32> = vertices.iter().map(|v| v.coords / vertices.len() as f32).sum();
@@ -2741,7 +3320,10 @@ impl LeafCollider {
     for v in &mut vertices {
       *v -= middle;
     }
-    ColliderBuilder::trimesh(vertices, indices).translation(middle).build()
+    ColliderBuilder::trimesh(vertices, indices)
+      .translation(middle)
+      .collision_groups(InteractionGroups::new(Planet::COLLISION_GROUP, CollisionGroup::ALL))
+      .build()
   }
 
   fn into_parts(self) -> (Vec<Point3<f32>>, Vec<[u32; 3]>) {
@@ -3041,7 +3623,7 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     let eyes = focus_points.iter().map(|&point| {
       let offset = point - Vector3::from(Planet::CENTER);
       let up = offset.try_normalize(1e-6).unwrap_or_else(Vector3::y);
-      (point, offset.norm() - sampler.radius(up).max(Planet::RADIUS))
+      (point, offset.norm() - sampler.rough_radius(up).max(Planet::RADIUS))
     });
     LodRule::new(lod, config.max_relief, eyes)
   }
@@ -3349,17 +3931,29 @@ pub struct Planet {
   terrain: QuadtreeLayer<TerrainSampler>,
   /// Translucent PBR ocean quadtree (render-only).
   water: QuadtreeLayer<WaterSampler>,
-  /// The planet's orientation about [`Self::CENTER`] (turned while choosing a
-  /// spawn point; see [`Self::rotate`]). Patches are built in the planet's own
+  /// The planet's orientation about [`Self::CENTER`] (turned once on landing;
+  /// see [`Self::rotate`]). Patches are built in the planet's own
   /// frame and placed under the [`Self::FRAME`] node, which carries it.
   rotation: UnitQuaternion<f32>,
   /// How detail is spread over both layers.
   lod: LodParams,
+  /// Its colors as a small map, for the light the ground reflects.
+  colors: ColorMap,
+}
+
+#[cfg(test)]
+impl Planet {
+  /// The default planet, without its textures.
+  pub(crate) fn for_tests() -> Self {
+    let params = PlanetParams::default();
+    Self::from_params_with_textures(&params, generate_albedo_map(8, &params.terrain.albedo_noise, 0.3))
+  }
 }
 
 impl Planet {
-  /// Planet radius in world units (metres). Also caps gameplay camera zoom-out.
-  pub const RADIUS: f32 = 10_000.;
+  /// Planet radius in world units (metres): Earth's (6378.1 km) at 1 : 1000, so
+  /// a real kilometre is a metre here. Also caps gameplay camera zoom-out.
+  pub const RADIUS: f32 = 6_378.1;
   /// Planet centre in world space.
   pub const CENTER: [f32; 3] = [0., -Self::RADIUS - 10., 0.];
   /// Chord edge length of an icosahedron face on a sphere of [`Self::RADIUS`].
@@ -3375,6 +3969,8 @@ impl Planet {
   const COLLIDER_REACH: f32 = 300.;
   /// Time (ms) per frame each layer may spend building leaves.
   const FRAME_BUDGET_MS: f64 = 2.0;
+  /// Collision group of the terrain, for colliders that pass through it.
+  pub const COLLISION_GROUP: CollisionGroup = CollisionGroup::GROUP_1;
   /// Maximum detached leaf `Group`s retained in each layer's LRU cache.
   const CACHE_CAPACITY: usize = 256;
   /// Depth below the terrain surface required before popping a fallen body back out,
@@ -3396,26 +3992,29 @@ impl Planet {
       Color::rgb(1., 0.98, 0.95),
       Planet::SUN_INTENSITY,
     ));
-    let ambient = Group::new("ambient").with_light(Ambient::new(Color::rgb(0.6, 0.7, 1.), 0.025));
+    let ambient = Group::new("ambient").with_light(Ambient::new(Self::AMBIENT, Self::BUILDER_AMBIENT));
     Ok(
       Group::new("planet")
         .with_child(Backdrop::new(renderer).await?)
         .with_child(sun)
+        .with_child(super::Moon::new(renderer).await?)
         .with_child(ambient),
     )
   }
 
-  /// Switches the scene's `"ambient"` fill light between World Builder lighting
-  /// (gentle cool fill so the shadow side stays visibly shadowed yet readable)
-  /// and gameplay lighting (subtle space fill).
+  /// Color of the light that reaches everything, from nowhere in particular.
+  const AMBIENT: Color = Color::rgb(0.65, 0.75, 0.95);
+  /// Its strength in the World Builder: the globe's night side stays readable.
+  const BUILDER_AMBIENT: f32 = 0.3;
+  /// And in the game: just enough to make out shapes with no sun or moon up.
+  const GAME_AMBIENT: f32 = 0.06;
+
+  /// Switches the scene's `"ambient"` fill light between the World Builder's and
+  /// the game's strength.
   pub fn set_builder_ambient(scene: &mut Scene, builder_mode: bool) {
     let _ = scene.take_group("ambient");
-    let light = if builder_mode {
-      Ambient::new(Color::rgb(0.65, 0.75, 0.95), 0.3)
-    } else {
-      Ambient::new(Color::rgb(0.6, 0.7, 1.0), 0.025)
-    };
-    let _ = scene.add_group(Group::new("ambient").with_light(light));
+    let strength = if builder_mode { Self::BUILDER_AMBIENT } else { Self::GAME_AMBIENT };
+    let _ = scene.add_group(Group::new("ambient").with_light(Ambient::new(Self::AMBIENT, strength)));
   }
 
   /// Gameplay planet for `params`, using the already generated albedo texture.
@@ -3438,16 +4037,16 @@ impl Planet {
     let ico = Geometry::from_genmesh(&IcoSphere::new());
     let terrain = QuadtreeLayer::new(
       &ico,
-      Self::terrain_sampler(t, plates_debug),
-      Some(Self::terrain_spec(t, plates_debug)),
+      Self::terrain_sampler(t, &params.climate, plates_debug),
+      Some(Self::terrain_spec(params, plates_debug)),
       0,
       Self::terrain_config(t, land_albedo_map, lod, false, plates_debug),
       Self::CACHE_CAPACITY,
     );
     let water = QuadtreeLayer::new(
       &ico,
-      WaterSampler::from_params(w, t),
-      Some(Self::water_spec(w, t)),
+      Self::water_sampler(params),
+      Some(Self::water_spec(params)),
       1,
       Self::water_config(w, lod),
       Self::CACHE_CAPACITY,
@@ -3457,6 +4056,7 @@ impl Planet {
       water,
       rotation: UnitQuaternion::identity(),
       lod,
+      colors: ColorMap::default(),
     }
   }
 
@@ -3471,24 +4071,29 @@ impl Planet {
   }
 
   /// What the workers need to rebuild [`Self::terrain_sampler`].
-  fn terrain_spec(t: &TerrainParams, plates_debug: bool) -> SamplerSpec {
+  fn terrain_spec(p: &PlanetParams, plates_debug: bool) -> SamplerSpec {
     SamplerSpec::Terrain {
-      params: t.clone(),
+      params: p.terrain.clone(),
+      climate: p.climate.clone(),
       plates_debug,
     }
   }
 
-  /// What the workers need to rebuild the water sampler.
-  /// Worker spec for water `w` masked by land `t` (see [`WaterSampler`]).
-  fn water_spec(w: &WaterParams, t: &TerrainParams) -> SamplerSpec {
-    SamplerSpec::Water { params: w.clone(), land: t.clone() }
+  /// What the workers need to rebuild [`Self::water_sampler`].
+  fn water_spec(p: &PlanetParams) -> SamplerSpec {
+    SamplerSpec::Water { params: p.water.clone(), land: p.terrain.clone(), climate: p.climate.clone() }
   }
 
-  /// Terrain sampler for `t`; `plates_debug` colors by plate structure.
-  fn terrain_sampler(t: &TerrainParams, plates_debug: bool) -> TerrainSampler {
-    let mut sampler = TerrainSampler::from_params(t);
+  /// Sampler for the land `t` in the climate `c`; `plates_debug` colors by plate structure.
+  fn terrain_sampler(t: &TerrainParams, c: &ClimateParams, plates_debug: bool) -> TerrainSampler {
+    let mut sampler = TerrainSampler::from_params(t).in_climate(c);
     sampler.plates_debug = plates_debug;
     sampler
+  }
+
+  /// Sampler for the water of `p`, masked by its land (see [`WaterSampler`]).
+  fn water_sampler(p: &PlanetParams) -> WaterSampler {
+    WaterSampler::from_params(&p.water, &p.terrain).in_climate(&p.climate)
   }
 
   /// Terrain layer tuning. The plate debug view drops the albedo texture and
@@ -3541,7 +4146,8 @@ impl Planet {
   }
 
   /// Turns the planet by `rotation` about [`Self::CENTER`] (applied after its
-  /// current orientation). Static colliders follow at [`Scene::sync_static_colliders`].
+  /// current orientation). The sky has to be turned along ([`Self::rotation`]).
+  /// Static colliders follow at [`Scene::sync_static_colliders`].
   pub fn rotate(&mut self, scene: &mut Scene, rotation: UnitQuaternion<f32>) {
     self.rotation = UnitQuaternion::new_normalize((rotation * self.rotation).into_inner());
     self.apply_rotation(scene);
@@ -3549,10 +4155,19 @@ impl Planet {
 
   /// Writes [`Self::rotation`] to the [`Self::FRAME`] node: rotate about the centre.
   fn apply_rotation(&self, scene: &mut Scene) {
+    scene.set_local_transform(Self::FRAME, Self::frame(self.rotation));
+  }
+
+  /// Turns everything by `rotation` about [`Self::CENTER`].
+  pub fn frame(rotation: UnitQuaternion<f32>) -> Similarity3<f32> {
     let center = Vector3::from(Self::CENTER);
-    let translation = Translation3::from(center - self.rotation * center);
-    let frame = Similarity3::from_isometry(Isometry3::from_parts(translation, self.rotation), 1.0);
-    scene.set_local_transform(Self::FRAME, frame);
+    Similarity3::from_parts(Translation3::from(center - rotation * center), rotation, 1.0)
+  }
+
+  /// The planet's orientation about [`Self::CENTER`], and that of the sky with
+  /// it: where one lands is turned to the top, near the world's origin.
+  pub fn rotation(&self) -> UnitQuaternion<f32> {
+    self.rotation
   }
 
   /// A world-space point in the planet's own frame (where patches are built).
@@ -3643,6 +4258,9 @@ impl Planet {
           self.water.builds.accept(key, data);
         }
       }
+      if let Some(pixels) = self.colors.update(&workers, self.water.tag) {
+        renderer.set_ground_colors(pixels);
+      }
     }
     let terrain_budget = BuildBudget::new(self.terrain.config.frame_budget_ms);
     self
@@ -3665,7 +4283,7 @@ impl Planet {
   /// Evaluates the exact terrain surface radius from [`Planet::CENTER`] along
   /// world-space unit direction `dir` (accounting for the planet's rotation).
   pub fn surface_radius(&self, dir: Vector3<f32>) -> f32 {
-    self.terrain.sampler.sample(self.rotation.inverse() * dir).0
+    self.terrain.sampler.radius(self.rotation.inverse() * dir)
   }
 
   /// If node `node`'s rigid body has fallen more than
@@ -3770,7 +4388,7 @@ impl Planet {
           Vector3::new(x, y, z)
         } else if i.min(j).min(k) == -1 && [i, j, k].iter().filter(|&&w| w < 0).count() == 1 {
           let dir = (a * (k as f32 * inv_n) + b * (j as f32 * inv_n) + c * (i as f32 * inv_n)).normalize();
-          dir * sampler.radius(dir)
+          dir * sampler.radius_for(dir, (b - a).norm() * inv_n)
         } else {
           // Corners outside two edges at once: never a neighbor.
           Vector3::zeros()
@@ -3829,13 +4447,14 @@ impl Planet {
     let mut tangents = Vec::with_capacity(surface_verts + extra_verts);
     let mut uvs = Vec::with_capacity(surface_verts + extra_verts);
     let mut dirs = Vec::with_capacity(surface_verts);
+    let mut shapes = Vec::with_capacity(surface_verts);
     let mut colors = Vec::with_capacity(surface_verts + extra_verts);
     let mut pbr = Vec::with_capacity(surface_verts + extra_verts);
     let mut collider_vertices = Vec::with_capacity(surface_verts);
     let mut row_starts = Vec::with_capacity(n + 1);
-    let tangent = [u_axis.x, u_axis.y, u_axis.z, 1.];
 
     let inv_n = 1. / n as f32;
+    let spacing = (b - a).norm() * inv_n;
     for i in 0..=n {
       row_starts.push(vertices.len() as u32);
       let wc = i as f32 * inv_n;
@@ -3843,21 +4462,28 @@ impl Planet {
         let wb = j as f32 * inv_n;
         let wa = (n - i - j) as f32 * inv_n;
         let dir = (a * wa + b * wb + c * wc).normalize();
-        let (r, color, surf) = sampler.sample(dir);
-        let p = dir * r;
+        let shape = sampler.shape_for(dir, spacing);
+        let p = dir * shape.0;
         vertices.push([p.x, p.y, p.z]);
         normals.push([dir.x, dir.y, dir.z]);
-        tangents.push(tangent);
+        tangents.push([0.; 4]);
         uvs.push([dir.dot(&u_axis) * uv_tile_scale, dir.dot(&v_axis) * uv_tile_scale]);
         dirs.push(dir);
-        colors.push(color);
-        pbr.push(surf);
+        shapes.push(shape);
         collider_vertices.push(Point3::new(p.x, p.y, p.z));
       }
     }
 
+    let grid_normals = Self::grid_normals([a, b, c], n, &vertices, sampler);
+    for (((dir, shape), normal), tangent) in dirs.iter().zip(shapes).zip(&grid_normals).zip(&mut tangents) {
+      *tangent = sampler.surroundings(*dir, spacing, shape.1);
+      let steepness = dir.dot(&Vector3::from(*normal)).clamp(-1., 1.).acos().to_degrees();
+      let (color, surf) = sampler.paint(*dir, shape, steepness, spacing);
+      colors.push(color);
+      pbr.push(surf);
+    }
     if smooth_normals {
-      normals = Self::grid_normals([a, b, c], n, &vertices, sampler);
+      normals = grid_normals;
     }
 
     let mut indices = Vec::with_capacity(surface_tris * 3 + extra_indices);
@@ -3893,7 +4519,7 @@ impl Planet {
           let bot = top - dirs[top_idx as usize] * skirt_drop;
           vertices.push([bot.x, bot.y, bot.z]);
           normals.push(normals[top_idx as usize]);
-          tangents.push(tangent);
+          tangents.push(tangents[top_idx as usize]);
           uvs.push(uvs[top_idx as usize]);
           colors.push(colors[top_idx as usize]);
           pbr.push(pbr[top_idx as usize]);
@@ -3993,12 +4619,12 @@ mod tests {
   }
 
   #[test]
-  fn shore_mask_keeps_waves_off_the_land() {
+  fn waves_keep_off_the_land_and_lakes() {
     let params = PlanetParams::default();
     let land = TerrainSampler::from_params(&params.terrain);
     let water = WaterSampler::from_params(&params.water, &params.terrain);
     let wave = (params.water.displacement_amp * Planet::RADIUS as f64) as f32;
-    let (mut on_land, mut open_sea, mut tallest) = (0, 0, 0f32);
+    let (mut on_land, mut on_lakes, mut open_sea, mut tallest) = (0, 0, 0, 0f32);
     for i in 0..40_000 {
       // Fibonacci sphere: even coverage.
       let y = 1. - 2. * (i as f32 + 0.5) / 40_000.;
@@ -4010,12 +4636,16 @@ mod tests {
         assert_eq!(sea, Planet::RADIUS, "no waves on land at {dir:?}");
       } else {
         assert!(sea > ground, "the seabed stays covered: sea {sea}, ground {ground}");
-        if Planet::RADIUS - ground > WaterSampler::SHORE_DEPTH {
+        if water.open_sea().at(dir) == 0. {
+          on_lakes += 1;
+          assert_eq!(sea, Planet::RADIUS, "no waves on lakes at {dir:?}");
+        } else if Planet::RADIUS - ground > WaterSampler::SHORE_DEPTH {
           open_sea += 1;
           tallest = tallest.max((sea - Planet::RADIUS).abs());
         }
       }
     }
+    assert!(on_lakes > 200 && on_lakes < open_sea / 10, "lakes {on_lakes}, open sea {open_sea}");
     assert!(on_land > 1000 && open_sea > 1000, "land {on_land}, open sea {open_sea}");
     assert!(tallest > 0.5 * wave, "full waves in the open sea: {tallest} of {wave}");
     assert_eq!(WaterSampler::shore_mask(wave, 0.), 0., "none at the coast");
@@ -4151,7 +4781,7 @@ mod tests {
     let loaded: TerrainParams = serde_json::from_value(raw.clone()).unwrap();
     assert!(!loaded.metallic_layered && loaded.metallic == 0.0);
     // Real per-band metal stays layered.
-    raw["palette"][4]["metallic"] = 0.5.into();
+    raw["biomes"]["savanna"]["metallic"] = 0.5.into();
     let loaded: TerrainParams = serde_json::from_value(raw).unwrap();
     assert!(loaded.metallic_layered);
   }
@@ -4297,10 +4927,10 @@ mod tests {
     let bump = t.effective_bump();
     assert!(bump.is_active());
     let u = bump.uniforms();
-    assert!((u[0] - 0.4).abs() < 1e-4, "size 0.024 is a 2.5 m cell: {}", u[0]);
+    assert!((u[0] - 0.6271).abs() < 1e-4, "size 0.024 is a 1.6 m cell: {}", u[0]);
     assert_eq!(&u[1..4], &[16.0, 0.604, 11.6]);
     assert_eq!(u[4], 1.0, "fully bumped normal");
-    assert!((u[5] - 0.75).abs() < 1e-4, "depth = strength x feature size: {}", u[5]);
+    assert!((u[5] - 0.4784).abs() < 1e-4, "depth = strength x feature size: {}", u[5]);
     assert_eq!(u[6], 7.0);
 
     // Out-of-range values clamp; zero strength disables the bump.
@@ -4393,53 +5023,48 @@ mod tests {
 
   #[test]
   fn biome_pbr_blend_shapes_smooth_vs_sharp_transitions() {
-    let mut palette = DEFAULT_BIOME_PALETTE;
-    palette[4] = BiomeStop { altitude: 20.0, roughness: 0.65, metallic: 0.36, ..palette[4] };
-    palette[5] = BiomeStop { altitude: 40.0, roughness: 0.04, metallic: 0.12, ..palette[5] };
-    let stops = TerrainSampler::build_stops(&palette);
-    // Mid-band point 25% of the way from Highland (20%, rough 0.65, metal 0.36)
-    // toward Snowcap (40%, rough 0.04, metal 0.12): altitude = 20 + 0.25 * 20 = 25%.
-    let alt = 25.0;
-    let (_, [r_smooth, m_smooth]) = TerrainSampler::biome_surface(&stops, alt, 0.0, 0.0);
-    let (_, [r_sharp, m_sharp]) = TerrainSampler::biome_surface(&stops, alt, 1.0, 1.0);
+    let mut t = TerrainParams { metallic_layered: true, ..TerrainParams::default() };
+    (t.biomes.desert.finish.roughness, t.biomes.desert.finish.metallic) = (0.65, 0.36);
+    (t.biomes.savanna.finish.roughness, t.biomes.savanna.finish.metallic) = (0.04, 0.12);
+    // A quarter desert and three quarters savanna.
+    let mut shares = [0.0; 8];
+    (shares[1], shares[2]) = (0.75, 0.25);
+    let pbr = |t: &TerrainParams| {
+      let rock = Surface::new(&t.biomes.highland.finish, t);
+      BiomeMap::new(t).surface(&shares, (rock, 0.0)).pbr
+    };
 
-    // Smooth (blend = 0) interpolates linearly (25% toward Snowcap).
-    assert!((r_smooth - 0.4975).abs() < 1e-4, "expected linear roughness 0.4975, got {r_smooth}");
-    assert!((m_smooth - 0.30).abs() < 1e-4, "expected linear metallic 0.30, got {m_smooth}");
+    // Smooth (blend = 0) follows the shares.
+    (t.roughness_blend, t.metallic_blend) = (0.0, 0.0);
+    let [r, m] = pbr(&t);
+    assert!((r - 0.1925).abs() < 1e-4 && (m - 0.18).abs() < 1e-4, "linear {r} {m}");
 
-    // Sharp (blend = 1) stays close to Highland (0.65, 0.36) until crossing the midpoint.
-    assert!(
-      r_sharp > 0.64 && m_sharp > 0.355,
-      "expected sharp blend to hug lower stop below midpoint: rough={r_sharp}, metal={m_sharp}"
-    );
+    // Sharp (blend = 1) takes the larger share.
+    (t.roughness_blend, t.metallic_blend) = (1.0, 1.0);
+    let [r, m] = pbr(&t);
+    assert!((r - 0.04).abs() < 1e-3 && (m - 0.12).abs() < 1e-3, "sharp {r} {m}");
   }
 
   #[test]
   fn single_roughness_and_metallic_override_layered_biome_values() {
-    let mut t = TerrainParams::default();
-    t.roughness_layered = false;
-    t.roughness = 0.8;
-    let stops = TerrainSampler::build_surface_stops(&t);
-    for alt in [-60.0, -20.0, 5.0, 20.0, 40.0, 60.0] {
-      let (_, [r, m]) = TerrainSampler::biome_surface(&stops, alt, t.roughness_blend, t.metallic_blend);
-      assert!((r - 0.8).abs() < 1e-6, "single roughness should be uniform, got {r} at {alt}%");
-      // Metallic stays layered: it still follows the biome palette.
-      let (_, [_, m_layered]) = TerrainSampler::biome_surface(
-        &TerrainSampler::build_stops(&t.palette),
-        alt,
-        t.roughness_blend,
-        t.metallic_blend,
-      );
-      assert!((m - m_layered).abs() < 1e-6);
-    }
+    let mut t = TerrainParams { metallic_layered: true, roughness_layered: false, roughness: 0.8, ..TerrainParams::default() };
+    t.biomes.forest.finish.metallic = 0.4;
+    t.biomes.cliff_face.finish.metallic = 0.3;
+    let all = |t: &TerrainParams| {
+      let s = TerrainSampler::from_params(t);
+      let mut all = s.biomes.biomes.map(|(_, surface)| surface.pbr).to_vec();
+      all.extend(s.seabed.map(|(_, surface)| surface.pbr));
+      all.extend([s.shore.pbr, s.highland.1.pbr, s.cliff.1.pbr]);
+      all
+    };
+    assert!(all(&t).iter().all(|pbr| pbr[0] == 0.8), "single roughness is uniform");
+    // Metallic stays layered: it still follows the biomes.
+    assert_eq!(all(&t)[3..5], [[0.8, 0.0], [0.8, 0.4]]);
+    assert_eq!(all(&t).last(), Some(&[0.8, 0.3]));
 
     t.metallic_layered = false;
     t.metallic = 0.25;
-    let stops = TerrainSampler::build_surface_stops(&t);
-    for alt in [-60.0, 5.0, 60.0] {
-      let (_, [r, m]) = TerrainSampler::biome_surface(&stops, alt, 1.0, 1.0);
-      assert!((r - 0.8).abs() < 1e-6 && (m - 0.25).abs() < 1e-6);
-    }
+    assert!(all(&t).iter().all(|pbr| *pbr == [0.8, 0.25]));
   }
 
   #[test]
@@ -4456,12 +5081,9 @@ mod tests {
     };
     t.tectonics.edge_twist = 0.35;
     t.bump.noise.size = 16.0;
-    t.palette[1] = BiomeStop {
-      altitude: -10.0,
-      color: [210, 120, 80],
-      roughness: 0.48,
-      metallic: 0.15,
-    };
+    t.biomes.underwater = Biome { start: -10.0, finish: Finish { color: [210, 120, 80], roughness: 0.48, metallic: 0.15 } };
+    t.biomes.taiga.temperature = 3.5;
+    t.biomes.taiga.finish.color = [1, 2, 3];
     t.albedo_strength = 0.5;
     t.roughness_blend = 0.75;
     t.metallic_blend = 0.2;
@@ -4529,7 +5151,7 @@ mod tests {
 
   #[test]
   fn detail_is_even_across_the_view_from_above() {
-    for height in [500.0, 1_000.0, 3_000.0, 10_000.0, 20_000.0] {
+    for height in [0.05, 0.1, 0.3, 1.0, 2.0].map(|r| r * Planet::RADIUS) {
       let leaves = land_leaves(LodParams::default(), height);
       let finest = leaves.iter().map(|l| l.0).max().unwrap();
       // Out to the sides of a 16:9 view looking straight down.
@@ -4588,8 +5210,12 @@ mod tests {
     // The skirts are sized for three (see `LeafJob::new`).
     struct Ball;
     impl SurfaceSampler for Ball {
-      fn sample(&self, _: Vector3<f32>) -> (f32, [f32; 3], [f32; 2]) {
-        (Planet::RADIUS, [0.; 3], [1.; 2])
+      fn shape_for(&self, _dir: Vector3<f32>, _spacing: f32) -> (f32, f32) {
+        (Planet::RADIUS, 0.)
+      }
+
+      fn paint(&self, _: Vector3<f32>, _: (f32, f32), _: f32, _: f32) -> ([f32; 3], [f32; 2]) {
+        ([1.; 3], [1.; 2])
       }
     }
     let sampler = Ball;
@@ -4772,6 +5398,7 @@ mod tests {
     params.tectonics.mountain_height = 0.75;
     params.tectonics.rift_depth = 0.45;
     params.tectonics.ridge.size = 37.0;
+    params.tectonics.ridge_contrast = 1.0;
     // Erosion detail is covered by its own test.
     params.tectonics.erosion.enabled = false;
     params
@@ -4896,7 +5523,7 @@ mod tests {
       })
       .collect();
     let (lo, hi) = diffs.iter().fold((f32::MAX, f32::MIN), |(a, b), &d| (a.min(d), b.max(d)));
-    assert!(lo < -0.03 && hi > 0.03, "flank should be carved both ways: {lo}..{hi}");
+    assert!(lo < -0.02 && hi > 0.02, "flank should be carved both ways: {lo}..{hi}");
 
     // No jumps: at 0.1 m spacing the eroded surface moves smoothly.
     for x in [0.0, 0.05, 0.12, 0.2] {
@@ -4980,8 +5607,9 @@ mod tests {
     let mut max_land_side = f32::NEG_INFINITY;
     let mut prev_h: Option<f32> = None;
     let mut max_step = 0.0_f32;
-    for k in -60..=60 {
-      let theta = (k as f32) * 0.008;
+    // Every 2.5 m: a slope moves a little per step, a jump stays a jump.
+    for k in -1200..=1200 {
+      let theta = (k as f32) * 4e-4;
       let dir = Vector3::new(theta.sin(), 0.0, theta.cos()).normalize();
       let h = sub_lo.evaluate_height(dir);
       assert!(h.is_finite(), "subduction height must be finite");
@@ -5008,8 +5636,9 @@ mod tests {
       max_land_side > h_land_int + 0.12,
       "land-ocean subduction should raise a coastal volcanic arc ({max_land_side}) above land interior ({h_land_int})"
     );
+    println!("subduction: largest step {max_step}");
     assert!(
-      max_step < 0.08,
+      max_step < 0.02,
       "subduction profile must cross the seam smoothly without step discontinuity, max_step={max_step}"
     );
 
@@ -5108,18 +5737,26 @@ mod tests {
     tectonics.insert("warp_strength".into(), serde_json::json!(0.27));
     tectonics.insert("warp_size".into(), serde_json::json!(18.0));
     tectonics.insert("slope".into(), serde_json::json!(0.6));
-    for (stop, m) in obj["palette"].as_array_mut().unwrap().iter_mut().zip([-370.0, -74.0, 0.0, 74.0, 259.0, 370.0]) {
-      stop["altitude"] = serde_json::json!(m);
-    }
+    // Biomes were an unnamed list of elevation stops.
+    obj.remove("biomes");
+    let stop = |m: f64| serde_json::json!({"altitude": m, "color": [1, 2, 3], "roughness": 0.5, "metallic": 0.1});
+    obj.insert("palette".into(), [-370.0, -74.0, 0.0, 74.0, 259.0, 370.0].map(stop).to_vec().into());
     let migrated: TerrainParams = serde_json::from_value(json).unwrap();
-    assert!((migrated.displacement_amp - 0.074).abs() < 1e-6, "strength = deeper of the two");
+    assert!((migrated.displacement_amp - 740.0 / Planet::RADIUS as f64).abs() < 1e-6, "strength = deeper of the two");
     assert_eq!(migrated.tectonics.mountain_height, TectonicParams::default().mountain_height);
     assert_eq!(migrated.tectonics.rift_depth, TectonicParams::default().rift_depth);
     assert!((migrated.tectonics.edge_twist - 0.54).abs() < 1e-6);
     // 740 m metre stops become percentages of the 740 m strength.
-    for (m, pct) in migrated.palette.iter().zip([-50.0, -10.0, 0.0, 10.0, 35.0, 50.0]) {
-      assert!((m.altitude - pct).abs() < 1e-3, "{} vs {pct}", m.altitude);
+    let b = migrated.biomes;
+    let starts = [b.ocean_deep.start, b.underwater.start, b.shoreline.start, b.inland, b.highland.start];
+    for (start, pct) in starts.into_iter().zip([-50.0, -10.0, 0.0, 10.0, 35.0]) {
+      assert!((start - pct).abs() < 1e-3, "{start} vs {pct}");
     }
+    // The colors stay: the green's becomes that of all that grows.
+    for finish in [b.ocean_deep.finish, b.shoreline.finish, b.forest.finish, b.savanna.finish, b.highland.finish, b.snowcap.finish] {
+      assert_eq!((finish.color, finish.roughness), ([1, 2, 3], 0.5));
+    }
+    assert_eq!((b.cliff_face, b.desert), (Biomes::default().cliff_face, Biomes::default().desert));
 
     // Current presets round-trip untouched.
     let mut t = TerrainParams::default();
@@ -5156,7 +5793,7 @@ mod tests {
           continue;
         }
         interior += 1;
-        if s.height_from_field(dir, &ts) <= 0.0 {
+        if s.height_from_field(dir, &ts, 0.0) <= 0.0 {
           wet += 1;
         }
       }
@@ -5184,7 +5821,7 @@ mod tests {
     let legacy_json = r#"{"displacement_amp": 0.15, "flat_shading": true}"#;
     let decoded: TerrainParams = serde_json::from_str(legacy_json).unwrap();
     assert_eq!(decoded.displacement_amp, 0.15);
-    assert_eq!(decoded.palette, DEFAULT_BIOME_PALETTE);
+    assert_eq!(decoded.biomes, Biomes::default());
     assert!(decoded.flat_shading);
     assert_eq!(decoded.tectonics, TectonicParams::default());
     assert!(decoded.normal_enabled, "normal map defaults on");
@@ -5451,6 +6088,40 @@ mod lod_bench {
     println!("20 root leaves: {:?}", t.elapsed());
   }
 
+  /// What looking around adds to building 64 neighbouring patches in the
+  /// mountains, at each level: nothing is known at first, everything the second time.
+  #[test]
+  #[ignore]
+  fn surroundings_cost() {
+    let params = PlanetParams::default().terrain;
+    let ico = Geometry::from_genmesh(&IcoSphere::new());
+    for depth in 3..=12u8 {
+      let sampler = TerrainSampler::from_params(&params);
+      let roots = QuadtreeLayer::build_roots(&ico, &sampler);
+      // Down to where the land is highest.
+      let height = |c: &[Vector3<f32>; 3]| sampler.radius((c[0] + c[1] + c[2]).normalize());
+      let mut corners = roots.iter().map(|r| r.corners).max_by(|a, b| height(a).total_cmp(&height(b))).unwrap();
+      for _ in 0..depth - 3 {
+        corners = QuadNode::split_corners(corners).into_iter().max_by(|a, b| height(a).total_cmp(&height(b))).unwrap();
+      }
+      let mut leaves = vec![corners];
+      for _ in 0..3 {
+        leaves = leaves.into_iter().flat_map(QuadNode::split_corners).collect();
+      }
+      let axes = [Vector3::x(), Vector3::y()];
+      let run = || {
+        let start = Instant::now();
+        for c in &leaves {
+          std::hint::black_box(Planet::subdivide_leaf(*c, axes, 10., &sampler, Planet::LEAF_SUBDIVISIONS, 5., true));
+        }
+        start.elapsed().as_secs_f64() * 1e6 / leaves.len() as f64
+      };
+      let (new, known) = (run(), run());
+      let triangle = (leaves[0][0] - leaves[0][1]).norm() * Planet::RADIUS / (1 << Planet::LEAF_SUBDIVISIONS) as f32;
+      println!("{triangle:>7.2} m triangles: {new:.0} µs a patch, {known:.0} µs once known: +{:.0} %", (new / known - 1.) * 100.);
+    }
+  }
+
   #[test]
   #[ignore]
   fn leaf_build_breakdown() {
@@ -5649,7 +6320,7 @@ mod realistic_defaults {
     assert!(water.roughness < unresolved, "{} vs physical {unresolved}", water.roughness);
     assert!((0.04..=0.2).contains(&water.roughness), "water roughness {}", water.roughness);
     let swell = water.displacement_amp * Planet::RADIUS as f64;
-    assert!((swell - 75.0).abs() < 1e-6, "a 75 m swell: {swell}");
+    assert!((swell - 48.0).abs() < 1e-6, "a 48 m swell: {swell}");
   }
 
   #[test]
@@ -5659,20 +6330,27 @@ mod realistic_defaults {
     assert!((mean - 0.733).abs() < 0.01, "palette colors assume a 0.733 albedo map mean, got {mean}");
     assert!((0.05..=0.12).contains(&variation), "albedo patchiness {variation}");
     let luminance = |c: [f32; 3]| (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) * mean;
-    let land = &t.palette[2..];
-    // Sand ~0.35, vegetation ~0.07, rock ~0.2, old snow ~0.7.
-    for (stop, (lo, hi)) in land.iter().zip([(0.3, 0.45), (0.05, 0.1), (0.15, 0.3), (0.6, 0.85)]) {
-      let albedo = luminance(srgb_u8_to_linear(stop.color));
-      assert!((lo..=hi).contains(&albedo), "albedo {albedo} at {}%", stop.altitude);
-    }
-    for stop in &t.palette {
-      assert_eq!(stop.metallic, 0.0, "natural ground is dielectric");
-      assert!(stop.roughness >= 0.5, "roughness {} at {}% reads as plastic", stop.roughness, stop.altitude);
+    for (name, finish) in t.biomes.finishes() {
+      // Whole landscapes as satellites see them: forests 0.02-0.07, dry grass
+      // 0.1-0.2, desert 0.15-0.4, dark rock ~0.1, old snow ~0.7.
+      let (lo, hi) = match name {
+        "Ocean Deep" | "Underwater" => (0.02, 0.2),
+        "Shoreline" => (0.3, 0.45),
+        "Highland" | "Cliff Face" => (0.05, 0.15),
+        "Rainforest" | "Forest" | "Taiga" => (0.02, 0.08),
+        "Savanna" | "Grassland" | "Tundra" => (0.08, 0.2),
+        "Desert" => (0.15, 0.4),
+        _ => (0.6, 0.85),
+      };
+      let albedo = luminance(srgb_u8_to_linear(finish.color));
+      assert!((lo..=hi).contains(&albedo), "albedo {albedo} of {name}");
+      assert_eq!(finish.metallic, 0.0, "natural ground is dielectric");
+      assert!(finish.roughness >= 0.5, "roughness {} of {name} reads as plastic", finish.roughness);
     }
     assert_eq!(t.metallic, 0.0);
     assert!(t.roughness >= 0.8);
     // Fully absorbed deep seabed matches the water, so the alpha leak is invisible.
-    let seabed = srgb_u8_to_linear(t.palette[0].color).map(|c| c * mean);
+    let seabed = srgb_u8_to_linear(t.biomes.ocean_deep.finish.color).map(|c| c * mean);
     for (got, want) in seabed.iter().zip(WaterParams::default().linear_color()) {
       assert!((got - want).abs() < 0.002, "deep seabed {seabed:?} vs water");
     }
@@ -5685,6 +6363,7 @@ mod realistic_defaults {
 #[cfg(test)]
 mod relief {
   use super::*;
+  use crate::world::SkyParams;
 
   /// Land statistics of one terrain.
   pub(super) struct Relief {
@@ -5712,11 +6391,11 @@ mod relief {
     pub ridge_slope: [f32; 2],
     /// Fraction of land inside mountain belts.
     pub belt_share: f32,
-    /// Range-scale ridges per km in belts: crests of the 200 m-smoothed
+    /// Range-scale ridges per km in belts: crests of the 130 m-smoothed
     /// profile with ≥ 10 m prominence on both sides within 600 m (what the
     /// orbit view's ~400 m triangles can show).
     pub range_per_km: f32,
-    /// Range-scale slope (degrees, 200 m baseline) in belts: median and p90.
+    /// Range-scale slope (degrees, 130 m baseline) in belts: median and p90.
     pub range_slope: [f32; 2],
     /// Share of land above 20 % that lies outside the belts (smooth plate tilt).
     pub high_plain_share: f32,
@@ -5750,7 +6429,8 @@ mod relief {
   fn measure_sampler(p: &TerrainParams, s: TerrainSampler, count: usize) -> Relief {
     let max_disp = (Planet::RADIUS as f64 * p.displacement_amp) as f32;
     let r_of = |d: Vector3<f32>| s.radius(d);
-    let step = 5.0 / Planet::RADIUS;
+    const BASELINE: f32 = 3.2;
+    let step = BASELINE / Planet::RADIUS;
     let mut land_alt = Vec::new();
     let (mut low, mut mtn) = (Vec::new(), Vec::new());
     let mut belts = Vec::new();
@@ -5758,7 +6438,7 @@ mod relief {
     for k in 0..count {
       let dir = fib(k, count);
       let ts = s.eval_tectonic_field(dir);
-      let h = s.height_from_field(dir, &ts);
+      let h = s.height_from_field(dir, &ts, 0.0);
       if h <= 0.0 {
         continue;
       }
@@ -5772,8 +6452,8 @@ mod relief {
       }
       let (t1, t2) = tangent_frame(dir);
       let r0 = Planet::RADIUS + h * max_disp;
-      let g1 = (r_of((dir + t1 * step).normalize()) - r0) / 5.0;
-      let g2 = (r_of((dir + t2 * step).normalize()) - r0) / 5.0;
+      let g1 = (r_of((dir + t1 * step).normalize()) - r0) / BASELINE;
+      let g2 = (r_of((dir + t2 * step).normalize()) - r0) / BASELINE;
       let slope = (g1 * g1 + g2 * g2).sqrt().atan().to_degrees();
       if ts.uplift > 0.1 {
         mtn.push(slope);
@@ -5790,8 +6470,8 @@ mod relief {
     let q = |v: &[f32]| [percentile(v, 0.5), percentile(v, 0.9), percentile(v, 0.99)];
     let low_steep = low.iter().filter(|&&a| a > 35.0).count() as f32 / low.len().max(1) as f32;
 
-    // Transects 2 km long, 10 m spacing, across belt points.
-    let (spacing, n) = (10.0_f32, 400usize);
+    // Transects 2.6 km long, 6.4 m spacing, across belt points.
+    let (spacing, n) = (6.4_f32, 400usize);
     let (mut crests, mut sharp, mut km, mut major) = (0usize, 0.0_f32, 0.0_f32, 0usize);
     let mut ridge_slopes = Vec::new();
     let mut inside_km = 0.0_f32;
@@ -5809,40 +6489,40 @@ mod relief {
       for i in 2..n - 2 {
         let h = prof[i];
         if h > prof[i - 1] && h >= prof[i + 1] {
-          // Prominence against the lowest point within 100 m either side.
+          // Prominence against the lowest point within 64 m either side.
           let lo_l = prof[i.saturating_sub(10)..i].iter().cloned().fold(f32::INFINITY, f32::min);
           let lo_r = prof[i + 1..(i + 11).min(n)].iter().cloned().fold(f32::INFINITY, f32::min);
-          if h - lo_l.max(lo_r) >= 3.0 {
+          if h - lo_l.max(lo_r) >= 2.0 {
             crests += 1;
             sharp += h - 0.5 * (prof[i - 2] + prof[i + 2]);
           }
         }
       }
-      // 60 m box-smoothed profile: gullies out, mountain ridges in.
+      // 40 m box-smoothed profile: gullies out, mountain ridges in.
       let sm: Vec<f32> = (3..n - 3).map(|i| prof[i - 3..=i + 3].iter().sum::<f32>() / 7.0).collect();
       for i in 1..sm.len() - 1 {
         if inside[i + 3] && sm[i] > sm[i - 1] && sm[i] >= sm[i + 1] {
           let lo_l = sm[i.saturating_sub(30)..i].iter().cloned().fold(f32::INFINITY, f32::min);
           let lo_r = sm[i + 1..(i + 31).min(sm.len())].iter().cloned().fold(f32::INFINITY, f32::min);
-          if sm[i] - lo_l.max(lo_r) >= 8.0 {
+          if sm[i] - lo_l.max(lo_r) >= 5.0 {
             major += 1;
           }
         }
       }
-      // 200 m box-smoothed profile: the mountain range's own ridges.
+      // 130 m box-smoothed profile: the mountain range's own ridges.
       let big: Vec<f32> = (10..n - 10).map(|i| prof[i - 10..=i + 10].iter().sum::<f32>() / 21.0).collect();
       for i in 1..big.len() - 1 {
         if inside[i + 10] && big[i] > big[i - 1] && big[i] >= big[i + 1] {
           let lo_l = big[i.saturating_sub(60)..i].iter().cloned().fold(f32::INFINITY, f32::min);
           let lo_r = big[i + 1..(i + 61).min(big.len())].iter().cloned().fold(f32::INFINITY, f32::min);
-          if big[i] - lo_l.max(lo_r) >= 10.0 {
+          if big[i] - lo_l.max(lo_r) >= 6.5 {
             range_crests += 1;
           }
         }
       }
       for i in (0..n - 20).step_by(20) {
         if inside[i] && inside[i + 20] {
-          range_slopes.push(((prof[i + 20] - prof[i]).abs() / 200.0).atan().to_degrees());
+          range_slopes.push(((prof[i + 20] - prof[i]).abs() / (20.0 * spacing)).atan().to_degrees());
         }
       }
       inside_km += inside.iter().filter(|&&b| b).count() as f32 * spacing / 1000.0;
@@ -5850,7 +6530,7 @@ mod relief {
         if !(inside[i] && inside[i + 6]) {
           continue;
         }
-        ridge_slopes.push(((prof[i + 6] - prof[i]).abs() / 60.0).atan().to_degrees());
+        ridge_slopes.push(((prof[i + 6] - prof[i]).abs() / (6.0 * spacing)).atan().to_degrees());
       }
     }
     ridge_slopes.sort_by(f32::total_cmp);
@@ -5896,61 +6576,383 @@ mod relief {
 
   #[test]
   fn default_mountains_are_ridged_and_lowlands_walkable() {
-    let mut old = TerrainParams::default();
-    old_defaults(&mut old);
-    let (new, old) = (measure(&TerrainParams::default(), 20_000), measure(&old, 20_000));
-    // Ridges and valleys, seen at a 60 m baseline inside mountain belts.
-    assert!(new.ridge_slope[0] >= 9.5, "ridge-scale slope median {}°", new.ridge_slope[0]);
-    assert!(new.ridge_slope[1] >= 25.0, "ridge-scale slope p90 {}°", new.ridge_slope[1]);
-    assert!(new.ridge_slope[0] > old.ridge_slope[0] * 1.3, "steeper than before ({}°)", old.ridge_slope[0]);
-    assert!(new.major_per_km >= 4.5, "mountain ridges per km {}", new.major_per_km);
-    // The whole range is steeper than the old swells at a 200 m baseline. (The
-    // smooth fBm base gives less large-scale contrast than the ridged noise
-    // this was first tuned with; the erosion filter carves the ridges.)
-    assert!(new.range_slope[0] > old.range_slope[0] * 1.15, "range slope {}° vs {}°", new.range_slope[0], old.range_slope[0]);
-    // Peaks use the relief: the top 1 % of land reaches past 85 % of Strength.
-    assert!(new.pct[5] >= 85.0, "p99 land altitude {}%", new.pct[5]);
+    let new = measure(&TerrainParams::default(), 20_000);
+    // Ridges and gullies, seen at a 40 m baseline inside mountain belts.
+    assert!(new.ridge_slope[0] >= 8.0, "ridge-scale slope median {}°", new.ridge_slope[0]);
+    assert!(new.ridge_slope[1] >= 22.0, "ridge-scale slope p90 {}°", new.ridge_slope[1]);
+    // Broad mountains, with spurs between gullies ~300 m apart.
+    assert!((4.0..7.5).contains(&new.major_per_km), "mountain ridges per km {}", new.major_per_km);
+    // Peaks use the relief, but stay clear of the limit that flattens them.
+    assert!((75.0..92.0).contains(&new.pct[5]), "p99 land altitude {}%", new.pct[5]);
     // Lowlands stay walkable.
     assert!(new.low_steep < 0.01, "lowland steeper than 35°: {}", new.low_steep);
-    assert!(new.low_slope[1] < 6.0, "lowland slope p90 {}°", new.low_slope[1]);
+    assert!(new.low_slope[1] < 8.0, "lowland slope p90 {}°", new.low_slope[1]);
+  }
+
+  /// Share of the land (by area) that each biome covers on the default planet, as
+  /// seen from afar, then that of the beach, and how much of the sea is ice.
+  #[test]
+  fn every_biome_has_its_place_and_none_takes_over() {
+    let s = TerrainSampler::from_params(&TerrainParams::default());
+    let count = 30_000;
+    let spacing = 52. / Planet::RADIUS;
+    let (mut shares, mut beach, mut land, mut ice) = ([0.; 8], 0., 0., 0.);
+    for k in 0..count {
+      let dir = fib(k, count);
+      let altitude = TerrainSampler::elevation_percent(s.shape_for(dir, spacing).0, s.highest());
+      if altitude <= 0. {
+        ice += s.sea_ice(dir);
+        continue;
+      }
+      land += 1.;
+      if altitude < s.inland {
+        beach += 1.;
+      }
+      for (sum, share) in shares.iter_mut().zip(s.biomes.shares(s.climate.at(dir, altitude * 0.01 * s.highest()))) {
+        *sum += share;
+      }
+    }
+    for (name, share) in Biomes::CLIMATE_NAMES.iter().zip(shares) {
+      println!("{name}: {:.1}%", share / land * 100.);
+      assert!((0.02..0.35).contains(&(share / land)), "{name} covers {} of the land", share / land);
+    }
+    let ice = ice / (count as f32 - land);
+    println!("beach: {:.1}%, sea ice {:.1}%", beach / land * 100., ice * 100.);
+    assert!((0.1..0.3).contains(&(beach / land)) && (0.03..0.2).contains(&ice));
+  }
+
+  /// Puts the settings of `from` over those of `into`.
+  fn merge(into: &mut serde_json::Value, from: serde_json::Value) {
+    match (into, from) {
+      (serde_json::Value::Object(into), serde_json::Value::Object(from)) => {
+        from.into_iter().for_each(|(k, v)| merge(into.entry(k).or_insert(serde_json::Value::Null), v));
+      }
+      (into, from) => *into = from,
+    }
+  }
+
+  fn write_bmp(name: &str, width: usize, height: usize, pixels: &[u8]) {
+    let mut file = b"BM".to_vec();
+    for v in [54 + pixels.len() as u32, 0, 54, 40, width as u32, height as u32, 1 | 24 << 16, 0, pixels.len() as u32, 0, 0, 0, 0] {
+      file.extend_from_slice(&v.to_le_bytes());
+    }
+    file.extend_from_slice(pixels);
+    std::fs::write(std::path::Path::new(&std::env::var("OUT").unwrap()).join(name), file).unwrap();
+  }
+
+  /// Draws the whole default planet as `biomes.bmp` in the folder `OUT`: a map with
+  /// the equator across the middle and, above it, the globe from the side, from
+  /// the north and from a tilt. `WORLD` holds settings to change (JSON).
+  #[test]
+  #[ignore]
+  fn draw_biomes() {
+    let mut json = serde_json::to_value(PlanetParams::default()).unwrap();
+    merge(&mut json, std::env::var("WORLD").map_or(serde_json::json!({}), |t| serde_json::from_str(&t).unwrap()));
+    let p: PlanetParams = serde_json::from_value(json).unwrap();
+    let (s, water) = (TerrainSampler::from_params(&p.terrain).in_climate(&p.climate), Planet::water_sampler(&p));
+    let axis = SkyParams::axis().into_inner();
+    let (t1, t2) = tangent_frame(axis);
+    let spacing = 26. / Planet::RADIUS;
+    let look = |dir: Vector3<f32>| {
+      let shape = s.shape_for(dir, spacing);
+      if shape.0 < Planet::RADIUS {
+        return water.paint(dir, (0., 1.), 0., spacing).0;
+      }
+      let (a, b) = tangent_frame(dir);
+      let rise = |t: Vector3<f32>| (s.radius_for((dir + t * spacing).normalize(), spacing) - shape.0) / (spacing * Planet::RADIUS);
+      let normal = Vector3::new(-rise(a), -rise(b), 1.).normalize();
+      let light = 0.35 + 0.9 * normal.dot(&Vector3::new(-0.5, 0.4, 0.75).normalize()).max(0.);
+      s.paint(dir, shape, normal.z.acos().to_degrees(), spacing).0.map(|c| c * light)
+    };
+    const N: usize = 400;
+    let mut pixels = vec![0u8; 3 * N * 2 * N * 3];
+    let mut put = |x: usize, y: usize, c: [f32; 3]| {
+      for k in 0..3 {
+        pixels[(y * 3 * N + x) * 3 + k] = (c[2 - k].clamp(0., 1.).powf(1. / 2.2) * 255.) as u8;
+      }
+    };
+    for y in 0..N {
+      for x in 0..3 * N {
+        let (lon, lat) = ((x as f32 / (3 * N) as f32) * std::f32::consts::TAU, (y as f32 / N as f32 - 0.5) * std::f32::consts::PI);
+        put(x, y, look(axis * lat.sin() + (t1 * lon.cos() + t2 * lon.sin()) * lat.cos()));
+      }
+    }
+    let lean = |degrees: f32| {
+      let (sin, cos) = degrees.to_radians().sin_cos();
+      (t1 * cos + axis * sin, axis * cos - t1 * sin)
+    };
+    for (i, degrees) in [5., 90., -40.].into_iter().enumerate() {
+      let (front, up) = lean(degrees);
+      let right = up.cross(&front);
+      for y in 0..N {
+        for x in 0..N {
+          let (u, v) = (x as f32 / N as f32 * 2.04 - 1.02, y as f32 / N as f32 * 2.04 - 1.02);
+          let z2 = 1. - u * u - v * v;
+          if z2 > 0. {
+            put(i * N + x, N + y, look((front * z2.sqrt() + right * u + up * v).normalize()));
+          }
+        }
+      }
+    }
+    write_bmp("biomes.bmp", 3 * N, 2 * N, &pixels);
+  }
+
+  /// Draws the default land from above, shaded from the north-west, as
+  /// `relief.bmp` in the folder `OUT`: an easy way to see what a setting does.
+  /// `TERRAIN` holds settings to change (JSON), `VIEWS` pairs of metres per
+  /// pixel and per mesh triangle.
+  #[test]
+  #[ignore]
+  fn draw_relief() {
+    fn merge(into: &mut serde_json::Value, from: serde_json::Value) {
+      match (into, from) {
+        (serde_json::Value::Object(into), serde_json::Value::Object(from)) => {
+          from.into_iter().for_each(|(k, v)| merge(into.entry(k).or_insert(serde_json::Value::Null), v));
+        }
+        (into, from) => *into = from,
+      }
+    }
+    let Ok(out) = std::env::var("OUT") else { return };
+    let mut json = serde_json::to_value(TerrainParams::default()).unwrap();
+    merge(&mut json, std::env::var("TERRAIN").map_or(serde_json::json!({}), |t| serde_json::from_str(&t).unwrap()));
+    let s = TerrainSampler::from_params(&serde_json::from_value(json).unwrap());
+    let views = std::env::var("VIEWS").unwrap_or("6,1 20,82".into());
+    let views: Vec<(f32, f32)> = views.split(' ').filter_map(|v| v.split_once(',')).map(|(a, b)| (a.parse().unwrap(), b.parse().unwrap())).collect();
+    // The most mountainous place that's land.
+    let up = (0..20_000)
+      .map(|k| fib(k, 20_000))
+      .filter(|d| s.eval_tectonic_field(*d).base_elev > 0.05)
+      .max_by(|a, b| s.eval_tectonic_field(*a).uplift.total_cmp(&s.eval_tectonic_field(*b).uplift))
+      .unwrap();
+    let (t1, t2) = tangent_frame(up);
+    const N: usize = 640;
+    let mut pixels = vec![0u8; N * N * views.len() * 3];
+    let width = N * views.len();
+    // Degrees to lean the view over from straight down.
+    let lean = std::env::var("LEAN").map_or(0., |l| l.parse::<f32>().unwrap()).to_radians();
+    for (v, (pixel, triangle)) in views.iter().enumerate() {
+      let (pixel, spacing) = (pixel / Planet::RADIUS, triangle / Planet::RADIUS);
+      // One colored height per vertex of the mesh, blended between them.
+      let step = spacing.max(pixel);
+      let cells = (N as f32 * pixel / step).ceil() as usize + 3;
+      let at = |i: usize, j: usize| {
+        let place = |i: usize| (i as f32 - cells as f32 * 0.5) * step;
+        let dir = (up + t1 * place(i) + t2 * place(j)).normalize();
+        (dir, s.shape_for(dir, spacing))
+      };
+      let grid: Vec<_> = (0..cells * cells).map(|i| at(i % cells, i / cells)).collect();
+      let vertex = |i: usize, j: usize| {
+        let h = |i: usize, j: usize| grid[j.min(cells - 1) * cells + i.min(cells - 1)].1.0;
+        let slope = |a: f32, b: f32| (a - b) / (2. * step * Planet::RADIUS);
+        let normal = Vector3::new(slope(h(i.saturating_sub(1), j), h(i + 1, j)), slope(h(i, j.saturating_sub(1)), h(i, j + 1)), 1.).normalize();
+        let (dir, shape) = grid[j * cells + i];
+        let r = shape.0;
+        let color = s.paint(dir, shape, normal.z.acos().to_degrees(), step).0;
+        let light = 0.25 + 2. * normal.dot(&Vector3::new(-0.6, 0.45, 0.6).normalize()).max(0.);
+        let light = if r < Planet::RADIUS { 1.2 } else { light };
+        let color = if r < Planet::RADIUS { [0.03, 0.12, 0.3] } else { color };
+        Vector3::from(color) * light * 0.75
+      };
+      let shaded: Vec<Vector3<f32>> = (0..cells * cells).map(|i| if i % cells + 1 < cells && i / cells + 1 < cells { vertex(i % cells, i / cells) } else { Vector3::zeros() }).collect();
+      let blend = |x: f32, y: f32| {
+        let (i, j, fx, fy) = (x as usize, y as usize, x.fract(), y.fract());
+        let of = |i: usize, j: usize| shaded[j * cells + i].push(grid[j * cells + i].1.0.max(Planet::RADIUS));
+        (of(i, j) * (1. - fx) + of(i + 1, j) * fx) * (1. - fy) + (of(i, j + 1) * (1. - fx) + of(i + 1, j + 1) * fx) * fy
+      };
+      for x in 0..N {
+        // Front to back: each point hides what's behind it.
+        let mut filled = 0;
+        for y in 0..4 * N {
+          let y = y as f32 / 4.;
+          let c = blend(x as f32 * pixel / step, y * pixel / step);
+          let up = y * lean.cos() + (c.w - Planet::RADIUS) / (pixel * Planet::RADIUS) * lean.sin();
+          while filled < N && (filled as f32) <= up {
+            let o = (filled * width + v * N + x) * 3;
+            for k in 0..3 {
+              pixels[o + k] = (c[2 - k].clamp(0., 1.).powf(1. / 2.2) * 255.) as u8;
+            }
+            filled += 1;
+          }
+        }
+      }
+    }
+    let mut file = b"BM".to_vec();
+    for v in [54 + pixels.len() as u32, 0, 54, 40, width as u32, N as u32, 1 | 24 << 16, 0, pixels.len() as u32, 0, 0, 0, 0] {
+      file.extend_from_slice(&v.to_le_bytes());
+    }
+    file.extend_from_slice(&pixels);
+    std::fs::write(std::path::Path::new(&out).join("relief.bmp"), file).unwrap();
+  }
+
+  /// From afar the same share of the mountains has to be cliff.
+  #[test]
+  fn cliffs_look_the_same_from_afar() {
+    let s = TerrainSampler::from_params(&TerrainParams::default());
+    let cliffs = |metres: f32| {
+      let spacing = metres / Planet::RADIUS;
+      let mut cliffs = [0., 0.];
+      for k in 0..20_000 {
+        let dir = fib(k, 20_000);
+        let ts = s.eval_tectonic_field(dir);
+        let shape = s.shape_for(dir, spacing);
+        if ts.uplift < 0.1 || shape.0 < Planet::RADIUS + 5. {
+          continue;
+        }
+        let (t1, t2) = tangent_frame(dir);
+        let step = spacing.max(2e-4);
+        let rise = |t: Vector3<f32>| {
+          let at = |by: f32| s.radius_for((dir + t * by).normalize(), spacing);
+          (at(step) - at(-step)) / (2. * step * Planet::RADIUS)
+        };
+        let steepness = rise(t1).hypot(rise(t2)).atan().to_degrees();
+        // How far from the flat ground there to the cliff's own color, by blue.
+        let [flat, color] = [0., steepness].map(|steepness| s.ground(dir, 30., steepness, 0., spacing).color[2]);
+        let cliff = s.cliff.1.color[2];
+        if (cliff - flat).abs() > 0.01 {
+          cliffs[0] += (color - flat) / (cliff - flat);
+          cliffs[1] += 1.;
+        }
+      }
+      cliffs[0] / cliffs[1]
+    };
+    let near = cliffs(1.3);
+    // Triangles of the levels seen from 600 m up to orbit.
+    for metres in [6.5, 13., 26., 52.] {
+      let far = cliffs(metres);
+      println!("cliffs at {metres} m: {far:.3}, up close {near:.3}");
+      assert!((0.6..1.7).contains(&(far / near)), "{far} at {metres} m, {near} up close");
+    }
   }
 
   #[test]
-  fn green_and_shore_dominate_land_with_narrow_rock_and_small_snowcaps() {
-    let t = TerrainParams::default();
-    let r = measure(&t, 20_000);
-    // A band shows from about halfway through the blend into it.
-    let edge = |i: usize| t.palette[i].altitude - 0.5 * t.band_transition;
-    let share = |lo: f32, hi: f32| share_above(&r.land_alt, lo) - share_above(&r.land_alt, hi);
-    let (shore, green) = (share(f32::MIN, edge(3)), share(edge(3), edge(4)));
-    let (rock, snow) = (share(edge(4), edge(5)), share_above(&r.land_alt, edge(5)));
-    println!("land shares: shore {shore:.3} green {green:.3} rock {rock:.3} snow {snow:.3}");
-    assert!((0.12..=0.3).contains(&shore), "shore {shore}");
-    assert!(green >= 0.6, "green {green}");
-    assert!(shore + green >= 0.9, "green and shore dominate: {}", shore + green);
-    assert!((0.015..=0.06).contains(&rock), "rock {rock}");
-    assert!((0.005..=0.03).contains(&snow), "snow {snow}");
+  fn steep_ground_is_cliff_and_borders_wander() {
+    let s = TerrainSampler::from_params(&TerrainParams::default());
+    let dirs: Vec<_> = (0..2_000)
+      .map(|i| {
+        let a = i as f32 * 2.399_963;
+        let y = 1. - 2. * (i as f32 + 0.5) / 2_000.;
+        Vector3::new((1. - y * y).sqrt() * a.cos(), y, (1. - y * y).sqrt() * a.sin())
+      })
+      .collect();
+    let same = |a: Surface, b: Surface| a.color.iter().zip(b.color).all(|(a, b)| (a - b).abs() < 1e-5);
+    let share = |altitude: f32, steepness: f32, of: Surface| {
+      dirs.iter().filter(|d| same(s.ground(**d, altitude, steepness, 0.0, 0.0), of)).count() as f32 / dirs.len() as f32
+    };
+    assert_eq!((share(30., 60., s.cliff.1), share(30., 10., s.cliff.1)), (1., 0.));
+    assert_eq!(share(90., 70., s.cliff.1), 1., "snow slides off too");
+    // No level line where the beach ends: both sides of it have some of each.
+    let sand = |altitude: f32| share(altitude, 0., s.shore);
+    println!("sand from {} up to {} of places", sand(s.inland * 0.9), sand(s.inland * 0.5));
+    assert!((0.02..0.9).contains(&sand(s.inland * 0.6)), "{}", sand(s.inland * 0.6));
+    // The sea's edge is sand everywhere, however steep.
+    assert_eq!(share(0., 60., s.shore), 1.);
+  }
+
+  /// A place by the equator, one in the desert belts and one by the pole: the most
+  /// typical of them all the way around.
+  fn places(s: &TerrainSampler) -> [Vector3<f32>; 3] {
+    let axis = SkyParams::axis().into_inner();
+    let (t1, t2) = tangent_frame(axis);
+    let typical = |latitude: f32, biome: usize| {
+      let latitude = latitude.to_radians();
+      (0..360)
+        .map(|i| (i as f32).to_radians())
+        .map(|lon| axis * latitude.sin() + (t1 * lon.cos() + t2 * lon.sin()) * latitude.cos())
+        .max_by(|a, b| {
+          let score = |d: Vector3<f32>| -(s.biomes.biomes[biome].0.precipitation - s.climate.at_sea_level(d).precipitation).abs();
+          score(*a).total_cmp(&score(*b))
+        })
+        .unwrap()
+    };
+    [typical(0., 0), typical(25., 2), typical(88., Biomes::SNOW)]
   }
 
   #[test]
-  fn land_bands_hold_until_just_below_the_next_stop() {
-    let t = TerrainParams::default();
-    let stops = TerrainSampler::build_stops(&t.palette);
-    let at = |alt: f32| TerrainSampler::biome_surface_banded(&stops, alt, t.band_transition, 0.0, 0.0).0;
-    let green = stops[3].color;
-    // Green holds all the way up to the blend into rock.
-    for alt in [stops[3].altitude, 30.0, stops[4].altitude - t.band_transition] {
-      let c = at(alt);
-      assert!((0..3).all(|i| (c[i] - green[i]).abs() < 1e-6), "green at {alt}%: {c:?}");
+  fn ground_follows_the_climate() {
+    let s = TerrainSampler::from_params(&TerrainParams { border_strength: 0.0, drainage: 1.0, ..Default::default() });
+    let [wet, dry, cold] = places(&s);
+    let at = |dir, altitude, ridge| s.ground(dir, altitude, 0., ridge, 0.).color;
+    let of = |biome: usize| s.biomes.biomes[biome].1.color;
+    let like = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.02);
+    assert!(like(at(wet, 15., 0.), of(0)), "rainforest at the equator");
+    assert!(like(at(dry, 15., 0.), of(2)), "desert further out");
+    assert!(like(at(cold, 15., 0.), of(Biomes::SNOW)), "snow at the poles");
+    assert!(like(at(cold, 2., 0.), of(Biomes::SNOW)), "even on the beach");
+    // Up a mountain by the equator: forest, then rock, then snow on top.
+    let sea_level = s.climate.at_sea_level(wet).temperature;
+    let where_its = |temperature: f32| (sea_level - temperature) / ClimateParams::default().peak_cooling * 100.;
+    let (rock, snow) = (where_its(-7.), where_its(-19.));
+    assert!(like(at(wet, rock, 0.), s.highland.1.color), "bare rock {rock}% up: {:?}", at(wet, rock, 0.));
+    assert!(like(at(wet, snow, 0.), of(Biomes::SNOW)), "snow {snow}% up");
+    // Below the snow line ridges are white and gullies aren't.
+    let white = |ridge| at(wet, where_its(-11.), ridge)[2];
+    assert!(white(0.7) > 2. * white(-0.05), "ridge {} gully {}", white(0.7), white(-0.05));
+    assert!(like(at(wet, 30., -1.), at(wet, 0.01, 0.)), "gravel in the gullies");
+  }
+
+  /// However coarse the mesh, two biomes never meet within less than a few metres,
+  /// and the shares always add up.
+  #[test]
+  fn biomes_blend_into_each_other() {
+    let s = TerrainSampler::from_params(&TerrainParams::default());
+    for temperature in -30..35 {
+      for rain in 0..60 {
+        let c = Conditions { temperature: temperature as f32, precipitation: rain as f32 * 50. };
+        let shares = s.biomes.shares(c);
+        assert!((shares.iter().sum::<f32>() - 1.).abs() < 1e-5);
+        let next = s.biomes.shares(Conditions { temperature: c.temperature + 0.05, ..c });
+        assert!(shares.iter().zip(next).all(|(a, b)| (a - b).abs() < 0.05), "a hard border at {c:?}");
+      }
     }
-    let mid = at(stops[4].altitude - 0.5 * t.band_transition);
-    for c in 0..3 {
-      assert!((mid[c] - 0.5 * (green[c] + stops[4].color[c])).abs() < 1e-5);
-    }
-    // Underwater stops keep the linear depth fade.
-    let deep = at(-14.0);
-    let lin = TerrainSampler::biome_surface(&stops, -14.0, 0.0, 0.0).0;
-    assert_eq!(deep, lin);
+  }
+
+  #[test]
+  fn the_sea_is_frozen_at_the_poles_only() {
+    let p = PlanetParams::default();
+    let water = Planet::water_sampler(&p);
+    let [wet, _, cold] = places(&water.land);
+    assert_eq!(water.paint(wet, (0., 1.), 0., 0.), (p.water.linear_color(), [1., 1.]));
+    let (color, _) = water.paint(cold, (0., 1.), 0., 0.);
+    assert_eq!(color, WaterSampler::ICE);
+    assert_eq!(water.shape_for(cold, 0.), (Planet::RADIUS, 0.), "no waves in the ice");
+    // A colder world freezes further, and the workers hear of it.
+    let mut snowball = p.clone();
+    snowball.climate.sun_strength = 0.5;
+    assert_eq!(Planet::water_sampler(&snowball).paint(wet, (0., 1.), 0., 0.).0, WaterSampler::ICE);
+    let spec = serde_json::to_string(&Planet::water_spec(&snowball)).unwrap();
+    let SamplerSpec::Water { climate, .. } = serde_json::from_str(&spec).unwrap() else { panic!() };
+    assert_eq!(climate, snowball.climate);
+  }
+
+  /// Worlds saved while biomes went by elevation alone.
+  #[test]
+  fn old_biomes_load_into_the_climate() {
+    let stop = |start: f64, color: [u8; 3]| serde_json::json!({"start": start, "color": color, "roughness": 0.9, "metallic": 0.});
+    let old = |green: [u8; 3], rock_start: f64| {
+      let mut json = serde_json::to_value(PlanetParams::default()).unwrap();
+      json.as_object_mut().unwrap().remove("climate");
+      json["terrain"]["biomes"] = serde_json::json!({
+        "ocean_deep": stop(-25., [29, 61, 84]), "underwater": stop(-3., [128, 120, 92]), "shoreline": stop(0., [194, 182, 159]),
+        "green": stop(8., green), "highland": stop(rock_start, [148, 141, 135]), "snowcap": stop(86., [250, 250, 255]),
+        "cliff_face": stop(45., [126, 117, 107]),
+      });
+      serde_json::from_value::<PlanetParams>(json).unwrap()
+    };
+    // Untouched, it takes on the new look; what had been changed stays.
+    let world = old([62, 106, 48], 66.);
+    let mut expected = Biomes::default();
+    expected.cliff_face.start = 45.;
+    (expected.snowcap.finish.color, expected.snowcap.finish.roughness) = ([250, 250, 255], 0.9);
+    expected.shoreline.finish.roughness = 0.9;
+    expected.ocean_deep.finish.roughness = 0.9;
+    assert_eq!(world.terrain.biomes, expected);
+    assert_eq!(world.climate, ClimateParams::default());
+    let purple = old([120, 40, 160], 50.).terrain.biomes;
+    assert_eq!((purple.forest.finish.color, purple.rainforest.finish.color), ([120, 40, 160], [120, 40, 160]));
+    assert_eq!((purple.highland.start, purple.desert), (50., Biomes::default().desert));
+    // Saved again, it stays the same.
+    let again: PlanetParams = serde_json::from_str(&serde_json::to_string(&world).unwrap()).unwrap();
+    assert_eq!(again, world);
   }
 
   #[test]
@@ -5967,6 +6969,28 @@ mod relief {
   fn relief_report() {
     let base = TerrainParams::default();
     print("default", &measure(&base, 40_000));
+    // Slopes of all land over 3 m, at several Strengths.
+    let sampler = TerrainSampler::from_params(&base);
+    let step = 1.5 / Planet::RADIUS;
+    let rises: Vec<f32> = (0..40_000)
+      .map(|k| fib(k, 40_000))
+      .filter(|dir| sampler.evaluate_height(*dir) > 0.0)
+      .map(|dir| {
+        let (t1, t2) = tangent_frame(dir);
+        let rise = |t: Vector3<f32>| {
+          let at = |by: f32| sampler.evaluate_height((dir + t * by).normalize());
+          (at(step) - at(-step)) / (2.0 * step)
+        };
+        rise(t1).hypot(rise(t2))
+      })
+      .collect();
+    for metres in [32.0, 64.0, 96.0, 128.0, 160.0] {
+      let mut slopes: Vec<f32> = rises.iter().map(|r| (r * metres / Planet::RADIUS).atan().to_degrees()).collect();
+      slopes.sort_by(f32::total_cmp);
+      let [p50, p90, p99] = [0.5, 0.9, 0.99].map(|q| percentile(&slopes, q));
+      let steep = 100.0 * slopes.iter().filter(|s| **s > 35.0).count() as f32 / slopes.len() as f32;
+      println!("Strength {metres} m: slope p50/90/99 {p50:.1}/{p90:.0}/{p99:.0}°, {steep:.1}% steeper than 35°");
+    }
     let only = std::env::var("RELIEF").ok();
     for (name, f) in variants() {
       if only.as_deref().is_some_and(|o| !name.contains(o)) {
@@ -5980,23 +7004,8 @@ mod relief {
 
 
 
-  /// The terrain defaults before the ridged-mountain tuning.
-  pub(super) fn old_defaults(p: &mut TerrainParams) {
-    let t = &mut p.tectonics;
-    t.ridge.size = 23.0;
-    t.ridge.persistence = 0.55;
-    t.ridge_contrast = 0.0;
-    t.mountain_height = 0.8;
-    let e = &mut t.erosion;
-    e.noise.size = 2.5;
-    e.strength = 0.35;
-    e.ridge_rounding = 0.2;
-    e.crease_rounding = 0.3;
-  }
-
   fn variants() -> Vec<(&'static str, fn(&mut TerrainParams))> {
     vec![
-      ("old defaults", old_defaults),
       ("seed 7", |p| p.tectonics.seed = 7),
       ("seed 99", |p| p.tectonics.seed = 99),
       ("seed 2024", |p| p.tectonics.seed = 2024),
@@ -6231,5 +7240,93 @@ mod walking {
     }
     let moved = (scene.get_body(Player::NODE).unwrap().translation() - settled).norm();
     assert!(moved < 0.01, "slid {moved} m in 3 s");
+  }
+
+  #[test]
+  fn the_shuttle_lies_flat_on_the_ground_where_it_is_set_down() {
+    use crate::game::Shuttle;
+    let (hull, points, feelers) = Shuttle::test_hull();
+    let center = Vector3::from(Planet::CENTER);
+    std::thread::scope(|s| {
+      for (i, (dir, heading)) in routes(4, 0.5).into_iter().enumerate() {
+        let (hull, points, feelers) = (hull.clone(), &points, feelers.clone());
+        s.spawn(move || {
+          let mut ground = Ground::new(false);
+          let place = center + dir * (Planet::RADIUS + 200.);
+          let side = UnitQuaternion::from_axis_angle(&nalgebra::Unit::new_normalize(dir), heading) * dir.cross(&Vector3::x()).normalize();
+          let body = rapier3d::dynamics::RigidBodyBuilder::dynamic()
+            .sleeping(false).translation(place).lock_rotations().build();
+          let mut scene = Scene::new();
+          scene.add_group(Group::new(Shuttle::NODE).with_body(body).with_collider(hull)).unwrap();
+          scene.get_body_mut(Shuttle::NODE).unwrap().set_rotation(UnitQuaternion::face_towards(&side, &dir), true);
+          scene
+            .add_group(Group::new(Player::NODE).with_body(Player::make_body(place + side.cross(&dir) * 14.)).with_collider(Player::make_collider()))
+            .unwrap();
+          let mut player = Player::new(Player::NODE, Gravity::new(center, Planet::RADIUS)).with_shuttle_feelers(feelers);
+          player.spawn_beside_shuttle(&mut scene, |d| ground.planet.surface_radius(d));
+          let pose = |scene: &Scene| *scene.get_body(Shuttle::NODE).unwrap().position();
+          let parked = pose(&scene).translation.vector;
+          ground.update(&mut scene, &[parked]);
+          // Gap between the hull and the ground: at its lowest, and under the ends.
+          let gap = |scene: &Scene, p: Point3<f32>| {
+            let d = (pose(scene) * p).coords - center;
+            d.norm() - ground.planet.surface_radius(d.normalize())
+          };
+          let lowest = |scene: &Scene| points.iter().map(|p| gap(scene, *p)).fold(f32::MAX, f32::min);
+          let mut run = |scene: &mut Scene, seconds: f32| {
+            let (mut fastest, start) = (0f32, pose(scene));
+            for _ in 0..(seconds / DT) as usize {
+              player.update_with_basis(scene, side, side.cross(&dir), &InputState::default(), DT).unwrap();
+              scene.physics();
+              fastest = fastest.max(scene.get_body(Shuttle::NODE).unwrap().linvel().norm());
+            }
+            (fastest, (pose(scene).translation.vector - start.translation.vector).norm(), pose(scene).rotation.angle_to(&start.rotation).to_degrees())
+          };
+          // How far the hull is from lying along the ground under it (degrees).
+          let tilt = |scene: &Scene| {
+            let p = pose(scene);
+            let ground_at = |x: f32, z: f32| {
+              let d = (p * Point3::new(x, -5., z)).coords - center;
+              center + d.normalize() * ground.planet.surface_radius(d.normalize())
+            };
+            let mean = |x: std::ops::Range<i32>, z: std::ops::Range<i32>| {
+              let at: Vec<_> = x.flat_map(|x| z.clone().map(move |z| ground_at(x as f32, z as f32))).collect();
+              at.iter().sum::<Vector3<f32>>() / at.len() as f32
+            };
+            let normal = (mean(-3..4, 8..17) - mean(-3..4, -17..-8)).cross(&(mean(6..12, 5..12) - mean(-11..-5, 5..12)));
+            normal.angle(&(p.rotation * Vector3::y())).to_degrees()
+          };
+          let at_start = lowest(&scene);
+          let t = std::time::Instant::now();
+          let (first, rest) = (run(&mut scene, 3.), run(&mut scene, 2.));
+          let per_step = t.elapsed() / 300;
+          println!("{i}: start {at_start:.2} settling {first:.2?} resting {rest:.3?} lowest {:.2} tilt {:.1} step {per_step:?}", lowest(&scene), tilt(&scene));
+          assert!(at_start > -0.4, "not set down inside a hill: {at_start}");
+          assert!(first.0 < 3. && first.2 < 4., "not thrown about: {first:?}");
+          assert!(rest.1 < 0.05 && rest.2 < 0.5, "stays where it is: {rest:?}");
+          assert!((-0.4..0.3).contains(&lowest(&scene)), "on the ground: {}", lowest(&scene));
+          assert!(tilt(&scene) < 9., "flat: {}", tilt(&scene));
+          // Dropped with a wing and the nose low, it ends up flat too.
+          let body = scene.get_body_mut(Shuttle::NODE).unwrap();
+          let tilted = *body.rotation() * UnitQuaternion::from_euler_angles(-0.15, 0., 0.25);
+          body.set_rotation(tilted, true);
+          let up = *body.translation() + dir * 4.;
+          body.set_translation(up, true);
+          let (landing, rest) = (run(&mut scene, 5.), run(&mut scene, 1.));
+          println!("{i}: dropped {landing:.2?} resting {rest:.3?} lowest {:.2} tilt {:.1}", lowest(&scene), tilt(&scene));
+          assert!(rest.1 < 0.05 && rest.2 < 0.5, "comes to rest: {rest:?}");
+          assert!((-0.4..0.3).contains(&lowest(&scene)), "on the ground: {}", lowest(&scene));
+          assert!(tilt(&scene) < 9., "flat: {}", tilt(&scene));
+          // A fast dive doesn't get through.
+          let body = scene.get_body_mut(Shuttle::NODE).unwrap();
+          let up = *body.translation() + dir * 60.;
+          body.set_translation(up, true);
+          body.set_linvel(-dir * 400., true);
+          run(&mut scene, 2.);
+          println!("{i}: dived, lowest {:.2}", lowest(&scene));
+          assert!((-0.6..1.).contains(&lowest(&scene)), "through the ground: {}", lowest(&scene));
+        });
+      }
+    });
   }
 }

@@ -126,7 +126,8 @@ pub struct Material {
   /// Empty = white.
   pub vertex_colors: Vec<[f32; 3]>,
   /// Per-vertex `[roughness, metallic]` multipliers blended with `roughness`,
-  /// `metallic`, and `metallic_roughness_texture`. Empty = `[1.0, 1.0]`.
+  /// `metallic`, and `metallic_roughness_texture`. Where `metallic` is 0, the second one
+  /// scales the procedural bump instead. Empty = `[1.0, 1.0]`.
   pub vertex_pbr: Vec<[f32; 2]>,
   /// Per-vertex UVs shared by all textures. Empty = zeros.
   pub texture_coordinates: Vec<[f32; 2]>,
@@ -145,7 +146,9 @@ pub struct Material {
   pub emissive_texture: Option<TextureSource>,
   /// Emissive factor (linear RGB, alpha unused); black = no emission.
   pub emissive: Color,
-  /// Disables back-face culling so both sides of triangles are rendered.
+  /// Disables back-face culling so both sides of triangles are rendered. An
+  /// opaque material then also leaves out the see-through parts of its base
+  /// color texture (under 40% alpha), e.g. around strands of hair.
   pub double_sided: bool,
   /// Drawn in the wireframe overlay (see [`Renderer::set_wireframe`]) when
   /// `true`: only the land opts in.

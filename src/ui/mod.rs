@@ -12,7 +12,7 @@ mod perf;
 mod spawn_prompt;
 mod world_generator;
 
-pub use app_state::{AppMode, AppState};
+pub use app_state::{AppMode, AppState, BuilderTab};
 pub use breadcrumb::breadcrumb;
 pub use components::{
   accordion, button, card_stack, icon_button, icons, link_button, section, toggle,

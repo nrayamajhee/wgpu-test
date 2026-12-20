@@ -4,15 +4,17 @@
 //! [`Scene::add_group`](crate::scene::Scene::add_group).
 
 mod backdrop;
+pub mod climate;
+mod moon;
 mod planet;
 mod sky;
 
 pub use backdrop::Backdrop;
+pub use moon::Moon;
 pub use sky::SkyParams;
 // The `leaf-worker` binary's entry point (unused by the app itself).
 #[allow(unused_imports)]
 pub use planet::run_leaf_worker;
 pub use planet::{
-  take_upload_stats, BiomeStop, BumpParams, LodOutlook, LodParams, NoiseParams, Planet, PlanetParams, PlanetPreview, TerrainParams,
-  WaterParams,
+  take_upload_stats, Biomes, BumpParams, ClimateBiome, Finish, LodOutlook, LodParams, NoiseParams, Planet, PlanetParams, PlanetPreview, TectonicParams, Underfoot,
 };

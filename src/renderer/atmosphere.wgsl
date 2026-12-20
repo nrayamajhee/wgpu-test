@@ -4,11 +4,14 @@
 // Technique" (EGSR 2020). See docs/atmosphere.md.
 //
 // Each including shader binds `atmosphere`, `lut_sampler`, `transmittance_lut`,
-// `multiscatter_lut` and `irradiance_lut`. Positions here are relative to the
+// `multiscatter_lut`, `irradiance_lut` and `ground_colors`. Positions here are relative to the
 // planet's centre, in metres. Light is per unit of sunlight unless noted:
 // multiply by `atmosphere.sun_light`.
 
 const ATM_PI: f32 = 3.14159265;
+// Apparent radius of the sun's disc (radians): a little over the real one, to
+// read as a disc rather than a dot. Must match `Atmosphere::SUN_RADIUS`.
+const SUN_RADIUS: f32 = 0.01;
 
 // Must match `Atmosphere::uniforms` in src/renderer/atmosphere.rs.
 struct Atmosphere {
@@ -24,6 +27,8 @@ struct Atmosphere {
   forward: vec4<f32>,         // view axis, w: reach of the aerial tables (m)
   right: vec4<f32>,           // half the view's width at distance 1, w: canvas width (px)
   up: vec4<f32>,              // half the view's height at distance 1, w: canvas height (px)
+  moon: vec4<f32>,            // xyz: position, w: radius (0 = none)
+  turn: vec4<f32>,            // quaternion from the world to the planet's own frame
 };
 
 fn ground_radius() -> f32 { return atmosphere.planet.w; }
@@ -106,14 +111,14 @@ fn sun_above_horizon(r: f32, mu: f32) -> f32 {
   return smoothstep(-soft, soft, mu - cosine);
 }
 
-// Sunlight at radius `r`, where the cosine from straight up to the sun is `mu`,
-// as a share of what's above the air.
+// Light from the sky at radius `r`, where the cosine from straight up to its source is
+// `mu`, as a share of what's above the air.
 //
 // A small planet curves away from a low sun so fast that its light crosses much
 // less air than on Earth, and would hardly redden. Rays toward the sun count as
 // longer the lower it is (by Schüler's fit to the Chapman function), up to
 // `sunset.x` times as long at the horizon.
-fn sunlight_from(r: f32, mu: f32) -> vec3<f32> {
+fn light_from(r: f32, mu: f32) -> vec3<f32> {
   let sine = min(ground_radius() / r, 1.0);
   let above = saturate(mu + sqrt(1.0 - sine * sine));
   let longer = atmosphere.sunset.x;
@@ -122,22 +127,37 @@ fn sunlight_from(r: f32, mu: f32) -> vec3<f32> {
   return sun_above_horizon(r, mu) * pow(transmittance_to_space(r, mu), vec3(stretch));
 }
 
-// Sunlight reaching `p`, as a share of what's above the air: reddened by the
-// air it crossed, and none in the planet's shadow.
+// Share of the sun's disc that the moon leaves uncovered, seen from `p`.
+fn outside_eclipse(p: vec3<f32>) -> f32 {
+  let to_moon = atmosphere.moon.xyz - p;
+  let distance = length(to_moon);
+  let moon_radius = atmosphere.moon.w / distance;
+  let apart = length(to_moon / distance - atmosphere.sun.xyz);
+  return smoothstep(abs(moon_radius - SUN_RADIUS), moon_radius + SUN_RADIUS, apart);
+}
+
+// Sunlight reaching `p`, as a share of what's above the air.
 fn sunlight_at(p: vec3<f32>) -> vec3<f32> {
+  return outside_eclipse(p) * light_at(p, atmosphere.sun.xyz);
+}
+
+// Light reaching `p` from far away in the direction `toward`, as a share of
+// what's above the air: reddened by the air it crossed, and none in the
+// planet's shadow.
+fn light_at(p: vec3<f32>, toward: vec3<f32>) -> vec3<f32> {
   let r = max(length(p), ground_radius() + 0.5);
-  let mu = dot(p, atmosphere.sun.xyz) / r;
+  let mu = dot(p, toward) / r;
   if r < top_radius() {
-    return sunlight_from(r, mu);
+    return light_from(r, mu);
   }
   let lit = sun_above_horizon(r, mu);
   // Above the air, the sun can still shine through its edge.
-  let through = ray_sphere(p, atmosphere.sun.xyz, top_radius());
+  let through = ray_sphere(p, toward, top_radius());
   if through.x > through.y || through.x < 0.0 {
     return vec3(lit);
   }
-  let entry = p + through.x * atmosphere.sun.xyz;
-  return lit * transmittance_to_space(top_radius(), dot(entry, atmosphere.sun.xyz) / top_radius());
+  let entry = p + through.x * toward;
+  return lit * transmittance_to_space(top_radius(), dot(entry, toward) / top_radius());
 }
 
 // Table coordinates by height and the sun's cosine to straight up.
@@ -177,8 +197,8 @@ fn cross_stretch(so_far: Crossing, p: vec3<f32>, length_m: f32, phase_r: f32, ph
   let height = r - ground_radius();
   let air = air_at(height);
   let mu = dot(p, atmosphere.sun.xyz) / r;
-  let scattered = sunlight_at(p) * (air.rayleigh * phase_r + air.mie * phase_m)
-    + multiscatter_at(height, mu) * (air.rayleigh + air.mie);
+  let scattered = outside_eclipse(p) * (light_at(p, atmosphere.sun.xyz) * (air.rayleigh * phase_r + air.mie * phase_m)
+    + multiscatter_at(height, mu) * (air.rayleigh + air.mie));
   let depth = air.extinction * length_m;
   return Crossing(
     so_far.light + so_far.clear * scattered * mean_of_decay(depth) * length_m,
@@ -221,11 +241,48 @@ fn distance_to_ground(p: vec3<f32>, d: vec3<f32>) -> f32 {
   return select(1e9, ground.x, ground.x <= ground.y && ground.x > 0.0);
 }
 
-// Light the ground under `up` reflects, as if it were all the average color.
-fn ground_glow(up: vec3<f32>) -> vec3<f32> {
+// Light that white ground under `up` would reflect, with a share `sunlit` of it
+// in the sun.
+fn ground_light(up: vec3<f32>, sunlit: f32) -> vec3<f32> {
   let mu = dot(up, atmosphere.sun.xyz);
-  let light = sunlight_at(up * (ground_radius() + 1.0)) * max(mu, 0.0) + sky_irradiance(0.0, mu);
-  return atmosphere.shape.z * light / ATM_PI;
+  let p = up * (ground_radius() + 1.0);
+  let sun = light_at(p, atmosphere.sun.xyz) * max(mu, 0.0) * sunlit;
+  return outside_eclipse(p) * (sun + sky_irradiance(0.0, mu)) / ATM_PI;
+}
+
+// A direction in the planet's own frame, which the stars share.
+fn unturned(d: vec3<f32>) -> vec3<f32> {
+  let q = atmosphere.turn;
+  return d + 2.0 * cross(q.xyz, cross(q.xyz, d) + q.w * d);
+}
+
+// Average color of the ground (or water) under `up`, `width` metres across.
+fn ground_color(up: vec3<f32>, width: f32) -> vec3<f32> {
+  let texel = ground_radius() * ATM_PI * 0.5 / f32(textureDimensions(ground_colors).x);
+  return textureSampleLevel(ground_colors, lut_sampler, unturned(up), log2(max(width / texel, 1.0))).rgb;
+}
+
+// The sky along `d` from `p` in the air, from the `table` that `sky_view` filled.
+fn sky_from_table(table: texture_2d<f32>, p: vec3<f32>, d: vec3<f32>, below: bool) -> vec3<f32> {
+  let size = vec2<f32>(textureDimensions(table));
+  let r = length(p);
+  let up = p / r;
+  let d_up = clamp(dot(d, up), -1.0, 1.0);
+  let angle = acos(d_up);
+  let horizon = acos(-sqrt(max(1.0 - (ground_radius() / r) * (ground_radius() / r), 0.0)));
+  let half = size.y * 0.5;
+  var row: f32;
+  if below {
+    row = half + sqrt(saturate((angle - horizon) / (ATM_PI - horizon))) * (half - 1.0);
+  } else {
+    row = (half - 1.0) * (1.0 - sqrt(saturate(1.0 - angle / horizon)));
+  }
+  let sun = atmosphere.sun.xyz;
+  let d_side = d - d_up * up;
+  let sun_side = sun - dot(sun, up) * up;
+  let azimuth_cos = dot(d_side, sun_side) / max(length(d_side) * length(sun_side), 1e-6);
+  let column = sqrt(saturate(0.5 - 0.5 * azimuth_cos)) * (size.x - 1.0);
+  return textureSampleLevel(table, lut_sampler, (vec2(column, row) + 0.5) / size, 0.0).rgb;
 }
 
 // ACES filmic tone mapping (Narkowicz fit): HDR -> [0, 1].

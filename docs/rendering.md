@@ -2,7 +2,7 @@
 
 The renderer is a small WebGPU engine with one physically based shader for
 every mesh, plus a skybox. Most of the interesting parts exist because of the
-scale: a 2 m player on a 10 km planet, seen from a few centimetres up to orbit.
+scale: a 2 m player on a 6.4 km planet, seen from a few centimetres up to orbit.
 
 ## Depth at planetary scale: reversed-Z
 
@@ -25,7 +25,8 @@ else covered.
 
 Each frame first fills the [atmosphere's tables](atmosphere.md#tables-instead-of-rays),
 then renders the four [shadow maps](#shadows), one depth-only
-pass each. The frame itself is one render pass in four steps:
+pass each, and near the ground the [contact shading](#contact-shading). The
+frame itself is one render pass in four steps:
 
 1. Opaque meshes, then the skybox.
 2. **Back faces** of double-sided transparent meshes.
@@ -57,14 +58,65 @@ Surfaces use the glTF metallic-roughness model:
 - **Indirect light:** from the [sky and ground](atmosphere.md#what-it-lights),
   and for reflections a cube of the sky, ground and stars around the camera. Rough
   surfaces sample blurrier mip levels of it, and an analytic fit of the
-  split-sum BRDF replaces the usual lookup texture.
+  split-sum BRDF replaces the usual lookup texture. See
+  [Indirect light](#indirect-light).
 - **Air:** haze between the camera and the surface goes on top.
-- **Output:** linear HDR, ACES tone-mapped, then written to an sRGB target that
+- **Output:** linear HDR, scaled by 0.6 by day (what the curve is made for:
+  at full strength it turns every color pale), ACES tone-mapped, then written to an sRGB target that
   encodes gamma in hardware.
 
 The sun's strength is 8 above the air (linear, before tone mapping), bright enough that sunlit grass and sand sit in the tone
 curve's mid-tones. The builder uses a brighter fill light than the game. That makes the globe
 readable from orbit while gameplay keeps deep shadows on the night side.
+
+## Indirect light
+
+Light also arrives from the sky and off the ground. Which of the two a surface
+sees, and what color that ground is, is worked out at three sizes:
+
+| Size | What | Where it's worked out |
+|---|---|---|
+| Hills and valleys | Share of the sky the land hides, and the color of the land in view | By the workers, for every vertex |
+| The ground below | Its color, for everything that isn't land | A map of the whole planet |
+| Where things touch | The soft shade in corners and under feet | On the GPU, for every other pixel |
+
+**Land** gets `sky × open + ground light × nearby color × (1 − open)`, so a valley
+under a red cliff is darker than the plain, and redder. While building a patch,
+the workers look out in 8 directions from each vertex
+(`src/world/planet/surroundings.rs`). Heights and colors come from a grid fixed
+to the globe, three triangles wide, so patches share most of the work and agree
+along their edges. This adds up to about 15 % to the time a patch takes, except
+for the few coarsest. The result travels in the tangent, which triplanar surfaces
+don't use. Where the sun is hidden, the light off the surrounding land is
+dimmed too: much of it lies in the same shadow.
+
+**Everything else** reads the color map: a cube of 256² texels a face, about 39 m
+each (`src/world/planet/color_map.rs`). The workers paint it when no patches wait
+for them, which takes them about a fifth of a second, and only when the land, water
+or climate change. The higher something is, the more ground it sees, and the
+blurrier the mip level it reads. Reflections use the map as well. Near the player
+39 m is far too coarse, so the game asks the land itself for the color underfoot,
+and whether a mountain shades it (`src/world/planet/underfoot.rs`).
+
+### Contact shading
+
+Ground-truth ambient occlusion (GTAO, Jimenez et al. 2016) finds how much of its
+surroundings each pixel sees past anything within 2 m. It runs in two compute
+passes at half resolution (`contact.wgsl`):
+
+1. Look along 2 lines through the pixel, 5 steps each way, for the highest
+   things in the depth buffer. The lines turn from pixel to pixel.
+2. Average over the neighbors on the same surface, which hides the pattern.
+
+The passes need the depth before anything is shaded, so solid meshes within 120 m are
+drawn once more ahead of the frame, depth only. The main pass keeps that depth, and
+shades each of those pixels once. Meshes with see-through parts (hair) are left out, and
+pixels that find nobody on their own surface in the map count as open.
+
+Only indirect light is dimmed, since the sun casts its own shadows. Bright
+surfaces are dimmed less, as light bounces between them. At 1470 × 700 on the
+development machine it all takes 1 to 1.5 ms of GPU time. In the World Builder it's off
+above 300 m, where 2 m is too small to see.
 
 ## Keeping the main thread free
 
@@ -94,9 +146,9 @@ meshes, culled meshes, shadow draws and uniform writes per frame.
 
 ## Shadows
 
-The first sun casts shadows on everything opaque: terrain, the shuttle, the
-player. The water receives them but doesn't cast any. Only the sun's direct
-light is shadowed. Sky light and reflections still reach shadowed ground, so
+One light casts shadows: the sun, or the moon once the sun has set where the
+camera is. Everything opaque casts them: terrain, the shuttle, the player. The
+water receives them but doesn't cast any. Only that light itself is shadowed. Sky light and reflections still reach shadowed ground, so
 shadows are dark but not black.
 
 ### Cascaded shadow maps
@@ -166,6 +218,16 @@ hidden edges stay hidden and visible ones don't flicker. They are drawn
 last, so the water hides the seabed's lines and only the surface on top shows
 its own.
 
+## Ambient occlusion view
+
+The button next to it shows ambient occlusion alone, as gray in place of color
+and light: white sees all of its surroundings, black none. It's the product of
+all a pixel can have (see [Indirect light](#indirect-light)): the land's own
+shading, per vertex; contact shading; and a model's occlusion texture. It works in any mode and
+together with the wireframe. Hills and valleys hide little of the sky (a few
+percent, 17 % in the deepest places measured), so from afar the land is nearly white.
+The sky stays as it is, and water is plain white: hide it to see the seabed.
+
 ## Animated meshes
 
 A skinned mesh's vertices each follow up to four bones. Rather than teach the
@@ -193,9 +255,9 @@ take a different path through the same shader.
   covers and fades out octaves finer than about two pixels. Detail keeps
   appearing as the camera approaches, and distant ground doesn't shimmer.
   Octaves below about 2 cm are dropped entirely, because 32-bit positions can't
-  resolve them 10 km from the center.
+  resolve them 6 km from the center.
 - **Per-vertex material.** Roughness and metallic arrive per vertex from the
-  biome palette, so each band can have its own finish within one mesh. The
+  biomes, so each can have its own finish within one mesh. The
   default values come from physical measurements: see
   [Realistic defaults](terrain.md#realistic-defaults).
 - **Flat shading on demand.** For a faceted look, the shader rebuilds each
@@ -212,26 +274,48 @@ shared.
 
 ## Camera
 
-The camera orbits whatever it follows: the player's head on foot, or the
-shuttle. The wheel zooms within limits that suit each:
+One control works the camera everywhere: it orbits what it looks at, be it the
+planet, the moon, the player's head or the shuttle. Dragging sideways goes around
+the up axis, dragging up or down goes toward it. The wheel zooms within limits that suit each:
 
 | Following | Closest | Default | Farthest |
 |---|---|---|---|
 | Player | 1 m | 5 m | 15 m |
 | Shuttle | 25 m | 35 m | 180 m |
-| World Builder globe | 500 m up | 15.5 km up | 20 km up |
-| Spawn point view | 40 m above the shuttle | 300 m above the shuttle | 10 km up |
+| World Builder globe | 320 m up | 6.4 km up | 6.4 km up |
+| Spawn point view | 40 m above the shuttle | 200 m above the shuttle | 1.9 km up |
 
 - **No spinning when you turn.** On a sphere, "up" changes as you travel. The
   camera rotates its frame by the smallest amount needed to match the new up,
-  rather than copying the body's full orientation. Turning the character never
-  spins the view, and crossing a pole doesn't flip it.
+  and takes nothing else from the body. Turning the character never
+  spins the view, rolling or looping the shuttle never tilts it, and crossing a
+  pole doesn't flip it.
+- **Always upright in the game.** Up is away from the planet's centre wherever
+  you are. The axis is locked to it: the view stops at 85° up or down, so you
+  can't go over the top and end up upside down.
+- **North up in the World Builder.** There the axis is the planet's own, the one the sun
+  circles and the climate goes by (`SkyParams::axis`), so the poles are at the top
+  and bottom of the globe, and a drag stops right above either. The moon is seen north up
+  too.
+- **Free while choosing a spawn point.** The camera turns about its own axes, like a
+  trackball, so you can go over the poles and on, upside down. No place is special: a
+  drag moves the ground the same way everywhere.
+- **Back behind you.** In the game the camera rests behind the player or the
+  shuttle, looking down from 18° above (`src/game/chase.rs`). Move the mouse to look
+  around freely; 5 seconds after you stop, it glides back and stays behind, through the
+  shuttle's turns too. On foot, the 5 seconds also start over when you press or release a
+  direction key. A key held while the camera comes round keeps walking the same way:
+  if it went by the moving camera, you'd walk in circles.
+- **The ground follows the cursor.** A drag turns the view by 0.002 radians per
+  pixel, or less around a globe: just enough to keep the ground under the
+  cursor, however close the camera is.
 - **Terrain never hides the target.** A small sphere is cast from the target
   toward the camera. If terrain is in the way, the camera moves in front of it.
 
 ## Not yet implemented
 
-- Shadows from point lights, or from suns other than the first.
+- Color bleeding between things that touch: contact shading only darkens.
+- Shadows from point lights, or from the sun and the moon at once.
 - Prefiltered (GGX-convolved) environment maps: reflections use the plain mip
   chain.
 - glTF alpha modes: transparency is set per material.

@@ -25,7 +25,7 @@ impl BonePose {
 /// A node of the model's tree. Every node counts, not only those with
 /// vertices attached, since any of them can carry bones.
 pub struct Bone {
-  /// Name in the file, e.g. `mixamorig:LeftFoot`.
+  /// Name in the file, e.g. `CC_Base_L_Foot_06`.
   #[allow(dead_code)]
   pub name: String,
   /// Index of the parent bone.
@@ -51,17 +51,64 @@ pub struct Track {
 }
 
 impl Track {
-  /// The keys around `time` and how far it is from the first to the second.
-  fn span(&self, time: f32) -> (usize, usize, f32) {
+  /// Most a bone may change its turning speed from one key to the next (radians
+  /// per key): more looks like a twitch.
+  const ROUGH: f32 = 0.14;
+  /// Most times [`Self::smooth`] goes over a track.
+  const PASSES: usize = 8;
+
+  /// The four keys around `time` and their shares: a Catmull-Rom curve, which
+  /// passes through the keys without changing speed at them as straight lines do.
+  fn around(&self, time: f32) -> [(usize, f32); 4] {
+    let last = self.times.len() - 1;
     let next = self.times.partition_point(|t| *t <= time);
-    if next == 0 {
-      return (0, 0, 0.);
-    }
-    if next == self.times.len() {
-      return (next - 1, next - 1, 0.);
+    if next == 0 || next > last {
+      return [(if next == 0 { 0 } else { last }, 1.), (0, 0.), (0, 0.), (0, 0.)];
     }
     let (a, b) = (self.times[next - 1], self.times[next]);
-    (next - 1, next, (time - a) / (b - a).max(1e-6))
+    let t = (time - a) / (b - a).max(1e-6);
+    let (t2, t3) = (t * t, t * t * t);
+    // A loop goes on past its ends.
+    let before = if next > 1 { next - 2 } else if self.is_loop() { last - 1 } else { 0 };
+    let after = if next < last { next + 1 } else if self.is_loop() { 1 } else { last };
+    [
+      (before, -0.5 * t + t2 - 0.5 * t3),
+      (next - 1, 1. - 2.5 * t2 + 1.5 * t3),
+      (next, 0.5 * t + 2. * t2 - 1.5 * t3),
+      (after, -0.5 * t2 + 0.5 * t3),
+    ]
+  }
+
+  /// Whether it ends as it began.
+  fn is_loop(&self) -> bool {
+    let last = self.times.len() - 1;
+    last > 1
+      && match &self.keys {
+        Keys::Translation(v) | Keys::Scale(v) => (v[0] - v[last]).norm() < 1e-3,
+        Keys::Rotation(v) => v[0].angle_to(&v[last]) < 1e-2,
+      }
+  }
+
+  /// Evens out a looping rotation until it has no twitches left.
+  fn smooth(&mut self) {
+    if !self.is_loop() {
+      return;
+    }
+    let Keys::Rotation(keys) = &mut self.keys else { return };
+    let n = keys.len() - 1;
+    for _ in 0..Self::PASSES {
+      let turn = |i: usize| (keys[(i + 1) % n] * keys[i % n].inverse()).scaled_axis();
+      let roughest = (0..n).map(|i| (turn(i + 1) - turn(i)).norm()).fold(0., f32::max);
+      if roughest < Self::ROUGH {
+        break;
+      }
+      let old = keys.clone();
+      for i in 0..n {
+        let sides = blend_rotations(&old[(i + n - 1) % n], &old[(i + 1) % n], 0.5);
+        keys[i] = blend_rotations(&old[i], &sides, 0.5);
+      }
+      keys[n] = keys[0];
+    }
   }
 }
 
@@ -71,6 +118,14 @@ pub struct Clip {
   /// Length (s).
   pub duration: f32,
   pub tracks: Vec<Track>,
+}
+
+impl Clip {
+  /// Takes out the twitches that recording or retargeting left in a looping
+  /// clip, for the bones that `which` picks by index.
+  pub fn smooth(&mut self, which: impl Fn(usize) -> bool) {
+    self.tracks.iter_mut().filter(|t| which(t.bone)).for_each(Track::smooth);
+  }
 }
 
 /// A clip playing as part of a blend.
@@ -147,7 +202,8 @@ impl Rig {
     let mut blended = vec![[0f32; 3]; self.bones.len()];
     for layer in layers.iter().filter(|l| l.weight > 0.) {
       for track in &self.clips[layer.clip].tracks {
-        let (a, b, t) = track.span(layer.time);
+        let keys = track.around(layer.time);
+        let mix = |v: &[Vector3<f32>]| keys.iter().map(|&(i, share)| v[i] * share).sum::<Vector3<f32>>();
         let (pose, total) = (&mut local[track.bone], &mut blended[track.bone]);
         // The running average of the layers so far, this one included.
         let mut share = |channel: usize| {
@@ -155,11 +211,17 @@ impl Rig {
           layer.weight / total[channel]
         };
         match &track.keys {
-          Keys::Translation(v) => pose.translation = pose.translation.lerp(&v[a].lerp(&v[b], t), share(0)),
+          Keys::Translation(v) => pose.translation = pose.translation.lerp(&mix(v), share(0)),
           Keys::Rotation(v) => {
-            pose.rotation = blend_rotations(&pose.rotation, &blend_rotations(&v[a], &v[b], t), share(1));
+            // On the same side as the second key, which is always near.
+            let near = v[keys[1].0].coords;
+            let sum = keys.iter().filter(|(_, share)| *share != 0.).fold(nalgebra::Vector4::zeros(), |sum, &(i, share)| {
+              sum + v[i].coords * if v[i].coords.dot(&near) < 0. { -share } else { share }
+            });
+            let turned = Unit::try_new(Quaternion::from(sum), 1e-6).unwrap_or(v[keys[1].0]);
+            pose.rotation = blend_rotations(&pose.rotation, &turned, share(1));
           }
-          Keys::Scale(v) => pose.scale = pose.scale.lerp(&v[a].lerp(&v[b], t), share(2)),
+          Keys::Scale(v) => pose.scale = pose.scale.lerp(&mix(v), share(2)),
         }
       }
     }
@@ -183,8 +245,8 @@ mod tests {
   use super::*;
   use nalgebra::{Point3, Vector4};
 
-  fn soldier() -> Model {
-    Model::from_gltf(&std::fs::read("gltf/Soldier.glb").unwrap()).unwrap()
+  fn character() -> Model {
+    Model::from_gltf(&std::fs::read("gltf/Character.glb").unwrap()).unwrap()
   }
 
   /// `part`'s vertices moved by its bones: what `skin.wgsl` computes.
@@ -205,9 +267,9 @@ mod tests {
   }
 
   #[test]
-  fn the_soldier_has_a_skeleton_and_the_three_gaits() {
-    let model = soldier();
-    assert_eq!(model.parts.len(), 2);
+  fn the_character_has_a_skeleton_and_the_three_gaits() {
+    let model = character();
+    assert_eq!(model.parts.len(), 28);
     for part in &model.parts {
       let binding = part.binding.as_ref().expect("skinned");
       let count = part.geometry.vertices.len();
@@ -224,7 +286,7 @@ mod tests {
 
   #[test]
   fn every_blend_of_gaits_is_a_standing_figure() {
-    let model = soldier();
+    let model = character();
     let clip = |name| model.rig.clip(name).unwrap();
     let layer = |name, time, weight| Layer { clip: clip(name), time, weight };
     let blends = [
@@ -235,10 +297,11 @@ mod tests {
       vec![layer("Walk", 0.2, 0.4), layer("Run", 0.14, 0.6)],
     ];
     for layers in blends {
-      let points = skinned(&model.parts[0], &model.rig.pose(&layers));
+      let pose = model.rig.pose(&layers);
+      let points: Vec<_> = model.parts.iter().flat_map(|p| skinned(p, &pose)).collect();
       let (lo, hi) = points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)));
-      assert!(lo > -0.1 && lo < 0.2 && hi > 1.5 && hi < 1.95, "{layers:?}: {lo} to {hi}");
-      // Arms down, unlike the T-pose it's modelled in (1.85 m across).
+      assert!(lo > -0.1 && lo < 0.2 && hi > 1.5 && hi < 1.75, "{layers:?}: {lo} to {hi}");
+      // Arms down, unlike the pose it's modelled in.
       let width = points.iter().fold(0f32, |w, p| w.max(p.x.abs()));
       assert!(width < 0.6, "{layers:?}: {width}");
     }
@@ -246,8 +309,8 @@ mod tests {
 
   #[test]
   fn a_blend_lies_between_its_clips_and_ignores_weightless_ones() {
-    let rig = soldier().rig;
-    let foot = rig.bones.iter().position(|b| b.name.ends_with("LeftFoot")).unwrap();
+    let rig = character().rig;
+    let foot = rig.bones.iter().position(|b| b.name.starts_with("CC_Base_L_Foot")).unwrap();
     let at = |layers: &[Layer]| rig.pose(layers)[foot].column(3).xyz();
     let idle = Layer { clip: rig.clip("Idle").unwrap(), time: 0.4, weight: 1. };
     let walk = Layer { clip: rig.clip("Walk").unwrap(), time: 0.2, weight: 1. };
@@ -260,8 +323,37 @@ mod tests {
   }
 
   #[test]
+  fn bones_keep_their_length_and_the_feet_stay_on_the_ground() {
+    let model = character();
+    let rig = &model.rig;
+    let hips = rig.bones.iter().position(|b| b.name.starts_with("CC_Base_Hip")).unwrap();
+    let place = |pose: &[Matrix4<f32>], bone: usize| pose[bone].column(3).xyz();
+    let lengths = |pose: &[Matrix4<f32>]| -> Vec<f32> {
+      (0..pose.len()).map(|i| rig.bones[i].parent.map_or(0., |p| (place(pose, i) - place(pose, p)).norm())).collect()
+    };
+    let rest = lengths(&rig.pose(&[]));
+    for name in ["Idle", "Walk", "Run"] {
+      let clip = rig.clip(name).unwrap();
+      let mut lowest = vec![];
+      for step in 0..40 {
+        let pose = rig.pose(&[Layer { clip, time: step as f32 / 40. * rig.clips[clip].duration, weight: 1. }]);
+        for (i, (now, rest)) in lengths(&pose).iter().zip(&rest).enumerate() {
+          // Only the hips move.
+          assert!(i == hips || (now - rest).abs() < 1e-4, "{name}: {} {rest} to {now}", rig.bones[i].name);
+        }
+        lowest.push(model.parts.iter().flat_map(|p| skinned(p, &pose)).fold(f32::MAX, |low, p| low.min(p.y)));
+      }
+      // A foot is down all the time, except mid-stride when running.
+      lowest.sort_by(f32::total_cmp);
+      let (least, most, down) = (lowest[0], lowest[39], lowest[24]);
+      assert!(least > -0.01 && down < 0.02, "{name}: {least}, {down}");
+      assert!(most < if name == "Run" { 0.1 } else { 0.02 }, "{name}: {most}");
+    }
+  }
+
+  #[test]
   fn a_model_without_a_skeleton_is_rigid() {
-    let bytes = std::fs::read("gltf/Character.glb").unwrap();
+    let bytes = std::fs::read("gltf/Moon.glb").unwrap();
     let model = Model::from_gltf(&bytes).unwrap();
     assert!(model.rig.clips.is_empty() && model.parts.iter().all(|p| p.binding.is_none()));
   }

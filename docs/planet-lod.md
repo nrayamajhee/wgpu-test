@@ -1,7 +1,7 @@
 # Planet LOD
 
-Covering a 10 km-radius planet in 5 m triangles everywhere would take about
-84 million triangles, plus colliders for all of them. The planet instead keeps
+Covering a 6.4 km-radius planet in 3 m triangles everywhere would take about
+130 million triangles, plus colliders for all of them. The planet instead keeps
 full detail only near the player, the shuttle and the camera, and it coarsens
 smoothly with distance. A few hundred patches cover the whole globe at any
 moment.
@@ -36,14 +36,14 @@ rendering detail automatically.
 
 | | Terrain | Water |
 |---|---|---|
-| Deepest level | 12 (about 16 cm triangles); 6 to 13 in the settings | Same |
+| Deepest level | 12 (about 10 cm triangles); 6 to 13 in the settings | Same |
 | Triangles per leaf | 256 | Same |
 | Collider | Yes | No |
 | Build time per frame | 2 ms | 2 ms |
 
 Counted as subdivisions of the whole icosahedron, that's 12 + 4 = 16, since each
-leaf is 4 more subdivisions. The settings go up to 17 (8 cm). Beyond that,
-positions 10 km from the planet's centre round too coarsely for clean normals.
+leaf is 4 more subdivisions. The settings go up to 17 (5 cm). Beyond that,
+positions 6 km from the planet's centre round too coarsely for clean normals.
 
 Water lying under land can't be seen, so it stays coarse. Each water patch
 checks the ground at its middle, and only splits if the sea could surface
@@ -70,7 +70,7 @@ for flight and for orbit, and the ground visibly rebuilt itself at each border.
 
 ### The settings
 
-The World Builder's **Level of Detail** card, at the top right, sets the rule.
+The World Builder's **LOD** tab sets the rule.
 It's one setting for all worlds, remembered in the browser (`world.lod`), and
 the game uses it too.
 
@@ -79,7 +79,7 @@ the game uses it too.
 | Detail | 3.0 | Triangle size everywhere: higher is finer. |
 | Sharp Area | 1.5 × height | How far the finest detail in view reaches before triangles start to grow. |
 | Falloff | 2.5 | How fast they grow past that: 1 keeps them about the same size on screen, 4 drops fastest. |
-| Subdivisions | 16 (16 cm) | The smallest triangles, however close you are. Matters near the ground. |
+| Subdivisions | 16 (10 cm) | The smallest triangles, however close you are. Matters near the ground. |
 
 The steep falloff is what pays for the fine triangles underfoot. However steep
 it is, each level keeps a ring at least half a patch wide, so neighbours are at
@@ -87,8 +87,8 @@ most two levels apart.
 
 Below the sliders, a table shows what the settings come to on foot and 100 m,
 1 km and 10 km up: triangle size straight below and at the horizon, and roughly
-how many land and water patches that takes. Turn on **Wireframe** (top bar) to
-see the triangles themselves.
+how many land and water patches that takes. The tab opens with the
+**Wireframe** (top bar) on, to show the triangles themselves.
 
 More patches cost frame time. Each layer stops refining at 4,000, so extreme
 settings slow the app down but can't stall it.

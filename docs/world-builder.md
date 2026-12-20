@@ -1,25 +1,32 @@
 # World Builder
 
-The World Builder is where a planet is designed: one screen with land and
-water side by side, shown in the breadcrumb as `Main Menu / Create`
+The World Builder is where a planet is designed, shown in the breadcrumb as `Main Menu / Create`
 (**Main Menu** goes back to the menu). Every change appears on the globe as
 you make it.
 
-## Panels
+## Tabs
 
-Each side has a **Land** card above a **Water** card. Shape is on the left,
-surface on the right:
+The buttons at the top of the screen choose what to look at and set. Each tab has
+its own cards on the left and right:
 
-| Card | Left | Right |
+| Tab | Left | Right |
 |---|---|---|
-| Land | Displacement (strength, mountain height, rift depth, shading), Plate Boundaries (seed, edge twist, boundary size, tilt, plate count, land ratio), Boundary Noise (seed, size, details, persistence, lacunarity), Erosion (strength, gully noise, detail, ridge and crease rounding) | Albedo (biome palette), Albedo Texture (noise), Normal, Roughness, Metallic (Single, 0 by default) |
-| Water | Displacement (strength, wave noise, smooth or flat shading) | Normal, Material (color, roughness, transparency) |
+| **Planet** | Land: Displacement (strength, mountain height, rift depth, shading), Plate Boundaries (seed, edge twist, boundary size, tilt, plate count, land ratio), Mountain Noise (seed, size, details, persistence, lacunarity, contrast), Erosion (strength, gully noise, detail, gully weight, ridge and crease rounding). Water: Displacement (strength, wave noise, smooth or flat shading) | Land: Normal, Roughness, Metallic (Single, 0 by default). Water: Normal, Material (color, roughness, transparency) |
+| **LOD** | — | Level of Detail: Spread, Triangle Size (see [The settings](planet-lod.md#the-settings)) |
+| **Atmosphere** | Sun and Moon: time of day, day length, the moon's phase | Air: height, amount, haze, sunset color (see [The settings](atmosphere.md#the-settings)) |
+| **Biomes** | Climate: Temperature (sun strength, axial tilt, how much colder peaks are, when the sea freezes), Rain and Snow by latitude, Variation from place to place (see [Climate](climate.md)) | Biomes by Climate (the temperature and rain each is at home in, color), Biomes by Shape (where each begins, color, drainage), Biome Borders (wander, blend, noise), Albedo Texture (noise) |
+| **Moon** | — | — |
 
-A third card, **Level of Detail**, sits at the top right. It isn't part of a
-world: one setting covers all of them, the game included, and it has its own
-**Reset Detail** (see [The settings](planet-lod.md#the-settings)). Below it,
-**Atmosphere** works the same way: the time of day, and the height, amount and
-haze of the air (see [Atmosphere](atmosphere.md#the-settings)).
+Planet and Biomes settings are part of the world and saved with it. LOD and
+Atmosphere settings cover all worlds, the game included, and are remembered by
+themselves.
+
+The **LOD** tab opens with the wireframe on, so you see the triangles you're
+changing. It has its own switch: leaving the tab leaves the wireframe as it was
+everywhere else. Only **Moon** moves the camera.
+
+The globe is shown north up: its poles, the icy ends of the climate, are at the top and
+bottom, and dragging up or down stops at them.
 
 Each card is an accordion: click its heading to fold it away. Open cards
 show in full; when a side's cards don't fit, that side scrolls as one.
@@ -28,19 +35,38 @@ Every seed field (Plate Seed, and each noise group's Random Seed) has a die
 button beside it that rolls a new seed for that setting alone.
 
 The bottom bar has **Save**, which stores the whole world, **Reset**, which
-restores every land and water setting, and:
+restores the settings on the open tab and no others, and:
 
 - **Hide Water** (water shows by default; the button then reads **Show Water**),
   to see the seabed.
-- **Show Plates**, a debug toggle that colours the tectonic plates (the button then reads **Hide Plates**).
+- **Show Plates**, on the Planet tab only, a debug toggle that colours the tectonic
+  plates there (the button then reads **Hide Plates**).
 
 The top bar's wireframe button (next to the frame rate) draws the land's
 and water's triangle edges in white, in any mode, to show the level of detail
 (the player and shuttle stay shaded): small triangles near the camera, large
-ones far away, and the skirts along patch seams.
+ones far away, and the skirts along patch seams. The button beside it shows
+[ambient occlusion](rendering.md#ambient-occlusion-view) alone, in gray.
 
 The rightmost button is **Launch**. [Terrain Generation](terrain.md) explains
 what each land control does.
+
+## The moon
+
+On the **Moon** tab the camera flies to the [moon](atmosphere.md#the-moon) in 4 to 8 seconds, and you can
+drag and zoom around it as around the planet. The moon has no settings, so every
+card and button hides until you're back. Any other tab flies back to the view you left.
+
+The flight (`TargetFlight`) first turns the camera to where it's going, once. From
+then on it looks there all the way, both going and coming back. The camera swings around
+the planet until it's on the moon's side of it, crosses over, and swings around the
+moon into place. So it never passes through either, even when the moon is behind the
+planet. Every turn is a quaternion rotation, eased in and out, and the distance changes
+evenly on a log scale: fast in between, slow near both. Clicking
+another tab midway turns it back.
+
+The view is from between the side that faces the planet and the sunlit one, so
+at least half of the moon is lit in any phase.
 
 ## The same planet as the game
 
@@ -96,15 +122,16 @@ short status lines show over the globe:
 1. **Loading Player**, then **Loading Shuttle.** The shuttle is placed
    straight into the screen, on the line from the camera to the planet's
    centre, clear of the highest terrain the Strength allows.
-2. **The camera moves straight in** (1.5 s) to the spawn view, 300 m above
+2. **The camera moves straight in** (1.5 s) to the spawn view, 200 m above
    the shuttle, looking down through it, so the shuttle stays at the centre of
    the screen.
 3. **Choose the spawn point.** A hint at the top of the screen says what to
-   do. The camera holds still while dragging turns the
-   planet itself like a trackball: the ground under the shuttle follows the
-   cursor. Two-finger scrolling turns it too; Cmd + scroll (Ctrl + scroll off
-   macOS) or a pinch zooms, from 40 m above the shuttle out to 10 km up, half
-   the builder's farthest height. Press
+   do. The planet stands still in its sunlight and the camera orbits it, with
+   the shuttle following in the middle of the screen. Unlike in the builder it
+   goes over the poles too, and upside down, in any direction. So
+   you can fly around to the night side and land in the dark. Cmd + scroll
+   (Ctrl + scroll off macOS) or a pinch zooms, from 40 m above the shuttle out
+   to 1.9 km up, well inside the builder's farthest, 6.4 km. Press
    **↵ Enter** or **Confirm Spawn Point** to land there. The button is there
    because the mouse isn't captured by the player controls yet; confirming
    captures it.
@@ -114,12 +141,16 @@ short status lines show over the globe:
    come back. Walk up to the shuttle and press `F` to fly it (see
    [Movement](movement.md)).
 
-The planet really turns (the sky and sun stay put): every land and water patch
-hangs under one scene node rotated about the planet's centre, and the game
-converts positions into the planet's frame for detail and ground height.
-Colliders are moved to the final orientation when the spawn point is
-confirmed. A patch's collider has no rigid body of its own: a body would pin
-the patch in world space, so patches built while the planet is turned would
+Positions are only precise near the [world's
+origin](architecture.md#the-planet-sits-below-the-origin), just above the
+planet's top. So when the spawn point is confirmed, the whole world is turned
+about the planet's centre, once, to bring that point there: the planet, the sun, the moon, the
+stars, the shuttle and the camera. They all turn alike, so nothing moves on
+screen and the time of day stays what it was. Every land and water patch
+hangs under one scene node that holds this turn, and the game converts positions
+into the planet's frame for detail, ground height and local time.
+A patch's collider has no rigid body of its own: a body would pin
+the patch in world space, so patches built after the turn would
 appear where they'd be on the unturned planet.
 
 From the game, **Esc → Create** discards the running world and rebuilds the

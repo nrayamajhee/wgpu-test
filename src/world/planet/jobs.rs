@@ -59,6 +59,10 @@ impl LeafWorkers {
   pub(super) fn take_albedo(&self, _id: u32) -> Option<Vec<u8>> {
     None
   }
+  pub(super) fn send_colors(&self, _tag: u32, _strip: u32) {}
+  pub(super) fn take_colors(&self) -> Vec<(u32, u32, Vec<u8>)> {
+    Vec::new()
+  }
   pub(super) fn drain(&self) -> Vec<(u32, u64, Option<PackedLeaf>)> {
     Vec::new()
   }
@@ -80,7 +84,7 @@ mod wasm {
   use web_sys::{DedicatedWorkerGlobalScope, Event, MessageChannel, MessageEvent, MessagePort, Worker};
 
   use super::super::{
-    albedo_pixels, LeafCollider, LeafJob, NoiseParams, PackedLeaf, Planet, SamplerSpec, TerrainSampler,
+    albedo_pixels, color_map, LeafCollider, LeafJob, NoiseParams, PackedLeaf, Planet, SamplerSpec, TerrainSampler,
     WaterSampler,
   };
   use super::PER_WORKER;
@@ -92,6 +96,8 @@ mod wasm {
   const MAX_WORKERS: usize = 10;
 
   type Results = Rc<RefCell<Vec<(u32, u64, Option<PackedLeaf>)>>>;
+
+  type Strips = Rc<RefCell<Vec<(u32, u32, Vec<u8>)>>>;
 
   /// One worker and its bookkeeping.
   struct Slot {
@@ -121,6 +127,8 @@ mod wasm {
     results: Results,
     /// Finished albedo maps by request id.
     albedo: Rc<RefCell<HashMap<u32, Vec<u8>>>>,
+    /// Painted strips of the color map: `(tag, strip, pixels)`.
+    colors: Strips,
     _handlers: Vec<Closure<dyn FnMut(MessageEvent)>>,
     _error_handlers: Vec<Closure<dyn FnMut(Event)>>,
   }
@@ -150,6 +158,7 @@ mod wasm {
       let count = cores.saturating_sub(spare).clamp(1, MAX_WORKERS);
       let results: Results = Rc::default();
       let albedo: Rc<RefCell<HashMap<u32, Vec<u8>>>> = Rc::default();
+      let colors: Strips = Rc::default();
       let (mut slots, mut handlers, mut error_handlers) = (Vec::new(), Vec::new(), Vec::new());
       for _ in 0..count {
         let Ok(worker) = Worker::new(WORKER_URL) else {
@@ -162,7 +171,7 @@ mod wasm {
           backlog: RefCell::default(),
           in_flight: RefCell::default(),
         });
-        let (s, r, a) = (slot.clone(), results.clone(), albedo.clone());
+        let (s, r, a, c) = (slot.clone(), results.clone(), albedo.clone(), colors.clone());
         let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
           let msg = e.data();
           let tag = get(&msg, "tag").as_f64().unwrap_or(0.) as u32;
@@ -186,6 +195,10 @@ mod wasm {
               let id = get(&msg, "id").as_f64().unwrap_or(0.) as u32;
               let pixels = get(&msg, "pixels").unchecked_into::<Uint8Array>().to_vec();
               a.borrow_mut().insert(id, pixels);
+            }
+            Some("colors") => {
+              let pixels = get(&msg, "pixels").unchecked_into::<Uint8Array>().to_vec();
+              c.borrow_mut().push((tag, key as u32, pixels));
             }
             _ => {}
           }
@@ -211,6 +224,7 @@ mod wasm {
         slots,
         results,
         albedo,
+        colors,
         _handlers: handlers,
         _error_handlers: error_handlers,
       })
@@ -311,6 +325,24 @@ mod wasm {
       self.albedo.borrow_mut().remove(&id)
     }
 
+    /// Asks for strip `strip` of the color map of water layer `tag`.
+    pub(in super::super) fn send_colors(&self, tag: u32, strip: u32) {
+      let live: Vec<_> = self.live().collect();
+      if live.is_empty() {
+        return;
+      }
+      let msg = Object::new();
+      set(&msg, "kind", &"colors".into());
+      set(&msg, "tag", &(tag as f64).into());
+      set(&msg, "key", &(strip as f64).into());
+      live[strip as usize % live.len()].post(msg.into());
+    }
+
+    /// Strips painted since the last call: `(tag, strip, pixels)`.
+    pub(in super::super) fn take_colors(&self) -> Vec<(u32, u32, Vec<u8>)> {
+      self.colors.take()
+    }
+
     /// Results received since the last call: `(tag, key, patch)`, the patch
     /// `None` for a dropped job.
     pub(in super::super) fn drain(&self) -> Vec<(u32, u64, Option<PackedLeaf>)> {
@@ -331,16 +363,18 @@ mod wasm {
   enum Task {
     Leaf { slot: usize, tag: u32, key: f64, priority: f32, job: LeafJob },
     Albedo { id: f64, size: u32, noise: NoiseParams, strength: f32 },
+    Colors { tag: u32, strip: u32 },
   }
 
   impl Task {
     /// Lower runs first: albedo maps (the builder waits on them), then the
-    /// nearest patches.
+    /// nearest patches, then the color map.
     #[allow(dead_code)]
     fn priority(&self) -> f32 {
       match self {
         Self::Leaf { priority, .. } => *priority,
         Self::Albedo { .. } => f32::NEG_INFINITY,
+        Self::Colors { .. } => f32::INFINITY,
       }
     }
   }
@@ -402,6 +436,17 @@ mod wasm {
           set(&msg, "pixels", &pixels);
           let _ = self.out.post_message_with_transfer(&msg, &Array::of1(&pixels.buffer()));
         }
+        Some(Task::Colors { tag, strip }) => {
+          // A map of a world that has changed since isn't wanted.
+          if let Some((current, Sampler::Water(water))) = &self.samplers.borrow()[1] {
+            if *current == tag {
+              let pixels = Uint8Array::from(&color_map::paint(water, strip)[..]);
+              let reply = reply("colors", tag, strip as f64);
+              set(&reply, "pixels", &pixels);
+              let _ = self.out.post_message_with_transfer(&reply, &Array::of1(&pixels.buffer()));
+            }
+          }
+        }
         None => return,
       }
       if !self.queue.borrow().is_empty() {
@@ -419,10 +464,12 @@ mod wasm {
             return;
           };
           let sampler = match spec {
-            SamplerSpec::Terrain { params, plates_debug } => {
-              Sampler::Land(Planet::terrain_sampler(&params, plates_debug))
+            SamplerSpec::Terrain { params, climate, plates_debug } => {
+              Sampler::Land(Planet::terrain_sampler(&params, &climate, plates_debug))
             }
-            SamplerSpec::Water { params, land } => Sampler::Water(WaterSampler::from_params(&params, &land)),
+            SamplerSpec::Water { params, land, climate } => {
+              Sampler::Water(WaterSampler::from_params(&params, &land).in_climate(&climate))
+            }
           };
           self.samplers.borrow_mut()[slot] = Some((tag, sampler));
           // Queued builds for this layer's old sampler are dropped now.
@@ -458,6 +505,11 @@ mod wasm {
             .queue
             .borrow_mut()
             .retain(|task| !matches!(task, Task::Leaf { tag: t, key: k, .. } if *t == tag && *k == key));
+        }
+        Some("colors") => {
+          let strip = get(msg, "key").as_f64().unwrap_or(0.) as u32;
+          self.queue.borrow_mut().push(Task::Colors { tag, strip });
+          self.schedule();
         }
         Some("albedo") => {
           let json = get(msg, "noise").as_string().unwrap_or_default();

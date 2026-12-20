@@ -11,12 +11,12 @@ sunlight scatters, after Sébastien Hillaire's
 
 | Constituent | Does | Thins out by *e* every |
 |---|---|---|
-| Molecules (Rayleigh) | Scatter blue light about six times as much as red: blue skies, red sunsets | 1/8 of the air's height (150 m) |
-| Haze (Mie) | Scatters all colors, mostly forward: the glow around the sun | 1/20 of it (60 m) |
+| Molecules (Rayleigh) | Scatter blue light about six times as much as red: blue skies, red sunsets | 1/8 of the air's height (100 m) |
+| Haze (Mie) | Scatters all colors, mostly forward: the glow around the sun | 1/20 of it (40 m) |
 | Ozone | Absorbs some green and red, which keeps twilight blue | Not so: a layer around a quarter of the way up |
 
-The air is 1.2 km high by default. That's far higher than Earth's for the
-planet's size, so that there is room to fly in it. What colors a sky is how much
+The air is 800 m high by default. Earth's, at this planet's 1:1000, would end at
+about 100 m. This is far higher so that there is room to fly in it. What colors a sky is how much
 air the light crosses, so each constituent keeps the total it has above a point
 on Earth, whatever the height.
 
@@ -54,12 +54,18 @@ up the same light, so the changeover doesn't show.
   between itself and the sun, and loses it in the planet's shadow, so dawn and
   dusk lie across the globe where they should.
 - **Sky.** Surfaces facing up are lit by the sky over them, and those facing
-  down by the ground. This replaces the skybox's light.
+  down by the ground, in that ground's own color (see
+  [Indirect light](rendering.md#indirect-light)). This replaces the skybox's light.
 - **Reflections** come from the environment table. Far from the camera (0.8 to
   4 km) they change to the average sky over the surface itself.
 - **Stars** are the Milky Way skybox. Air dims them, and they fade as the sky in
   front brightens, as they do for eyes used to daylight.
-- **Night vision.** Once the sun has set, the view brightens by up to 3.5×, on
+- **Moon.** It lights the night, through the same air as the sun. See
+  [The moon](#the-moon).
+- **Ambient light.** Everything gets a faint, even light, so with no sun or moon
+  up you can still make out shapes. It's a fifth of what the World Builder uses
+  to keep the globe's night side readable.
+- **Night vision.** Once the sun has set, the view brightens by up to 6×, on
   the ground only. It waits until then because brightening a sunset washes out
   its colors.
 
@@ -80,24 +86,56 @@ The sun circles the planet once a day. Local time depends on where you are: it's
 12:00 where the sun is at its highest, and night on the other side. At 18:00 the
 sun sets.
 
+## The moon
+
+The moon is [NASA's model](../gltf/README.md#moon), a real object in the scene
+that the sun lights, so its phases come about by themselves.
+
+| | Real moon | Shrunk like the planet (1:1000) | In the game |
+|---|---:|---:|---:|
+| Radius | 1,737 km | 1.74 km | 1.74 km |
+| Distance | 384,400 km | 384 km | 177 km |
+| Width in the sky | 0.52° | 0.52° | 1.15° |
+
+It looks exactly as wide as the sun, as the real one nearly does. The sky draws
+the sun's disc with a radius of 0.01 radians, about twice as wide as in life, to
+read as a disc rather than a dot. A 1.74 km moon looks that wide from
+1.74 / 0.01 = 174 km, which is why it's closer than scale. The ground is nearer to
+it at noon than at moonrise, by the planet's radius, so its orbit is half of
+that wider: the moon is 2% bigger than the sun overhead and 2% smaller on the
+horizon.
+
+- **Orbit.** It goes around with the sun but falls behind a little each day, and
+  is back after 29.5 days. A full moon rises at sunset and a new one crosses the
+  sky with the sun. The same side always faces the planet.
+- **Moonlight** is strongest at full moon and fades faster than the lit part of
+  the disc. A real full moon is 400,000 times dimmer than the sun. This one is
+  about 50 times dimmer, as it seems to eyes used to the dark. Once the sun has
+  set, the shadows are the moon's.
+- **Eclipses.** A new moon passes in front of the sun. Its shadow is a dark spot
+  on the globe, and from inside it the sky darkens. A full moon rides 5° off the
+  sun's path, clear of the planet's shadow.
+
 ## The settings
 
-The **Atmosphere** card is in the World Builder, on the right. Like the level of
-detail, it covers every world and is remembered in the browser.
+These are on the World Builder's **Atmosphere** tab. Like the level of
+detail, they cover every world and are remembered in the browser.
 
 | Setting | Default | What it does |
 |---|---:|---|
-| Time of Day | Noon at the default sun | Local time under the camera, which is where you land if you don't turn the planet. |
+| Time of Day | Noon at the default sun | Local time under the camera, which is where you land if you don't move on before confirming the spawn point. |
+| Moon | Two days before full | The moon's phase, from one new moon to the next. |
 | Day Length | Sun stands still | Real minutes for a whole day, up to 60. Time passes while playing. |
-| Height | 1.2 km | Top of the air. Space begins there for [flight](movement.md#the-medium) too, from the next launch. |
+| Height | 800 m | Top of the air. Space begins there for [flight](movement.md#the-medium) too, from the next launch. |
 | Air | 1 × Earth | Amount of air overhead: more is paler by day and redder at dusk. Looks only; it doesn't change drag. |
 | Haze | 1.5 × a clear day | Size of the glow around the sun, and how far you can see. |
 | Sunset Color | 1.5 × Earth | How red a low sun gets. |
 
 While playing, hold `[` or `]` to turn the time back or forward by 1.5 hours a
-second.
+second. The moon moves along with it.
 
 ## Not yet implemented
 
 - Clouds.
 - Shafts of light: mountains shade the ground but not the air.
+- Moonlight in the air: the night sky stays black around a full moon.

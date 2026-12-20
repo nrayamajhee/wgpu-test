@@ -5,6 +5,7 @@ use genmesh::{
   EmitTriangles, Triangulate, Vertex,
 };
 use nalgebra::Vector3;
+use std::collections::HashMap;
 
 /// Indexed triangle list on the CPU.
 ///
@@ -153,6 +154,25 @@ impl Geometry {
     self.normals = sums
       .into_iter()
       .map(|n| n.try_normalize(1e-12).unwrap_or(Vector3::y()).into())
+      .collect();
+  }
+
+  /// [`Self::compute_normals`], also across vertices that share a position but
+  /// are stored apart, as in flat-shaded models and along texture seams.
+  pub fn smooth_normals(&mut self) {
+    let key = |v: &[f32; 3]| v.map(|c| (c + 0.).to_bits());
+    let mut sums: HashMap<[u32; 3], Vector3<f32>> = HashMap::new();
+    for [a, b, c] in self.triangles() {
+      let [pa, pb, pc] = [a, b, c].map(|i| Vector3::from(self.vertices[i]));
+      let face = (pb - pa).cross(&(pc - pa));
+      for i in [a, b, c] {
+        *sums.entry(key(&self.vertices[i])).or_default() += face;
+      }
+    }
+    self.normals = self
+      .vertices
+      .iter()
+      .map(|v| sums.get(&key(v)).and_then(|n| n.try_normalize(1e-12)).unwrap_or(Vector3::y()).into())
       .collect();
   }
 

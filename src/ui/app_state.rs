@@ -20,6 +20,31 @@ pub enum AppMode {
   Game,
 }
 
+/// What the World Builder shows, and whose settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuilderTab {
+  /// The planet's shape, and what its ground and water are like.
+  Planet,
+  /// How detail is spread, drawn as a wireframe.
+  Lod,
+  /// The air, the sun, and the moon's phase.
+  Atmosphere,
+  /// The climate, and the colors of the land it makes.
+  Biomes,
+  /// The moon, which has no settings.
+  Moon,
+}
+
+impl BuilderTab {
+  /// Every tab with its name, in order.
+  pub const ALL: [(&'static str, Self); 5] = [
+    ("Planet", Self::Planet),
+    ("LOD", Self::Lod),
+    ("Atmosphere", Self::Atmosphere),
+    ("Biomes", Self::Biomes),
+    ("Moon", Self::Moon),
+  ];
+}
 
 /// Reactive UI state: active [`AppMode`], pause, fullscreen and canvas size.
 ///
@@ -43,6 +68,11 @@ pub struct AppState {
   paused: Rc<Signal<bool>>,
   /// Current flow mode (`Menu -> Create -> Game`). Starts in `Menu`.
   mode: Rc<Signal<AppMode>>,
+  /// The World Builder's open tab.
+  tab: Rc<Signal<BuilderTab>>,
+  /// Whether the World Builder's camera is away from the planet: at the moon, or
+  /// flying there or back. Set by the frame loop.
+  camera_away: Rc<Signal<bool>>,
   /// Whether a launched gameplay world exists (enables **Resume**).
   world_ready: Rc<Signal<bool>>,
   /// Whether a world is launching (loading, then the camera flight down to the
@@ -68,6 +98,8 @@ impl AppState {
     let fullscreen = context.create_signal(document.fullscreen());
     let paused = context.create_signal(true);
     let mode = context.create_signal(AppMode::Menu);
+    let tab = context.create_signal(BuilderTab::Planet);
+    let camera_away = context.create_signal(false);
     let world_ready = context.create_signal(false);
     let launching = context.create_signal(false);
     let choosing_spawn = context.create_signal(false);
@@ -134,6 +166,8 @@ impl AppState {
       fullscreen,
       paused,
       mode,
+      tab,
+      camera_away,
       world_ready,
       launching,
       choosing_spawn,
@@ -161,6 +195,34 @@ impl AppState {
   /// Transitions to `mode`.
   pub fn set_mode(&self, mode: AppMode) {
     self.mode.set_if_changed(mode);
+    // The World Builder opens on the planet, and the menu shows it.
+    self.tab.set_if_changed(BuilderTab::Planet);
+  }
+
+  /// Opens the World Builder's `tab`.
+  pub fn open_tab(&self, tab: BuilderTab) {
+    self.tab.set_if_changed(tab);
+  }
+
+  /// The World Builder's open tab.
+  pub fn tab(&self) -> BuilderTab {
+    self.tab.value()
+  }
+
+  /// Whether the World Builder is open at `tab`.
+  pub fn viewing(&self, tab: BuilderTab) -> bool {
+    self.generating() && self.tab() == tab
+  }
+
+  /// Whether the World Builder's settings show: not beside the moon, which has
+  /// none, nor until the camera is back from it.
+  pub fn show_settings(&self) -> bool {
+    self.generating() && self.tab() != BuilderTab::Moon && !self.camera_away.value()
+  }
+
+  /// Tells whether the World Builder's camera is away from the planet.
+  pub fn set_camera_away(&self, away: bool) {
+    self.camera_away.set_if_changed(away);
   }
 
   /// Whether the World Builder UI is active.
@@ -218,8 +280,8 @@ impl AppState {
     self.choosing_spawn.set_if_changed(false);
   }
 
-  /// Starts the spawn choice: the player turns the planet under the shuttle
-  /// until [`Self::confirm_spawn`].
+  /// Starts the spawn choice: the player orbits the planet, the shuttle
+  /// below them, until [`Self::confirm_spawn`].
   pub fn begin_spawn_choice(&self) {
     self.spawn_confirmed.set(false);
     self.choosing_spawn.set_if_changed(true);

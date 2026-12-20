@@ -13,6 +13,7 @@
 //! color and the GPU encodes it.
 
 mod atmosphere;
+mod contact;
 mod geometry;
 mod gltf;
 mod material;
@@ -20,6 +21,7 @@ mod mesh;
 mod rig;
 mod shadows;
 mod skin;
+mod target_flight;
 mod textures;
 mod viewport;
 
@@ -29,13 +31,15 @@ pub use material::{Material, MaterialType, ProceduralBump, TextureSource};
 #[allow(unused_imports)]
 pub use mesh::{bounding_sphere, interleave_pbr, Floats, Indices, Mesh, CUBEMAP_UNIFORM_SIZE, PBR_UNIFORM_SIZE, PBR_VERTEX_FLOATS};
 pub use rig::{blend_rotations, Layer, Model, Part, Rig};
-pub use textures::{Mipmapper, TextureCache};
+pub use target_flight::TargetFlight;
+pub use textures::{Mipmapper, TextureCache, GROUND_MAP_SIZE};
 pub use viewport::{Viewport, ViewportFlight};
 
 use std::cell::RefCell;
 
 use crate::scene::Scene;
 use atmosphere::{with_atmosphere, AtmosphereTables, Sunlight};
+use contact::ContactShading;
 use shadows::Shadows;
 use skin::Skin;
 use crate::lights::{Light, MAX_POINT_LIGHTS, MAX_SUNS};
@@ -66,9 +70,20 @@ use web_sys::{
 /// Size of the per-frame uniform block (`Frame` in `pbr.wgsl`): view-projection,
 /// camera position, ambient, counts, [`MAX_SUNS`] suns and
 /// [`MAX_POINT_LIGHTS`] point lights (two `vec4`s each), camera forward, then
-/// the shadow cascades (a matrix each, four `vec4`s of cascade data).
+/// the shadow cascades (a matrix each, four `vec4`s of cascade data) and the
+/// [`NearbyGround`].
 const FRAME_UNIFORM_SIZE: usize =
-  4 * (16 + 4 * 3 + 8 * (MAX_SUNS + MAX_POINT_LIGHTS) + 4 + 16 * shadows::CASCADES + 16);
+  4 * (16 + 4 * 3 + 8 * (MAX_SUNS + MAX_POINT_LIGHTS) + 4 + 16 * shadows::CASCADES + 16 + 8);
+
+/// The ground under the player: a patch small enough to have one color.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NearbyGround {
+  pub point: Point3<f32>,
+  /// Linear RGB.
+  pub color: [f32; 3],
+  /// Share of the sun that shines on it.
+  pub sunlit: f32,
+}
 
 /// Depth buffer format shared by all pipelines (32-bit float for Reversed-Z precision).
 const DEPTH_FORMAT: GpuTextureFormat = GpuTextureFormat::Depth32float;
@@ -89,7 +104,8 @@ pub struct Renderer {
   surface_format: GpuTextureFormat,
   /// PBR mesh pipeline (back-face culled).
   pipeline_pbr: GpuRenderPipeline,
-  /// PBR mesh pipeline with culling disabled (for opaque double-sided surfaces).
+  /// PBR mesh pipeline with culling disabled, for opaque double-sided surfaces:
+  /// see-through texels are left out.
   pipeline_pbr_double_sided: GpuRenderPipeline,
   /// PBR mesh pipeline with alpha blending, back-face culling, and depth writes disabled (front faces).
   pipeline_pbr_transparent: GpuRenderPipeline,
@@ -103,6 +119,13 @@ pub struct Renderer {
   frame_bind_group_transparent_back_depth: GpuBindGroup,
   /// Group 0 for `pipeline_pbr_transparent_depth` (frame uniforms only).
   frame_bind_group_transparent_depth: GpuBindGroup,
+  /// Depth of the opaque meshes near the camera, for contact shading.
+  pipeline_near_depth: GpuRenderPipeline,
+  /// Group 0 for `pipeline_near_depth` (frame uniforms only).
+  frame_bind_group_near_depth: GpuBindGroup,
+  /// See [`ContactShading`] and [`Renderer::set_contact_shading`].
+  contact: ContactShading,
+  contact_shading: bool,
   /// Whether pass 2 draws the back faces of double-sided transparent meshes;
   /// see [`Renderer::set_transparent_back_faces`].
   transparent_back_faces: bool,
@@ -112,6 +135,8 @@ pub struct Renderer {
   frame_bind_group_wireframe: GpuBindGroup,
   /// Whether opaque meshes get a wireframe overlay; see [`Renderer::set_wireframe`].
   wireframe: bool,
+  /// See [`Renderer::set_occlusion_view`].
+  occlusion_view: bool,
   /// Opaque ball `(centre, radius)` that hides what's behind it, e.g. the
   /// planet below its lowest ground; see [`Renderer::set_occluder`].
   occluder: Option<(Point3<f32>, f32)>,
@@ -144,6 +169,9 @@ pub struct Renderer {
   /// The night sky: the scene's skybox once loaded, a black 1×1 cube until
   /// then.
   stars: GpuTexture,
+  /// The map of the ground's colors, filled by [`Self::set_ground_colors`].
+  ground_colors: GpuTexture,
+  nearby_ground: Option<NearbyGround>,
   /// The planet's air, and what PBR surfaces reflect.
   atmosphere: AtmosphereTables,
   /// Group 2 of the skybox pipeline: the air in front of the stars.
@@ -166,7 +194,7 @@ impl Renderer {
     let depth_texture = device.create_texture(&GpuTextureDescriptor::new(
       DEPTH_FORMAT,
       &iter_to_array([width, height]),
-      gpu_texture_usage::RENDER_ATTACHMENT,
+      gpu_texture_usage::RENDER_ATTACHMENT | gpu_texture_usage::TEXTURE_BINDING,
     ));
     let mut depth_attachment =
       GpuRenderPassDepthStencilAttachment::new(&depth_texture.create_view());
@@ -177,8 +205,8 @@ impl Renderer {
     (depth_texture, depth_attachment)
   }
 
-  /// Builds a triangle-list render pipeline with an `"auto"` layout,
-  /// entry points `vs_main` / `fs_main`.
+  /// Builds a triangle-list render pipeline with an `"auto"` layout, entry
+  /// points `vs_main` / `fragment`.
   ///
   /// `depth` is `(compare, write)`; `None` disables depth testing.
   /// When `blend` is `true`, standard source-over alpha blending is enabled.
@@ -186,6 +214,7 @@ impl Renderer {
     device: &GpuDevice,
     label: &str,
     shader: &str,
+    fragment: &str,
     buffers: &[BufferLayout],
     target: GpuTextureFormat,
     cull: GpuCullMode,
@@ -219,12 +248,12 @@ impl Renderer {
         .operation(GpuBlendOperation::Add);
       color_target.blend(&GpuBlendState::new(&alpha_blend, &color_blend));
     }
-    let mut fragment = GpuFragmentState::new(&module, &iter_to_array([color_target]));
-    fragment.entry_point("fs_main");
+    let mut fragment_state = GpuFragmentState::new(&module, &iter_to_array([color_target]));
+    fragment_state.entry_point(fragment);
     let mut descriptor = GpuRenderPipelineDescriptor::new(&"auto".into(), &vertex);
     descriptor
       .label(label)
-      .fragment(&fragment)
+      .fragment(&fragment_state)
       .primitive(
         GpuPrimitiveState::new()
           .front_face(GpuFrontFace::Ccw)
@@ -262,14 +291,15 @@ impl Renderer {
     device.create_render_pipeline(&descriptor)
   }
 
-  /// Depth-only pipeline for `shader`'s `vs_depth` (with `fs_depth`, color
-  /// writes masked off): writes the depth of the nearest face `cull` leaves.
+  /// Depth-only pipeline for `shader`'s `vs_depth`: writes the depth of the
+  /// nearest face `cull` leaves. With a color `target` in the pass, `fs_depth`
+  /// runs too, its writes masked off.
   fn create_depth_pipeline(
     device: &GpuDevice,
     label: &str,
     shader: &str,
     buffers: &[BufferLayout],
-    target: GpuTextureFormat,
+    target: Option<GpuTextureFormat>,
     cull: GpuCullMode,
   ) -> GpuRenderPipeline {
     let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(shader));
@@ -285,14 +315,16 @@ impl Renderer {
         ),
       )
     })));
-    let mut color_target = GpuColorTargetState::new(target);
-    color_target.write_mask(0);
-    let mut fragment = GpuFragmentState::new(&module, &iter_to_array([color_target]));
-    fragment.entry_point("fs_depth");
     let mut descriptor = GpuRenderPipelineDescriptor::new(&"auto".into(), &vertex);
+    if let Some(target) = target {
+      let mut color_target = GpuColorTargetState::new(target);
+      color_target.write_mask(0);
+      let mut fragment = GpuFragmentState::new(&module, &iter_to_array([color_target]));
+      fragment.entry_point("fs_depth");
+      descriptor.fragment(&fragment);
+    }
     descriptor
       .label(label)
-      .fragment(&fragment)
       .primitive(
         GpuPrimitiveState::new()
           .front_face(GpuFrontFace::Ccw)
@@ -370,24 +402,27 @@ impl Renderer {
         (Float32x2, 60., 5), // surface (roughness, metallic)
       ],
     )];
+    // Greater-or-equal, as the near meshes' depth is there already.
     let pipeline_pbr = Self::create_pipeline(
       &device,
       "PBR pipeline",
       with_atmosphere!("pbr.wgsl"),
+      "fs_main",
       pbr_buffers,
       surface_format,
       GpuCullMode::Back,
-      Some((GpuCompareFunction::Greater, true)),
+      Some((GpuCompareFunction::GreaterEqual, true)),
       false,
     );
     let pipeline_pbr_double_sided = Self::create_pipeline(
       &device,
       "PBR double-sided pipeline",
       with_atmosphere!("pbr.wgsl"),
+      "fs_cutout",
       pbr_buffers,
       surface_format,
       GpuCullMode::None,
-      Some((GpuCompareFunction::Greater, true)),
+      Some((GpuCompareFunction::GreaterEqual, true)),
       false,
     );
     // Greater-or-equal: front faces of double-sided transparent meshes pass
@@ -396,6 +431,7 @@ impl Renderer {
       &device,
       "PBR transparent front pipeline",
       with_atmosphere!("pbr.wgsl"),
+      "fs_main",
       pbr_buffers,
       surface_format,
       GpuCullMode::Back,
@@ -407,13 +443,14 @@ impl Renderer {
       "PBR transparent depth pre-pass pipeline",
       with_atmosphere!("pbr.wgsl"),
       pbr_buffers,
-      surface_format,
+      Some(surface_format),
       GpuCullMode::Back,
     );
     let pipeline_pbr_transparent_back = Self::create_pipeline(
       &device,
       "PBR transparent back pipeline",
       with_atmosphere!("pbr.wgsl"),
+      "fs_main",
       pbr_buffers,
       surface_format,
       GpuCullMode::Front,
@@ -425,8 +462,16 @@ impl Renderer {
       "PBR transparent back depth pipeline",
       with_atmosphere!("pbr.wgsl"),
       pbr_buffers,
-      surface_format,
+      Some(surface_format),
       GpuCullMode::Front,
+    );
+    let pipeline_near_depth = Self::create_depth_pipeline(
+      &device,
+      "Near depth pipeline",
+      with_atmosphere!("pbr.wgsl"),
+      pbr_buffers,
+      None,
+      GpuCullMode::Back,
     );
     // Skybox sits at depth 0 (Reversed-Z far plane): drawn wherever nothing else
     // is, in any order, without writing depth.
@@ -434,6 +479,7 @@ impl Renderer {
       &device,
       "Cube map pipeline",
       with_atmosphere!("shader_cube.wgsl"),
+      "fs_main",
       &[(12., &[(Float32x3, 0., 0)])],
       surface_format,
       GpuCullMode::Front,
@@ -457,10 +503,12 @@ impl Renderer {
     ));
     let mipmapper = Mipmapper::new(&device);
     let stars = TextureCache::solid(&device, [0, 0, 0, 255], true, 6);
-    let atmosphere = AtmosphereTables::new(&device, &stars);
+    let ground_colors = textures::ground_colors(&device, &mipmapper);
+    let atmosphere = AtmosphereTables::new(&device, &stars, &ground_colors);
     let sky_bind_group = atmosphere.sky_bind_group(&device, &pipeline_cubemap);
     let shadows = Shadows::new(&device);
-    let frame_group = |pipeline| Self::frame_bind_group(&device, pipeline, &frame_buffer, &sampler, &atmosphere, &shadows);
+    let contact = ContactShading::new(&device, &depth_texture);
+    let frame_group = |pipeline| Self::frame_bind_group(&device, pipeline, &frame_buffer, &sampler, &atmosphere, &shadows, &contact);
     let frame_bind_group = frame_group(&pipeline_pbr);
     let frame_bind_group_double_sided = frame_group(&pipeline_pbr_double_sided);
     let frame_bind_group_transparent = frame_group(&pipeline_pbr_transparent);
@@ -489,6 +537,14 @@ impl Renderer {
       &pipeline_pbr_transparent_back_depth.get_bind_group_layout(0),
     ));
 
+    let frame_bind_group_near_depth = device.create_bind_group(&GpuBindGroupDescriptor::new(
+      &iter_to_array([JsValue::from(&GpuBindGroupEntry::new(
+        0,
+        &GpuBufferBinding::new(&frame_buffer),
+      ))]),
+      &pipeline_near_depth.get_bind_group_layout(0),
+    ));
+
     let pipeline_skin = Skin::pipeline(&device);
 
     Ok(Self {
@@ -504,10 +560,15 @@ impl Renderer {
       pipeline_pbr_transparent_depth,
       frame_bind_group_transparent_back_depth,
       pipeline_pbr_transparent_back_depth,
+      pipeline_near_depth,
+      frame_bind_group_near_depth,
+      contact,
+      contact_shading: false,
       transparent_back_faces: false,
       pipeline_wireframe,
       frame_bind_group_wireframe,
       wireframe: false,
+      occlusion_view: false,
       occluder: None,
       stats: RenderStats::default(),
       pipeline_cubemap,
@@ -523,6 +584,8 @@ impl Renderer {
       frame_bind_group_transparent,
       frame_bind_group_transparent_back,
       stars,
+      ground_colors,
+      nearby_ground: None,
       atmosphere,
       sky_bind_group,
       shadows,
@@ -539,6 +602,7 @@ impl Renderer {
     sampler: &GpuSampler,
     atmosphere: &AtmosphereTables,
     shadows: &Shadows,
+    contact: &ContactShading,
   ) -> GpuBindGroup {
     let mut entries = vec![
       GpuBindGroupEntry::new(0, &GpuBufferBinding::new(frame_buffer)),
@@ -548,6 +612,7 @@ impl Renderer {
       GpuBindGroupEntry::new(4, &shadows.sampler),
     ];
     entries.extend(atmosphere.surface_entries());
+    entries.push(GpuBindGroupEntry::new(14, &contact.map));
     device.create_bind_group(&GpuBindGroupDescriptor::new(
       &iter_to_array(entries.iter().map(JsValue::from)),
       &pipeline.get_bind_group_layout(0),
@@ -557,17 +622,45 @@ impl Renderer {
   /// Shows and reflects `stars` (a cube texture) as the night sky.
   fn set_stars(&mut self, stars: GpuTexture) {
     let air = self.atmosphere.air;
-    self.atmosphere = AtmosphereTables::new(&self.device, &stars);
+    self.atmosphere = AtmosphereTables::new(&self.device, &stars, &self.ground_colors);
     self.atmosphere.air = air;
     self.sky_bind_group = self.atmosphere.sky_bind_group(&self.device, &self.pipeline_cubemap);
+    self.stars = stars;
+    self.renew_frame_groups();
+  }
+
+  /// Makes PBR group 0 again, after something in it was replaced.
+  fn renew_frame_groups(&mut self) {
     let frame_group = |pipeline| {
-      Self::frame_bind_group(&self.device, pipeline, &self.frame_buffer, &self.sampler, &self.atmosphere, &self.shadows)
+      Self::frame_bind_group(
+        &self.device, pipeline, &self.frame_buffer, &self.sampler, &self.atmosphere, &self.shadows, &self.contact,
+      )
     };
     self.frame_bind_group = frame_group(&self.pipeline_pbr);
     self.frame_bind_group_double_sided = frame_group(&self.pipeline_pbr_double_sided);
     self.frame_bind_group_transparent = frame_group(&self.pipeline_pbr_transparent);
     self.frame_bind_group_transparent_back = frame_group(&self.pipeline_pbr_transparent_back);
-    self.stars = stars;
+  }
+
+  /// The ground under the player, for the light it reflects onto things there.
+  pub fn set_nearby_ground(&mut self, ground: Option<NearbyGround>) {
+    self.nearby_ground = ground;
+  }
+
+  /// The map of the ground's colors (see [`Self::set_ground_colors`]).
+  fn ground_colors(&self) -> &GpuTexture {
+    &self.ground_colors
+  }
+
+  /// Has the next frame work out anew what shiny surfaces reflect.
+  fn refresh_reflections(&self) {
+    self.atmosphere.stale.set(true);
+  }
+
+  /// Turns the shade where things touch on or off: a waste of time when nothing
+  /// is near the camera.
+  pub fn set_contact_shading(&mut self, on: bool) {
+    self.contact_shading = on;
   }
 
   /// Surrounds the planet with `air`, lit by the scene's first sun.
@@ -668,6 +761,12 @@ impl Renderer {
     self.wireframe = on;
   }
 
+  /// Shows the ambient occlusion of every surface alone, as gray: white sees all
+  /// of its surroundings, black none.
+  pub fn set_occlusion_view(&mut self, on: bool) {
+    self.occlusion_view = on;
+  }
+
   /// Whether to draw the back faces of double-sided transparent meshes, e.g.
   /// only while the camera is underwater. Seen from above, the ocean's back
   /// faces are its far side (with a second sun glint) and the undersides of
@@ -688,20 +787,31 @@ impl Renderer {
         self.set_stars(stars.clone());
       }
     }
-    let lights = scene.lights();
-    // The first sun casts shadows, through cascades fitted to this view; the
-    // far ones are re-rendered every other frame.
-    let sun = lights.iter().find_map(|(light, transform)| match light {
-      Light::Sun(s) => Some((transform.isometry.rotation * s.direction.into_inner(), s)),
-      _ => None,
-    });
-    let sunlight = sun.map_or(Sunlight { toward: Vector3::y(), color: [0.; 3] }, |(direction, s)| Sunlight {
+    // The strongest sun first: that one lights the sky. Others are moonlight.
+    let mut lights = scene.lights();
+    let strength = |light: &Light| if let Light::Sun(s) = light { s.intensity } else { 0. };
+    lights.sort_by(|(a, _), (b, _)| strength(b).total_cmp(&strength(a)));
+    let suns: Vec<_> = lights
+      .iter()
+      .filter_map(|(light, transform)| match light {
+        Light::Sun(s) => Some((transform.isometry.rotation * s.direction.into_inner(), s)),
+        _ => None,
+      })
+      .collect();
+    let sunlight = suns.first().map_or(Sunlight { toward: Vector3::y(), color: [0.; 3] }, |(direction, s)| Sunlight {
       toward: -direction,
       color: [s.color.r, s.color.g, s.color.b].map(|c| c * s.intensity),
     });
+    // One light casts shadows, through cascades fitted to this view: the sun,
+    // or the moon once the sun has set here. The far cascades are re-rendered
+    // every other frame.
+    let sun_up = self.atmosphere.air.sun_is_up(viewport.eye_position(), sunlight.toward);
+    let caster = usize::from(!sun_up && suns.len() > 1);
     let (near, far) = self.shadows.range();
-    let cascades = sun.map(|(sun, _)| self.shadows.advance(shadows::fit_cascades(&viewport.frustum(), sun, near, far)));
-    self.write_frame_uniforms(&lights, viewport, cascades.as_ref().map(|(c, _)| c));
+    let cascades = suns
+      .get(caster)
+      .map(|(direction, _)| self.shadows.advance(shadows::fit_cascades(&viewport.frustum(), *direction, near, far)));
+    self.write_frame_uniforms(&lights, viewport, cascades.as_ref().map(|(c, _)| c), caster);
 
     // Which meshes the camera can see: inside the view, and not hidden
     // behind the occluder. The skybox is always drawn.
@@ -751,9 +861,6 @@ impl Renderer {
     self
       .render_pass_descriptor
       .color_attachments(&iter_to_array([JsValue::from(&self.color_attachment)]));
-    self
-      .render_pass_descriptor
-      .depth_stencil_attachment(&self.depth_attachment);
     let command_encoder = self.device.create_command_encoder();
     let size = (self.canvas.width(), self.canvas.height());
     self.atmosphere.update(&queue, &command_encoder, &sunlight, &viewport.frustum(), size);
@@ -770,6 +877,40 @@ impl Renderer {
     if let Some((cascades, fresh)) = &cascades {
       stats.shadow_draws = self.shadows.render(&command_encoder, cascades, *fresh, &meshes);
     }
+    // Depth of what's near, and the contact shading from that.
+    self.depth_attachment.depth_load_op(GpuLoadOp::Clear);
+    if self.contact_shading {
+      let mut near_pass = GpuRenderPassDescriptor::new(&js_sys::Array::new());
+      near_pass.depth_stencil_attachment(&self.depth_attachment);
+      let pass = command_encoder.begin_render_pass(&near_pass);
+      pass.set_pipeline(&self.pipeline_near_depth);
+      pass.set_bind_group(0, Some(&self.frame_bind_group_near_depth));
+      let eye = viewport.eye_position();
+      for ((mesh, transform), _) in meshes.iter().zip(&visible).filter(|(_, v)| **v) {
+        // Meshes with see-through parts aren't in it, nor is what they'd hide.
+        let solid = mesh.material_type == MaterialType::Pbr && !mesh.transparent && !mesh.double_sided;
+        let away = (transform * Point3::from(mesh.bounds.0) - eye).norm() - mesh.bounds.1 * transform.scaling();
+        if !solid || mesh.index_count == 0 || away > ContactShading::REACH {
+          continue;
+        }
+        let group = mesh.near_depth_bind_group.get_or_init(|| {
+          self.create_bind_group(
+            &self.pipeline_near_depth.get_bind_group_layout(1),
+            &[GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&mesh.uniform_buffer))],
+          )
+        });
+        pass.set_bind_group(1, Some(group));
+        for (slot, buffer) in mesh.vertex_buffers.iter().enumerate() {
+          pass.set_vertex_buffer(slot as u32, Some(buffer));
+        }
+        pass.set_index_buffer(&mesh.index_buffer, GpuIndexFormat::Uint32);
+        pass.draw_indexed(mesh.index_count);
+      }
+      pass.end();
+      self.contact.update(&queue, &command_encoder, &viewport.frustum(), Viewport::NEAR);
+      self.depth_attachment.depth_load_op(GpuLoadOp::Load);
+    }
+    self.render_pass_descriptor.depth_stencil_attachment(&self.depth_attachment);
     let pass = command_encoder.begin_render_pass(&self.render_pass_descriptor);
     let (width, height) = (self.canvas.width(), self.canvas.height());
     pass.set_viewport(0., 0., width as f32, height as f32, 0., 1.);
@@ -912,6 +1053,7 @@ impl Renderer {
     lights: &[(&Light, Similarity3<f32>)],
     viewport: &Viewport,
     cascades: Option<&[shadows::Cascade; shadows::CASCADES]>,
+    caster: usize,
   ) {
     let mut ambient = [0f32; 3];
     let mut suns = Vec::with_capacity(MAX_SUNS * 8);
@@ -944,15 +1086,20 @@ impl Renderer {
     let mut data = Vec::with_capacity(FRAME_UNIFORM_SIZE / 4);
     data.extend_from_slice(viewport.view_proj().as_slice());
     data.extend([eye.x, eye.y, eye.z, 1.]);
-    data.extend([ambient[0], ambient[1], ambient[2], 0.]);
-    data.extend([(suns.len() / 8) as f32, (points.len() / 8) as f32, max_mip, 0.]);
+    data.extend([ambient[0], ambient[1], ambient[2], if self.occlusion_view { 1. } else { 0. }]);
+    data.extend([(suns.len() / 8) as f32, (points.len() / 8) as f32, max_mip, caster as f32]);
     suns.resize(MAX_SUNS * 8, 0.);
     points.resize(MAX_POINT_LIGHTS * 8, 0.);
     data.extend(suns);
     data.extend(points);
     let forward = viewport.forward();
-    data.extend([forward.x, forward.y, forward.z, 0.]);
+    data.extend([forward.x, forward.y, forward.z, if self.contact_shading { 1. } else { 0. }]);
     data.extend(Shadows::frame_uniforms(cascades, self.shadows.range().0));
+    match self.nearby_ground {
+      Some(NearbyGround { point: p, color: [r, g, b], sunlit }) => data.extend([p.x, p.y, p.z, sunlit, r, g, b, 1.]),
+      None => data.extend([0.; 8]),
+    }
+    debug_assert_eq!(data.len() * 4, FRAME_UNIFORM_SIZE);
     self.device.queue().write_buffer_with_u32_and_buffer_source(
       &self.frame_buffer,
       0,
@@ -973,6 +1120,8 @@ impl Renderer {
     let (depth_texture, depth_attachment) = Self::create_depth_texture(&self.device, width, height);
     self.depth_texture = depth_texture;
     self.depth_attachment = depth_attachment;
+    self.contact = ContactShading::new(&self.device, &self.depth_texture);
+    self.renew_frame_groups();
   }
 
   /// Creates a bind group from `entries` for `layout`.

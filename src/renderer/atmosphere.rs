@@ -14,7 +14,9 @@
 //! | Aerial | air between the camera and everything in view | when the view changes |
 //! | Environment | what shiny surfaces reflect | when the view changes |
 
-use nalgebra::{Point3, Vector3};
+use std::cell::Cell;
+
+use nalgebra::{Point3, UnitQuaternion, Vector3};
 use wasm_bindgen::JsValue;
 use web_sys::{
   gpu_buffer_usage, gpu_texture_usage, GpuAddressMode, GpuBindGroup, GpuBindGroupDescriptor,
@@ -39,7 +41,7 @@ macro_rules! with_atmosphere {
 pub(super) use with_atmosphere;
 
 /// Floats in the `Atmosphere` uniform block of `atmosphere.wgsl`.
-const UNIFORM_FLOATS: usize = 4 * 12;
+const UNIFORM_FLOATS: usize = 4 * 14;
 /// How many of them, from the start, describe the air alone.
 const AIR_FLOATS: usize = 4 * 6;
 
@@ -79,15 +81,21 @@ pub struct Atmosphere {
   /// really would. A planet this small curves away too soon for a red sunset;
   /// [`Atmosphere::earthlike_sunset`] makes up for that.
   pub sunset: f32,
+  /// Centre (world) and radius (m) of the moon, for eclipses.
+  pub moon: (Point3<f32>, f32),
+  /// The planet's orientation, for the map of its colors and the stars.
+  pub turn: UnitQuaternion<f32>,
 }
 
 impl Default for Atmosphere {
   fn default() -> Self {
-    Self { center: Point3::origin(), radius: 10_000., height: 1_200., density: 1., haze: 1., sunset: 1. }
+    Self { center: Point3::origin(), radius: 10_000., height: 1_200., density: 1., haze: 1., sunset: 1., moon: (Point3::new(0., 1e6, 0.), 0.), turn: UnitQuaternion::identity() }
   }
 }
 
 impl Atmosphere {
+  /// Apparent radius of the sun's disc (radians).
+  pub const SUN_RADIUS: f32 = 0.01;
   /// Rayleigh scattering of Earth's whole atmosphere, straight up, for red,
   /// green and blue light (5.802, 13.558 and 33.1 × 10⁻⁶ /m over 8 km).
   const RAYLEIGH: [f32; 3] = [0.0464, 0.1085, 0.2648];
@@ -131,10 +139,10 @@ impl Atmosphere {
     to_horizon(altitude) + to_horizon(self.height / 4.)
   }
 
-  /// How much to brighten the view, as eyes do when it gets dark: from 1 by
-  /// day to [`Self::NIGHT_EXPOSURE`] at night on the ground. `eye` is relative
-  /// to the planet's centre. Space stays at 1, since something there is always
-  /// in full sun.
+  /// How much to brighten the view, as eyes do when it gets dark: from
+  /// [`Self::DAY_EXPOSURE`] to [`Self::NIGHT_EXPOSURE`] at night on the ground.
+  /// `eye` is relative to the planet's centre. In space it's always day, since
+  /// something there is always in full sun.
   fn exposure(&self, eye: Vector3<f32>, to_sun: Vector3<f32>) -> f32 {
     let altitude = eye.norm() - self.radius;
     let sun = eye.normalize().dot(&to_sun);
@@ -145,9 +153,21 @@ impl Atmosphere {
     // Only once the sun is down: brightening a sunset washes its colors out.
     let dark = smooth((0.05 - sun) / 0.35);
     let in_air = 1. - smooth(altitude / self.height);
-    1. + (Self::NIGHT_EXPOSURE - 1.) * dark * in_air
+    Self::DAY_EXPOSURE + (Self::NIGHT_EXPOSURE - Self::DAY_EXPOSURE) * dark * in_air
   }
+  /// What the tone curve (`tone_map`) is made for: with more light, it turns
+  /// every color pale.
+  const DAY_EXPOSURE: f32 = 0.6;
   const NIGHT_EXPOSURE: f32 = 3.5;
+
+  /// Whether the sun, toward `to_sun`, is up for someone at `eye` (world).
+  /// Always, above the air: there's a day side in view.
+  pub(super) fn sun_is_up(&self, eye: Point3<f32>, to_sun: Vector3<f32>) -> bool {
+    let offset = eye - self.center;
+    let r = offset.norm().max(self.radius);
+    let horizon = -(1. - (self.radius / r).powi(2)).max(0.).sqrt();
+    r > self.radius + self.height || offset.dot(&to_sun) / r > horizon - SUN_SOFTNESS
+  }
 
   /// The `Atmosphere` block of `atmosphere.wgsl`, for a canvas `size` pixels.
   fn uniforms(&self, sun: &Sunlight, camera: &CameraFrustum, size: (u32, u32)) -> [f32; UNIFORM_FLOATS] {
@@ -167,6 +187,8 @@ impl Atmosphere {
     let up = camera.right.cross(&camera.forward) * camera.tan_half_fov;
     let (f, s, c) = (camera.forward, sun.toward, self.center);
     let [sr, sg, sb] = sun.color;
+    let moon = self.moon.0 - self.center;
+    let turn = self.turn.inverse();
     [
       c.x, c.y, c.z, self.radius,
       r, g, b, 1. / rayleigh_height,
@@ -180,6 +202,8 @@ impl Atmosphere {
       f.x, f.y, f.z, self.sight(altitude),
       right.x, right.y, right.z, size.0 as f32,
       up.x, up.y, up.z, size.1 as f32,
+      moon.x, moon.y, moon.z, self.moon.1,
+      turn.i, turn.j, turn.k, turn.w,
     ]
   }
 }
@@ -231,13 +255,18 @@ pub(super) struct AtmosphereTables {
   inside_passes: Vec<Pass>,
   environment_pass: Pass,
   mip_passes: Vec<Pass>,
+  /// The ground's colors, as a cube.
+  ground: GpuTextureView,
   /// Uniforms the tables were last filled with.
   last: Option<[f32; UNIFORM_FLOATS]>,
+  /// The ground's colors changed, so what's reflected did too.
+  pub stale: Cell<bool>,
 }
 
 impl AtmosphereTables {
-  /// Creates the tables, reflecting the cube texture `stars` as the night sky.
-  pub fn new(device: &GpuDevice, stars: &GpuTexture) -> Self {
+  /// Creates the tables, reflecting the cube texture `stars` as the night sky
+  /// and the colors of `ground`.
+  pub fn new(device: &GpuDevice, stars: &GpuTexture, ground: &GpuTexture) -> Self {
     let buffer = device.create_buffer(&GpuBufferDescriptor::new(
       (UNIFORM_FLOATS * 4) as f64,
       gpu_buffer_usage::UNIFORM | gpu_buffer_usage::COPY_DST,
@@ -332,6 +361,7 @@ impl AtmosphereTables {
         pass("halve", &[view(13, &level(i - 1)), view(14, &level(i))], [size, size, 6])
       })
       .collect();
+    let ground = Self::cube_view(ground);
     let environment_pass = pass(
       "environment",
       &[
@@ -342,6 +372,7 @@ impl AtmosphereTables {
         view(4, &irradiance),
         view(5, &Self::cube_view(stars)),
         view(12, &level(0)),
+        view(15, &ground),
       ],
       [ENVIRONMENT_SIZE, ENVIRONMENT_SIZE, 6],
     );
@@ -362,7 +393,9 @@ impl AtmosphereTables {
       inside_passes,
       environment_pass,
       mip_passes,
+      ground,
       last: None,
+      stale: Cell::new(false),
     }
   }
 
@@ -405,7 +438,7 @@ impl AtmosphereTables {
     &self.environment_cube
   }
 
-  /// Group 0 bindings 5 to 11 of `pbr.wgsl`.
+  /// Group 0 bindings 5 to 13 of `pbr.wgsl`.
   pub fn surface_entries(&self) -> Vec<GpuBindGroupEntry> {
     vec![
       GpuBindGroupEntry::new(5, &GpuBufferBinding::new(&self.buffer)),
@@ -415,6 +448,8 @@ impl AtmosphereTables {
       GpuBindGroupEntry::new(9, &self.irradiance),
       GpuBindGroupEntry::new(10, &self.aerial_light),
       GpuBindGroupEntry::new(11, &self.aerial_clear),
+      GpuBindGroupEntry::new(12, &self.sky_view),
+      GpuBindGroupEntry::new(13, &self.ground),
     ]
   }
 
@@ -444,7 +479,7 @@ impl AtmosphereTables {
     size: (u32, u32),
   ) {
     let uniforms = self.air.uniforms(sun, camera, size);
-    if self.last == Some(uniforms) {
+    if !self.stale.take() && self.last == Some(uniforms) {
       return;
     }
     let new_air = self.last.is_none_or(|last| last[..AIR_FLOATS] != uniforms[..AIR_FLOATS]);
@@ -493,6 +528,7 @@ mod tests {
     assert_eq!(block.matches("vec4<f32>").count() * 4, UNIFORM_FLOATS);
     let before_sun = block.split("\n  sun:").next().unwrap();
     assert_eq!(before_sun.matches("vec4<f32>").count() * 4, AIR_FLOATS);
+    assert!(shader.contains(&format!("const SUN_RADIUS: f32 = {};", Atmosphere::SUN_RADIUS)));
   }
 
   #[test]
@@ -532,16 +568,27 @@ mod tests {
   }
 
   #[test]
+  fn the_sun_is_down_once_its_whole_disc_is() {
+    let air = Atmosphere::default();
+    let up = |altitude: f32, sun: f32| {
+      air.sun_is_up(Point3::new(0., 10_000. + altitude, 0.), Vector3::new((1. - sun * sun).sqrt(), sun, 0.))
+    };
+    assert!(up(0., 0.1) && up(0., -0.005) && !up(0., -0.02));
+    // The horizon dips from higher up.
+    assert!(up(100., -0.1) && up(5_000., -1.));
+  }
+
+  #[test]
   fn eyes_adjust_to_the_dark_on_the_ground_only() {
     let air = Atmosphere::default();
     let at = |altitude: f32, sun: f32| {
       let toward = Vector3::new((1. - sun * sun).sqrt(), sun, 0.);
       air.exposure(Vector3::new(0., 10_000. + altitude, 0.), toward)
     };
-    assert_eq!(at(2., 0.8), 1.);
-    assert!(at(2., 0.) < 1.2, "sunsets keep their colors");
-    assert!(at(2., -0.1) > 1.5 && at(2., -0.1) < at(2., -0.2));
+    assert_eq!(at(2., 0.8), Atmosphere::DAY_EXPOSURE);
+    assert!(at(2., 0.) < 0.85, "sunsets keep their colors");
+    assert!(at(2., -0.1) > 1.2 && at(2., -0.1) < at(2., -0.2));
     assert!((at(2., -0.5) - Atmosphere::NIGHT_EXPOSURE).abs() < 0.01);
-    assert_eq!(at(5_000., -0.5), 1.);
+    assert_eq!(at(5_000., -0.5), Atmosphere::DAY_EXPOSURE);
   }
 }

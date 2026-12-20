@@ -71,6 +71,33 @@ fn format(srgb: bool) -> GpuTextureFormat {
   }
 }
 
+/// Width of a face of the map of the ground's colors (texels).
+pub const GROUND_MAP_SIZE: u32 = 256;
+
+/// The map of the ground's colors, a cube: all the average color until it's
+/// painted ([`Renderer::set_ground_colors`]).
+pub(super) fn ground_colors(device: &GpuDevice, mipmapper: &Mipmapper) -> GpuTexture {
+  let rect = Rect { width: GROUND_MAP_SIZE, height: GROUND_MAP_SIZE };
+  let texture = create_texture(device, rect, 6, format(true), mip_levels(rect));
+  // 15 % in linear light (see `Atmosphere::GROUND_ALBEDO`).
+  write_cube(device, mipmapper, &texture, &[[108, 108, 108, 255]; 6 * (GROUND_MAP_SIZE * GROUND_MAP_SIZE) as usize].concat());
+  texture
+}
+
+/// Fills the cube `texture` with RGBA `pixels`, face after face.
+fn write_cube(device: &GpuDevice, mipmapper: &Mipmapper, texture: &GpuTexture, pixels: &[u8]) {
+  let (width, height) = (texture.width(), texture.height());
+  let mut layout = GpuImageDataLayout::new();
+  layout.bytes_per_row(width * 4).rows_per_image(height);
+  device.queue().write_texture_with_u8_array_and_u32_sequence(
+    &GpuImageCopyTexture::new(texture),
+    pixels,
+    &layout,
+    &iter_to_array([width, height, 6]),
+  );
+  mipmapper.generate(device, texture);
+}
+
 /// Full mip chain length for `rect`.
 fn mip_levels(rect: Rect) -> u32 {
   32 - rect.width.max(rect.height).max(1).leading_zeros()
@@ -113,6 +140,7 @@ impl Mipmapper {
         device,
         "Mipmap pipeline",
         include_str!("mipmap.wgsl"),
+        "fs_main",
         &[],
         format,
         GpuCullMode::None,
@@ -175,6 +203,13 @@ impl Mipmapper {
 }
 
 impl Renderer {
+  /// Shows the planet's colors in the light its ground reflects: a cube of
+  /// [`GROUND_MAP_SIZE`] texels, RGBA in sRGB, in the planet's own frame.
+  pub fn set_ground_colors(&self, pixels: &[u8]) {
+    write_cube(self.device(), self.mipmapper(), self.ground_colors(), pixels);
+    self.refresh_reflections();
+  }
+
   /// Uploads (or reuses from cache) the texture for `source`, with mipmaps.
   /// `srgb` for color data (base color), linear for everything else.
   ///

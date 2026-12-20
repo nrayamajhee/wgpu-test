@@ -4,6 +4,7 @@
 
 - [Architecture](architecture.md)
 - [Terrain Generation](terrain.md)
+- [Climate](climate.md)
 - [Planet LOD](planet-lod.md)
 - [World Builder](world-builder.md)
 - [Rendering](rendering.md)

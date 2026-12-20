@@ -35,16 +35,18 @@ struct PointLight {
 struct Frame {
   view_proj: mat4x4<f32>,
   camera_position: vec4<f32>,
-  ambient: vec4<f32>,     // rgb: sum of ambient lights
-  counts: vec4<f32>,      // x: suns, y: point lights, z: environment max mip
+  ambient: vec4<f32>,     // rgb: sum of ambient lights, w: 1 = show ambient occlusion alone
+  counts: vec4<f32>,      // x: suns, y: point lights, z: environment max mip, w: sun with shadows
   suns: array<Sun, MAX_SUNS>,
   points: array<PointLight, MAX_POINT_LIGHTS>,
-  camera_forward: vec4<f32>,
+  camera_forward: vec4<f32>, // w: 1 = contact shading is on
   cascade_view_proj: array<mat4x4<f32>, CASCADES>, // world → shadow-map clip
   cascade_split: vec4<f32>,  // camera depth where each cascade's slice ends
   cascade_size: vec4<f32>,   // world width of each cascade's map (m)
   cascade_depth: vec4<f32>,  // world depth range of each cascade's map (m)
   shadow: vec4<f32>,         // x: on, y: map size (texels), z: sun softness, w: first slice start
+  place: vec4<f32>,          // xyz: ground under the player (world), w: share of it in the sun
+  place_color: vec4<f32>,    // rgb: its color, w: 1 = known
 };
 
 // Group 1: per mesh.
@@ -69,6 +71,9 @@ struct Object {
 @group(0) @binding(9) var irradiance_lut: texture_2d<f32>;
 @group(0) @binding(10) var aerial_light_lut: texture_3d<f32>;
 @group(0) @binding(11) var aerial_clear_lut: texture_3d<f32>;
+@group(0) @binding(12) var sky_view_lut: texture_2d<f32>;
+@group(0) @binding(13) var ground_colors: texture_cube<f32>;
+@group(0) @binding(14) var contact_map: texture_2d<f32>; // see contact.wgsl
 
 @group(1) @binding(0) var<uniform> object: Object;
 @group(1) @binding(1) var tex_sampler: sampler;
@@ -81,10 +86,14 @@ struct Object {
 struct VertexInput {
   @location(0) position: vec3<f32>,
   @location(1) normal: vec3<f32>,
-  @location(2) tangent: vec4<f32>,  // w: bitangent sign; zero = no normal mapping
+  // w: bitangent sign; zero = no normal mapping. Triplanar surfaces need none and
+  // have what's around them here: the color of the land in view, and in w the
+  // share of the sky it hides (-1: not known).
+  @location(2) tangent: vec4<f32>,
   @location(3) uv: vec2<f32>,
   @location(4) color: vec3<f32>,
   @location(5) surface: vec2<f32>,  // x: roughness multiplier, y: metallic multiplier
+                                    // (of the procedural bump, if not metallic)
 };
 
 struct VertexOutput {
@@ -112,7 +121,10 @@ fn vs_main(in: VertexInput) -> VertexOutput {
   out.world_position = world.xyz;
   // Uniform scale: the model matrix rotates directions, scale is normalized away.
   out.normal = (object.model * vec4(in.normal, 0.0)).xyz;
-  out.tangent = vec4((object.model * vec4(in.tangent.xyz, 0.0)).xyz, in.tangent.w);
+  out.tangent = in.tangent;
+  if object.emissive.w <= 0.0 {
+    out.tangent = vec4((object.model * vec4(in.tangent.xyz, 0.0)).xyz, in.tangent.w);
+  }
   out.uv = in.uv;
   out.color = in.color;
   out.local_position = in.position;
@@ -315,7 +327,7 @@ fn attenuation(distance: f32, range: f32) -> f32 {
 // --- Procedural bump (fBM height -> bumped normal) ---
 
 // Octaves whose wavelength drops below this (local units) fade out: f32 planet
-// coordinates (~1 mm precision at a 10 km radius) cannot resolve finer noise.
+// coordinates (~0.5 mm precision at a 6.4 km radius) cannot resolve finer noise.
 const BUMP_MIN_WAVELENGTH: f32 = 0.02;
 const BUMP_MAX_OCTAVES: i32 = 16;
 
@@ -413,9 +425,9 @@ fn bump_height_gradient(p: vec3<f32>, footprint: f32) -> vec3<f32> {
 
 // Blender Bump node: tilts `n` against the height gradient scaled by `distance`
 // (displacement along `n` is `distance * height`), then blends back to `n` by
-// `strength`. `side` is -1 for back faces so undersides tilt consistently.
-fn apply_bump(n: vec3<f32>, p: vec3<f32>, footprint: f32, side: f32) -> vec3<f32> {
-  let strength = object.bump_shape.x;
+// `share` of its strength. `side` is -1 for back faces so undersides tilt consistently.
+fn apply_bump(n: vec3<f32>, p: vec3<f32>, footprint: f32, side: f32, share: f32) -> vec3<f32> {
+  let strength = object.bump_shape.x * share;
   let distance = object.bump_shape.y;
   let g = bump_height_gradient(p, footprint) * distance;
   let surface_g = g - n * dot(g, n);
@@ -425,6 +437,10 @@ fn apply_bump(n: vec3<f32>, p: vec3<f32>, footprint: f32, side: f32) -> vec3<f32
 
 // Color of the night sky's light.
 const STARLIGHT: vec3<f32> = vec3(0.6, 0.8, 1.2);
+// Distances (m) from the player over which the ground under them stops counting.
+const PLACE: vec2<f32> = vec2(15.0, 60.0);
+// Share of the land around a place in shadow that the sun still shines on.
+const SHADED_AROUND: f32 = 0.4;
 // Distances (m) over which reflections change from what's around the camera to
 // the average sky over the surface itself, which may be in another time of day.
 const LOCAL_REFLECTIONS: vec2<f32> = vec2(800.0, 4000.0);
@@ -447,6 +463,54 @@ fn haze_to(distance: f32, pixel: vec2<f32>) -> Crossing {
 
 @fragment
 fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+  return shade(in, front_facing);
+}
+
+// For surfaces with holes in their texture, like strands of hair: leaves out
+// what's more see-through than CUTOFF and draws the rest solid, so it needs no
+// sorting. Apart from fs_main because a discard there would cost every surface
+// the GPU's early depth test.
+const CUTOFF: f32 = 0.4;
+
+@fragment
+fn fs_cutout(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+  let color = shade(in, front_facing);
+  if color.a < CUTOFF {
+    discard;
+  }
+  return vec4(color.rgb, 1.0);
+}
+
+// How open the pixel `at` is, `d` along the view axis, from the half-resolution
+// pixels around it that show the same surface. 1 if there are none.
+fn contact_openness(at: vec2<f32>, d: f32, allowed: f32) -> f32 {
+  let last = vec2<i32>(textureDimensions(contact_map)) - 1;
+  let x = (at - 0.5) * 0.5;
+  let corner = floor(x);
+  let f = x - corner;
+  var total = vec2(0.0);
+  for (var i = 0; i < 4; i++) {
+    let offset = vec2(i & 1, i >> 1u);
+    let there = textureLoad(contact_map, clamp(vec2<i32>(corner) + offset, vec2(0), last), 0).rg;
+    let near = mix(1.0 - f, f, vec2<f32>(offset));
+    total += (near.x * near.y + 0.01) * saturate(2.0 - abs(there.g - d) / allowed) * vec2(there.r, 1.0);
+  }
+  return select(total.x / max(total.y, 1e-6), 1.0, total.y < 0.005);
+}
+
+// Light that reaches a surface of color `albedo` that's `open` to this share of
+// its surroundings, counting what bounces between it and what's closing it in
+// (Jimenez et al. 2016).
+fn with_bounces(open: f32, albedo: vec3<f32>) -> vec3<f32> {
+  let a = 2.0404 * albedo - 0.3324;
+  let b = -4.7951 * albedo + 0.6417;
+  let c = 2.7552 * albedo + 0.6903;
+  return max(vec3(open), ((open * a + b) * open + c) * open);
+}
+
+fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
+  let view_distance = 1.0 / in.clip_position.w;
+  let view_slope = fwidth(view_distance);
   // Sample occlusion and emissive maps up front in uniform control flow.
   let occlusion_sample = textureSample(occlusion_texture, tex_sampler, in.uv).r;
   let emissive_sample = textureSample(emissive_texture, tex_sampler, in.uv).rgb;
@@ -489,7 +553,8 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     // Procedural 3D bump in local space: seamless, no tiling, no projection blend.
     var tri_local_n = tri_n_ff;
     if object.bump_shape.x > 0.0 {
-      tri_local_n = apply_bump(tri_n_ff, in.local_position, footprint, select(-1.0, 1.0, front_facing));
+      let share = select(1.0, in.surface.y, object.params.x == 0.0);
+      tri_local_n = apply_bump(tri_n_ff, in.local_position, footprint, select(-1.0, 1.0, front_facing), share);
     }
     n = normalize((object.model * vec4(tri_local_n, 0.0)).xyz);
   } else {
@@ -524,17 +589,29 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
   let from_center = in.world_position - atmosphere.planet.xyz;
   let center_distance = length(from_center);
   let up = from_center / center_distance;
+  let uneclipsed = outside_eclipse(from_center);
 
-  // Direct lighting. The first sun is shadowed; the offset normal is the
-  // surface's own (unbumped), facing the viewer on double-sided surfaces.
+  // Direct lighting. The first sun is the sky's, the others (moonlight) cross
+  // the same air. One of them is shadowed; the offset normal is the surface's
+  // own (unbumped), facing the viewer on double-sided surfaces.
   var color = vec3(0.0);
+  var sunlit = 1.0;
   for (var i = 0u; i < min(u32(frame.counts.x), MAX_SUNS); i++) {
     let sun = frame.suns[i];
     let l = -normalize(sun.direction.xyz);
     var sunlight = vec3(1.0);
-    if i == 0u && dot(n, l) > 0.0 {
-      let surface_n = normalize(in.normal) * select(-1.0, 1.0, front_facing);
-      sunlight = sunlight_at(from_center) * sun_shadow(in.world_position, surface_n, in.clip_position.xy);
+    if dot(n, l) > 0.0 {
+      sunlight = light_at(from_center, l);
+      if i == 0u {
+        sunlight *= uneclipsed;
+      }
+      if i == u32(frame.counts.w) {
+        let surface_n = normalize(in.normal) * select(-1.0, 1.0, front_facing);
+        let lit = sun_shadow(in.world_position, surface_n, in.clip_position.xy);
+        sunlight *= lit;
+        // Ground turned away from the sun says nothing about what's around it.
+        sunlit = mix(1.0, lit, smoothstep(0.0, 0.3, dot(n, l)));
+      }
     }
     color += sunlight * direct(n, v, l, sun.color.rgb, albedo, metallic, roughness, f0);
   }
@@ -552,25 +629,67 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
   // its own time of day.
   let full_sun = atmosphere.sun_light.rgb;
   let facing_up = 0.5 + 0.5 * dot(n, up);
-  let sky = sky_irradiance(center_distance - ground_radius(), dot(up, atmosphere.sun.xyz)) / PI * full_sun;
+  let sky = uneclipsed * sky_irradiance(center_distance - ground_radius(), dot(up, atmosphere.sun.xyz)) / PI * full_sun;
   let nearness = min(ground_radius() / center_distance, 1.0);
-  let ground = ground_glow(up) * nearness * nearness * full_sun;
-  let diffuse_light = sky * facing_up + ground * (1.0 - facing_up) + atmosphere.shape.w * STARLIGHT + frame.ambient.rgb;
+  var open = 1.0;
+  var around_color: vec3<f32>;
+  var around_sunlit = 1.0;
+  if tri_scale > 0.0 && in.tangent.w >= 0.0 {
+    // Land: what's around it hides part of the sky, and shines back in its own
+    // color. In a shadow, part of that lies in the same shadow.
+    open = 1.0 - in.tangent.w;
+    around_color = in.tangent.rgb;
+    around_sunlit = mix(SHADED_AROUND, 1.0, sunlit);
+  } else {
+    // Anything else sees wider the higher it is. An object's own shadow says
+    // nothing about the ground, so near the player that's worked out apart.
+    let height = max(center_distance - ground_radius(), 0.0);
+    around_color = ground_color(up, 2.0 * height);
+    if tri_scale <= 0.0 {
+      let off = in.world_position - frame.place.xyz;
+      let here = frame.place_color.w * (1.0 - smoothstep(PLACE.x, PLACE.y, length(off)));
+      around_color = mix(around_color, frame.place_color.rgb, here);
+      around_sunlit = mix(1.0, frame.place.w, here);
+    }
+  }
+  let ground = around_color * ground_light(up, around_sunlit) * nearness * nearness * full_sun;
+  let sky_share = facing_up * open;
+  let starlight = atmosphere.shape.w * STARLIGHT + frame.ambient.rgb;
+  let diffuse_light = sky * sky_share + ground * (1.0 - sky_share) + starlight * open;
 
   // Reflections: rougher surfaces read blurrier mips of the environment.
   let r = reflect(-v, n);
   let around = textureSampleLevel(environment, env_sampler, r, roughness * frame.counts.z).rgb;
   let there = mix(ground, sky, smoothstep(-0.1, 0.1, dot(r, up)));
   let distance = length(frame.camera_position.xyz - in.world_position);
-  let reflected = mix(around, there, smoothstep(LOCAL_REFLECTIONS.x, LOCAL_REFLECTIONS.y, distance));
-  let indirect = diffuse_light * diffuse_color + reflected * env_brdf(f0, roughness, n_dot_v);
+  let reflected = open * mix(around, there, smoothstep(LOCAL_REFLECTIONS.x, LOCAL_REFLECTIONS.y, distance));
+  // Where things touch, less of the indirect light gets in. Less still is
+  // reflected, unless the surface faces the opening (Lagarde & de Rousiers 2014).
+  var contact = 1.0;
+  if frame.camera_forward.w > 0.5 && object.base_color.a >= 1.0 {
+    contact = contact_openness(in.clip_position.xy, view_distance, 0.01 * view_distance + 2.0 * view_slope);
+  }
+  if frame.ambient.w > 0.5 {
+    // As the target encodes it, the share that's open is the gray on screen.
+    return vec4(vec3(pow(open * contact * occlusion, 2.2)), base.a);
+  }
+  let mirrored = saturate(pow(n_dot_v + contact, exp2(-16.0 * roughness - 1.0)) - 1.0 + contact);
+  let indirect = diffuse_light * diffuse_color * with_bounces(contact, diffuse_color)
+    + reflected * mirrored * env_brdf(f0, roughness, n_dot_v);
   color += indirect * occlusion;
 
   color += emissive_sample * object.emissive.rgb;
 
   var haze = Crossing(in.haze_light, in.haze_clear);
   if atmosphere.camera.w < 0.5 {
-    haze = haze_to(distance, in.clip_position.xy);
+    if center_distance > top_radius() {
+      // Past the air: all of it is in front, as it is for the sky there.
+      let p = atmosphere.camera.xyz;
+      haze.light = sky_from_table(sky_view_lut, p, -v, false);
+      haze.clear = transmittance_to_space(length(p), dot(p, -v) / length(p));
+    } else {
+      haze = haze_to(distance, in.clip_position.xy);
+    }
   }
   color = color * haze.clear + haze.light * full_sun;
 

@@ -18,6 +18,7 @@
 @group(0) @binding(12) var environment_out: texture_storage_2d_array<rgba16float, write>;
 @group(0) @binding(13) var mip_in: texture_2d_array<f32>;
 @group(0) @binding(14) var mip_out: texture_storage_2d_array<rgba16float, write>;
+@group(0) @binding(15) var ground_colors: texture_cube<f32>;
 
 // Light crossing the air from every height, in every direction, out to space.
 @compute @workgroup_size(8, 8)
@@ -84,7 +85,7 @@ fn multiscatter(@builtin(global_invocation_id) id: vec3<u32>) {
       let air = air_at(r - ground);
       let scattering = air.rayleigh + air.mie;
       let sun_mu = dot(at, sun) / r;
-      let sunlight = sunlight_from(r, sun_mu);
+      let sunlight = light_from(r, sun_mu);
       let depth = air.extinction * step;
       let arriving = clear * scattering * mean_of_decay(depth) * step;
       twice += arriving * sunlight / (4.0 * ATM_PI);
@@ -93,7 +94,7 @@ fn multiscatter(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     if to_ground < 1e8 {
       let sun_mu = dot(normalize(p + to_ground * d), sun);
-      let sunlight = sunlight_from(ground + 0.5, sun_mu);
+      let sunlight = light_from(ground + 0.5, sun_mu);
       twice += clear * sunlight * max(sun_mu, 0.0) * atmosphere.shape.z / ATM_PI;
     }
   }
@@ -129,7 +130,7 @@ fn irradiance(@builtin(global_invocation_id) id: vec3<u32>) {
       let r = length(at);
       let air = air_at(r - ground);
       let sun_mu = dot(at, sun) / r;
-      let sunlight = sunlight_from(r, sun_mu);
+      let sunlight = light_from(r, sun_mu);
       let scattered = sunlight * (air.rayleigh * phase_r + air.mie * phase_m)
         + multiscatter_at(r - ground, sun_mu) * (air.rayleigh + air.mie);
       let depth = air.extinction * step;
@@ -220,14 +221,18 @@ fn environment(@builtin(global_invocation_id) id: vec3<u32>) {
   }
   d = normalize(d);
   let level = log2(f32(textureDimensions(stars).x) / f32(size.x));
-  let star = textureSampleLevel(stars, lut_sampler, d, max(level, 0.0)).rgb;
+  let star = textureSampleLevel(stars, lut_sampler, unturned(d), max(level, 0.0)).rgb;
   let p = atmosphere.camera.xyz;
   let to_ground = distance_to_ground(p, d);
   let grounded = to_ground < 1e8;
   let crossing = cross_air(p, d, to_ground, 16u, grounded);
   var light = crossing.light * atmosphere.sun_light.rgb;
   if grounded {
-    light += crossing.clear * ground_glow(normalize(p + to_ground * d)) * atmosphere.sun_light.rgb;
+    let there = normalize(p + to_ground * d);
+    // Ground that a texel here covers, longer the lower it's seen.
+    let slant = max(-dot(d, there), 0.05);
+    let color = ground_color(there, to_ground * ATM_PI * 0.5 / f32(size.x) / slant);
+    light += crossing.clear * color * ground_light(there, 1.0) * atmosphere.sun_light.rgb;
   } else {
     light += crossing.clear * star;
   }

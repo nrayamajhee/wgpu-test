@@ -1,7 +1,7 @@
 # Moksha
 
 Moksha is a planetary sandbox that runs in the browser. You design a planet in
-the **World Builder**, launch it, and explore a 10 km-radius world on foot or
+the **World Builder**, launch it, and explore a 6.4 km-radius world, Earth at 1:1000, on foot or
 by space shuttle. Everything is Rust compiled to WebAssembly, rendered with
 WebGPU and simulated with Rapier.
 
@@ -36,12 +36,12 @@ types, fields and functions, see the [API reference](api/wgpu_test/index.html).
 | `Shift` | Sprint | Boost |
 | `Space` | Jump | — |
 | `F` | Board the shuttle when nearby | Exit beside it |
-| Mouse / wheel | Orbit / zoom the camera | Orbit / zoom the camera |
+| Mouse / wheel | Orbit / zoom the camera, which stays upright. 5 s after you let go it returns behind you | Same; rolling the shuttle doesn't roll it |
 | `Esc` or `P` | Pause (opens the menu) | Pause (opens the menu) |
 | `` ` `` | Performance overlay (anywhere) | Performance overlay |
 | `[` / `]` | Turn back / advance the time of day | Same |
 
-In the World Builder:
+In the World Builder, and while choosing the spawn point:
 
 | Input | Action |
 |---|---|

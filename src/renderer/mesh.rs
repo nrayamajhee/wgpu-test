@@ -167,6 +167,9 @@ pub struct Mesh {
   /// Group 1 of the back faces' depth pre-pass (the object uniforms), made the
   /// first time this mesh is seen from below.
   pub back_depth_bind_group: OnceCell<GpuBindGroup>,
+  /// Group 1 of the depth pre-pass for contact shading (the object uniforms),
+  /// made the first time the camera is near this mesh.
+  pub near_depth_bind_group: OnceCell<GpuBindGroup>,
   /// The uniforms last written to `uniform_buffer`: the renderer skips the
   /// write when nothing changed (most meshes, most frames).
   pub last_uniforms: RefCell<Vec<f32>>,
@@ -268,6 +271,7 @@ impl Mesh {
       shadow_bind_group,
       wireframe_bind_group: OnceCell::new(),
       back_depth_bind_group: OnceCell::new(),
+      near_depth_bind_group: OnceCell::new(),
       last_uniforms: RefCell::new(Vec::new()),
       bind_groups,
       environment,
@@ -367,6 +371,7 @@ impl Mesh {
       shadow_bind_group,
       wireframe_bind_group: OnceCell::new(),
       back_depth_bind_group: OnceCell::new(),
+      near_depth_bind_group: OnceCell::new(),
       last_uniforms: RefCell::new(Vec::new()),
       skin: None,
     }
