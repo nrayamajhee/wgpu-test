@@ -1,0 +1,103 @@
+# Atmosphere
+
+The planet has air: a blue sky that reddens at sunset and turns black as you
+climb out of it, haze over distant hills, and a thin blue edge seen from space.
+None of these is an effect of its own. They all come from one model of how
+sunlight scatters, after Sébastien Hillaire's
+[*A Scalable and Production Ready Sky and Atmosphere Rendering Technique*](https://diglib.eg.org/handle/10.1111/cgf14050)
+(2020), so there's no point on the way up where one sky is swapped for another.
+
+## What's in the air
+
+| Constituent | Does | Thins out by *e* every |
+|---|---|---|
+| Molecules (Rayleigh) | Scatter blue light about six times as much as red: blue skies, red sunsets | 1/8 of the air's height (150 m) |
+| Haze (Mie) | Scatters all colors, mostly forward: the glow around the sun | 1/20 of it (60 m) |
+| Ozone | Absorbs some green and red, which keeps twilight blue | Not so: a layer around a quarter of the way up |
+
+The air is 1.2 km high by default. That's far higher than Earth's for the
+planet's size, so that there is room to fly in it. What colors a sky is how much
+air the light crosses, so each constituent keeps the total it has above a point
+on Earth, whatever the height.
+
+## Tables instead of rays
+
+Adding up scattered light along the view for every pixel would be far too slow.
+Compute passes (`atmosphere_luts.wgsl`) fill small tables that the shaders look
+up:
+
+| Table | Size | Holds | Filled |
+|---|---|---|---|
+| Transmittance | 256 × 64 | Light left after crossing the air to space, by height and angle | When the air's settings change |
+| Multiscatter | 32 × 32 | Light scattered twice or more, by height and sun angle | Same |
+| Irradiance | 128 × 16 | Light of the whole sky on the ground, by height and sun angle | Same |
+| Sky view | 192 × 144 | The sky around the camera, finest at the horizon | When the view or sun changes, in the air |
+| Aerial | 48 × 32 × 64 (two) | Light added and removed by the air up to each distance in view | Same |
+| Environment | 128² cube | Sky, ground and stars all around, for reflections | When the view or sun changes |
+
+Light that scatters many times is what keeps a sky bright away from the sun. The
+paper's shortcut is to treat it as equal from all sides: each round returns the
+same share *f* of the one before, so all of them add up to 1 / (1 − *f*) times
+the second.
+
+### From space
+
+The sky view and aerial tables only work from inside the air. Above it, sky
+pixels cross the air directly, in 32 steps, and only those that meet any. For
+the ground this is done per vertex and blended across each triangle: the haze
+changes smoothly, and per pixel it cost a third of the frame rate. Both ways add
+up the same light, so the changeover doesn't show.
+
+## What it lights
+
+- **Sun.** Light is white above the air. Every surface reddens it by the air
+  between itself and the sun, and loses it in the planet's shadow, so dawn and
+  dusk lie across the globe where they should.
+- **Sky.** Surfaces facing up are lit by the sky over them, and those facing
+  down by the ground. This replaces the skybox's light.
+- **Reflections** come from the environment table. Far from the camera (0.8 to
+  4 km) they change to the average sky over the surface itself.
+- **Stars** are the Milky Way skybox. Air dims them, and they fade as the sky in
+  front brightens, as they do for eyes used to daylight.
+- **Night vision.** Once the sun has set, the view brightens by up to 3.5×, on
+  the ground only. It waits until then because brightening a sunset washes out
+  its colors.
+
+## Sunsets on a small planet
+
+Light from Earth's horizon crosses about 35 times as much air as from straight
+up. This planet curves away so soon that it's about 10 times, and an honest
+sunset is pale yellow.
+
+So light from a low sun counts as having crossed more air than it did, up to
+3.4× at the horizon for an Earth-like sunset and nothing extra overhead. This is
+the one place where the model isn't physical. **Sunset Color** sets how far it
+goes: 0 is this planet's real sunset, 1 is Earth's.
+
+## Time of day
+
+The sun circles the planet once a day. Local time depends on where you are: it's
+12:00 where the sun is at its highest, and night on the other side. At 18:00 the
+sun sets.
+
+## The settings
+
+The **Atmosphere** card is in the World Builder, on the right. Like the level of
+detail, it covers every world and is remembered in the browser.
+
+| Setting | Default | What it does |
+|---|---:|---|
+| Time of Day | Noon at the default sun | Local time under the camera, which is where you land if you don't turn the planet. |
+| Day Length | Sun stands still | Real minutes for a whole day, up to 60. Time passes while playing. |
+| Height | 1.2 km | Top of the air. Space begins there for [flight](movement.md#the-medium) too, from the next launch. |
+| Air | 1 × Earth | Amount of air overhead: more is paler by day and redder at dusk. Looks only; it doesn't change drag. |
+| Haze | 1.5 × a clear day | Size of the glow around the sun, and how far you can see. |
+| Sunset Color | 1.5 × Earth | How red a low sun gets. |
+
+While playing, hold `[` or `]` to turn the time back or forward by 1.5 hours a
+second.
+
+## Not yet implemented
+
+- Clouds.
+- Shafts of light: mountains shade the ground but not the air.

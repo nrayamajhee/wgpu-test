@@ -23,7 +23,8 @@ else covered.
 
 ## Draw order and transparency
 
-Each frame first renders the four [shadow maps](#shadows), one depth-only
+Each frame first fills the [atmosphere's tables](atmosphere.md#tables-instead-of-rays),
+then renders the four [shadow maps](#shadows), one depth-only
 pass each. The frame itself is one render pass in four steps:
 
 1. Opaque meshes, then the skybox.
@@ -53,14 +54,15 @@ Surfaces use the glTF metallic-roughness model:
 
 - **Direct light:** Cook-Torrance (GGX distribution, Smith geometry, Schlick
   Fresnel). It comes from up to four suns and eight point lights.
-- **Indirect light:** the Milky Way skybox doubles as the environment. Rough
+- **Indirect light:** from the [sky and ground](atmosphere.md#what-it-lights),
+  and for reflections a cube of the sky, ground and stars around the camera. Rough
   surfaces sample blurrier mip levels of it, and an analytic fit of the
   split-sum BRDF replaces the usual lookup texture.
+- **Air:** haze between the camera and the surface goes on top.
 - **Output:** linear HDR, ACES tone-mapped, then written to an sRGB target that
   encodes gamma in hardware.
 
-The sun's strength is 8 (linear, before tone mapping): space sunlight with no
-sky to fill shadows, bright enough that sunlit grass and sand sit in the tone
+The sun's strength is 8 above the air (linear, before tone mapping), bright enough that sunlit grass and sand sit in the tone
 curve's mid-tones. The builder uses a brighter fill light than the game. That makes the globe
 readable from orbit while gameplay keeps deep shadows on the night side.
 

@@ -2,8 +2,10 @@
 //
 // Direct light: Cook-Torrance (GGX, Smith-Schlick, Schlick Fresnel) from
 // suns and point lights; the first sun is shadowed by cascaded shadow maps
-// filtered with PCSS (see `sun_shadow`). Indirect light: ambient + environment cube map
-// (split-sum approximation). Output is linear; the sRGB render target encodes it.
+// filtered with PCSS (see `sun_shadow`) and reddened by the air. Indirect light:
+// sky, ground and ambient, and the environment cube map for reflections
+// (split-sum approximation). The air in front of the surface goes on top. Output
+// is linear; the sRGB render target encodes it. Follows `atmosphere.wgsl`.
 
 const PI: f32 = 3.14159265;
 // Must match MAX_SUNS / MAX_POINT_LIGHTS in src/lights/mod.rs.
@@ -60,6 +62,13 @@ struct Object {
 @group(0) @binding(2) var environment: texture_cube<f32>;
 @group(0) @binding(3) var shadow_map: texture_depth_2d_array;
 @group(0) @binding(4) var shadow_sampler: sampler_comparison;
+@group(0) @binding(5) var<uniform> atmosphere: Atmosphere;
+@group(0) @binding(6) var lut_sampler: sampler;
+@group(0) @binding(7) var transmittance_lut: texture_2d<f32>;
+@group(0) @binding(8) var multiscatter_lut: texture_2d<f32>;
+@group(0) @binding(9) var irradiance_lut: texture_2d<f32>;
+@group(0) @binding(10) var aerial_light_lut: texture_3d<f32>;
+@group(0) @binding(11) var aerial_clear_lut: texture_3d<f32>;
 
 @group(1) @binding(0) var<uniform> object: Object;
 @group(1) @binding(1) var tex_sampler: sampler;
@@ -90,6 +99,9 @@ struct VertexOutput {
   @location(5) local_position: vec3<f32>,
   @location(6) local_normal: vec3<f32>,
   @location(7) surface: vec2<f32>,
+  // Seen from above the air: the air in front, per unit of sunlight.
+  @location(8) haze_light: vec3<f32>,
+  @location(9) haze_clear: vec3<f32>,
 };
 
 @vertex
@@ -106,8 +118,33 @@ fn vs_main(in: VertexInput) -> VertexOutput {
   out.local_position = in.position;
   out.local_normal = in.normal;
   out.surface = in.surface;
+  // From above, all the air in view lies between the camera and the ground, and
+  // changes little across a triangle. Crossing it here costs a small part of
+  // what it would for every pixel.
+  out.haze_light = vec3(0.0);
+  out.haze_clear = vec3(1.0);
+  if atmosphere.camera.w > 0.5 {
+    let away = world.xyz - frame.camera_position.xyz;
+    let distance = length(away);
+    let crossing = cross_air(atmosphere.camera.xyz, away / distance, distance, 16u, true);
+    out.haze_light = crossing.light;
+    out.haze_clear = crossing.clear;
+  }
   return out;
 }
+
+// Position alone, for the depth-only passes.
+@vertex
+fn vs_depth(@location(0) position: vec3<f32>) -> DepthOutput {
+  var out: DepthOutput;
+  out.clip_position = frame.view_proj * (object.model * vec4(position, 1.0));
+  return out;
+}
+
+struct DepthOutput {
+  // Must match `VertexOutput`'s exactly.
+  @builtin(position) @invariant clip_position: vec4<f32>,
+};
 
 // Depth-only pre-pass for double-sided translucent surfaces (the ocean): only
 // the nearest layer is then shaded, so seam skirts below the surface never
@@ -386,9 +423,26 @@ fn apply_bump(n: vec3<f32>, p: vec3<f32>, footprint: f32, side: f32) -> vec3<f32
   return normalize(mix(n, bumped, strength));
 }
 
-// ACES filmic tone mapping (Narkowicz fit): HDR -> [0, 1].
-fn tone_map(x: vec3<f32>) -> vec3<f32> {
-  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3(0.0), vec3(1.0));
+// Color of the night sky's light.
+const STARLIGHT: vec3<f32> = vec3(0.6, 0.8, 1.2);
+// Distances (m) over which reflections change from what's around the camera to
+// the average sky over the surface itself, which may be in another time of day.
+const LOCAL_REFLECTIONS: vec2<f32> = vec2(800.0, 4000.0);
+
+// The air between the camera, itself in the air, and a surface `distance` away,
+// per unit of sunlight.
+fn haze_to(distance: f32, pixel: vec2<f32>) -> Crossing {
+  // Tables filled by `aerial`: slice k ends at ((k + 0.5) / slices)² of the reach.
+  let slices = f32(textureDimensions(aerial_light_lut).z);
+  let w = sqrt(saturate(distance / atmosphere.forward.w));
+  let at = vec3(pixel / vec2(atmosphere.right.w, atmosphere.up.w), w);
+  // Nearer than the first slice: fade to no air at all.
+  let near = saturate(w * slices * 2.0);
+  let part = near * near;
+  return Crossing(
+    textureSampleLevel(aerial_light_lut, lut_sampler, at, 0.0).rgb * part,
+    mix(vec3(1.0), textureSampleLevel(aerial_clear_lut, lut_sampler, at, 0.0).rgb, part),
+  );
 }
 
 @fragment
@@ -467,18 +521,22 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
   let f0 = mix(vec3(0.04), albedo, metallic);
   let diffuse_color = albedo * (1.0 - metallic);
 
+  let from_center = in.world_position - atmosphere.planet.xyz;
+  let center_distance = length(from_center);
+  let up = from_center / center_distance;
+
   // Direct lighting. The first sun is shadowed; the offset normal is the
   // surface's own (unbumped), facing the viewer on double-sided surfaces.
   var color = vec3(0.0);
   for (var i = 0u; i < min(u32(frame.counts.x), MAX_SUNS); i++) {
     let sun = frame.suns[i];
     let l = -normalize(sun.direction.xyz);
-    var shadow = 1.0;
+    var sunlight = vec3(1.0);
     if i == 0u && dot(n, l) > 0.0 {
       let surface_n = normalize(in.normal) * select(-1.0, 1.0, front_facing);
-      shadow = sun_shadow(in.world_position, surface_n, in.clip_position.xy);
+      sunlight = sunlight_at(from_center) * sun_shadow(in.world_position, surface_n, in.clip_position.xy);
     }
-    color += shadow * direct(n, v, l, sun.color.rgb, albedo, metallic, roughness, f0);
+    color += sunlight * direct(n, v, l, sun.color.rgb, albedo, metallic, roughness, f0);
   }
   for (var i = 0u; i < min(u32(frame.counts.y), MAX_POINT_LIGHTS); i++) {
     let light = frame.points[i];
@@ -489,17 +547,32 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
   }
 
   // Indirect lighting, darkened by occlusion.
-  // Environment: rougher surfaces read blurrier mips. The smallest mip
-  // approximates diffuse irradiance around the normal.
-  let max_mip = frame.counts.z;
+  // The sky lights what faces up, the ground what faces down, less the farther
+  // it is. Both are worked out at the surface, so each side of the planet gets
+  // its own time of day.
+  let full_sun = atmosphere.sun_light.rgb;
+  let facing_up = 0.5 + 0.5 * dot(n, up);
+  let sky = sky_irradiance(center_distance - ground_radius(), dot(up, atmosphere.sun.xyz)) / PI * full_sun;
+  let nearness = min(ground_radius() / center_distance, 1.0);
+  let ground = ground_glow(up) * nearness * nearness * full_sun;
+  let diffuse_light = sky * facing_up + ground * (1.0 - facing_up) + atmosphere.shape.w * STARLIGHT + frame.ambient.rgb;
+
+  // Reflections: rougher surfaces read blurrier mips of the environment.
   let r = reflect(-v, n);
-  let env_specular = textureSampleLevel(environment, env_sampler, r, roughness * max_mip).rgb;
-  let env_diffuse = textureSampleLevel(environment, env_sampler, n, max_mip).rgb;
-  let indirect = (env_diffuse + frame.ambient.rgb) * diffuse_color
-    + env_specular * env_brdf(f0, roughness, n_dot_v);
+  let around = textureSampleLevel(environment, env_sampler, r, roughness * frame.counts.z).rgb;
+  let there = mix(ground, sky, smoothstep(-0.1, 0.1, dot(r, up)));
+  let distance = length(frame.camera_position.xyz - in.world_position);
+  let reflected = mix(around, there, smoothstep(LOCAL_REFLECTIONS.x, LOCAL_REFLECTIONS.y, distance));
+  let indirect = diffuse_light * diffuse_color + reflected * env_brdf(f0, roughness, n_dot_v);
   color += indirect * occlusion;
 
   color += emissive_sample * object.emissive.rgb;
 
-  return vec4(tone_map(color), base.a);
+  var haze = Crossing(in.haze_light, in.haze_clear);
+  if atmosphere.camera.w < 0.5 {
+    haze = haze_to(distance, in.clip_position.xy);
+  }
+  color = color * haze.clear + haze.light * full_sun;
+
+  return vec4(tone_map(color * atmosphere.sun_light.w), base.a);
 }

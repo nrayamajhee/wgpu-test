@@ -39,6 +39,7 @@ types, fields and functions, see the [API reference](api/wgpu_test/index.html).
 | Mouse / wheel | Orbit / zoom the camera | Orbit / zoom the camera |
 | `Esc` or `P` | Pause (opens the menu) | Pause (opens the menu) |
 | `` ` `` | Performance overlay (anywhere) | Performance overlay |
+| `[` / `]` | Turn back / advance the time of day | Same |
 
 In the World Builder:
 

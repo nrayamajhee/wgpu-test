@@ -40,7 +40,7 @@ use ui::{
   yield_frame, AppMode, AppState, FpsCounter, FrameSample, LoadingScreen, LoadingState, MainMenu,
   PerfOverlay, SpawnPrompt, WorldGeneratorState, WorldGeneratorUI,
 };
-use world::{take_upload_stats, LodParams, Planet, PlanetPreview};
+use world::{take_upload_stats, LodParams, Planet, PlanetPreview, SkyParams};
 
 use fluid::{on_animation_frame, Context};
 use gloo_console::log;
@@ -186,6 +186,12 @@ struct WorldRuntime {
   phase: WorldPhase,
 }
 
+/// Puts the planet's air and the sun where `sky` says.
+fn apply_sky(sky: &SkyParams, scene: &mut Scene, renderer: &mut Renderer) {
+  renderer.set_atmosphere(sky.atmosphere());
+  scene.set_local_transform(Planet::SUN, sky.sun_transform());
+}
+
 /// Wasm entry point: spawns [`async_main`] on the browser event loop and logs any error.
 fn main() {
   wasm_bindgen_futures::spawn_local(async move {
@@ -231,6 +237,7 @@ async fn async_main() -> Result<(), JsValue> {
     renderer.fit(size);
     viewport.fit(size);
     scene.sync_transforms();
+    apply_sky(&world_gen.sky(), scene, renderer);
     renderer.render(scene, viewport);
   };
   render(&mut scene, &mut renderer, &mut viewport);
@@ -354,6 +361,7 @@ async fn launch_world(
   renderer: Rc<RefCell<Renderer>>,
   app_state: Rc<AppState>,
   loading: Rc<LoadingState>,
+  sky: SkyParams,
 ) -> Result<(), JsValue> {
   // Hide the builder UI, the menu and the top bar buttons until the camera
   // lands; the scene stays visible behind the loading text.
@@ -381,13 +389,13 @@ async fn launch_world(
     (player_group, gait, shuttle_group)
   };
 
-  // The air ends at the highest peaks: the shuttle starts just above them, in
-  // orbit, and drops into the air once slowed.
+  // The air that slows things is the air that's seen.
+  let air = sky.atmosphere();
   let player = Player::new(
     Player::NODE,
     Gravity::new(Planet::CENTER.into(), Planet::RADIUS),
   )
-  .with_environment(Environment::with_top(planet.max_relief().max(10.)))
+  .with_environment(Environment::with_air(air.height, air.scale_height()))
   .with_gait(gait)
   .with_shuttle_start(player_group);
 
@@ -446,6 +454,8 @@ fn run_loop(
   const FIXED_DT: f32 = 1. / 60.;
   /// Cap frame delta to prevent a spiral of death after tab switches or lag spikes.
   const MAX_FRAME_DT: f32 = 0.1;
+  /// Hours per second that holding `[` or `]` turns the time back or forward.
+  const SUN_TURN_SPEED: f32 = 1.5;
   /// Cap catch-up sub-steps per render frame.
   const MAX_STEPS_PER_FRAME: usize = 4;
 
@@ -653,6 +663,9 @@ fn run_loop(
               input.clear_edge_events();
               *accumulator -= FIXED_DT;
             }
+            // The sun moves by itself, or with [ and ] held.
+            let turn = input.is_held("BracketRight") as i32 - input.is_held("BracketLeft") as i32;
+            world_gen.move_sun(frame_dt.clamp(0., MAX_FRAME_DT), turn as f32 * SUN_TURN_SPEED);
             // Draw where things are now, between the last two steps.
             scene.sync_transforms_between(*accumulator / FIXED_DT);
             player.animate(scene, frame_dt.clamp(0., MAX_FRAME_DT));
@@ -685,6 +698,8 @@ fn run_loop(
         (0.6 * altitude - 100.0).max(0.1),
         (1500.0 + 2.0 * altitude).min(40_000.0),
       );
+      world_gen.set_view_place(viewport.eye_position().coords);
+      apply_sky(&world_gen.sky(), scene, &mut r);
       r.render(scene, viewport);
       fps_counter.tick();
       let stats = r.stats();
@@ -706,8 +721,9 @@ fn run_loop(
         let renderer = renderer.clone();
         let app_state = app_state.clone();
         let loading = loading.clone();
+        let sky = world_gen.sky();
         wasm_bindgen_futures::spawn_local(async move {
-          if let Err(err) = launch_world(runtime, renderer, app_state.clone(), loading).await {
+          if let Err(err) = launch_world(runtime, renderer, app_state.clone(), loading, sky).await {
             app_state.end_launch();
             log!("Failed to launch world", err);
           }

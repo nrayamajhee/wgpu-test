@@ -5,8 +5,10 @@
 
 mod backdrop;
 mod planet;
+mod sky;
 
 pub use backdrop::Backdrop;
+pub use sky::SkyParams;
 // The `leaf-worker` binary's entry point (unused by the app itself).
 #[allow(unused_imports)]
 pub use planet::run_leaf_worker;

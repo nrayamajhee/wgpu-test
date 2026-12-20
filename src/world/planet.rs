@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use genmesh::generators::IcoSphere;
-use nalgebra::{vector, Isometry3, Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
+use nalgebra::{Isometry3, Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
 use noise::{Fbm, MultiFractal, NoiseFn, OpenSimplex, SuperSimplex};
 use rapier3d::geometry::{Collider, ColliderBuilder};
 use serde::{Deserialize, Serialize};
@@ -3388,12 +3388,12 @@ impl Planet {
   /// # Errors
   /// If a skybox image load fails.
   pub async fn new_environment(renderer: &Renderer) -> Result<Group, JsValue> {
-    // Space sunlight (no atmosphere, no sky fill): bright enough that sunlit
-    // natural albedos (grass ~0.08, sand ~0.35) land in the tone curve's
+    // Sunlight above the air, which is white; the air warms it on the way
+    // down. Bright enough that sunlit natural albedos (grass ~0.08, sand ~0.35) land in the tone curve's
     // mid-tones, and the dark ocean still reads blue rather than black.
-    let sun = Group::new("sun").with_light(Sun::new(
-      vector![-0.4, -1., -0.6],
-      Color::rgb(1., 0.95, 0.85),
+    let sun = Group::new(Self::SUN).with_light(Sun::new(
+      -Vector3::from(super::SkyParams::NOON),
+      Color::rgb(1., 0.98, 0.95),
       Planet::SUN_INTENSITY,
     ));
     let ambient = Group::new("ambient").with_light(Ambient::new(Color::rgb(0.6, 0.7, 1.), 0.025));
@@ -3525,6 +3525,8 @@ impl Planet {
 
   /// Sun strength (linear radiance scale before ACES tone mapping).
   pub const SUN_INTENSITY: f32 = 8.0;
+  /// Scene node of the sun, turned by [`SkyParams::sun_transform`](super::SkyParams::sun_transform).
+  pub const SUN: &'static str = "sun";
 
   /// Scene node every land and water patch hangs under; its transform is the
   /// planet's [`rotation`](Self::rotate) about [`Self::CENTER`].
@@ -4681,7 +4683,7 @@ mod tests {
         Group::new("test").with_body(
           rapier3d::dynamics::RigidBodyBuilder::dynamic()
             .translation(shallow_pos)
-            .linvel(vector![0., -5., 0.])
+            .linvel(Vector3::new(0., -5., 0.))
             .build(),
         ),
       )

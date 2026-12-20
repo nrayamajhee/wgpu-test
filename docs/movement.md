@@ -39,9 +39,9 @@ near 130 m/s in sea-level air and has no limit in space.
 `Environment` gives the medium's density at a point, relative to sea-level
 air:
 
-- **Air** thins by a factor of *e* every half of its height, and ends at the
-  height of the planet's highest possible peak (its Strength). Above that is
-  space.
+- **Air** is the air you see (see [Atmosphere](atmosphere.md)). It thins by a
+  factor of *e* every eighth of its height, and ends at the top: 150 m and
+  1.2 km by default. Above that is space.
 - **Water** below sea level is 25× as dense as air, so swimming and sinking
   are slow and a shuttle that ditches stops quickly.
 
@@ -57,10 +57,9 @@ spawn point, and the player is on foot beside it, facing it. Press `F` within
 
 Nothing stops a body in space, so a shuttle going fast enough sideways never
 lands: a circular orbit at distance *r* from the centre needs √(g·R²/r),
-about 500 m/s just above the peaks, or about two minutes per orbit. The air
-ends at the highest possible peak, so a shuttle above it coasts round on
-gravity alone. Climb out of the air and thrust along the horizon to about
-500 m/s to orbit; hold `S` to slow down and drop back into the air.
+about 475 m/s just above the air, or about two and a half minutes per orbit.
+Above it, a shuttle coasts round on gravity alone. Climb until the sky is black
+and thrust along the horizon to about 475 m/s to orbit; hold `S` to slow down and drop back into the air.
 
 The shuttle's attitude is held relative to the horizon: as it moves over the
 curved planet, its orientation turns with the local up, so a nose pointed
@@ -77,6 +76,7 @@ along the orbit stays along it.
 | `Shift` | Run (1.5×) | 1.5× thrust |
 | `Space` | Jump (when on the ground) | — |
 | `F` | Board the shuttle within 25 m | Step out beside it, moving with it |
+| `[` / `]` | Turn the time of day back / forward | Same |
 
 The shuttle's turn rates ease toward their top values (pitch 1.0, turn 1.6,
 roll 1.8 rad/s) and back to zero on release. Turning only points the nose: in

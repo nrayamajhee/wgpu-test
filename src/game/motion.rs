@@ -89,6 +89,12 @@ impl Environment {
     }
   }
 
+  /// Sea-level air thinning by `e` every `scale_height` metres and ending at
+  /// `top`, above which is space.
+  pub fn with_air(top: f32, scale_height: f32) -> Self {
+    Self { scale_height, ..Self::with_top(top) }
+  }
+
   /// Density of the medium at `pos`: water below sea level, otherwise air
   /// thinning with height, and nothing above [`Self::top`].
   pub fn density(&self, gravity: &Gravity, pos: Vector3<f32>) -> f32 {

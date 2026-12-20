@@ -17,7 +17,9 @@ surface on the right:
 
 A third card, **Level of Detail**, sits at the top right. It isn't part of a
 world: one setting covers all of them, the game included, and it has its own
-**Reset Detail** (see [The settings](planet-lod.md#the-settings)).
+**Reset Detail** (see [The settings](planet-lod.md#the-settings)). Below it,
+**Atmosphere** works the same way: the time of day, and the height, amount and
+haze of the air (see [Atmosphere](atmosphere.md#the-settings)).
 
 Each card is an accordion: click its heading to fold it away. Open cards
 show in full; when a side's cards don't fit, that side scrolls as one.

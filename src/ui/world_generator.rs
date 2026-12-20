@@ -25,7 +25,7 @@ use crate::ui::{
   toggle_icon_button, two_state_button,
   AppState,
 };
-use crate::world::{LodOutlook, LodParams, BumpParams, NoiseParams, Planet, PlanetParams, TerrainParams, WaterParams};
+use crate::world::{LodOutlook, LodParams, BumpParams, NoiseParams, Planet, PlanetParams, SkyParams, TerrainParams, WaterParams};
 
 /// `localStorage` key storing the map of saved worlds (`name -> PlanetParams`).
 const WORLDS_STORAGE_KEY: &str = "world.saves";
@@ -42,6 +42,9 @@ const LEGACY_WORLD_NAME: &str = "Last World";
 
 /// `localStorage` key for the level of detail settings, shared by every world.
 const LOD_STORAGE_KEY: &str = "world.lod";
+
+/// `localStorage` key for the air and sun settings, shared by every world.
+const SKY_STORAGE_KEY: &str = "world.sky";
 
 /// Reads one JSON value from browser `localStorage`, or `None` if absent or invalid.
 #[cfg(target_arch = "wasm32")]
@@ -102,6 +105,10 @@ pub struct WorldGeneratorState {
   params: Rc<Signal<PlanetParams>>,
   /// How terrain detail is spread: one setting for every world and view.
   lod: Rc<Signal<LodParams>>,
+  /// The air, and where the sun stands.
+  sky: Rc<Signal<SkyParams>>,
+  /// Where the camera is (world), whose local time the Atmosphere card shows.
+  view_place: Rc<Signal<[f32; 3]>>,
   /// Saved worlds (`name -> PlanetParams`, water and land together).
   worlds: Rc<Signal<BTreeMap<String, PlanetParams>>>,
   /// Name of the world last loaded or saved (the "current world").
@@ -155,6 +162,8 @@ impl WorldGeneratorState {
       // and the World Builder both show its full water and land configuration.
       params: ctx.create_signal(initial.unwrap_or_default()),
       lod: ctx.create_signal(read_json::<LodParams>(LOD_STORAGE_KEY).unwrap_or_default().clamped()),
+      sky: ctx.create_signal(read_json::<SkyParams>(SKY_STORAGE_KEY).unwrap_or_default().clamped()),
+      view_place: ctx.create_signal([0., 0., 1.]),
       worlds: ctx.create_signal(worlds),
       active_world: ctx.create_signal(last_name.clone()),
       save_draft: ctx.create_signal(None),
@@ -300,6 +309,43 @@ impl WorldGeneratorState {
     let lod = lod.clamped();
     write_json(LOD_STORAGE_KEY, &lod);
     self.lod.set(lod);
+  }
+
+  /// Current air and sun settings (subscribes reactive `fluid` effects).
+  pub fn sky(&self) -> SkyParams {
+    self.sky.cloned()
+  }
+
+  /// Changes the air and sun settings and remembers them.
+  pub fn update_sky(&self, f: impl FnOnce(&mut SkyParams)) {
+    let mut sky = self.sky.cloned();
+    f(&mut sky);
+    let sky = sky.clamped();
+    write_json(SKY_STORAGE_KEY, &sky);
+    self.sky.set(sky);
+  }
+
+  /// Moves the sun on by `dt` seconds of play, plus `hours_per_second` more.
+  /// Not remembered: it would write to storage every frame.
+  pub fn move_sun(&self, dt: f32, hours_per_second: f32) {
+    let mut sky = self.sky.cloned();
+    sky.advance(dt);
+    sky.sun_hours = (sky.sun_hours + hours_per_second * dt).rem_euclid(24.);
+    if sky != self.sky.cloned() {
+      self.sky.set(sky);
+    }
+  }
+
+  /// Local solar time (hours) under the camera.
+  fn view_time(&self) -> f32 {
+    self.sky().local_time(self.view_place.cloned().into())
+  }
+
+  /// Tells the Atmosphere card where the camera is.
+  pub fn set_view_place(&self, place: nalgebra::Vector3<f32>) {
+    if self.view_place.cloned() != <[f32; 3]>::from(place) {
+      self.view_place.set(place.into());
+    }
   }
 
   /// Saved worlds (`name -> PlanetParams`).
@@ -1026,6 +1072,7 @@ impl WorldGeneratorUI {
           div class="fixed right-5 top-[72px] bottom-[72px] flex w-[280px] flex-col gap-2.5" {
             { card_stack(vec![
               Self::lod_card(state),
+              Self::sky_card(state),
               accordion(
                 "Land",
                 vec![terrain_albedo, terrain_albedo_noise, terrain_normal, terrain_roughness, terrain_metallic],
@@ -1689,6 +1736,59 @@ impl WorldGeneratorUI {
     accordion("Level of Detail", vec![section("Spread", spread), section("Triangle Size", vec![outlook, reset])])
   }
 
+  /// The **Atmosphere** card: the settings of [`SkyParams`]. The time is the
+  /// time under the camera, which is where the player lands.
+  fn sky_card(state: &Rc<WorldGeneratorState>) -> Element {
+    let range = |label, (min, max): (f32, f32), step| NumberSpec { label, min: min as f64, max: max as f64, step };
+    let (on_label, on_get, on_set) = (state.clone(), state.clone(), state.clone());
+    let time = Self::range_row(
+      range("Time of Day", (0., 24.), 0.05),
+      move || format!("Time of Day: {}", format_time(on_label.view_time())),
+      move || on_get.view_time() as f64,
+      move |v| {
+        let place = on_set.view_place.cloned().into();
+        on_set.update_sky(|s| s.set_local_time(place, v as f32));
+      },
+    );
+    let day = Self::sky_slider(
+      state,
+      range("Day Length", SkyParams::DAY_MINUTES, 1.),
+      |s| if s.day_minutes > 0. { format!("{:.0} min", s.day_minutes) } else { "sun stands still".to_owned() },
+      |s| s.day_minutes as f64,
+      |s, v| s.day_minutes = v as f32,
+    );
+    let air = vec![
+      Self::sky_slider(state, range("Height", SkyParams::HEIGHT, 50.), |s| format_distance(s.height as f64), |s| s.height as f64, |s, v| s.height = v as f32),
+      Self::sky_slider(state, range("Air", SkyParams::DENSITY, 0.1), |s| format!("{:.1} × Earth", s.density), |s| s.density as f64, |s, v| s.density = v as f32),
+      Self::sky_slider(state, range("Haze", SkyParams::HAZE, 0.1), |s| format!("{:.1} × clear day", s.haze), |s| s.haze as f64, |s, v| s.haze = v as f32),
+      Self::sky_slider(state, range("Sunset Color", SkyParams::SUNSET, 0.05), |s| format!("{:.2} × Earth", s.sunset), |s| s.sunset as f64, |s, v| s.sunset = v as f32),
+    ];
+    let reset_state = state.clone();
+    let reset = html! {
+      div class="mt-2.5 flex" {
+        { button("Reset Atmosphere", move |_| reset_state.update_sky(|s| *s = SkyParams::default())) }
+      }
+    };
+    accordion("Atmosphere", vec![section("Sun", vec![time, day]), section("Air", air), section("Defaults", vec![reset])])
+  }
+
+  /// One [`SkyParams`] slider, its value written by `show`.
+  fn sky_slider(
+    state: &Rc<WorldGeneratorState>,
+    spec: NumberSpec,
+    show: fn(&SkyParams) -> String,
+    get: fn(&SkyParams) -> f64,
+    set: fn(&mut SkyParams, f64),
+  ) -> Element {
+    let (label, on_label, on_get, on_set) = (spec.label, state.clone(), state.clone(), state.clone());
+    Self::range_row(
+      spec,
+      move || format!("{label}: {}", show(&on_label.sky())),
+      move || get(&on_get.sky()),
+      move |v| on_set.update_sky(|s| set(s, v)),
+    )
+  }
+
   /// One [`LodParams`] slider, its value written by `show`.
   fn lod_slider(
     state: &Rc<WorldGeneratorState>,
@@ -1818,6 +1918,12 @@ enum NoiseDomain {
 /// Surface length in metres of one terrain normal/albedo texture tile.
 fn terrain_tile_m(p: &PlanetParams) -> f64 {
   Planet::RADIUS as f64 / p.terrain.uv_scale.max(1e-3) as f64
+}
+
+/// `hours` as a 24 hour clock, e.g. `18:05`.
+fn format_time(hours: f32) -> String {
+  let minutes = (hours * 60.).round() as i32 % (24 * 60);
+  format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 /// Formats a surface distance in metres as `4.5 cm`, `3.2 m`, `850 m` or `12.3 km`.

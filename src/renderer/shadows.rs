@@ -56,6 +56,8 @@ pub struct CameraFrustum {
   pub eye: Point3<f32>,
   /// Unit view direction.
   pub forward: Vector3<f32>,
+  /// Unit direction to the right of the view.
+  pub right: Vector3<f32>,
   /// Tangent of half the vertical field of view.
   pub tan_half_fov: f32,
   /// Width over height.
@@ -373,6 +375,7 @@ mod tests {
     CameraFrustum {
       eye: Point3::new(100., 10_005., -40.),
       forward: Vector3::new(0.3, -0.2, -1.).normalize(),
+      right: Vector3::new(1., 0., 0.3).normalize(),
       tan_half_fov: (std::f32::consts::PI * 0.2).tan(),
       aspect: 16. / 9.,
     }

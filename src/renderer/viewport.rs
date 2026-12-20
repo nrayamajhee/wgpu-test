@@ -292,6 +292,7 @@ impl Viewport {
     super::shadows::CameraFrustum {
       eye: self.eye_position(),
       forward: self.forward(),
+      right: self.right(),
       tan_half_fov: (Self::FOV * 0.5).tan(),
       aspect: self.size.0.max(1) as f32 / self.size.1.max(1) as f32,
     }

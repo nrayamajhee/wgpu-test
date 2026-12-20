@@ -3,14 +3,16 @@
 //!
 //! Pipelines (see the book's *Rendering* chapter, `docs/rendering.md`):
 //! - **PBR** (`pbr.wgsl`): every regular mesh; lit by scene [lights](crate::lights)
-//!   and reflects the environment cube map.
-//! - **Cube map** (`shader_cube.wgsl`): skybox at infinite depth.
+//!   and the sky, seen through the air.
+//! - **Cube map** (`shader_cube.wgsl`): stars, sun and sky at infinite depth.
+//! - **Atmosphere** (`atmosphere_luts.wgsl`): compute, the sky's lookup tables.
 //! - **Mipmap** (`mipmap.wgsl`): internal, downsamples texture mip levels.
 //! - **Skinning** (`skin.wgsl`): compute, poses animated meshes' vertices.
 //!
 //! The canvas is rendered through an `-srgb` view, so shaders output linear
 //! color and the GPU encodes it.
 
+mod atmosphere;
 mod geometry;
 mod gltf;
 mod material;
@@ -21,6 +23,7 @@ mod skin;
 mod textures;
 mod viewport;
 
+pub use atmosphere::Atmosphere;
 pub use geometry::Geometry;
 pub use material::{Material, MaterialType, ProceduralBump, TextureSource};
 #[allow(unused_imports)]
@@ -32,6 +35,7 @@ pub use viewport::{Viewport, ViewportFlight};
 use std::cell::RefCell;
 
 use crate::scene::Scene;
+use atmosphere::{with_atmosphere, AtmosphereTables, Sunlight};
 use shadows::Shadows;
 use skin::Skin;
 use crate::lights::{Light, MAX_POINT_LIGHTS, MAX_SUNS};
@@ -55,7 +59,7 @@ use web_sys::{
   GpuRenderPassDepthStencilAttachment, GpuRenderPassDescriptor, GpuRenderPipeline,
   GpuRenderPipelineDescriptor, GpuSampler, GpuSamplerDescriptor, GpuShaderModuleDescriptor,
   GpuStoreOp, GpuTexture, GpuTextureDescriptor, GpuTextureFormat, GpuTextureViewDescriptor,
-  GpuTextureViewDimension, GpuVertexAttribute, GpuVertexBufferLayout, GpuVertexFormat,
+  GpuVertexAttribute, GpuVertexBufferLayout, GpuVertexFormat,
   GpuVertexState, HtmlCanvasElement, Response,
 };
 
@@ -137,9 +141,13 @@ pub struct Renderer {
   frame_bind_group_transparent: GpuBindGroup,
   /// PBR group 0 for `pipeline_pbr_transparent_back`.
   frame_bind_group_transparent_back: GpuBindGroup,
-  /// Cube texture reflected by PBR surfaces: the scene's skybox once
-  /// loaded, a black 1×1 cube until then.
-  environment: GpuTexture,
+  /// The night sky: the scene's skybox once loaded, a black 1×1 cube until
+  /// then.
+  stars: GpuTexture,
+  /// The planet's air, and what PBR surfaces reflect.
+  atmosphere: AtmosphereTables,
+  /// Group 2 of the skybox pipeline: the air in front of the stars.
+  sky_bind_group: GpuBindGroup,
   /// Cascaded shadow maps for the first sun.
   shadows: Shadows,
   /// Uploaded textures by source, so shared images upload once.
@@ -254,7 +262,7 @@ impl Renderer {
     device.create_render_pipeline(&descriptor)
   }
 
-  /// Depth-only pipeline for `shader`'s `vs_main` (with `fs_depth`, color
+  /// Depth-only pipeline for `shader`'s `vs_depth` (with `fs_depth`, color
   /// writes masked off): writes the depth of the nearest face `cull` leaves.
   fn create_depth_pipeline(
     device: &GpuDevice,
@@ -266,7 +274,7 @@ impl Renderer {
   ) -> GpuRenderPipeline {
     let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(shader));
     let mut vertex = GpuVertexState::new(&module);
-    vertex.entry_point("vs_main");
+    vertex.entry_point("vs_depth");
     vertex.buffers(&iter_to_array(buffers.iter().map(|(stride, attributes)| {
       GpuVertexBufferLayout::new(
         *stride,
@@ -365,7 +373,7 @@ impl Renderer {
     let pipeline_pbr = Self::create_pipeline(
       &device,
       "PBR pipeline",
-      include_str!("pbr.wgsl"),
+      with_atmosphere!("pbr.wgsl"),
       pbr_buffers,
       surface_format,
       GpuCullMode::Back,
@@ -375,7 +383,7 @@ impl Renderer {
     let pipeline_pbr_double_sided = Self::create_pipeline(
       &device,
       "PBR double-sided pipeline",
-      include_str!("pbr.wgsl"),
+      with_atmosphere!("pbr.wgsl"),
       pbr_buffers,
       surface_format,
       GpuCullMode::None,
@@ -387,7 +395,7 @@ impl Renderer {
     let pipeline_pbr_transparent = Self::create_pipeline(
       &device,
       "PBR transparent front pipeline",
-      include_str!("pbr.wgsl"),
+      with_atmosphere!("pbr.wgsl"),
       pbr_buffers,
       surface_format,
       GpuCullMode::Back,
@@ -397,7 +405,7 @@ impl Renderer {
     let pipeline_pbr_transparent_depth = Self::create_depth_pipeline(
       &device,
       "PBR transparent depth pre-pass pipeline",
-      include_str!("pbr.wgsl"),
+      with_atmosphere!("pbr.wgsl"),
       pbr_buffers,
       surface_format,
       GpuCullMode::Back,
@@ -405,7 +413,7 @@ impl Renderer {
     let pipeline_pbr_transparent_back = Self::create_pipeline(
       &device,
       "PBR transparent back pipeline",
-      include_str!("pbr.wgsl"),
+      with_atmosphere!("pbr.wgsl"),
       pbr_buffers,
       surface_format,
       GpuCullMode::Front,
@@ -415,7 +423,7 @@ impl Renderer {
     let pipeline_pbr_transparent_back_depth = Self::create_depth_pipeline(
       &device,
       "PBR transparent back depth pipeline",
-      include_str!("pbr.wgsl"),
+      with_atmosphere!("pbr.wgsl"),
       pbr_buffers,
       surface_format,
       GpuCullMode::Front,
@@ -425,7 +433,7 @@ impl Renderer {
     let pipeline_cubemap = Self::create_pipeline(
       &device,
       "Cube map pipeline",
-      include_str!("shader_cube.wgsl"),
+      with_atmosphere!("shader_cube.wgsl"),
       &[(12., &[(Float32x3, 0., 0)])],
       surface_format,
       GpuCullMode::Front,
@@ -448,34 +456,15 @@ impl Renderer {
       gpu_buffer_usage::UNIFORM | gpu_buffer_usage::COPY_DST,
     ));
     let mipmapper = Mipmapper::new(&device);
-    let environment = TextureCache::solid(&device, [0, 0, 0, 255], true, 6);
+    let stars = TextureCache::solid(&device, [0, 0, 0, 255], true, 6);
+    let atmosphere = AtmosphereTables::new(&device, &stars);
+    let sky_bind_group = atmosphere.sky_bind_group(&device, &pipeline_cubemap);
     let shadows = Shadows::new(&device);
-    let frame_bind_group =
-      Self::frame_bind_group(&device, &pipeline_pbr, &frame_buffer, &sampler, &environment, &shadows);
-    let frame_bind_group_double_sided = Self::frame_bind_group(
-      &device,
-      &pipeline_pbr_double_sided,
-      &frame_buffer,
-      &sampler,
-      &environment,
-      &shadows,
-    );
-    let frame_bind_group_transparent = Self::frame_bind_group(
-      &device,
-      &pipeline_pbr_transparent,
-      &frame_buffer,
-      &sampler,
-      &environment,
-      &shadows,
-    );
-    let frame_bind_group_transparent_back = Self::frame_bind_group(
-      &device,
-      &pipeline_pbr_transparent_back,
-      &frame_buffer,
-      &sampler,
-      &environment,
-      &shadows,
-    );
+    let frame_group = |pipeline| Self::frame_bind_group(&device, pipeline, &frame_buffer, &sampler, &atmosphere, &shadows);
+    let frame_bind_group = frame_group(&pipeline_pbr);
+    let frame_bind_group_double_sided = frame_group(&pipeline_pbr_double_sided);
+    let frame_bind_group_transparent = frame_group(&pipeline_pbr_transparent);
+    let frame_bind_group_transparent_back = frame_group(&pipeline_pbr_transparent_back);
     let pipeline_wireframe = Self::create_wireframe_pipeline(&device, surface_format);
     let frame_bind_group_wireframe = device.create_bind_group(&GpuBindGroupDescriptor::new(
       &iter_to_array([JsValue::from(&GpuBindGroupEntry::new(
@@ -533,72 +522,57 @@ impl Renderer {
       frame_bind_group_double_sided,
       frame_bind_group_transparent,
       frame_bind_group_transparent_back,
-      environment,
+      stars,
+      atmosphere,
+      sky_bind_group,
       shadows,
       textures: RefCell::new(TextureCache::default()),
       mipmapper,
     })
   }
 
-  /// Builds PBR bind group 0 for `environment`.
+  /// Builds PBR bind group 0 for `pipeline`.
   fn frame_bind_group(
     device: &GpuDevice,
     pipeline: &GpuRenderPipeline,
     frame_buffer: &GpuBuffer,
     sampler: &GpuSampler,
-    environment: &GpuTexture,
+    atmosphere: &AtmosphereTables,
     shadows: &Shadows,
   ) -> GpuBindGroup {
-    let cube_view = environment.create_view_with_descriptor(
-      GpuTextureViewDescriptor::new().dimension(GpuTextureViewDimension::Cube),
-    );
+    let mut entries = vec![
+      GpuBindGroupEntry::new(0, &GpuBufferBinding::new(frame_buffer)),
+      GpuBindGroupEntry::new(1, sampler),
+      GpuBindGroupEntry::new(2, atmosphere.environment_cube()),
+      GpuBindGroupEntry::new(3, &shadows.array_view),
+      GpuBindGroupEntry::new(4, &shadows.sampler),
+    ];
+    entries.extend(atmosphere.surface_entries());
     device.create_bind_group(&GpuBindGroupDescriptor::new(
-      &iter_to_array([
-        JsValue::from(&GpuBindGroupEntry::new(0, &GpuBufferBinding::new(frame_buffer))),
-        JsValue::from(&GpuBindGroupEntry::new(1, sampler)),
-        JsValue::from(&GpuBindGroupEntry::new(2, &cube_view)),
-        JsValue::from(&GpuBindGroupEntry::new(3, &shadows.array_view)),
-        JsValue::from(&GpuBindGroupEntry::new(4, &shadows.sampler)),
-      ]),
+      &iter_to_array(entries.iter().map(JsValue::from)),
       &pipeline.get_bind_group_layout(0),
     ))
   }
 
-  /// Makes PBR surfaces reflect `environment` (a cube texture).
-  fn set_environment(&mut self, environment: GpuTexture) {
-    self.frame_bind_group = Self::frame_bind_group(
-      &self.device,
-      &self.pipeline_pbr,
-      &self.frame_buffer,
-      &self.sampler,
-      &environment,
-      &self.shadows,
-    );
-    self.frame_bind_group_double_sided = Self::frame_bind_group(
-      &self.device,
-      &self.pipeline_pbr_double_sided,
-      &self.frame_buffer,
-      &self.sampler,
-      &environment,
-      &self.shadows,
-    );
-    self.frame_bind_group_transparent = Self::frame_bind_group(
-      &self.device,
-      &self.pipeline_pbr_transparent,
-      &self.frame_buffer,
-      &self.sampler,
-      &environment,
-      &self.shadows,
-    );
-    self.frame_bind_group_transparent_back = Self::frame_bind_group(
-      &self.device,
-      &self.pipeline_pbr_transparent_back,
-      &self.frame_buffer,
-      &self.sampler,
-      &environment,
-      &self.shadows,
-    );
-    self.environment = environment;
+  /// Shows and reflects `stars` (a cube texture) as the night sky.
+  fn set_stars(&mut self, stars: GpuTexture) {
+    let air = self.atmosphere.air;
+    self.atmosphere = AtmosphereTables::new(&self.device, &stars);
+    self.atmosphere.air = air;
+    self.sky_bind_group = self.atmosphere.sky_bind_group(&self.device, &self.pipeline_cubemap);
+    let frame_group = |pipeline| {
+      Self::frame_bind_group(&self.device, pipeline, &self.frame_buffer, &self.sampler, &self.atmosphere, &self.shadows)
+    };
+    self.frame_bind_group = frame_group(&self.pipeline_pbr);
+    self.frame_bind_group_double_sided = frame_group(&self.pipeline_pbr_double_sided);
+    self.frame_bind_group_transparent = frame_group(&self.pipeline_pbr_transparent);
+    self.frame_bind_group_transparent_back = frame_group(&self.pipeline_pbr_transparent_back);
+    self.stars = stars;
+  }
+
+  /// Surrounds the planet with `air`, lit by the scene's first sun.
+  pub fn set_atmosphere(&mut self, air: Atmosphere) {
+    self.atmosphere.air = air;
   }
 
   /// Shared trilinear, anisotropic, repeating sampler.
@@ -662,7 +636,7 @@ impl Renderer {
 
   /// Draws `scene` from `viewport` in one render pass.
   ///
-  /// Adopts the scene's cube map (if any) as the PBR environment, uploads
+  /// Adopts the scene's cube map (if any) as the night sky, uploads
   /// camera and light uniforms, then each mesh's uniforms, then draws.
   /// The shadow cascade pipeline (for casters' bind group layouts).
   pub fn shadow_pipeline(&self) -> &GpuRenderPipeline {
@@ -709,20 +683,24 @@ impl Renderer {
     let mut meshes = scene.meshes();
     // Opaque meshes grouped by pipeline, so it changes as rarely as possible.
     meshes.sort_by_key(|(m, _)| (m.material_type != MaterialType::CubeMap, m.double_sided));
-    if let Some(environment) = meshes.iter().find_map(|(m, _)| m.environment.as_ref()) {
-      if *environment != self.environment {
-        self.set_environment(environment.clone());
+    if let Some(stars) = meshes.iter().find_map(|(m, _)| m.environment.as_ref()) {
+      if *stars != self.stars {
+        self.set_stars(stars.clone());
       }
     }
     let lights = scene.lights();
     // The first sun casts shadows, through cascades fitted to this view; the
     // far ones are re-rendered every other frame.
     let sun = lights.iter().find_map(|(light, transform)| match light {
-      Light::Sun(s) => Some(transform.isometry.rotation * s.direction.into_inner()),
+      Light::Sun(s) => Some((transform.isometry.rotation * s.direction.into_inner(), s)),
       _ => None,
     });
+    let sunlight = sun.map_or(Sunlight { toward: Vector3::y(), color: [0.; 3] }, |(direction, s)| Sunlight {
+      toward: -direction,
+      color: [s.color.r, s.color.g, s.color.b].map(|c| c * s.intensity),
+    });
     let (near, far) = self.shadows.range();
-    let cascades = sun.map(|sun| self.shadows.advance(shadows::fit_cascades(&viewport.frustum(), sun, near, far)));
+    let cascades = sun.map(|(sun, _)| self.shadows.advance(shadows::fit_cascades(&viewport.frustum(), sun, near, far)));
     self.write_frame_uniforms(&lights, viewport, cascades.as_ref().map(|(c, _)| c));
 
     // Which meshes the camera can see: inside the view, and not hidden
@@ -777,6 +755,8 @@ impl Renderer {
       .render_pass_descriptor
       .depth_stencil_attachment(&self.depth_attachment);
     let command_encoder = self.device.create_command_encoder();
+    let size = (self.canvas.width(), self.canvas.height());
+    self.atmosphere.update(&queue, &command_encoder, &sunlight, &viewport.frustum(), size);
     // Pose animated meshes before anything draws them.
     if meshes.iter().any(|(m, _)| m.skin.as_ref().is_some_and(Skin::is_stale)) {
       let pass = command_encoder.begin_compute_pass();
@@ -837,6 +817,7 @@ impl Renderer {
           bind(&self.pipeline_cubemap, None);
           pass.set_bind_group(0, Some(&mesh.bind_groups[0]));
           pass.set_bind_group(1, Some(&mesh.bind_groups[1]));
+          pass.set_bind_group(2, Some(&self.sky_bind_group));
           // The cube map's group 0 isn't the frame's: rebind after it.
           bound.set(None);
         }
@@ -958,7 +939,7 @@ impl Renderer {
       }
     }
     let eye = viewport.eye_position();
-    let max_mip = self.environment.mip_level_count().saturating_sub(1) as f32;
+    let max_mip = self.atmosphere.max_mip();
 
     let mut data = Vec::with_capacity(FRAME_UNIFORM_SIZE / 4);
     data.extend_from_slice(viewport.view_proj().as_slice());
