@@ -80,7 +80,7 @@ const WORKGROUP: u32 = 8;
 pub struct CloudLayer {
   /// The planet's axis, in its own frame: the winds blow around it.
   pub axis: Unit<Vector3<f32>>,
-  /// How cloudy, relative to the usual: 0 is clear, 2 twice the usual cover.
+  /// How cloudy, relative to the usual: 0 is clear, past 1 nearly overcast.
   pub cover: f32,
   /// Heights (m above the sea) of the bottom and top of the layer.
   pub bottom: f32,
@@ -89,6 +89,10 @@ pub struct CloudLayer {
   pub extinction: f32,
   /// Speed of the wind (m/s), the strongest it gets.
   pub wind: f32,
+  /// How much the weather curls: 0 follows the usual clouds, 1 Earth-like.
+  pub swirl: f32,
+  /// Wavelength (m) of the weather's largest features: how big a cloud gets.
+  pub size: f32,
 }
 
 /// The two phases of the weather after the wind has blown `run` metres, as the
@@ -547,8 +551,8 @@ impl Clouds {
       a[0], a[1], a[2], a[3],
       b[0], b[1], b[2], b[3],
       drift.i, drift.j, drift.k, drift.w,
-      moon.x, moon.y, moon.z, 0.,
-      mr, mg, mb, 0.,
+      moon.x, moon.y, moon.z, layer.swirl,
+      mr, mg, mb, layer.size,
       (self.frame % 1024) as f32, self.clear_around, face as f32, if before.is_some() { 1. } else { 0. },
     ]);
     if let Some(before) = before {
@@ -578,7 +582,8 @@ mod tests {
   const SHADER: &str = include_str!("clouds.wgsl");
   const RADIUS: f32 = 6_378.1;
 
-  const WAVELENGTH: f32 = 3200.0;
+  /// The weather's size: the setting's default (any would do for these tests).
+  const WAVELENGTH: f32 = 1400.0;
   const OCTAVES: u32 = 5;
   const LACUNARITY: f32 = 2.03;
   const PERSISTENCE: f32 = 0.55;
@@ -588,7 +593,6 @@ mod tests {
   #[test]
   fn the_copy_matches_the_shader() {
     for (name, value) in [
-      ("WEATHER_WAVELENGTH", WAVELENGTH),
       ("WEATHER_LACUNARITY", LACUNARITY),
       ("WEATHER_PERSISTENCE", PERSISTENCE),
       ("WEATHER_SPREAD", SPREAD),

@@ -10,7 +10,6 @@ TODO
 
 ### Overall
 - Fine tune all default parameters.
-- Combine atmosphere with clouds in Create menu
  
 ### Planet
 - Erosion is still not good. Ridges too pointy, gully's aren't finer
@@ -19,14 +18,14 @@ TODO
 ### Biomes
 
 ### Atmosphere
-- Make clouds cover control noisy.
-- Poles have clouds
+- ~~Make clouds cover control noisy.~~
 
 ### UI
-- Reorganize biome, temp, rain, clouds at the bottom add plates to the same toggle button group.
-- Hide Cloud, Hide Water should be a toggle button.
-- LOD page also show these. Hide cloud, and switch to biome view by default
-- Make these legend / visualization visible on all top tab view
+- ~~Combine atmosphere with clouds in Create menu~~
+- ~~Reorganize biome, temp, rain, clouds at the bottom add plates to the same toggle button group.~~
+- ~~Hide Cloud, Hide Water should be a toggle button.~~
+- ~~LOD page also show these. Hide cloud, and switch to biome view by default~~
+- ~~Make these legend / visualization visible on all top tab view~~
 
 ### LOD
 

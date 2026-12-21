@@ -27,10 +27,8 @@ pub enum BuilderTab {
   Planet,
   /// How detail is spread, drawn as a wireframe.
   Lod,
-  /// The air, the sun, and the moon's phase.
+  /// The air, the sun, the moon's phase, and the clouds.
   Atmosphere,
-  /// How cloudy it is, and how the clouds look and move.
-  Clouds,
   /// The climate, and the colors of the land it makes.
   Biomes,
   /// The moon, which has no settings.
@@ -39,11 +37,10 @@ pub enum BuilderTab {
 
 impl BuilderTab {
   /// Every tab with its name, in order.
-  pub const ALL: [(&'static str, Self); 6] = [
+  pub const ALL: [(&'static str, Self); 5] = [
     ("Planet", Self::Planet),
     ("LOD", Self::Lod),
     ("Atmosphere", Self::Atmosphere),
-    ("Clouds", Self::Clouds),
     ("Biomes", Self::Biomes),
     ("Moon", Self::Moon),
   ];

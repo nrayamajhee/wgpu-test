@@ -501,8 +501,8 @@ Every noise layer uses the same five controls:
 
 ## Plate debug view
 
-**Show Plates**, on the World Builder's **Planet** tab, replaces biome colors with the plate
-structure:
+**Plates**, in the World Builder's ground view (its bottom bar), replaces biome colors with the
+plate structure:
 
 - Green: continental plates.
 - Blue: oceanic plates.

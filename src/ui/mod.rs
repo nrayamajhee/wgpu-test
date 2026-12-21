@@ -16,7 +16,7 @@ pub use app_state::{AppMode, AppState, BuilderTab};
 pub use breadcrumb::breadcrumb;
 pub use components::{
   accordion, button, card_stack, icon_button, icons, link_button, section, toggle,
-  toggle_icon_button, two_state_button,
+  toggle_buttons, toggle_icon_button, ToggleButton,
 };
 pub use fps_counter::FpsCounter;
 pub use loading::{yield_frame, LoadingScreen, LoadingState};

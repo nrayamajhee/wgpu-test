@@ -14,7 +14,10 @@ it:
 1. **The usual clouds.** The climate says how cloudy each place usually is, and
    how tall its clouds grow. The workers bake this into a small map, 64² texels
    a cube face, along with the ground colors (see
-   [Usual clouds](climate.md#usual-clouds)).
+   [Usual clouds](climate.md#usual-clouds)). The map is read through the
+   same swirls as the weather (below, standing still), so the edges of the
+   cloudy belts wander like the biomes' borders instead of following the
+   latitudes.
 2. **The weather.** A noise pattern, carried by the wind, says how cloudy each
    place is right now. Where its value is below the usual cover, there's a
    cloud. Over time each place is cloudy as often as the climate says. A test
@@ -29,7 +32,19 @@ to keep.
 The trade winds blow west near the equator, and the westerlies blow east
 further out, as on Earth. Each band turns the pattern about the pole: a place
 looks upwind by an angle of (4s² − 1) · run / R, where s is the sine of its
-latitude. Swirls of noise bend the flow.
+latitude.
+
+The pattern's largest features are 1.4 km across by default (the **Weather
+Size** setting), the size of weather systems at the planet's 1:1000 scale.
+Before it's read, it's carried in three short steps along the contours of a
+second noise (0.65 of the weather's size, plus one at 0.4 of that), each step
+moving it 0.08 of the weather's size times the **Swirl** setting.
+Flowing along contours moves it without bunching it up, and the steps curl it
+into eddies. The wind's run makes the eddies wind tighter as a copy ages.
+
+Near each pole a **polar vortex** winds it into spiral arms. From 33° of
+latitude to the pole, each ring of latitude is turned a little further than the
+one before, up to 2.6 radians (times **Swirl**) at the pole itself.
 
 Bands moving at different speeds stretch the pattern into stripes in time. So
 there are two copies of it, each started fresh in turn and faded in while the
@@ -46,7 +61,14 @@ Each frame:
    cube map. The ground and sea look it up for their shadows.
 3. **March.** At half resolution, a ray from the camera through the layer
    samples two baked noises: a 128³ Perlin-Worley shape and a 32³ Worley
-   detail that erodes the edges. Each sample marches 5 short steps toward the
+   detail that erodes the edges. Bases are flat. From a quarter of the way up
+   a cloud, less and less of the sky counts as cloud, so only the shape
+   noise's strongest billows reach the top, and the cloud also thins toward
+   it (to 30 % at the very top). Tops are then rounded and uneven even when
+   the clouds are dense, rather than a flat lid. The number of steps along
+   the ray isn't rounded to a whole number: rounded, it jumped along circles
+   around the point under the camera, and thin flat clouds turned see-through
+   and speckled on one side. Each sample marches 5 short steps toward the
    light. The light uses Wrenninge's three copies of the scattering, for the
    bright edges of thick clouds, and a phase function with a forward and a
    back lobe, for the silver lining. The air between the camera and the
@@ -71,10 +93,13 @@ can be seen is worked on, and the far side of the world is never drawn:
   update is of a face out of view, so it's fresh when it turns into view. At the
   default wind the clouds move less than a metre between updates, and a texel
   is 20 m or more.
-- **March.** Beyond 3 km the clouds are a few pixels across. There they skip
-  the detail noise, march 3 longer steps toward the light instead of 5, and
-  the fewest steps along the ray goes from 12 down to 6 by 9 km. The change is
-  sharp but doesn't show.
+- **March.** Beyond 3 km the clouds are a few pixels across. The detail noise
+  fades out from 1.5 km to 3 km, light is marched in 3 longer steps instead
+  of 5 from somewhere between 1.8 and 4.2 km (it differs from pixel to pixel,
+  and the frames' history smooths it), and the fewest steps along the ray goes
+  from 12 down to 6 by 9 km. Switched all at once at one distance, these drew
+  a sharp circle around the point under the camera, with eroded, see-through
+  clouds inside it.
 - **Resolve.** Where there are no clouds anywhere near a pixel, it writes clear
   air and stops.
 
@@ -105,22 +130,23 @@ see the ice through; tropical towers are the darkest underneath.
 
 ## The settings
 
-These are on the World Builder's **Clouds** tab. Like the rest of the sky, they
-cover every world and are remembered in the browser. **Reset** on that tab
-restores them alone.
+These are on the World Builder's **Atmosphere** tab, in the **Clouds** and
+**Cloud Look** cards. Like the rest of the sky, they cover every world and are
+remembered in the browser. **Reset** on that tab restores the whole sky. There
+are always clouds: no switch turns them off.
 
 | Setting | Default | What it does |
 |---|---:|---|
-| Clouds | On | Whether there are any. |
-| Cover | 1 × usual | How cloudy, relative to what the climate makes usual. At 2, most places are overcast. |
+| Cover | 1 × usual | How cloudy, relative to what the climate makes usual. Below 1 it scales the usual cover. Above 1 it moves the cover toward 85 % of the sky, wet places most, so there are always gaps and deserts stay clearer. It acts unevenly: a noise that stands still (2.5 × the weather's size) makes it count for more in some places and less in others, so changing it grows or clears patches rather than whole belts. At 1 it follows the climate everywhere. |
 | Density | 1 × real clouds | How much light a metre of cloud stops. |
+| Weather Size | 1.4 km | Width of the weather's largest features, so of the biggest clouds. The climate says how often a place is cloudy; this says how big each cloud is. Larger, they follow the climate's map more closely. |
 | Height | 60 m | Bottom of the layer. |
 | Thickness | 120 m | From the bottom to the tops of the tallest clouds. The top stays below the top of the air. |
 | Wind Speed | 8 m/s | How fast the weather moves. It stops when the game is paused. |
+| Swirl | 1 × Earth | How much the weather curls into eddies and polar vortices. At 0 there are none, and the cloudy belts' edges follow the climate's map. |
 
-**Hide Clouds**, in the World Builder's bottom bar, hides them while you build,
-to see the ground under them. Unlike the Clouds switch, it isn't remembered,
-and the game always has them.
+**Hide Clouds**, a toggle in the World Builder's bottom bar, hides them while you build,
+to see the ground under them. It isn't remembered, and the game always has them.
 
 ## Not yet implemented
 

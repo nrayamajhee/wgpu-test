@@ -49,7 +49,6 @@ impl Default for SkyParams {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CloudParams {
-  pub on: bool,
   /// How cloudy, relative to what the climate makes usual.
   pub cover: f32,
   /// Height of the cloud base above the sea (m).
@@ -60,6 +59,13 @@ pub struct CloudParams {
   pub density: f32,
   /// Speed of the strongest winds (m/s).
   pub wind: f32,
+  /// How much the weather curls into eddies and polar vortices: 0 follows the
+  /// climate's map of usual clouds, 1 is Earth-like, 2 stormy.
+  pub swirl: f32,
+  /// Size (m) of the weather's largest features, so of the biggest clouds:
+  /// about weather systems' on Earth at the planet's 1:1000 scale. Larger,
+  /// they follow the climate's map more closely.
+  pub size: f32,
 }
 
 impl Default for CloudParams {
@@ -67,7 +73,7 @@ impl Default for CloudParams {
     // Set for how they look from the ground, where the horizon is only about
     // 150 m away: on Earth the cloud base is about 0.3 of the way to it. The
     // highest peaks rise into them, as real high mountains do.
-    Self { on: true, cover: 1., height: 60., thickness: 120., density: 1., wind: 8. }
+    Self { cover: 1., height: 60., thickness: 120., density: 1., wind: 8., swirl: 1., size: 1_400. }
   }
 }
 
@@ -78,6 +84,8 @@ impl CloudParams {
   pub const THICKNESS: (f32, f32) = (30., 400.);
   pub const DENSITY: (f32, f32) = (0.1, 4.);
   pub const WIND: (f32, f32) = (0., 40.);
+  pub const SWIRL: (f32, f32) = (0., 2.);
+  pub const SIZE: (f32, f32) = (300., 6_000.);
   /// Light that real clouds stop per metre, at the densest (about 20 m to see into them).
   const EXTINCTION: f32 = 0.05;
 
@@ -85,12 +93,13 @@ impl CloudParams {
     let default = Self::default();
     let clamp = |v: f32, (min, max): (f32, f32), default: f32| if v.is_finite() { v.clamp(min, max) } else { default };
     Self {
-      on: self.on,
       cover: clamp(self.cover, Self::COVER, default.cover),
       height: clamp(self.height, Self::HEIGHT, default.height),
       thickness: clamp(self.thickness, Self::THICKNESS, default.thickness),
       density: clamp(self.density, Self::DENSITY, default.density),
       wind: clamp(self.wind, Self::WIND, default.wind),
+      swirl: clamp(self.swirl, Self::SWIRL, default.swirl),
+      size: clamp(self.size, Self::SIZE, default.size),
     }
   }
 }
@@ -127,18 +136,20 @@ impl SkyParams {
     }
   }
 
-  /// The layer of clouds, if they're on: inside the air, a little below its top.
+  /// The layer of clouds, if there are any: inside the air, a little below its top.
   pub fn cloud_layer(&self) -> Option<CloudLayer> {
     let c = &self.clouds;
     let top = (c.height + c.thickness).min(self.height * 0.95);
     let bottom = c.height.min(top - 20.);
-    (c.on && c.cover > 0. && bottom > 0.).then_some(CloudLayer {
+    (c.cover > 0. && bottom > 0.).then_some(CloudLayer {
       axis: Self::axis(),
       cover: c.cover,
       bottom,
       top,
       extinction: CloudParams::EXTINCTION * c.density,
       wind: c.wind,
+      swirl: c.swirl,
+      size: c.size,
     })
   }
 
@@ -361,8 +372,11 @@ mod tests {
     sky.height = 300.;
     let layer = sky.cloud_layer().unwrap();
     assert!(layer.top <= 285. && layer.bottom < layer.top, "{layer:?}");
-    sky.clouds.on = false;
+    sky.clouds.cover = 0.;
     assert!(sky.cloud_layer().is_none());
+    // The switch they once had is ignored: there are always clouds.
+    let switched: CloudParams = serde_json::from_str(r#"{"on": false, "cover": 1.5}"#).unwrap();
+    assert_eq!(switched, CloudParams { cover: 1.5, ..CloudParams::default() });
     // Settings stored before there were clouds still load, with clouds.
     let old: SkyParams = serde_json::from_str(r#"{"height": 900, "haze": 2}"#).unwrap();
     assert_eq!(old.clouds, CloudParams::default());
@@ -370,7 +384,7 @@ mod tests {
 
   #[test]
   fn stored_settings_are_kept_in_range() {
-    let clouds = CloudParams { on: false, cover: -1., height: 9_999., thickness: f32::INFINITY, density: 0., wind: 50. };
+    let clouds = CloudParams { cover: -1., height: 9_999., thickness: f32::INFINITY, density: 0., wind: 50., swirl: -1., size: 1. };
     let sky = SkyParams { height: 0., density: f32::NAN, haze: -3., sunset: 9., sun_hours: 25., moon_days: 30.53, day_minutes: 1e9, clouds }.clamped();
     let default = SkyParams::default();
     assert_eq!(
@@ -383,7 +397,7 @@ mod tests {
         sun_hours: 1.,
         moon_days: sky.moon_days,
         day_minutes: 60.,
-        clouds: CloudParams { on: false, cover: 0., height: 400., thickness: 120., density: 0.1, wind: 40. },
+        clouds: CloudParams { cover: 0., height: 400., thickness: 120., density: 0.1, wind: 40., swirl: 0., size: 300. },
       }
     );
     assert!((sky.moon_days - 1.).abs() < 1e-3);

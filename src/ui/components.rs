@@ -195,26 +195,6 @@ pub fn button(label: impl Into<String>, on_click: impl FnMut(Event) + 'static) -
   }
 }
 
-/// Frosted-glass action button labelled `on_label` while `is_on()` is true and
-/// `off_label` otherwise. Both labels share one grid cell, the other one
-/// invisible, so the button keeps the wider label's width when it switches.
-pub fn two_state_button(
-  off_label: &str,
-  on_label: &str,
-  is_on: impl Fn() -> bool + 'static,
-  on_click: impl FnMut(Event) + 'static,
-) -> Element {
-  let is_on = Rc::new(is_on);
-  let (show_on, show_off) = (is_on.clone(), is_on);
-  let (off_label, on_label) = (off_label.to_owned(), on_label.to_owned());
-  html! {
-    button type="button" class="grid" @click={ on_click } {
-      span class="[grid-area:1/1]" class:invisible={ move || show_off() } { { off_label } }
-      span class="[grid-area:1/1]" class:invisible={ move || !show_on() } { { on_label } }
-    }
-  }
-}
-
 /// Frosted-glass external link styled identically to [`button`] (via `.button`),
 /// opening in a new tab with `rel="noopener"`.
 pub fn link_button(label: impl Into<String>, href: &str) -> Element {
@@ -246,28 +226,48 @@ pub fn toggle<T: Copy + PartialEq + 'static>(
 ) -> Element {
   let selected = Rc::new(selected);
   let on_change = Rc::new(on_change);
-  let segment = |&(label, value): &(&str, T)| {
-    let is_on = {
+  let segments: Vec<Element> = options
+    .iter()
+    .map(|&(label, value)| {
       let selected = selected.clone();
-      move || selected() == value
-    };
-    let (active, inactive, pressed) = (is_on.clone(), is_on.clone(), is_on);
-    let on_change = on_change.clone();
-    let label = label.to_owned();
-    html! {
-      button
-        type="button"
-        class="rounded-[4px] border px-2.5 py-1.5 text-xs font-semibold leading-none backdrop-blur-none transition-colors active:translate-y-0"
-        class:"border-white/25 bg-white/25 text-white shadow-sm hover:bg-white/30"={ move || active() }
-        class:"border-transparent bg-transparent text-white/65 hover:bg-white/10 hover:text-white/90"={ move || !inactive() }
-        aria-pressed={ move || if pressed() { "true" } else { "false" } }
-        @click={ move |_| on_change(value) }
-      {
-        { label }
-      }
-    }
-  };
-  let segments: Vec<Element> = options.iter().map(segment).collect();
+      let on_change = on_change.clone();
+      segment(html! { span { { label } } }, move || selected() == value, move |_| on_change(value))
+    })
+    .collect();
+  toggle_group(aria_label, segments)
+}
+
+/// A switch for one of [`toggle_buttons`]: labelled `off_label`, or
+/// `on_label` and pressed while `is_on()`.
+pub struct ToggleButton {
+  pub off_label: &'static str,
+  pub on_label: &'static str,
+  pub is_on: Rc<dyn Fn() -> bool>,
+  pub on_click: Box<dyn FnMut(Event)>,
+}
+
+/// Buttons that each switch something on and off, framed as one [`toggle`]
+/// group. Both labels share one grid cell, the other one invisible, so a
+/// button keeps the wider label's width when it switches.
+pub fn toggle_buttons(aria_label: &str, buttons: Vec<ToggleButton>) -> Element {
+  let segments: Vec<Element> = buttons
+    .into_iter()
+    .map(|b| {
+      let (show_on, show_off, pressed) = (b.is_on.clone(), b.is_on.clone(), b.is_on);
+      let label = html! {
+        span class="grid" {
+          span class="[grid-area:1/1]" class:invisible={ move || show_off() } { { b.off_label } }
+          span class="[grid-area:1/1]" class:invisible={ move || !show_on() } { { b.on_label } }
+        }
+      };
+      segment(label, move || pressed(), b.on_click)
+    })
+    .collect();
+  toggle_group(aria_label, segments)
+}
+
+/// The frame of a [`toggle`]: its segments side by side, equally wide.
+fn toggle_group(aria_label: &str, segments: Vec<Element>) -> Element {
   html! {
     div
       role="group"
@@ -275,6 +275,24 @@ pub fn toggle<T: Copy + PartialEq + 'static>(
       class="grid auto-cols-fr grid-flow-col gap-1 rounded-[var(--radius-ui)] border border-white/15 bg-black/25 p-0.5"
     {
       { segments }
+    }
+  }
+}
+
+/// One button of a [`toggle`], lit and `aria-pressed` while `is_on()`.
+fn segment(label: Element, is_on: impl Fn() -> bool + 'static, on_click: impl FnMut(Event) + 'static) -> Element {
+  let is_on = Rc::new(is_on);
+  let (active, inactive, pressed) = (is_on.clone(), is_on.clone(), is_on);
+  html! {
+    button
+      type="button"
+      class="rounded-[4px] border px-2.5 py-1.5 text-xs font-semibold leading-none backdrop-blur-none transition-colors active:translate-y-0"
+      class:"border-white/25 bg-white/25 text-white shadow-sm hover:bg-white/30"={ move || active() }
+      class:"border-transparent bg-transparent text-white/65 hover:bg-white/10 hover:text-white/90"={ move || !inactive() }
+      aria-pressed={ move || if pressed() { "true" } else { "false" } }
+      @click={ on_click }
+    {
+      { label }
     }
   }
 }

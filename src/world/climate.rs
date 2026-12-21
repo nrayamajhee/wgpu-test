@@ -143,6 +143,11 @@ impl Climate {
   const HUMIDITY: (f32, f32) = (0.08, 0.7);
   /// Most of the time a place is clouded over: Earth's cloudiest are near 80 %.
   const MOST_COVER: f32 = 0.8;
+  /// The polar highs: from this latitude (radians, 65°) to the pole, air sinks
+  /// and dries, as over the desert belts, until the clouds are this much less
+  /// usual. Cold air counts as humid (it can't evaporate much), so without
+  /// this the poles would be about as cloudy as anywhere.
+  const POLAR_HIGH: (f32, f32) = (1.134, 0.6);
   /// Temperatures (°C) over which towers take over from flat layers.
   const TOWERS: (f32, f32) = (12., 26.);
   /// Temperature (°C) of air whose clouds hold as much water as the Density
@@ -225,7 +230,10 @@ impl Climate {
     let here = self.at_sea_level(direction);
     let humidity = here.precipitation / (here.precipitation + Self::evaporation(here.temperature));
     let (dry, wet) = Self::HUMIDITY;
-    let cover = Self::MOST_COVER * smooth_step((humidity - dry) / (wet - dry));
+    let latitude = direction.dot(&self.axis).abs().min(1.).asin();
+    let (from, drier) = Self::POLAR_HIGH;
+    let sinking = 1. - drier * smooth_step((latitude - from) / (std::f32::consts::FRAC_PI_2 - from));
+    let cover = Self::MOST_COVER * smooth_step((humidity - dry) / (wet - dry)) * sinking;
     let (cool, warm) = Self::TOWERS;
     let towers = smooth_step((here.temperature - cool) / (warm - cool)) * smooth_step((humidity - 0.3) / 0.3);
     let water = (Self::WATER_PER_DEGREE * (here.temperature - Self::MILD)).exp().clamp(Self::LEAST_WATER, Self::MOST_WATER);
@@ -396,8 +404,11 @@ mod tests {
   fn clouds_follow_the_rain_and_the_warmth() {
     let [equator, desert, temperate, pole] = [0., 25., 50., 85.].map(clouds_around);
     println!("{equator:?} {desert:?} {temperate:?} {pole:?}");
-    // On Earth: about 65 %, 30 % or less, 70 % and 60 %.
-    assert!(equator.cover > 0.5 && temperate.cover > 0.5 && pole.cover > 0.35, "cloudy where it's wet or cold");
+    // On Earth: about 65 %, 30 % or less and 70 %; at the poles, under the
+    // sinking air of the polar highs, from about half (the Arctic) to much
+    // less (inland Antarctica).
+    assert!(equator.cover > 0.5 && temperate.cover > 0.5, "cloudy where it's wet");
+    assert!(pole.cover > 0.1 && pole.cover < 0.35, "the polar highs are fairly clear: {pole:?}");
     assert!(desert.cover < 0.2, "the desert belts are nearly clear: {desert:?}");
     assert!(equator.towers > 0.6, "towers over the wet tropics: {equator:?}");
     assert!(temperate.towers < 0.15 && pole.towers < 0.05, "flat layers where it's cool");

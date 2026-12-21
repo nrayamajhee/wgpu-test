@@ -635,10 +635,8 @@ fn run_loop(
             // hidden); behind the menu, the current world renders in full.
             let creating = app_state.mode() == AppMode::Create;
             // A climate map covers the sea too, so the water hides while it's up.
-            let view = if app_state.viewing(BuilderTab::Planet) && world_gen.show_plates_debug() {
-              GroundView::Plates
-            } else if app_state.viewing(BuilderTab::Biomes) {
-              world_gen.climate_map()
+            let view = if app_state.generating() {
+              world_gen.ground_view(app_state.viewing(BuilderTab::Lod))
             } else {
               GroundView::Biomes
             };
@@ -849,9 +847,11 @@ fn run_loop(
       let dt = frame_dt.clamp(0., MAX_FRAME_DT);
       clear_around += (wanted - clear_around) * (1. - (-dt / 0.5).exp());
       // The builder can hide them, as it can the water.
-      // A climate map on the Biomes tab is shown without them.
-      let map_up = app_state.viewing(BuilderTab::Biomes) && world_gen.climate_map() != GroundView::Biomes;
-      let hidden = app_state.mode() == AppMode::Create && (world_gen.hide_clouds() || map_up);
+      // A climate map is shown without them.
+      let in_lod = app_state.viewing(BuilderTab::Lod);
+      let map_up = app_state.generating()
+        && matches!(world_gen.ground_view(in_lod), GroundView::Temperature | GroundView::Rain | GroundView::Clouds);
+      let hidden = app_state.mode() == AppMode::Create && (world_gen.hide_clouds(in_lod) || map_up);
       r.set_clouds(sky.cloud_layer().filter(|_| !hidden), clear_around);
       // The wind stops with the game.
       let stopped = matches!(&*phase, WorldPhase::Playing { launch: None, .. })

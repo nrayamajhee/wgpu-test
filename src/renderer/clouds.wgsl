@@ -13,8 +13,8 @@ struct Clouds {
   phase_a: vec4<f32>,    // x: wind run from the middle of the phase (m), y: weight, z: seed
   phase_b: vec4<f32>,
   drift: vec4<f32>,      // quaternion from the planet's frame to the shapes' noise
-  moon: vec4<f32>,       // xyz: toward the moon (world)
-  moon_light: vec4<f32>, // rgb: moonlight, as the sun's `sun_light`
+  moon: vec4<f32>,       // xyz: toward the moon (world), w: how much the weather swirls (0: not at all)
+  moon_light: vec4<f32>, // rgb: moonlight, as the sun's `sun_light`, w: the weather's size (m)
   view: vec4<f32>,       // x: frame, y: clear around the camera (m), z: first face to update, w: 1 = history
   before: mat4x4<f32>,   // from now (relative to the centre) to where it was on screen last frame
 };
@@ -51,8 +51,8 @@ struct Clouds {
 // pattern is a share of the time: anywhere it's below the usual cover just as
 // often as that is. Must match `weather` in src/renderer/clouds.rs.
 
-// Wavelength (m) of the pattern's largest swirls, and of its octaves.
-const WEATHER_WAVELENGTH: f32 = 3200.0;
+// The pattern's octaves. The wavelength of the largest, the size of weather
+// systems, is a setting: `clouds.moon_light.w`.
 const WEATHER_OCTAVES: u32 = 5u;
 const WEATHER_LACUNARITY: f32 = 2.03;
 const WEATHER_PERSISTENCE: f32 = 0.55;
@@ -63,13 +63,33 @@ const WEATHER_SPREAD: f32 = 0.2305;
 const WEATHER_LOGISTIC: f32 = 1.702;
 // Amount of cloud where the pattern meets the usual cover, and over what share
 // of the time it grows from nothing to as much as it gets.
-const WEATHER_EDGE: f32 = 0.35;
-const WEATHER_SOFT: f32 = 0.6;
-// Swirls: their wavelength (m), how far they twist the pattern (m), and how
-// fast they turn it, relative to the wind.
-const SWIRL_WAVELENGTH: f32 = 2600.0;
-const SWIRL_TWIST: f32 = 300.0;
-const SWIRL_SPEED: f32 = 0.35;
+const WEATHER_EDGE: f32 = 0.2;
+const WEATHER_SOFT: f32 = 0.5;
+// Swirls: the pattern flows along the contours of a noise in a few short steps,
+// which curls it into eddies. Their wavelength and how far each step moves it,
+// both relative to the weather's size, and how much further it goes with the
+// wind's run.
+const SWIRL_WAVELENGTH: f32 = 0.65;
+const SWIRL_STEPS: u32 = 3u;
+const SWIRL_TWIST: f32 = 0.08;
+const SWIRL_SPEED: f32 = 0.12;
+// The polar vortex: from where (sine of the latitude) to the pole, each ring
+// of latitude turns further, by up to this many radians, which winds the
+// pattern into spiral arms.
+const VORTEX_START: f32 = 0.55;
+const VORTEX_TWIST: f32 = 2.6;
+// Where the usual clouds are read: their edges wander through the same swirls
+// as the pattern (not moving), like the biomes' borders.
+const USUAL_SEED: u32 = 977u;
+// Cover above the usual nears all of the sky but never closes it.
+const MOST_COVER: f32 = 0.85;
+// The Cover setting acts unevenly, by a noise that stands still: in some places
+// it counts as up to this power of itself, in others as little as its inverse.
+// At 1 it does nothing anywhere. Its wavelength, relative to the weather's size,
+// and its spread over the sum of two octaves.
+const COVER_NOISE: f32 = 0.6;
+const COVER_NOISE_WAVELENGTH: f32 = 2.5;
+const COVER_NOISE_SPREAD: f32 = 0.25;
 // Top of flat clouds, as a share of the layer.
 const FLAT_TOP: f32 = 0.35;
 
@@ -99,6 +119,28 @@ fn cube_direction(face: u32, at: vec2<u32>, size: vec2<u32>) -> vec3<f32> {
   return normalize(d);
 }
 
+// `direction` carried along the swirls: a few steps along the contours of a
+// noise, which keep the pattern's area (it flows without bunching up) and
+// curl it into eddies, then the polar vortex. All of it scales with the
+// setting `clouds.moon.w`; at 0 there's none.
+fn swirled(direction: vec3<f32>, seed: u32, twist_m: f32) -> vec3<f32> {
+  let amount = clouds.moon.w;
+  if amount <= 0.0 { return direction; }
+  let twist = twist_m * amount;
+  let radius = ground_radius();
+  let wavelength = SWIRL_WAVELENGTH * clouds.moon_light.w;
+  var p = direction;
+  for (var i = 0u; i < SWIRL_STEPS; i++) {
+    let big = gradient_noise_d(p * radius / wavelength, seed * 7u + 101u).yzw;
+    let small = gradient_noise_d(p * radius / (0.4 * wavelength), seed * 7u + 102u).yzw;
+    p = normalize(p - cross(p, big + 0.5 * small) * twist / radius);
+  }
+  let axis = clouds.axis.xyz;
+  let s = dot(p, axis);
+  let vortex = smoothstep(VORTEX_START, 1.0, abs(s));
+  return turn_about(p, axis, sign(s) * VORTEX_TWIST * amount * vortex * vortex);
+}
+
 // One phase of the moving pattern in `direction`, with a spread of about 1.
 // The wind blows west near the equator (trade winds) and east further out
 // (westerlies): the pattern is taken from upwind of here.
@@ -108,15 +150,14 @@ fn weather_pattern(direction: vec3<f32>, phase: vec4<f32>) -> f32 {
   let run = phase.x;
   let seed = u32(phase.z);
   let s = dot(direction, axis);
-  var upwind = turn_about(direction, axis, (4.0 * s * s - 1.0) * run / radius);
-  let swirl = gradient_noise_d(direction * radius / SWIRL_WAVELENGTH, seed * 7u + 101u);
-  upwind -= cross(direction, swirl.yzw) * (SWIRL_TWIST + SWIRL_SPEED * run) / radius;
-  upwind = normalize(upwind) * radius / WEATHER_WAVELENGTH;
+  let upwind = turn_about(direction, axis, (4.0 * s * s - 1.0) * run / radius);
+  let size = clouds.moon_light.w;
+  var x = swirled(upwind, seed, SWIRL_TWIST * size + SWIRL_SPEED * run / f32(SWIRL_STEPS)) * radius / size;
   var sum = 0.0;
   var amplitude = 1.0;
   for (var o = 0u; o < WEATHER_OCTAVES; o++) {
-    sum += gradient_noise_d(upwind, seed * 7u + o).x * amplitude;
-    upwind *= WEATHER_LACUNARITY;
+    sum += gradient_noise_d(x, seed * 7u + o).x * amplitude;
+    x *= WEATHER_LACUNARITY;
     amplitude *= WEATHER_PERSISTENCE;
   }
   return sum / WEATHER_SPREAD;
@@ -130,8 +171,14 @@ fn weather(@builtin(global_invocation_id) id: vec3<u32>) {
   if any(id.xy >= size) { return; }
   let face = id.z + u32(clouds.view.z);
   let direction = cube_direction(face, id.xy, size);
-  let usual = textureSampleLevel(usual_clouds, lut_sampler, direction, 0.0);
-  let cover = min(usual.r * clouds.axis.w, 1.0);
+  let usual = textureSampleLevel(usual_clouds, lut_sampler, swirled(direction, USUAL_SEED, SWIRL_TWIST * clouds.moon_light.w), 0.0);
+  // The setting, more here and less there.
+  let x = direction * ground_radius() / (COVER_NOISE_WAVELENGTH * clouds.moon_light.w);
+  let uneven = (gradient_noise_d(x, 61u).x + 0.5 * gradient_noise_d(2.03 * x, 62u).x) / COVER_NOISE_SPREAD;
+  let setting = pow(max(clouds.axis.w, 1e-4), max(1.0 + COVER_NOISE * clamp(uneven, -1.5, 1.5), 0.1));
+  // Up to the usual cover as it is; past it, toward [`MOST_COVER`].
+  let more = max(setting - 1.0, 0.0);
+  let cover = mix(min(usual.r * setting, usual.r), MOST_COVER, (1.0 - exp(-3.0 * more)) * sqrt(usual.r / MOST_COVER));
   let a = clouds.phase_a;
   let b = clouds.phase_b;
   var pattern = 0.0;
@@ -152,26 +199,38 @@ const SHAPE_TILE: f32 = 640.0;
 const DETAIL_TILE: f32 = 90.0;
 // How much the detail wears away of the edges.
 const DETAIL: f32 = 0.3;
+// From how far up a cloud (a share of its height) less and less of the sky is
+// cloud, and how much thinner its top is than its base.
+const TAPER_FROM: f32 = 0.25;
+const TOP_THINNING: f32 = 0.7;
 
 // Cloud at `q` (the planet's own frame), 0 to 1, from the weather and the shapes,
-// worn by the detail if `detail`. `lod`: how blurry the noise may be.
-fn cloud_density(q: vec3<f32>, lod: f32, detail: bool) -> f32 {
+// worn by the detail as much as `detail` (0 to 1). `lod`: how blurry the noise may be.
+fn cloud_density(q: vec3<f32>, lod: f32, detail: f32) -> f32 {
   let r = length(q);
   let h = (r - clouds.layer.x) * clouds.layer.z;
   if h <= 0.0 || h >= 1.0 { return 0.0; }
   let here = textureSampleLevel(weather_map, lut_sampler, q / r, 0.0).rgb;
   if here.r < 0.01 { return 0.0; }
-  // Flat bases, rounded tops.
-  let profile = smoothstep(0.0, 0.07, h) * (1.0 - smoothstep(here.g * 0.5, here.g, h));
-  if profile <= 0.0 { return 0.0; }
+  // How far up this place's clouds it is: 0 at the base, 1 at their top.
+  let rise = h / max(here.g, 0.05);
+  if rise >= 1.0 { return 0.0; }
+  // Flat bases. Higher up, less and less of the sky is cloud, so only the
+  // shapes' strongest billows reach the top: tops are rounded and uneven
+  // instead of all ending at one height.
+  let covered = here.r * smoothstep(0.0, 0.07, h) * (1.0 - smoothstep(TAPER_FROM, 1.0, rise));
+  if covered <= 0.0 { return 0.0; }
   let n = turn_by(clouds.drift, q);
   let shape = textureSampleLevel(shape_noise, noise_sampler, n / SHAPE_TILE, lod).r;
-  var d = saturate((shape * profile - (1.0 - here.r)) / here.r);
+  var d = saturate((shape - (1.0 - covered)) / covered);
   if d <= 0.0 { return 0.0; }
-  if detail {
+  // And thinner toward the top, so that even dense clouds fade there rather
+  // than end in a flat lid.
+  d *= 1.0 - TOP_THINNING * rise * rise;
+  if detail > 0.0 {
     let fine = textureSampleLevel(detail_noise, noise_sampler, n / DETAIL_TILE, lod * 0.5).r;
     // Wisps at the base, billows higher up.
-    let wear = mix(fine, 1.0 - fine, saturate(h * 6.0)) * DETAIL;
+    let wear = mix(fine, 1.0 - fine, saturate(h * 6.0)) * DETAIL * detail;
     d = saturate((d - wear) / (1.0 - wear));
   }
   // Cold air holds little water: its clouds are thinner.
@@ -202,7 +261,7 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
   var depth = 0.0;
   for (var i = 0u; i < STEPS; i++) {
     let t = start + span * (f32(i) + 0.5) / f32(STEPS);
-    depth += cloud_density(p + toward * t, 1.0, false);
+    depth += cloud_density(p + toward * t, 1.0, 0.0);
   }
   let clear = exp(-depth * span / f32(STEPS) * clouds.layer.w);
   textureStore(shade_out, id.xy, face, vec4(clear, 0.0, 0.0, 1.0));
@@ -264,13 +323,13 @@ fn luminance(c: vec3<f32>) -> f32 {
 }
 
 // Cloud between `q` and the light toward `toward` (optical depth).
-fn toward_light(q: vec3<f32>, toward: vec3<f32>, lod: f32, steps: u32) -> f32 {
+fn toward_light(q: vec3<f32>, toward: vec3<f32>, lod: f32, steps: u32, detail: f32) -> f32 {
   var depth = 0.0;
   var t = 0.0;
   // Fewer steps reach as far.
   var step = LIGHT_STEP * select(1.0, 3.0, steps < LIGHT_STEPS);
   for (var k = 0u; k < steps; k++) {
-    depth += cloud_density(q + toward * (t + 0.5 * step), lod + f32(k) * 0.5, k < 2u) * step;
+    depth += cloud_density(q + toward * (t + 0.5 * step), lod + f32(k) * 0.5, select(0.0, detail, k < 2u)) * step;
     t += step;
     step *= LIGHT_GROWTH;
   }
@@ -352,7 +411,9 @@ fn march_ray(p: vec3<f32>, d: vec3<f32>, limit: f32, pixel: vec2<f32>, noise: f3
   let e = unturned(d);
   let ideal = max(STEP, STEP_PER_DISTANCE * (a.x + 0.5 * total));
   let fewest = mix(MIN_STEPS, FAR_STEPS, smoothstep(FAR, 3.0 * FAR, a.x));
-  let steps = clamp(ceil(total / ideal), fewest, MAX_STEPS);
+  // Not a whole number: rounded, the count would jump along circles around the
+  // point under the camera, and so would the clouds. The last step is short.
+  let steps = clamp(total / ideal, fewest, MAX_STEPS);
   // From inside the layer, steps start short and lengthen.
   let curve = select(1.0, 2.0, a.x <= 0.0 && la > 0.0);
   let pixel_angle = 4.0 * length(atmosphere.up.xyz) / atmosphere.up.w;
@@ -363,7 +424,7 @@ fn march_ray(p: vec3<f32>, d: vec3<f32>, limit: f32, pixel: vec2<f32>, noise: f3
   var weight_sum = 0.0;
   var before = 0.0;
   for (var i = 0.0; i < steps; i += 1.0) {
-    let after = pow((i + 1.0) / steps, curve);
+    let after = pow(min((i + 1.0) / steps, 1.0), curve);
     let u = total * mix(before, after, noise);
     let dt = total * (after - before);
     before = after;
@@ -371,14 +432,18 @@ fn march_ray(p: vec3<f32>, d: vec3<f32>, limit: f32, pixel: vec2<f32>, noise: f3
     var density = 0.0;
     let x = q + e * t;
     let lod = log2(max(t * pixel_angle / (SHAPE_TILE / 128.0), 1.0));
-    let near = t < FAR;
-    density = cloud_density(x, lod, near);
+    // Detail fades out toward FAR, and the light's steps thin out about
+    // there, at a distance that differs from pixel to pixel: either one
+    // switching at once would draw a circle around the camera.
+    let detail = 1.0 - smoothstep(0.5 * FAR, FAR, t);
+    let near = t < FAR * (0.6 + 0.8 * noise);
+    density = cloud_density(x, lod, detail);
     if clear_around > 0.0 {
       density *= smoothstep(0.5 * clear_around, clear_around, t);
     }
     if density > 0.0 {
       let extinction = density * clouds.layer.w;
-      let depth = toward_light(x, toward, lod, select(FAR_LIGHT_STEPS, LIGHT_STEPS, near));
+      let depth = toward_light(x, toward, lod, select(FAR_LIGHT_STEPS, LIGHT_STEPS, near), detail);
       var direct = 0.0;
       var strength = 1.0;
       var reach = 1.0;
