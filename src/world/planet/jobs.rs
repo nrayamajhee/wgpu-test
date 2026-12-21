@@ -21,7 +21,10 @@
 use std::rc::Rc;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::{LeafJob, NoiseParams, PackedLeaf, SamplerSpec};
+use super::{
+  grass::{GrassJob, GrassTile},
+  LeafJob, NoiseParams, PackedLeaf, SamplerSpec,
+};
 
 #[cfg(target_arch = "wasm32")]
 pub use wasm::run_leaf_worker;
@@ -66,6 +69,10 @@ impl LeafWorkers {
   pub(super) fn drain(&self) -> Vec<(u32, u64, Option<PackedLeaf>)> {
     Vec::new()
   }
+  pub(super) fn send_grass(&self, _tag: u32, _key: u64, _priority: f32, _job: &GrassJob) {}
+  pub(super) fn drain_grass(&self) -> Vec<(u32, u64, Option<GrassTile>)> {
+    Vec::new()
+  }
 }
 
 /// Entry point of the `leaf-worker` binary (nothing to do off wasm).
@@ -84,8 +91,9 @@ mod wasm {
   use web_sys::{DedicatedWorkerGlobalScope, Event, MessageChannel, MessageEvent, MessagePort, Worker};
 
   use super::super::{
-    albedo_pixels, color_map, LeafCollider, LeafJob, NoiseParams, PackedLeaf, Planet, SamplerSpec, TerrainSampler,
-    WaterSampler,
+    albedo_pixels, color_map,
+    grass::{self, GrassJob, GrassTile},
+    LeafCollider, LeafJob, NoiseParams, PackedLeaf, Planet, SamplerSpec, TerrainSampler, WaterSampler,
   };
   use super::PER_WORKER;
   use crate::renderer::{Floats, Indices};
@@ -99,6 +107,8 @@ mod wasm {
   type Results = Rc<RefCell<Vec<(u32, u64, Option<PackedLeaf>)>>>;
 
   type Strips = Rc<RefCell<Vec<(u32, u32, Vec<u8>)>>>;
+
+  type GrassResults = Rc<RefCell<Vec<(u32, u64, Option<GrassTile>)>>>;
 
   /// One worker and its bookkeeping.
   struct Slot {
@@ -130,6 +140,8 @@ mod wasm {
     albedo: Rc<RefCell<HashMap<u32, Vec<u8>>>>,
     /// Painted strips of the color map: `(tag, strip, pixels)`.
     colors: Strips,
+    /// Scattered grass tiles: `(tag, key, tile)`, the tile `None` if dropped.
+    grass: GrassResults,
     _handlers: Vec<Closure<dyn FnMut(MessageEvent)>>,
     _error_handlers: Vec<Closure<dyn FnMut(Event)>>,
   }
@@ -172,6 +184,7 @@ mod wasm {
       let results: Results = Rc::default();
       let albedo: Rc<RefCell<HashMap<u32, Vec<u8>>>> = Rc::default();
       let colors: Strips = Rc::default();
+      let grass: GrassResults = Rc::default();
       let (mut slots, mut handlers, mut error_handlers) = (Vec::new(), Vec::new(), Vec::new());
       let url = worker_url();
       for _ in 0..count {
@@ -185,7 +198,7 @@ mod wasm {
           backlog: RefCell::default(),
           in_flight: RefCell::default(),
         });
-        let (s, r, a, c) = (slot.clone(), results.clone(), albedo.clone(), colors.clone());
+        let (s, r, a, c, g) = (slot.clone(), results.clone(), albedo.clone(), colors.clone(), grass.clone());
         let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
           let msg = e.data();
           let tag = get(&msg, "tag").as_f64().unwrap_or(0.) as u32;
@@ -214,19 +227,36 @@ mod wasm {
               let pixels = get(&msg, "pixels").unchecked_into::<Uint8Array>().to_vec();
               c.borrow_mut().push((tag, key as u32, pixels));
             }
+            Some("grass") => {
+              s.in_flight.borrow_mut().remove(&(tag, key));
+              let origin = get(&msg, "o").unchecked_into::<Float64Array>().to_vec();
+              let tile = GrassTile {
+                instances: Floats::Js(get(&msg, "g").unchecked_into::<Float32Array>()),
+                origin: [origin[0], origin[1], origin[2]],
+              };
+              g.borrow_mut().push((tag, key, Some(tile)));
+            }
+            Some("grass-dropped") => {
+              s.in_flight.borrow_mut().remove(&(tag, key));
+              g.borrow_mut().push((tag, key, None));
+            }
             _ => {}
           }
         });
         slot.worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
         // A worker that fails gives its unanswered jobs back (as dropped), so
         // they're requested again elsewhere or built inline.
-        let (s, r) = (slot.clone(), results.clone());
+        let (s, r, g) = (slot.clone(), results.clone(), grass.clone());
         let on_error = Closure::<dyn FnMut(Event)>::new(move |_e: Event| {
           gloo_console::error!("leaf worker failed; building its patches elsewhere");
           s.dead.set(true);
           s.backlog.borrow_mut().clear();
           for (tag, key) in s.in_flight.take() {
-            r.borrow_mut().push((tag, key, None));
+            if key & grass::KEY_BIT != 0 {
+              g.borrow_mut().push((tag, key, None));
+            } else {
+              r.borrow_mut().push((tag, key, None));
+            }
           }
         });
         slot.worker.set_onerror(Some(on_error.as_ref().unchecked_ref()));
@@ -239,6 +269,7 @@ mod wasm {
         results,
         albedo,
         colors,
+        grass,
         _handlers: handlers,
         _error_handlers: error_handlers,
       })
@@ -363,6 +394,32 @@ mod wasm {
     pub(in super::super) fn drain(&self) -> Vec<(u32, u64, Option<PackedLeaf>)> {
       self.results.take()
     }
+
+    /// Sends a grass tile to scatter on the land of `tag` to the least busy
+    /// live worker; `key` has [`grass::KEY_BIT`] set.
+    pub(in super::super) fn send_grass(&self, tag: u32, key: u64, priority: f32, job: &GrassJob) {
+      let Some(s) = self.least_busy() else {
+        self.grass.borrow_mut().push((tag, key, None));
+        return;
+      };
+      let Ok(json) = serde_json::to_string(job) else {
+        return;
+      };
+      let msg = Object::new();
+      set(&msg, "kind", &"grass".into());
+      set(&msg, "tag", &(tag as f64).into());
+      set(&msg, "key", &(key as f64).into());
+      set(&msg, "priority", &(priority as f64).into());
+      set(&msg, "job", &json.as_str().into());
+      s.in_flight.borrow_mut().insert((tag, key));
+      s.post(msg.into());
+    }
+
+    /// Grass tiles received since the last call: `(tag, key, tile)`, the tile
+    /// `None` for a dropped job.
+    pub(in super::super) fn drain_grass(&self) -> Vec<(u32, u64, Option<GrassTile>)> {
+      self.grass.take()
+    }
   }
 
   /// A layer's sampler, as a worker holds it.
@@ -377,6 +434,7 @@ mod wasm {
   #[allow(dead_code)]
   enum Task {
     Leaf { slot: usize, tag: u32, key: f64, priority: f32, job: LeafJob },
+    Grass { tag: u32, key: f64, priority: f32, job: GrassJob },
     Albedo { id: f64, size: u32, noise: NoiseParams, strength: f32 },
     Colors { tag: u32, strip: u32 },
   }
@@ -387,7 +445,7 @@ mod wasm {
     #[allow(dead_code)]
     fn priority(&self) -> f32 {
       match self {
-        Self::Leaf { priority, .. } => *priority,
+        Self::Leaf { priority, .. } | Self::Grass { priority, .. } => *priority,
         Self::Albedo { .. } => f32::NEG_INFINITY,
         // The clouds are quick, and wait for nothing.
         Self::Colors { strip, .. } if *strip == color_map::CLOUDS => f32::NEG_INFINITY,
@@ -445,6 +503,23 @@ mod wasm {
             }
           }
         }
+        Some(Task::Grass { tag, key, job, .. }) => match &self.samplers.borrow()[0] {
+          Some((current, Sampler::Land(land))) if *current == tag => {
+            let tile = grass::scatter(&job, land);
+            let reply = reply("grass", tag, key);
+            let transfer = Array::new();
+            if let Floats::Rust(v) = &tile.instances {
+              let array = Float32Array::from(&v[..]);
+              transfer.push(&array.buffer());
+              set(&reply, "g", &array);
+            }
+            set(&reply, "o", &Float64Array::from(&tile.origin[..]));
+            let _ = self.out.post_message_with_transfer(&reply, &transfer);
+          }
+          _ => {
+            let _ = self.out.post_message(&reply("grass-dropped", tag, key));
+          }
+        },
         Some(Task::Albedo { id, size, noise, strength }) => {
           let pixels = Uint8Array::from(&albedo_pixels(size, &noise, strength)[..]);
           let msg = Object::new();
@@ -498,13 +573,17 @@ mod wasm {
           let mut dropped = Vec::new();
           self.queue.borrow_mut().retain(|task| match task {
             Task::Leaf { slot: s, tag: t, key, .. } if *s == slot && *t != tag => {
-              dropped.push((*t, *key));
+              dropped.push(("dropped", *t, *key));
+              false
+            }
+            Task::Grass { tag: t, key, .. } if slot == 0 && *t != tag => {
+              dropped.push(("grass-dropped", *t, *key));
               false
             }
             _ => true,
           });
-          for (t, key) in dropped {
-            let _ = self.out.post_message(&reply("dropped", t, key));
+          for (kind, t, key) in dropped {
+            let _ = self.out.post_message(&reply(kind, t, key));
           }
         }
         Some("job") => {
@@ -518,6 +597,20 @@ mod wasm {
             }
             Err(_) => {
               let _ = self.out.post_message(&reply("dropped", tag, key));
+            }
+          }
+        }
+        Some("grass") => {
+          let json = get(msg, "job").as_string().unwrap_or_default();
+          let key = get(msg, "key").as_f64().unwrap_or(0.);
+          let priority = get(msg, "priority").as_f64().unwrap_or(0.) as f32;
+          match serde_json::from_str::<GrassJob>(&json) {
+            Ok(job) => {
+              self.queue.borrow_mut().push(Task::Grass { tag, key, priority, job });
+              self.schedule();
+            }
+            Err(_) => {
+              let _ = self.out.post_message(&reply("grass-dropped", tag, key));
             }
           }
         }

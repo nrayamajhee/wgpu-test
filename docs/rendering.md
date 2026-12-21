@@ -25,10 +25,11 @@ else covered.
 
 Each frame first fills the [atmosphere's tables](atmosphere.md#tables-instead-of-rays),
 then renders the four [shadow maps](#shadows), one depth-only
-pass each, and near the ground the [contact shading](#contact-shading). The
-frame itself is one render pass in four steps:
+pass each, near the ground the [contact shading](#contact-shading), and the
+[grass](grass.md#drawing) culling. The frame itself is one render pass in four
+steps:
 
-1. Opaque meshes, then the skybox.
+1. Opaque meshes, then the skybox, then grass (three indirect draws).
 2. **Back faces** of double-sided transparent meshes.
 3. **Depth pre-pass:** the depth of the front faces of double-sided
    transparent meshes, with color writes off.

@@ -25,6 +25,7 @@ use crate::renderer::{
 use crate::scene::{Group, Scene};
 
 mod color_map;
+mod grass;
 mod jobs;
 mod lod;
 mod open_sea;
@@ -34,6 +35,7 @@ pub use jobs::run_leaf_worker;
 pub use lod::{LodOutlook, LodParams};
 pub use underfoot::Underfoot;
 use color_map::{ColorMap, Painted};
+use grass::GrassField;
 use jobs::LeafWorkers;
 use lod::LodRule;
 use open_sea::OpenSea;
@@ -224,6 +226,12 @@ impl Biomes {
   /// Names, in the order of [`Self::by_climate`].
   pub const CLIMATE_NAMES: [&'static str; 8] =
     ["Rainforest", "Savanna", "Desert", "Grassland", "Forest", "Taiga", "Tundra", "Snow"];
+  /// How thick grass grows in each, in the order of [`Self::by_climate`]:
+  /// carpets of it on grassland and savanna, tufts under the trees of the
+  /// forests (the trees will have the rest), little in the desert, short and
+  /// sparse on the tundra, none in the snow. Bare rock, cliffs, beaches and
+  /// the seabed have none.
+  pub const GRASS: [f32; 8] = [0.45, 0.9, 0.04, 1.0, 0.5, 0.35, 0.4, 0.0];
   /// Where in that order the tundra and the snow are.
   const TUNDRA: usize = 6;
   const SNOW: usize = 7;
@@ -949,6 +957,12 @@ trait SurfaceSampler {
   /// steep the mesh is there (degrees).
   fn paint(&self, dir: Vector3<f32>, shape: (f32, f32), steepness: f32, spacing: f32) -> ([f32; 3], [f32; 2]);
 
+  /// [`Self::paint`], and how thick grass grows there (`0..=1`).
+  fn paint_with_grass(&self, dir: Vector3<f32>, shape: (f32, f32), steepness: f32, spacing: f32) -> ([f32; 3], [f32; 2], f32) {
+    let (color, pbr) = self.paint(dir, shape, steepness, spacing);
+    (color, pbr, 0.)
+  }
+
   /// [`Self::radius`], or near it when the exact one isn't worth the wait: good
   /// enough to place a patch by.
   fn rough_radius(&self, dir: Vector3<f32>) -> f32 {
@@ -1519,11 +1533,13 @@ struct TectonicField {
   trans_debug: f32,
 }
 
-/// A [`Finish`] as the shader takes it: linear RGB and `[roughness, metallic]`.
+/// A [`Finish`] as the shader takes it: linear RGB and `[roughness, metallic]`,
+/// and how thick the grass grows on it (`0..=1`, see [`Biomes::GRASS`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Surface {
   color: [f32; 3],
   pbr: [f32; 2],
+  grass: f32,
 }
 
 impl Surface {
@@ -1537,7 +1553,13 @@ impl Surface {
         if t.roughness_layered { finish.roughness } else { t.roughness }.clamp(0.04, 1.0),
         if t.metallic_layered { finish.metallic } else { t.metallic }.clamp(0.0, 1.0),
       ],
+      grass: 0.0,
     }
+  }
+
+  /// This with grass `grass` thick.
+  fn with_grass(self, grass: f32) -> Self {
+    Self { grass, ..self }
   }
 
   /// This with a `share` of `other` over it.
@@ -1546,6 +1568,7 @@ impl Surface {
     Surface {
       color: [0, 1, 2].map(|i| mix(self.color[i], other.color[i])),
       pbr: [0, 1].map(|i| mix(self.pbr[i], other.pbr[i])),
+      grass: mix(self.grass, other.grass),
     }
   }
 }
@@ -1576,9 +1599,10 @@ impl BiomeMap {
 
   fn new(t: &TerrainParams) -> Self {
     Self {
-      biomes: t.biomes.by_climate().map(|b| {
+      biomes: std::array::from_fn(|i| {
+        let b = t.biomes.by_climate()[i];
         let place = Conditions { temperature: b.temperature, precipitation: b.precipitation };
-        (place, Surface::new(&b.finish, t))
+        (place, Surface::new(&b.finish, t).with_grass(Biomes::GRASS[i]))
       }),
       // The way to the nearest grows while that to the next one shrinks.
       blend: (2.0 * Self::BLEND * t.band_transition).clamp(0.01, Self::WIDEST),
@@ -1602,7 +1626,7 @@ impl BiomeMap {
   /// The ground made of these `shares`, with `rock` in the place of that much of
   /// the tundra.
   fn surface(&self, shares: &[f32; Biomes::CLIMATE_NAMES.len()], rock: (Surface, f32)) -> Surface {
-    let mut mixed = Surface { color: [0.0; 3], pbr: [0.0; 2] };
+    let mut mixed = Surface { color: [0.0; 3], pbr: [0.0; 2], grass: 0.0 };
     let mut sharp_sum = [0.0; 2];
     for (i, (share, (_, surface))) in shares.iter().zip(&self.biomes).enumerate() {
       if *share <= 0.0 {
@@ -1612,6 +1636,7 @@ impl BiomeMap {
       for (sum, c) in mixed.color.iter_mut().zip(surface.color) {
         *sum += share * c;
       }
+      mixed.grass += share * surface.grass;
       for k in 0..2 {
         let sharp = if *share < 1.0 { share.powf(self.sharpness[k]) } else { 1.0 };
         mixed.pbr[k] += sharp * surface.pbr[k];
@@ -2395,22 +2420,34 @@ impl SurfaceSampler for TerrainSampler {
     ((ground.height * max_disp).max(1.0 - Planet::RADIUS), ground.ridge)
   }
 
-  fn paint(&self, dir: Vector3<f32>, (radius, ridge): (f32, f32), steepness: f32, spacing: f32) -> ([f32; 3], [f32; 2]) {
+  fn paint(&self, dir: Vector3<f32>, shape: (f32, f32), steepness: f32, spacing: f32) -> ([f32; 3], [f32; 2]) {
+    let (color, pbr, _) = self.paint_with_grass(dir, shape, steepness, spacing);
+    (color, pbr)
+  }
+
+  /// The maps of what makes the biomes have no grass.
+  fn paint_with_grass(
+    &self,
+    dir: Vector3<f32>,
+    (radius, ridge): (f32, f32),
+    steepness: f32,
+    spacing: f32,
+  ) -> ([f32; 3], [f32; 2], f32) {
     let max_disp = (Planet::RADIUS as f64 * self.amp) as f32;
     // Maps are matte, so glossy biome roughness does not wash their colors out.
     const MATTE: [f32; 2] = [0.92, 0.0];
     match self.view {
       GroundView::Biomes => {}
-      GroundView::Plates => return (self.debug_color_from_field(&self.eval_tectonic_field(dir)), MATTE),
+      GroundView::Plates => return (self.debug_color_from_field(&self.eval_tectonic_field(dir)), MATTE, 0.),
       GroundView::Temperature => {
         let altitude = Self::elevation_percent(radius, max_disp) / 100. * max_disp;
-        return (GroundView::temperature_color(self.climate.at(dir, altitude).temperature), MATTE);
+        return (GroundView::temperature_color(self.climate.at(dir, altitude).temperature), MATTE, 0.);
       }
-      GroundView::Rain => return (GroundView::rain_color(self.climate.at_sea_level(dir).precipitation), MATTE),
-      GroundView::Clouds => return (GroundView::cloud_color(self.climate.clouds(dir).cover), MATTE),
+      GroundView::Rain => return (GroundView::rain_color(self.climate.at_sea_level(dir).precipitation), MATTE, 0.),
+      GroundView::Clouds => return (GroundView::cloud_color(self.climate.clouds(dir).cover), MATTE, 0.),
     }
     let ground = self.ground(dir, Self::elevation_percent(radius, max_disp), steepness, ridge, spacing);
-    (ground.color, ground.pbr)
+    (ground.color, ground.pbr, ground.grass)
   }
 
   fn surroundings(&self, dir: Vector3<f32>, spacing: f32, ridge: f32) -> [f32; 4] {
@@ -2525,8 +2562,8 @@ impl WaterSampler {
   /// [`OpenSea::at`]): for water what [`TerrainSampler::ground`] is for land.
   fn water(&self, dir: Vector3<f32>, open: f32) -> Surface {
     // Water is no metal: the shader takes the second value as ripple strength.
-    let water = Surface { color: self.color, pbr: [1., Self::LAKE_RIPPLES + (1. - Self::LAKE_RIPPLES) * open] };
-    let ice = Surface { color: Self::ICE, pbr: [self.ice_roughness, water.pbr[1]] };
+    let water = Surface { color: self.color, pbr: [1., Self::LAKE_RIPPLES + (1. - Self::LAKE_RIPPLES) * open], grass: 0. };
+    let ice = Surface { color: Self::ICE, pbr: [self.ice_roughness, water.pbr[1]], grass: 0. };
     water.under(ice, self.land.sea_ice(dir))
   }
 
@@ -3521,6 +3558,9 @@ struct LeafData {
   colors: Vec<[f32; 3]>,
   /// Per-vertex `[roughness, metallic]` surface multipliers matching `geometry.vertices`.
   pbr: Vec<[f32; 2]>,
+  /// How thick grass grows at each surface vertex (not the skirts'): see
+  /// [`grass::scatter`].
+  grass: Vec<f32>,
   /// Per-vertex UVs matching `geometry.vertices` for tileable normal/albedo mapping.
   uvs: Vec<[f32; 2]>,
   /// Surface-only vertices for the Rapier `trimesh` collider.
@@ -4094,6 +4134,8 @@ pub struct Planet {
   lod: LodParams,
   /// Its colors as a small map, for the light the ground reflects.
   colors: ColorMap,
+  /// The grass around the eye.
+  grass: GrassField,
 }
 
 #[cfg(test)]
@@ -4221,6 +4263,7 @@ impl Planet {
       rotation: UnitQuaternion::identity(),
       lod,
       colors: ColorMap::default(),
+      grass: GrassField::new(),
     }
   }
 
@@ -4417,9 +4460,12 @@ impl Planet {
     focus_points: &[Vector3<f64>],
   ) {
     let local: Vec<Vector3<f32>> = focus_points.iter().map(|&p| self.to_planet_frame(p)).collect();
+    let eye = focus_points.first().map(|&p| self.rotation.inverse() * (p - Self::center()));
     let focus_points = local.as_slice();
+    let mut grass = Vec::new();
     // Hand finished worker builds to their layers.
     if let Some(workers) = self.terrain.builds.workers.clone() {
+      grass = workers.drain_grass();
       // Results for a replaced sampler (or an old planet) match neither tag.
       for (tag, key, data) in workers.drain() {
         if tag == self.terrain.tag {
@@ -4443,6 +4489,14 @@ impl Planet {
     self
       .water
       .update_with_budget(scene, renderer, focus_points, water_budget);
+    // Grass needs the land's patches no more than they need it: it's sampled
+    // apart, and goes to the workers once the patches have had their turn.
+    if let Some(eye) = eye {
+      renderer.set_grass_frame(Self::center(), self.rotation);
+      let workers = self.terrain.builds.workers.clone().filter(|w| w.alive());
+      let land = &self.terrain;
+      self.grass.update(eye, &land.roots, &land.sampler, land.tag, workers.as_deref(), grass, renderer);
+    }
     scene.refresh_queries();
   }
 
@@ -4622,6 +4676,7 @@ impl Planet {
     let mut shapes = Vec::with_capacity(surface_verts);
     let mut colors = Vec::with_capacity(surface_verts + extra_verts);
     let mut pbr = Vec::with_capacity(surface_verts + extra_verts);
+    let mut grass = Vec::with_capacity(surface_verts);
     let mut collider_vertices = Vec::with_capacity(surface_verts);
     let mut row_starts = Vec::with_capacity(n + 1);
 
@@ -4660,9 +4715,10 @@ impl Planet {
     for (((dir, shape), normal), tangent) in dirs.iter().zip(shapes).zip(&grid_normals).zip(&mut tangents) {
       *tangent = sampler.surroundings(*dir, spacing, shape.1);
       let steepness = dir.dot(&Vector3::from(*normal)).clamp(-1., 1.).acos().to_degrees();
-      let (color, surf) = sampler.paint(*dir, shape, steepness, spacing);
+      let (color, surf, thick) = sampler.paint_with_grass(*dir, shape, steepness, spacing);
       colors.push(color);
       pbr.push(surf);
+      grass.push(thick);
     }
     if smooth_normals {
       normals = grid_normals;
@@ -4733,6 +4789,7 @@ impl Planet {
       geometry,
       colors,
       pbr,
+      grass,
       uvs,
       collider_vertices,
       collider_indices,
@@ -6227,6 +6284,7 @@ mod lod_bench {
         },
         colors: d.colors.clone(),
         pbr: d.pbr.clone(),
+        grass: Vec::new(),
         uvs: d.uvs.clone(),
         collider_vertices: Vec::new(),
         collider_indices: Vec::new(),

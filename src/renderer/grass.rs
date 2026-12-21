@@ -1,0 +1,569 @@
+//! Grass, drawn as GPU instances: one per clump of blades that the planet's
+//! workers scattered (see `world::planet::grass`).
+//!
+//! - **Tiles.** Each scattered tile's clumps go into one slot of a big pool
+//!   ([`GRASS_TILE_CAPACITY`] clumps a slot), positioned from the tile's own
+//!   origin. Each frame, every slot in use gets that origin relative to the
+//!   eye (worked out in 64 bits), so the clumps never need to be moved.
+//! - **Culling** (`grass_cull.wgsl`, compute). Every clump is looked at every
+//!   frame: thinned with distance (the clumps of a tile are in a random order,
+//!   so this draws only the first so many, wider), left out if it's outside
+//!   the view, and sorted by distance into the three ways grass is drawn,
+//!   each counted into an indirect draw:
+//!
+//!   | Distance (m) | Drawn as                                            |
+//!   |--------------|-----------------------------------------------------|
+//!   | 0–12         | full clumps: 11 curved blades of 4 segments          |
+//!   | 12–35        | simple clumps: 5 wider blades of 2 segments           |
+//!   | 35–70        | crossed cards: 3 quads textured with many blades      |
+//!   | past 70      | nothing: the ground's own color carries the grass on |
+//!
+//!   Where one way gives way to the next moves at random by a few metres a
+//!   clump, so there's no line; the last clumps shrink into the ground.
+//! - **Look** (`grass.wgsl`). Blades bend in the wind (gusts rolling over the
+//!   land, each blade fluttering on its own) and away from the player. They take
+//!   the color of the ground they grow on, are lit like it (sun, sky, cloud
+//!   and cascaded shadows, the air in front) and let some sunlight through.
+//! - **Textures** (`grass_bake.wgsl`). A blade's color and normal map, and a
+//!   card of many blades for far off, baked once on the GPU at startup.
+
+use std::collections::HashMap;
+
+use nalgebra::{UnitQuaternion, Vector3};
+use wasm_bindgen::JsValue;
+use web_sys::{
+  gpu_buffer_usage, gpu_texture_usage, GpuAddressMode, GpuBindGroup, GpuBindGroupDescriptor, GpuBindGroupEntry,
+  GpuBuffer, GpuBufferBinding, GpuBufferDescriptor, GpuColorTargetState, GpuCommandEncoder, GpuCompareFunction,
+  GpuComputePipeline, GpuComputePipelineDescriptor, GpuCullMode, GpuDepthStencilState, GpuDevice, GpuFilterMode,
+  GpuFragmentState, GpuFrontFace, GpuIndexFormat, GpuMipmapFilterMode, GpuPrimitiveState, GpuPrimitiveTopology,
+  GpuProgrammableStage, GpuQueue, GpuRenderPassEncoder, GpuRenderPipeline, GpuRenderPipelineDescriptor,
+  GpuSampler, GpuSamplerDescriptor, GpuShaderModule, GpuShaderModuleDescriptor, GpuTextureDescriptor,
+  GpuTextureFormat, GpuTextureView, GpuTextureViewDescriptor, GpuTextureViewDimension, GpuVertexAttribute,
+  GpuVertexBufferLayout, GpuVertexFormat, GpuVertexState,
+};
+
+use super::atmosphere::with_atmosphere;
+use super::{as_bytes, EyeView, Floats, DEPTH_FORMAT};
+use crate::utils::iter_to_array;
+
+/// Floats per scattered clump: position (from its tile's origin), height,
+/// linear color, turn (radians).
+pub const GRASS_FLOATS: usize = 8;
+/// Most clumps in one tile.
+pub const GRASS_TILE_CAPACITY: usize = 512;
+/// Most tiles at once: a disc of 75 m is about 600.
+const MAX_TILES: usize = 1024;
+/// Where full clumps, simple clumps and cards end (m), and how far before
+/// the end the last shrink into the ground.
+const RANGES: [f32; 4] = [12., 35., 70., 12.];
+/// Thinning: from this distance (m) the share of clumps drawn falls as
+/// `(distance / it)^-power`, down to at least `least`.
+const THIN: [f32; 3] = [10., 1.1, 0.12];
+/// Clumps drawn each way at most.
+const CAPACITY: [u32; 3] = [32_768, 65_536, 65_536];
+/// How far (m) a blade's top leans over in a steady wind of 1.
+const WIND: f32 = 0.22;
+/// The places of clumps repeat over this (m), for what moves with the land.
+const PLACE_PERIOD: f64 = 1024.;
+/// Side of the baked textures (texels); must match `grass_bake.wgsl`.
+const TEXTURE_SIZE: u32 = 256;
+/// Floats per vertex of the clump meshes: position, normal, uv, extra.
+const VERTEX_FLOATS: usize = 10;
+/// Bytes of a clump as culled (`Shown` in `grass_cull.wgsl`).
+const SHOWN_BYTES: u64 = 32;
+
+/// A mesh within the shared vertex and index buffers.
+#[derive(Clone, Copy, Debug)]
+struct Part {
+  first_index: u32,
+  index_count: u32,
+  base_vertex: u32,
+}
+
+/// A tile's slot in the pool.
+struct Slot {
+  index: u32,
+  /// The tile's origin, from the planet's centre in the planet's frame.
+  origin: [f64; 3],
+  count: u32,
+}
+
+/// The grass renderer; see the module docs.
+pub struct Grass {
+  pool: GpuBuffer,
+  tiles: GpuBuffer,
+  uniform: GpuBuffer,
+  draws: GpuBuffer,
+  cull_pass: GpuComputePipeline,
+  clamp_pass: GpuComputePipeline,
+  cull_group: GpuBindGroup,
+  clamp_group: GpuBindGroup,
+  blades: GpuRenderPipeline,
+  cards: GpuRenderPipeline,
+  /// Group 1 of each way of drawing: its part of the culled clumps.
+  look_groups: [GpuBindGroup; 3],
+  /// Group 0 of `blades` and `cards`: the frame's, made by the renderer.
+  pub(super) frame_groups: Option<[GpuBindGroup; 2]>,
+  vertices: GpuBuffer,
+  indices: GpuBuffer,
+  parts: [Part; 3],
+  slots: HashMap<u64, Slot>,
+  free: Vec<u32>,
+  /// Slots ever used: the culling looks at these.
+  top: u32,
+  /// The planet's centre and rotation: tiles are in its frame.
+  center: Vector3<f64>,
+  rotation: UnitQuaternion<f64>,
+  /// Whether this frame culled anything to draw.
+  active: bool,
+}
+
+impl Grass {
+  pub fn new(device: &GpuDevice, format: GpuTextureFormat) -> Self {
+    let buffer = |size: u64, usage: u32| device.create_buffer(&GpuBufferDescriptor::new(size as f64, usage));
+    let storage = gpu_buffer_usage::STORAGE | gpu_buffer_usage::COPY_DST;
+    let pool = buffer((MAX_TILES * GRASS_TILE_CAPACITY * GRASS_FLOATS * 4) as u64, storage);
+    let tiles = buffer((MAX_TILES * 8 * 4) as u64, storage);
+    let uniform = buffer(UNIFORM_FLOATS as u64 * 4, gpu_buffer_usage::UNIFORM | gpu_buffer_usage::COPY_DST);
+    let draws = buffer(3 * 5 * 4, storage | gpu_buffer_usage::INDIRECT);
+    let shown_total: u32 = CAPACITY.iter().sum();
+    let shown = buffer(shown_total as u64 * SHOWN_BYTES, gpu_buffer_usage::STORAGE);
+
+    let module = |code: &str| device.create_shader_module(&GpuShaderModuleDescriptor::new(code));
+    let cull_module = module(concat!(include_str!("noise.wgsl"), include_str!("grass_cull.wgsl")));
+    let compute = |module: &GpuShaderModule, entry: &str| {
+      let mut stage = GpuProgrammableStage::new(module);
+      stage.entry_point(entry);
+      let mut descriptor = GpuComputePipelineDescriptor::new(&"auto".into(), &stage);
+      descriptor.label(&format!("Grass {entry} pipeline"));
+      device.create_compute_pipeline(&descriptor)
+    };
+    let cull_pass = compute(&cull_module, "cull_grass");
+    let clamp_pass = compute(&cull_module, "clamp_draws");
+    let group = |layout: &web_sys::GpuBindGroupLayout, entries: Vec<GpuBindGroupEntry>| {
+      device.create_bind_group(&GpuBindGroupDescriptor::new(&iter_to_array(entries.iter().map(JsValue::from)), layout))
+    };
+    let whole = |binding: u32, b: &GpuBuffer| GpuBindGroupEntry::new(binding, &GpuBufferBinding::new(b));
+    let cull_group = group(
+      &cull_pass.get_bind_group_layout(0),
+      vec![whole(0, &uniform), whole(1, &tiles), whole(2, &pool), whole(3, &draws), whole(4, &shown)],
+    );
+    let clamp_group = group(&clamp_pass.get_bind_group_layout(0), vec![whole(0, &uniform), whole(3, &draws)]);
+
+    let draw_module = module(concat!(with_atmosphere!("pbr.wgsl"), include_str!("grass.wgsl")));
+    let blades = Self::pipeline(device, &draw_module, "fs_blade", format);
+    let cards = Self::pipeline(device, &draw_module, "fs_card", format);
+
+    let (albedo, normals) = Self::bake(device);
+    let mut sampler = GpuSamplerDescriptor::new();
+    sampler
+      .address_mode_u(GpuAddressMode::ClampToEdge)
+      .address_mode_v(GpuAddressMode::ClampToEdge)
+      .mag_filter(GpuFilterMode::Linear)
+      .min_filter(GpuFilterMode::Linear)
+      .mipmap_filter(GpuMipmapFilterMode::Linear)
+      .max_anisotropy(4);
+    let sampler: GpuSampler = device.create_sampler_with_descriptor(&sampler);
+    let mut offset = 0u64;
+    let look_groups = [0, 1, 2].map(|look| {
+      let size = CAPACITY[look] as u64 * SHOWN_BYTES;
+      let mut part = GpuBufferBinding::new(&shown);
+      part.offset(offset as f64).size(size as f64);
+      offset += size;
+      let pipeline = if look == 2 { &cards } else { &blades };
+      group(
+        &pipeline.get_bind_group_layout(1),
+        vec![
+          GpuBindGroupEntry::new(20, &part),
+          whole(21, &uniform),
+          GpuBindGroupEntry::new(22, &albedo),
+          GpuBindGroupEntry::new(23, &normals),
+          GpuBindGroupEntry::new(24, &sampler),
+        ],
+      )
+    });
+
+    let (vertex_data, index_data, parts) = meshes();
+    let vertices = buffer((vertex_data.len() * 4) as u64, gpu_buffer_usage::VERTEX | gpu_buffer_usage::COPY_DST);
+    let indices = buffer((index_data.len() * 4) as u64, gpu_buffer_usage::INDEX | gpu_buffer_usage::COPY_DST);
+    let queue = device.queue();
+    queue.write_buffer_with_u32_and_u8_array(&vertices, 0, as_bytes(&vertex_data));
+    let index_bytes: Vec<f32> = index_data.iter().map(|&i| f32::from_bits(i)).collect();
+    queue.write_buffer_with_u32_and_u8_array(&indices, 0, as_bytes(&index_bytes));
+
+    Self {
+      pool,
+      tiles,
+      uniform,
+      draws,
+      cull_pass,
+      clamp_pass,
+      cull_group,
+      clamp_group,
+      blades,
+      cards,
+      look_groups,
+      frame_groups: None,
+      vertices,
+      indices,
+      parts,
+      slots: HashMap::new(),
+      free: Vec::new(),
+      top: 0,
+      center: Vector3::zeros(),
+      rotation: UnitQuaternion::identity(),
+      active: false,
+    }
+  }
+
+  /// The pipelines group 0 is made for: blades, then cards.
+  pub(super) fn pipelines(&self) -> [&GpuRenderPipeline; 2] {
+    [&self.blades, &self.cards]
+  }
+
+  /// A pipeline drawing clumps with fragment entry `fragment`: double-sided,
+  /// depth tested and written like any opaque surface.
+  fn pipeline(device: &GpuDevice, module: &GpuShaderModule, fragment: &str, format: GpuTextureFormat) -> GpuRenderPipeline {
+    let mut vertex = GpuVertexState::new(module);
+    vertex.entry_point("vs_grass");
+    let attributes = [
+      (GpuVertexFormat::Float32x3, 0., 0),
+      (GpuVertexFormat::Float32x3, 12., 1),
+      (GpuVertexFormat::Float32x2, 24., 2),
+      (GpuVertexFormat::Float32x2, 32., 3),
+    ];
+    vertex.buffers(&iter_to_array([GpuVertexBufferLayout::new(
+      (VERTEX_FLOATS * 4) as f64,
+      &iter_to_array(attributes.iter().map(|&(format, offset, location)| GpuVertexAttribute::new(format, offset, location))),
+    )]));
+    let mut fragment_state = GpuFragmentState::new(module, &iter_to_array([GpuColorTargetState::new(format)]));
+    fragment_state.entry_point(fragment);
+    let mut descriptor = GpuRenderPipelineDescriptor::new(&"auto".into(), &vertex);
+    descriptor
+      .label(&format!("Grass {fragment} pipeline"))
+      .fragment(&fragment_state)
+      .primitive(
+        GpuPrimitiveState::new()
+          .front_face(GpuFrontFace::Ccw)
+          .cull_mode(GpuCullMode::None)
+          .topology(GpuPrimitiveTopology::TriangleList),
+      )
+      .depth_stencil(
+        GpuDepthStencilState::new(DEPTH_FORMAT)
+          .depth_compare(GpuCompareFunction::GreaterEqual)
+          .depth_write_enabled(true),
+      );
+    device.create_render_pipeline(&descriptor)
+  }
+
+  /// Bakes the color and normal textures, every mip level: see `grass_bake.wgsl`.
+  fn bake(device: &GpuDevice) -> (GpuTextureView, GpuTextureView) {
+    let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(concat!(
+      include_str!("noise.wgsl"),
+      include_str!("grass_bake.wgsl")
+    )));
+    let mut stage = GpuProgrammableStage::new(&module);
+    stage.entry_point("bake");
+    let mut descriptor = GpuComputePipelineDescriptor::new(&"auto".into(), &stage);
+    descriptor.label("Grass bake pipeline");
+    let pipeline = device.create_compute_pipeline(&descriptor);
+    let levels = TEXTURE_SIZE.ilog2() + 1;
+    let texture = || {
+      let mut descriptor = GpuTextureDescriptor::new(
+        GpuTextureFormat::Rgba8unorm,
+        &iter_to_array([TEXTURE_SIZE, TEXTURE_SIZE, 2]),
+        gpu_texture_usage::STORAGE_BINDING | gpu_texture_usage::TEXTURE_BINDING,
+      );
+      descriptor.mip_level_count(levels);
+      device.create_texture(&descriptor)
+    };
+    let (albedo, normals) = (texture(), texture());
+    let level = |texture: &web_sys::GpuTexture, level: u32| {
+      texture.create_view_with_descriptor(
+        GpuTextureViewDescriptor::new()
+          .dimension(GpuTextureViewDimension::N2dArray)
+          .base_mip_level(level)
+          .mip_level_count(1),
+      )
+    };
+    let encoder = device.create_command_encoder();
+    let pass = encoder.begin_compute_pass();
+    pass.set_pipeline(&pipeline);
+    for l in 0..levels {
+      let group = device.create_bind_group(&GpuBindGroupDescriptor::new(
+        &iter_to_array([
+          JsValue::from(&GpuBindGroupEntry::new(0, &level(&albedo, l))),
+          JsValue::from(&GpuBindGroupEntry::new(1, &level(&normals, l))),
+        ]),
+        &pipeline.get_bind_group_layout(0),
+      ));
+      pass.set_bind_group(0, Some(&group));
+      let n = (TEXTURE_SIZE >> l).max(1).div_ceil(8);
+      pass.dispatch_workgroups_with_workgroup_count_y_and_workgroup_count_z(n, n, 2);
+    }
+    pass.end();
+    device.queue().submit(&iter_to_array([encoder.finish()]));
+    let whole = |texture: &web_sys::GpuTexture| {
+      texture.create_view_with_descriptor(GpuTextureViewDescriptor::new().dimension(GpuTextureViewDimension::N2dArray))
+    };
+    (whole(&albedo), whole(&normals))
+  }
+
+  /// Where the planet is and how it's turned: tiles are in its frame.
+  pub fn set_frame(&mut self, center: Vector3<f64>, rotation: UnitQuaternion<f64>) {
+    self.center = center;
+    self.rotation = rotation;
+  }
+
+  /// Puts tile `key`'s clumps ([`GRASS_FLOATS`] floats each, from `origin`, which
+  /// is from the planet's centre) in a slot, replacing any it had. Past
+  /// [`MAX_TILES`] tiles it's left out.
+  pub fn put(&mut self, queue: &GpuQueue, key: u64, origin: [f64; 3], clumps: &Floats) {
+    let count = (clumps.len() / GRASS_FLOATS).min(GRASS_TILE_CAPACITY) as u32;
+    if count == 0 {
+      self.drop_tile(key);
+      return;
+    }
+    let index = match self.slots.get(&key) {
+      Some(slot) => slot.index,
+      None => match self.free.pop() {
+        Some(index) => index,
+        None if (self.top as usize) < MAX_TILES => {
+          self.top += 1;
+          self.top - 1
+        }
+        None => return,
+      },
+    };
+    let offset = index * (GRASS_TILE_CAPACITY * GRASS_FLOATS * 4) as u32;
+    let length = count as usize * GRASS_FLOATS;
+    match clumps {
+      Floats::Rust(v) => queue.write_buffer_with_u32_and_u8_array(&self.pool, offset, as_bytes(&v[..length])),
+      Floats::Js(a) => queue.write_buffer_with_u32_and_buffer_source(&self.pool, offset, &a.subarray(0, length as u32)),
+    }
+    self.slots.insert(key, Slot { index, origin, count });
+  }
+
+  /// Frees tile `key`'s slot.
+  pub fn drop_tile(&mut self, key: u64) {
+    if let Some(slot) = self.slots.remove(&key) {
+      self.free.push(slot.index);
+    }
+  }
+
+  /// Frees every slot.
+  pub fn clear(&mut self) {
+    self.slots.clear();
+    self.free.clear();
+    self.top = 0;
+  }
+
+  /// Tiles held.
+  #[allow(dead_code)]
+  pub fn tiles(&self) -> usize {
+    self.slots.len()
+  }
+
+  /// Culls this frame's clumps for `view` into the indirect draws, `time`
+  /// seconds in (for the wind), with wind `wind` (0 calm, 1 a breeze).
+  pub fn prepare(&mut self, queue: &GpuQueue, encoder: &GpuCommandEncoder, view: &EyeView, time: f64, wind: f32) {
+    self.active = !self.slots.is_empty() && self.frame_groups.is_some();
+    if !self.active {
+      return;
+    }
+    let mut tiles = vec![0f32; self.top as usize * 8];
+    for slot in self.slots.values() {
+      let origin = Vector3::from(slot.origin);
+      let eye = (self.center + self.rotation * origin - view.origin).cast::<f32>();
+      let place = origin.map(|x| x.rem_euclid(PLACE_PERIOD) as f32);
+      let i = slot.index as usize * 8;
+      tiles[i..i + 8].copy_from_slice(&[eye.x, eye.y, eye.z, slot.count as f32, place.x, place.y, place.z, 0.]);
+    }
+    queue.write_buffer_with_u32_and_u8_array(&self.tiles, 0, as_bytes(&tiles));
+
+    let turn = self.rotation.cast::<f32>().to_rotation_matrix();
+    let center = (self.center - view.origin).cast::<f32>();
+    let axis = turn * Vector3::y();
+    let mut uniform = Vec::with_capacity(UNIFORM_FLOATS);
+    uniform.extend_from_slice(view.view_proj.as_slice());
+    for column in turn.matrix().column_iter() {
+      uniform.extend([column.x, column.y, column.z, 0.]);
+    }
+    uniform.extend([center.x, center.y, center.z, (time % 3600.) as f32]);
+    uniform.extend(RANGES);
+    uniform.extend([THIN[0], THIN[1], THIN[2], 0.]);
+    uniform.extend([axis.x, axis.y, axis.z, wind * WIND]);
+    uniform.extend([CAPACITY[0], CAPACITY[1], CAPACITY[2], GRASS_TILE_CAPACITY as u32].map(f32::from_bits));
+    debug_assert_eq!(uniform.len(), UNIFORM_FLOATS);
+    queue.write_buffer_with_u32_and_u8_array(&self.uniform, 0, as_bytes(&uniform));
+
+    let draws: Vec<f32> = self
+      .parts
+      .iter()
+      .flat_map(|p| [p.index_count, 0, p.first_index, p.base_vertex, 0])
+      .map(f32::from_bits)
+      .collect();
+    queue.write_buffer_with_u32_and_u8_array(&self.draws, 0, as_bytes(&draws));
+
+    let pass = encoder.begin_compute_pass();
+    pass.set_pipeline(&self.cull_pass);
+    pass.set_bind_group(0, Some(&self.cull_group));
+    pass.dispatch_workgroups_with_workgroup_count_y((GRASS_TILE_CAPACITY as u32).div_ceil(64), self.top);
+    pass.set_pipeline(&self.clamp_pass);
+    pass.set_bind_group(0, Some(&self.clamp_group));
+    pass.dispatch_workgroups(1);
+    pass.end();
+  }
+
+  /// Draws what [`Self::prepare`] culled, in the main pass.
+  pub fn draw(&self, pass: &GpuRenderPassEncoder) {
+    let Some([blade_frame, card_frame]) = self.frame_groups.as_ref().filter(|_| self.active) else {
+      return;
+    };
+    pass.set_vertex_buffer(0, Some(&self.vertices));
+    pass.set_index_buffer(&self.indices, GpuIndexFormat::Uint32);
+    pass.set_pipeline(&self.blades);
+    pass.set_bind_group(0, Some(blade_frame));
+    for look in 0..2 {
+      pass.set_bind_group(1, Some(&self.look_groups[look]));
+      pass.draw_indexed_indirect_with_u32(&self.draws, look as u32 * 20);
+    }
+    pass.set_pipeline(&self.cards);
+    pass.set_bind_group(0, Some(card_frame));
+    pass.set_bind_group(1, Some(&self.look_groups[2]));
+    pass.draw_indexed_indirect_with_u32(&self.draws, 40);
+  }
+}
+
+/// Floats in the culling's uniform block (`Cull` in `grass_cull.wgsl`).
+const UNIFORM_FLOATS: usize = 16 + 12 + 4 * 5;
+
+/// A small deterministic random sequence (xorshift), for the meshes.
+struct Random(u32);
+
+impl Random {
+  fn next(&mut self) -> f32 {
+    self.0 ^= self.0 << 13;
+    self.0 ^= self.0 >> 17;
+    self.0 ^= self.0 << 5;
+    (self.0 >> 8) as f32 / (1u32 << 24) as f32
+  }
+}
+
+/// The three meshes ([`VERTEX_FLOATS`] floats a vertex) in one vertex and one
+/// index list: a full clump, a simple clump and crossed cards.
+fn meshes() -> (Vec<f32>, Vec<u32>, [Part; 3]) {
+  let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+  let mut part = |build: &dyn Fn(&mut Vec<f32>, &mut Vec<u32>)| {
+    let (mut v, mut i) = (Vec::new(), Vec::new());
+    build(&mut v, &mut i);
+    let part = Part {
+      first_index: indices.len() as u32,
+      index_count: i.len() as u32,
+      base_vertex: (vertices.len() / VERTEX_FLOATS) as u32,
+    };
+    vertices.extend(v);
+    indices.extend(i);
+    part
+  };
+  let full = part(&|v, i| clump(11, 4, 1.0, 0x2545_f491, v, i));
+  let simple = part(&|v, i| clump(5, 2, 1.8, 0x9e37_79b9, v, i));
+  let cards = part(&|v, i| crossed_cards(3, v, i));
+  (vertices, indices, [full, simple, cards])
+}
+
+/// A clump of `blades` curved, tapering blades of `segments` segments each,
+/// `widen` times as wide as a real one, from seed `seed`. Heights are about
+/// 0.4–0.7 m; the instance scales them.
+fn clump(blades: usize, segments: usize, widen: f32, seed: u32, vertices: &mut Vec<f32>, indices: &mut Vec<u32>) {
+  let mut random = Random(seed);
+  let up = Vector3::y();
+  for _ in 0..blades {
+    let (r, a) = (0.14 * random.next().sqrt(), random.next() * std::f32::consts::TAU);
+    let base = Vector3::new(r * a.cos(), 0., r * a.sin());
+    let facing = random.next() * std::f32::consts::TAU;
+    let across = Vector3::new(facing.cos(), 0., facing.sin());
+    let forward = across.cross(&up);
+    let tall = 0.4 + 0.3 * random.next();
+    let lean = tall * (0.12 + 0.38 * random.next());
+    let width = (0.018 + 0.012 * random.next()) * widen;
+    let phase = random.next();
+    let first = (vertices.len() / VERTEX_FLOATS) as u32;
+    let at = |t: f32| base + forward * lean * t * t + up * tall * t * (1. - 0.15 * (lean / tall).powi(2) * t);
+    let normal_at = |t: f32| {
+      let along = (forward * 2. * lean * t + up * tall).normalize();
+      across.cross(&along).normalize()
+    };
+    let mut push = |p: Vector3<f32>, n: Vector3<f32>, u: f32, t: f32| {
+      vertices.extend([p.x, p.y, p.z, n.x, n.y, n.z, u, 1. - t, phase, t]);
+    };
+    for k in 0..segments {
+      let t = k as f32 / segments as f32;
+      let (c, n) = (at(t), normal_at(t));
+      let half = 0.5 * width * (1. - t).powf(0.6);
+      // Rounded across, like a real blade.
+      push(c - across * half, (n - across * 0.35).normalize(), 0., t);
+      push(c + across * half, (n + across * 0.35).normalize(), 1., t);
+    }
+    push(at(1.), normal_at(1.), 0.5, 1.);
+    for k in 0..segments as u32 {
+      let (l, r) = (first + 2 * k, first + 2 * k + 1);
+      if k + 1 < segments as u32 {
+        indices.extend([l, r, l + 2, r, r + 2, l + 2]);
+      } else {
+        indices.extend([l, r, r + 1]);
+      }
+    }
+  }
+}
+
+/// `quads` upright quads about one axis, evenly turned, each 0.75 m wide and
+/// 0.6 m tall at height 1, textured with the card of many blades.
+fn crossed_cards(quads: usize, vertices: &mut Vec<f32>, indices: &mut Vec<u32>) {
+  let (width, tall) = (0.75, 0.6);
+  let up = Vector3::y();
+  for q in 0..quads {
+    let angle = q as f32 * std::f32::consts::PI / quads as f32;
+    let across = Vector3::new(angle.cos(), 0., angle.sin());
+    // Facing half up, so the cards light like the lawn they stand for.
+    let n = (across.cross(&up) * 0.6 + up * 0.8).normalize();
+    let phase = q as f32 / quads as f32;
+    let first = (vertices.len() / VERTEX_FLOATS) as u32;
+    for (u, t) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
+      let p = across * (u - 0.5) * width + up * tall * t;
+      vertices.extend([p.x, p.y, p.z, n.x, n.y, n.z, u, 1. - t, phase, t]);
+    }
+    indices.extend([first, first + 1, first + 2, first, first + 2, first + 3]);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn clump_meshes_are_whole_and_stand_up() {
+    let (vertices, indices, parts) = meshes();
+    let count = vertices.len() / VERTEX_FLOATS;
+    assert_eq!(vertices.len() % VERTEX_FLOATS, 0);
+    for p in parts {
+      assert_eq!(p.index_count % 3, 0);
+      for &i in &indices[p.first_index as usize..(p.first_index + p.index_count) as usize] {
+        assert!(((i + p.base_vertex) as usize) < count, "index past the vertices");
+      }
+    }
+    // Full clumps: 11 blades of 4 segments (7 triangles each).
+    assert_eq!(parts[0].index_count, 11 * 7 * 3);
+    assert_eq!(parts[1].index_count, 5 * 3 * 3);
+    assert_eq!(parts[2].index_count, 3 * 2 * 3);
+    for v in vertices.chunks_exact(VERTEX_FLOATS) {
+      let (p, n, rise) = (Vector3::new(v[0], v[1], v[2]), Vector3::new(v[3], v[4], v[5]), v[9]);
+      assert!((n.norm() - 1.).abs() < 1e-4, "normal not unit");
+      assert!((0.0..=0.75).contains(&p.y), "height {}", p.y);
+      assert!(Vector3::new(p.x, 0., p.z).norm() < 0.5, "reaches {} out", p.norm());
+      assert!((0.0..=1.0).contains(&rise));
+      // Up the blade, down the texture: feet at its bottom.
+      assert!((v[7] - (1. - rise)).abs() < 1e-6);
+    }
+  }
+}

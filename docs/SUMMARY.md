@@ -10,5 +10,6 @@
 - [Rendering](rendering.md)
 - [Atmosphere](atmosphere.md)
 - [Clouds](clouds.md)
+- [Grass](grass.md)
 - [Movement](movement.md)
 - [Performance](performance.md)

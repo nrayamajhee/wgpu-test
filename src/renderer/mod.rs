@@ -8,6 +8,8 @@
 //! - **Atmosphere** (`atmosphere_luts.wgsl`): compute, the sky's lookup tables.
 //! - **Mipmap** (`mipmap.wgsl`): internal, downsamples texture mip levels.
 //! - **Skinning** (`skin.wgsl`): compute, poses animated meshes' vertices.
+//! - **Grass** (`grass_cull.wgsl`, `grass.wgsl`, `grass_bake.wgsl`): compute
+//!   culls instanced clumps into indirect draws; see [`grass`].
 //!
 //! The canvas is rendered through an `-srgb` view, so shaders output linear
 //! color and the GPU encodes it.
@@ -17,6 +19,7 @@ mod clouds;
 mod contact;
 mod geometry;
 mod gltf;
+mod grass;
 mod material;
 mod mesh;
 mod rig;
@@ -29,6 +32,7 @@ mod viewport;
 pub use atmosphere::Atmosphere;
 pub use clouds::{CloudLayer, USUAL_CLOUDS_SIZE};
 pub use geometry::Geometry;
+pub use grass::{GRASS_FLOATS, GRASS_TILE_CAPACITY};
 pub use material::{Material, MaterialType, ProceduralBump, TextureSource};
 #[allow(unused_imports)]
 pub use mesh::{bounding_sphere, interleave_pbr, Floats, Indices, Mesh, CUBEMAP_UNIFORM_SIZE, PBR_UNIFORM_SIZE, PBR_VERTEX_FLOATS};
@@ -43,6 +47,7 @@ use crate::scene::Scene;
 use atmosphere::{with_atmosphere, AtmosphereTables, Sunlight};
 use clouds::{CloudView, Clouds};
 use contact::ContactShading;
+use grass::Grass;
 use shadows::Shadows;
 use skin::Skin;
 use crate::lights::{Light, MAX_POINT_LIGHTS, MAX_SUNS};
@@ -189,6 +194,8 @@ pub struct Renderer {
   textures: RefCell<TextureCache>,
   /// Mip level generation.
   mipmapper: Mipmapper,
+  /// The grass around the eye.
+  grass: RefCell<Grass>,
 }
 
 impl Renderer {
@@ -523,6 +530,8 @@ impl Renderer {
     let frame_bind_group_double_sided = frame_group(&pipeline_pbr_double_sided);
     let frame_bind_group_transparent = frame_group(&pipeline_pbr_transparent);
     let frame_bind_group_transparent_back = frame_group(&pipeline_pbr_transparent_back);
+    let mut grass = Grass::new(&device, surface_format);
+    grass.frame_groups = Some(grass.pipelines().map(frame_group));
     let pipeline_wireframe = Self::create_wireframe_pipeline(&device, surface_format);
     let frame_bind_group_wireframe = device.create_bind_group(&GpuBindGroupDescriptor::new(
       &iter_to_array([JsValue::from(&GpuBindGroupEntry::new(
@@ -603,6 +612,7 @@ impl Renderer {
       clouds,
       textures: RefCell::new(TextureCache::default()),
       mipmapper,
+      grass: RefCell::new(grass),
     })
   }
 
@@ -656,6 +666,30 @@ impl Renderer {
     self.frame_bind_group_double_sided = frame_group(&self.pipeline_pbr_double_sided);
     self.frame_bind_group_transparent = frame_group(&self.pipeline_pbr_transparent);
     self.frame_bind_group_transparent_back = frame_group(&self.pipeline_pbr_transparent_back);
+    let grass = self.grass.borrow().pipelines().map(frame_group);
+    self.grass.get_mut().frame_groups = Some(grass);
+  }
+
+  /// Puts grass tile `key` in: [`GRASS_FLOATS`] floats a clump, positioned from
+  /// `origin`, which is from the planet's centre in its frame (see
+  /// [`Self::set_grass_frame`]).
+  pub fn put_grass(&self, key: u64, origin: [f64; 3], clumps: &Floats) {
+    self.grass.borrow_mut().put(&self.device.queue(), key, origin, clumps);
+  }
+
+  /// Takes grass tile `key` out.
+  pub fn drop_grass(&self, key: u64) {
+    self.grass.borrow_mut().drop_tile(key);
+  }
+
+  /// Takes all grass out.
+  pub fn clear_grass(&self) {
+    self.grass.borrow_mut().clear();
+  }
+
+  /// The planet's centre and rotation, which grass tiles are placed by.
+  pub fn set_grass_frame(&self, center: Vector3<f64>, rotation: nalgebra::UnitQuaternion<f64>) {
+    self.grass.borrow_mut().set_frame(center, rotation);
   }
 
   /// The ground under the player, for the light it reflects onto things there.
@@ -933,6 +967,7 @@ impl Renderer {
       moon,
     };
     self.clouds.prepare(&queue, &command_encoder, &cloud_view);
+    self.grass.get_mut().prepare(&queue, &command_encoder, &view, now_ms() / 1000., 1.);
     // Pose animated meshes before anything draws them.
     if meshes.iter().any(|(m, _)| m.skin.as_ref().is_some_and(Skin::is_stale)) {
       let pass = command_encoder.begin_compute_pass();
@@ -1042,6 +1077,9 @@ impl Renderer {
       draw_mesh(mesh);
       stats.drawn += 1;
     }
+    // Grass, opaque too, its draws counted on the GPU.
+    self.grass.borrow().draw(&pass);
+    bound.set(None);
 
     // Pass 2a: Depth of the back faces of double-sided transparent meshes, so
     // pass 2b shades only their nearest layer.
