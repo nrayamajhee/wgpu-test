@@ -19,12 +19,12 @@ impl Moon {
   const MODEL: &'static str = "gltf/Moon.glb";
 
   /// Radius (m): the real moon's (1737.4 km), shrunk as much as the planet is
-  /// from Earth (6378.1 km).
-  pub const RADIUS: f32 = Planet::RADIUS * 1737.4 / 6378.1;
+  /// from Earth (6371 km).
+  pub const RADIUS: f32 = Planet::RADIUS * 1737.4 / 6371.;
   /// Distance (m) from the planet's centre at which it looks as wide as the
   /// sun's disc from the ground. That's nearer overhead than on the horizon, by
   /// the planet's radius, so this matches halfway in between. The real moon,
-  /// shrunk as much, would be at 384 km: both are drawn larger than life, so the
+  /// shrunk as much, would be at 3844 km: both are drawn larger than life, so the
   /// moon has to come closer.
   pub const DISTANCE: f32 = Self::RADIUS / Atmosphere::SUN_RADIUS + Planet::RADIUS / 2.;
 

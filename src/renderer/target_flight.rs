@@ -1,6 +1,6 @@
 //! Camera flight between two bodies. See [`TargetFlight`].
 
-use std::f32::consts::PI;
+use std::f64::consts::PI;
 
 use nalgebra::{Point3, Unit, UnitQuaternion, Vector3};
 
@@ -18,21 +18,21 @@ pub struct TargetFlight {
   from: Viewport,
   to: Viewport,
   /// Time the eye takes to cross, and the camera to turn (s).
-  seconds: (f32, f32),
+  seconds: (f64, f64),
   /// Where the eye is: 0 at `from`, 1 at `to`.
-  progress: f32,
+  progress: f64,
   /// What the camera looks at: 0 for the first body, 1 for the second.
-  facing: f32,
+  facing: f64,
   /// Which way round the camera turns between the bodies: 1 or −1.
-  way: f32,
+  way: f64,
 }
 
 impl TargetFlight {
   /// Time to cross straight from one body to the other (s), and what swinging
   /// half around one adds.
-  const CROSS: (f32, f32) = (3.7, 1.6);
+  const CROSS: (f64, f64) = (3.7, 1.6);
   /// Shortest time to turn to the other body (s), and what half a turn adds.
-  const TURN: (f32, f32) = (0.9, 1.7);
+  const TURN: (f64, f64) = (0.9, 1.7);
 
   /// Flight between the bodies `from` and `to` look at, starting at `from`.
   pub fn new(from: Viewport, to: Viewport) -> Self {
@@ -60,7 +60,7 @@ impl TargetFlight {
 
   /// Moves on by `dt` seconds, toward `to` or back toward `from`. It can turn
   /// back at any time.
-  pub fn advance(&mut self, dt: f32, forward: bool) {
+  pub fn advance(&mut self, dt: f64, forward: bool) {
     let turn = dt / self.seconds.1;
     self.facing = (self.facing + if forward { turn } else { -turn }).clamp(0., 1.);
     // It only moves toward what it looks at, so it slows down to turn back.
@@ -87,7 +87,7 @@ impl TargetFlight {
   }
 
   /// Eye and orientation (looking along +Z, up along +Y) now.
-  fn pose(&self) -> (Point3<f32>, UnitQuaternion<f32>) {
+  fn pose(&self) -> (Point3<f64>, UnitQuaternion<f64>) {
     let (eye, [first, second]) = self.views(self.progress);
     // Keeps turning the same way where the two views are opposite, instead of
     // jumping to the other way round when that becomes shorter.
@@ -99,7 +99,7 @@ impl TargetFlight {
   }
 
   /// Eye at `progress`, and the orientations that look at each body from there.
-  fn views(&self, progress: f32) -> (Point3<f32>, [UnitQuaternion<f32>; 2]) {
+  fn views(&self, progress: f64) -> (Point3<f64>, [UnitQuaternion<f64>; 2]) {
     let (a, b) = (self.from.target_position(), self.to.target_position());
     let (rel_a, rel_b) = (self.from.eye_position() - a, self.to.eye_position() - b);
     let (near_a, near_b) = (rel_a.norm(), rel_b.norm());
@@ -114,7 +114,7 @@ impl TargetFlight {
     let (grow, shrink) = ((half / near_a).ln().max(1e-3), (half / near_b).ln().max(1e-3));
     let along = smooth(progress) * (grow + shrink);
     // Swinging starts and ends gently halfway. Near the bodies, `smooth` sees to it.
-    let swung = |x: f32| x * x * (2. - x);
+    let swung = |x: f64| x * x * (2. - x);
     if along < grow {
       let orbit = swing_a.powf(1. - swung(1. - along / grow));
       let eye = a + orbit * rel_a * along.exp();
@@ -129,18 +129,18 @@ impl TargetFlight {
   }
 
   /// The turn that takes direction `from` to `to`; around `up` if they're opposite.
-  fn swing(from: Vector3<f32>, to: Vector3<f32>, up: Vector3<f32>) -> UnitQuaternion<f32> {
+  fn swing(from: Vector3<f64>, to: Vector3<f64>, up: Vector3<f64>) -> UnitQuaternion<f64> {
     UnitQuaternion::rotation_between(&from, &to)
       .unwrap_or_else(|| UnitQuaternion::from_axis_angle(&Unit::new_normalize(up), PI))
   }
 
-  fn orientation(view: &Viewport) -> UnitQuaternion<f32> {
+  fn orientation(view: &Viewport) -> UnitQuaternion<f64> {
     UnitQuaternion::face_towards(&(view.target_position() - view.eye_position()), &view.up())
   }
 }
 
 /// Eases `x` from 0 to 1 in and out.
-fn smooth(x: f32) -> f32 {
+fn smooth(x: f64) -> f64 {
   let x = x.clamp(0., 1.);
   x * x * x * (x * (x * 6. - 15.) + 10.)
 }
@@ -149,10 +149,10 @@ fn smooth(x: f32) -> f32 {
 mod tests {
   use super::*;
 
-  const A: Point3<f32> = Point3::new(0., -6388., 0.);
-  const B: Point3<f32> = Point3::new(90_000., 120_000., 70_000.);
+  const A: Point3<f64> = Point3::new(0., -6388., 0.);
+  const B: Point3<f64> = Point3::new(90_000., 120_000., 70_000.);
 
-  fn view(target: Point3<f32>, direction: Vector3<f32>, distance: f32) -> Viewport {
+  fn view(target: Point3<f64>, direction: Vector3<f64>, distance: f64) -> Viewport {
     let mut view = Viewport::for_tests();
     view.set_look_at(target + direction.normalize() * distance, target, Vector3::new(0.1, 1., 0.2));
     view
@@ -164,7 +164,7 @@ mod tests {
     let side = across.cross(&Vector3::y()).normalize();
     // Starting and ending in front of, beside and right behind the bodies.
     let around = [across, -across, side, -across + side * 0.01, side - across * 0.5];
-    const DT: f32 = 1. / 120.;
+    const DT: f64 = 1. / 120.;
     for from in around {
       for to in around {
         for there in [true, false] {
@@ -173,8 +173,8 @@ mod tests {
             flight = flight.at_end();
           }
           let goal = if there { B } else { A };
-          let (mut before, mut off, mut fastest, mut seconds) = (flight.pose(), f32::MAX, 0f32, 0.);
-          let in_place = |pose: (Point3<f32>, UnitQuaternion<f32>), view: &Viewport| {
+          let (mut before, mut off, mut fastest, mut seconds) = (flight.pose(), f64::MAX, 0f64, 0.);
+          let in_place = |pose: (Point3<f64>, UnitQuaternion<f64>), view: &Viewport| {
             assert!((pose.0 - view.eye_position()).norm() < 1., "starts and ends in place");
             assert!((pose.1 * Vector3::z()).angle(&view.forward()) < 1e-2 && (pose.1 * Vector3::y()).angle(&view.up()) < 1e-2);
           };
@@ -206,7 +206,7 @@ mod tests {
   #[test]
   fn it_can_turn_back_midway() {
     let mut flight = TargetFlight::new(view(A, Vector3::z(), 16_000.), view(B, Vector3::x(), 4_400.));
-    let run = |flight: &mut TargetFlight, seconds: f32, forward| {
+    let run = |flight: &mut TargetFlight, seconds: f64, forward| {
       for _ in 0..(seconds * 100.) as usize {
         flight.advance(0.01, forward);
       }

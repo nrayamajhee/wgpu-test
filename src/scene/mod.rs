@@ -3,6 +3,11 @@
 //! Nodes are keyed by unique string ids. Each node may have a local
 //! transform, a [`Mesh`], a [`Light`], a rigid body and a collider. Content is added via
 //! [`Group`]s; see [`Scene::add_group`].
+//!
+//! # Precision
+//! Positions here, and in the physics, are 64-bit: the planet is 64 km across,
+//! where 32-bit floats only keep about 4 mm. The renderer turns them into
+//! 32-bit positions relative to the camera, which stay small and exact.
 
 mod group;
 
@@ -25,6 +30,25 @@ use rapier3d::{
 };
 use wasm_bindgen::JsValue;
 
+/// A transform the scene takes: 32-bit ones (most local transforms, which are
+/// small) are widened to the scene's 64 bits.
+pub trait Pose {
+  /// The same transform in 64 bits.
+  fn to_f64(self) -> Similarity3<f64>;
+}
+
+impl Pose for Similarity3<f32> {
+  fn to_f64(self) -> Similarity3<f64> {
+    self.cast()
+  }
+}
+
+impl Pose for Similarity3<f64> {
+  fn to_f64(self) -> Similarity3<f64> {
+    self
+  }
+}
+
 /// Parent/child links of a scene node. Data lives in [`Scene`]'s side tables.
 pub struct SceneNode {
   /// Unique node id.
@@ -42,7 +66,7 @@ pub struct Scene {
   /// Hierarchy of all nodes.
   nodes: HashMap<String, SceneNode>,
   /// Local transforms, relative to the parent node.
-  transforms: HashMap<String, Similarity3<f32>>,
+  transforms: HashMap<String, Similarity3<f64>>,
   /// Renderable meshes, drawn at the node's world transform.
   meshes: HashMap<String, Mesh>,
   /// Light sources, placed by the node's world transform.
@@ -53,7 +77,7 @@ pub struct Scene {
   c_handles: HashMap<String, ColliderHandle>,
   /// Pose relative to its node of each collider without a rigid body (static
   /// colliders live in world space; see [`Scene::sync_static_colliders`]).
-  collider_local: HashMap<String, Isometry3<f32>>,
+  collider_local: HashMap<String, Isometry3<f64>>,
   /// Rapier: all rigid bodies.
   rigid_body_set: RigidBodySet,
   /// Rapier: all colliders.
@@ -80,7 +104,7 @@ pub struct Scene {
   queries_stale: bool,
   /// Each body's pose at the end of the last two physics steps, older first,
   /// for drawing between them; see [`Scene::sync_transforms_between`].
-  step_poses: HashMap<RigidBodyHandle, (Isometry3<f32>, Isometry3<f32>)>,
+  step_poses: HashMap<RigidBodyHandle, (Isometry3<f64>, Isometry3<f64>)>,
 }
 
 impl Default for Scene {
@@ -145,7 +169,7 @@ impl Scene {
     &mut self,
     group: Group,
     parent: Option<&str>,
-    parent_world: Similarity3<f32>,
+    parent_world: Similarity3<f64>,
   ) -> Result<(), JsValue> {
     let Group {
       name,
@@ -304,20 +328,20 @@ impl Scene {
   }
 
   /// All meshes paired with their world transforms, for rendering.
-  pub fn meshes(&self) -> Vec<(&Mesh, Similarity3<f32>)> {
+  pub fn meshes(&self) -> Vec<(&Mesh, Similarity3<f64>)> {
     Self::collect(&self.meshes, self.world_transforms())
   }
 
   /// All lights paired with their world transforms, for rendering.
-  pub fn lights(&self) -> Vec<(&Light, Similarity3<f32>)> {
+  pub fn lights(&self) -> Vec<(&Light, Similarity3<f64>)> {
     Self::collect(&self.lights, self.world_transforms())
   }
 
   /// Pairs each entry of `table` with its node's world transform.
   fn collect<'a, T>(
     table: &'a HashMap<String, T>,
-    world: HashMap<&str, Similarity3<f32>>,
-  ) -> Vec<(&'a T, Similarity3<f32>)> {
+    world: HashMap<&str, Similarity3<f64>>,
+  ) -> Vec<(&'a T, Similarity3<f64>)> {
     table
       .iter()
       .filter_map(|(id, item)| Some((item, *world.get(id.as_str())?)))
@@ -325,9 +349,9 @@ impl Scene {
   }
 
   /// World transform of every node, computed in one top-down pass.
-  fn world_transforms(&self) -> HashMap<&str, Similarity3<f32>> {
+  fn world_transforms(&self) -> HashMap<&str, Similarity3<f64>> {
     let mut out = HashMap::with_capacity(self.nodes.len());
-    let mut stack: Vec<(&str, Similarity3<f32>)> = self
+    let mut stack: Vec<(&str, Similarity3<f64>)> = self
       .nodes
       .values()
       .filter(|n| n.parent.is_none())
@@ -372,6 +396,7 @@ impl Scene {
   /// steps for two frames and skip others, which looks like stuttering.
   /// Parents are processed before children so nested bodies stay correct.
   pub fn sync_transforms_between(&mut self, alpha: f32) {
+    let alpha = alpha as f64;
     let mut ids: Vec<String> = self.r_handles.keys().cloned().collect();
     ids.sort_by_key(|id| self.depth(id));
 
@@ -433,10 +458,10 @@ impl Scene {
   /// Sets node `key`'s transform relative to its parent (meshes follow at the
   /// next render; static colliders below it follow at
   /// [`Scene::sync_static_colliders`]). Returns `false` if there is no such node.
-  pub fn set_local_transform(&mut self, key: &str, transform: Similarity3<f32>) -> bool {
+  pub fn set_local_transform(&mut self, key: &str, transform: impl Pose) -> bool {
     match self.transforms.get_mut(key) {
       Some(t) => {
-        *t = transform;
+        *t = transform.to_f64();
         true
       }
       None => false,
@@ -447,7 +472,7 @@ impl Scene {
   /// current world transform, e.g. after [`Scene::set_local_transform`] moved
   /// an ancestor.
   pub fn sync_static_colliders(&mut self) {
-    let poses: Vec<(ColliderHandle, Isometry3<f32>)> = self
+    let poses: Vec<(ColliderHandle, Isometry3<f64>)> = self
       .collider_local
       .iter()
       .filter_map(|(id, local)| {
@@ -469,12 +494,12 @@ impl Scene {
   }
 
   /// Transform of a node relative to its parent.
-  pub fn local_transform(&self, key: &str) -> Option<Similarity3<f32>> {
+  pub fn local_transform(&self, key: &str) -> Option<Similarity3<f64>> {
     self.transforms.get(key).copied()
   }
 
   /// Transform of a node in world space.
-  pub fn world_transform(&self, key: &str) -> Option<Similarity3<f32>> {
+  pub fn world_transform(&self, key: &str) -> Option<Similarity3<f64>> {
     let mut world = self.local_transform(key)?;
     let mut current = self.nodes.get(key)?.parent.as_deref();
     while let Some(parent) = current {
@@ -519,7 +544,7 @@ impl Scene {
   }
 
   /// Unit normals of the surfaces touching node `key`'s collider, pointing at it.
-  pub fn contact_normals(&self, key: &str) -> Vec<Vector3<f32>> {
+  pub fn contact_normals(&self, key: &str) -> Vec<Vector3<f64>> {
     let Some(&handle) = self.c_handles.get(key) else {
       return Vec::new();
     };
@@ -542,11 +567,11 @@ impl Scene {
   /// `direction`, if any.
   pub fn cast_ray(
     &self,
-    origin: Point3<f32>,
-    direction: Vector3<f32>,
-    max_distance: f32,
+    origin: Point3<f64>,
+    direction: Vector3<f64>,
+    max_distance: f64,
     exclude_node: Option<&str>,
-  ) -> Option<f32> {
+  ) -> Option<f64> {
     let filter = match exclude_node.and_then(|id| self.c_handles.get(id).copied()) {
       Some(handle) => QueryFilter::default().exclude_collider(handle),
       None => QueryFilter::default(),
@@ -570,11 +595,11 @@ impl Scene {
   /// unit normal, turned to face the ray.
   pub fn cast_ray_to_surface(
     &self,
-    origin: Point3<f32>,
-    direction: Vector3<f32>,
-    max_distance: f32,
+    origin: Point3<f64>,
+    direction: Vector3<f64>,
+    max_distance: f64,
     exclude_node: Option<&str>,
-  ) -> Option<(f32, Vector3<f32>)> {
+  ) -> Option<(f64, Vector3<f64>)> {
     let filter = match exclude_node.and_then(|id| self.c_handles.get(id).copied()) {
       Some(handle) => QueryFilter::default().exclude_collider(handle),
       None => QueryFilter::default(),
@@ -586,21 +611,21 @@ impl Scene {
   /// can't move.
   pub fn cast_ray_to_fixed(
     &self,
-    origin: Point3<f32>,
-    direction: Vector3<f32>,
-    max_distance: f32,
-  ) -> Option<(f32, Vector3<f32>)> {
+    origin: Point3<f64>,
+    direction: Vector3<f64>,
+    max_distance: f64,
+  ) -> Option<(f64, Vector3<f64>)> {
     self.cast_ray_filtered(origin, direction, max_distance, QueryFilter::only_fixed())
   }
 
   /// The surface hit by a ray, of the colliders that pass `filter`.
   fn cast_ray_filtered(
     &self,
-    origin: Point3<f32>,
-    direction: Vector3<f32>,
-    max_distance: f32,
+    origin: Point3<f64>,
+    direction: Vector3<f64>,
+    max_distance: f64,
     filter: QueryFilter,
-  ) -> Option<(f32, Vector3<f32>)> {
+  ) -> Option<(f64, Vector3<f64>)> {
     let (_, hit) = self.query_pipeline.cast_ray_and_get_normal(
       &self.rigid_body_set,
       &self.collider_set,
@@ -619,12 +644,12 @@ impl Scene {
   /// distance along `direction`, if any.
   pub fn cast_sphere(
     &self,
-    origin: Point3<f32>,
-    direction: Vector3<f32>,
-    radius: f32,
-    max_distance: f32,
+    origin: Point3<f64>,
+    direction: Vector3<f64>,
+    radius: f64,
+    max_distance: f64,
     exclude_node: Option<&str>,
-  ) -> Option<f32> {
+  ) -> Option<f64> {
     let filter = match exclude_node.and_then(|id| self.c_handles.get(id).copied()) {
       Some(handle) => QueryFilter::default().exclude_collider(handle),
       None => QueryFilter::default(),
@@ -654,7 +679,7 @@ mod tests {
   #[test]
   fn raycasts_follow_moving_bodies_among_static_colliders() {
     let mut scene = Scene::new();
-    let tile = |i: i32| Group::new(format!("tile{i}")).with_collider(ColliderBuilder::cuboid(0.5, 0.5, 0.5).translation(vector![i as f32, -0.5, 0.]).build());
+    let tile = |i: i32| Group::new(format!("tile{i}")).with_collider(ColliderBuilder::cuboid(0.5, 0.5, 0.5).translation(vector![i as f64, -0.5, 0.]).build());
     for i in -60..60 {
       scene.add_group(tile(i)).unwrap();
     }
@@ -669,7 +694,7 @@ mod tests {
       }
       scene.physics();
       let x = scene.get_body("a").unwrap().translation().x;
-      let down = |scene: &Scene, x: f32, skip| scene.cast_ray(Point3::new(x, 5., 0.), -Vector3::y(), 20., skip);
+      let down = |scene: &Scene, x: f64, skip| scene.cast_ray(Point3::new(x, 5., 0.), -Vector3::y(), 20., skip);
       let hit = down(&scene, x, None).expect("the ball");
       assert!((hit - 3.1).abs() < 1e-2, "step {step}: ball at {x}, hit {hit}");
       assert!((down(&scene, x, Some("a")).expect("the tile below") - 5.).abs() < 1e-3);
@@ -686,7 +711,7 @@ mod tests {
     let x = |scene: &Scene| scene.world_transform("a").unwrap().isometry.translation.x;
     scene.physics();
     scene.physics();
-    let drawn: Vec<f32> = [0., 0.25, 0.5, 1.]
+    let drawn: Vec<f64> = [0., 0.25, 0.5, 1.]
       .into_iter()
       .map(|alpha| {
         scene.sync_transforms_between(alpha);

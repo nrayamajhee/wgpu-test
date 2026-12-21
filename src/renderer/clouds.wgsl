@@ -195,8 +195,8 @@ fn weather(@builtin(global_invocation_id) id: vec3<u32>) {
 // --- What the clouds are made of -----------------------------------------
 
 // Width (m) of the tiles of the shapes' noise and of the detail's.
-const SHAPE_TILE: f32 = 640.0;
-const DETAIL_TILE: f32 = 90.0;
+const SHAPE_TILE: f32 = 6400.0;
+const DETAIL_TILE: f32 = 900.0;
 // How much the detail wears away of the edges.
 const DETAIL: f32 = 0.3;
 // From how far up a cloud (a share of its height) less and less of the sky is
@@ -277,11 +277,11 @@ const JITTER = array<vec2<u32>, 4>(vec2(0u, 0u), vec2(1u, 1u), vec2(1u, 0u), vec
 // a distance of 0 and per metre away.
 const MIN_STEPS: f32 = 12.0;
 const MAX_STEPS: f32 = 72.0;
-const STEP: f32 = 8.0;
+const STEP: f32 = 80.0;
 const STEP_PER_DISTANCE: f32 = 0.01;
 // Steps toward the light, the first one's length (m), and how much longer each next one is.
 const LIGHT_STEPS: u32 = 5u;
-const LIGHT_STEP: f32 = 12.0;
+const LIGHT_STEP: f32 = 120.0;
 const LIGHT_GROWTH: f32 = 1.8;
 // Water in a cloud at its most, against a mild one, as the map holds it as a
 // share of this. Must match `Climate::MOST_WATER`.
@@ -289,7 +289,7 @@ const MOST_WATER: f32 = 1.25;
 
 // Beyond this distance (m) the clouds are drawn with less care: they're a few
 // pixels across, and from orbit there are a lot of them.
-const FAR: f32 = 3000.0;
+const FAR: f32 = 30000.0;
 const FAR_STEPS: f32 = 6.0;
 const FAR_LIGHT_STEPS: u32 = 3u;
 // Light a droplet scatters rather than absorbs.
@@ -404,7 +404,7 @@ fn march_ray(p: vec3<f32>, d: vec3<f32>, limit: f32, pixel: vec2<f32>, noise: f3
   let mu = dot(up, atmosphere.sun.xyz);
   let sky = outside_eclipse(first) * sky_irradiance(height, mu) * atmosphere.sun_light.rgb / ATM_PI
     + vec3(atmosphere.shape.w);
-  let ground = ground_color(up, 400.0) * ground_light(up, 1.0) * atmosphere.sun_light.rgb;
+  let ground = ground_color(up, 4000.0) * ground_light(up, 1.0) * atmosphere.sun_light.rgb;
 
   // Marched in the planet's frame, which the maps are in.
   let q = unturned(p);

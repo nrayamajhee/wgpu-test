@@ -63,7 +63,7 @@ const UNIFORM_FLOATS: usize = 4 * 8 + 16;
 /// Metres the wind blows in one phase of the weather: the shorter, the less a
 /// phase is stretched by winds that differ with latitude; the longer, the less
 /// often it fades.
-const PHASE_RUN: f64 = 2_400.;
+const PHASE_RUN: f64 = 24_000.;
 /// Seconds over which clouds grow in once the usual clouds are known.
 const GROW_IN: f32 = 3.;
 /// Frames between updates of each face of the maps in view: the clouds move
@@ -580,10 +580,10 @@ mod tests {
   use super::*;
 
   const SHADER: &str = include_str!("clouds.wgsl");
-  const RADIUS: f32 = 6_378.1;
+  const RADIUS: f32 = crate::world::Planet::RADIUS;
 
   /// The weather's size: the setting's default (any would do for these tests).
-  const WAVELENGTH: f32 = 1400.0;
+  const WAVELENGTH: f32 = 14_000.0;
   const OCTAVES: u32 = 5;
   const LACUNARITY: f32 = 2.03;
   const PERSISTENCE: f32 = 0.55;

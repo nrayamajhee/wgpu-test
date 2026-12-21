@@ -62,6 +62,11 @@ struct Object {
   emissive: vec4<f32>,    // rgb: emissive factor, w: triplanar_scale (> 0 enables triplanar)
   bump_noise: vec4<f32>,  // procedural bump fBM: 1/size, octaves, persistence, lacunarity
   bump_shape: vec4<f32>,  // procedural bump: strength (0 = off), distance, seed; w: flags (OBJECT_FLAT, OBJECT_DEBUG)
+  // Where the textures and bumps are sampled from: xyz is added to the local
+  // position, w is how often (m) they repeat (0: never). A planet's patches
+  // keep their vertices near their own origin, 64 km from the planet's
+  // centre; this is that origin less whole repeats, so it stays small too.
+  texture_origin: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -332,8 +337,11 @@ fn attenuation(distance: f32, range: f32) -> f32 {
 
 // --- Procedural bump (fBM height -> bumped normal) ---
 
-// Octaves whose wavelength drops below this (local units) fade out: f32 planet
-// coordinates (~0.5 mm precision at a 6.4 km radius) cannot resolve finer noise.
+// Pixels across a triplanar texture tile at which it has given way to its mean
+// color, and from which it shows in full.
+const TILE_FADE_PIXELS: vec2<f32> = vec2(16.0, 64.0);
+
+// Octaves whose wavelength drops below this (local units) fade out.
 const BUMP_MIN_WAVELENGTH: f32 = 0.02;
 const BUMP_MAX_OCTAVES: i32 = 16;
 
@@ -350,6 +358,7 @@ fn bump_height_gradient(p: vec3<f32>, footprint: f32) -> vec3<f32> {
   let seed = u32(object.bump_shape.z);
   let min_wavelength = max(footprint * 2.0, BUMP_MIN_WAVELENGTH);
 
+  let period = object.texture_origin.w;
   var freq = inv_size;
   var amp = 1.0;
   var max_amp = 0.0;
@@ -359,8 +368,16 @@ fn bump_height_gradient(p: vec3<f32>, footprint: f32) -> vec3<f32> {
     // Fully visible above two minimum wavelengths, gone below one.
     let fade = clamp(1.0 / (freq * min_wavelength) - 1.0, 0.0, 1.0);
     if fade > 0.0 {
-      let n = gradient_noise_d(p * freq, seed + u32(k) * 1013u);
-      sum += n.yzw * freq * fade * amp;
+      // A whole number of waves to each repeat of the textures: a hair off
+      // the asked-for size, so that every octave repeats with them.
+      var cells = 0;
+      var f = freq;
+      if period > 0.0 {
+        cells = max(i32(round(period * freq)), 1);
+        f = f32(cells) / period;
+      }
+      let n = gradient_noise_tiled(p * f, seed + u32(k) * 1013u, cells);
+      sum += n.yzw * f * fade * amp;
     }
     amp *= persistence;
     freq *= lacunarity;
@@ -483,7 +500,8 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     let w_raw = pow(abs(tri_n_ff), vec3(4.0));
     let blend = w_raw / max(w_raw.x + w_raw.y + w_raw.z, 1e-5);
 
-    let p = in.local_position * tri_scale;
+    let textured = in.local_position + object.texture_origin.xyz;
+    let p = textured * tri_scale;
     let uv_x = p.zy;
     let uv_y = p.xz;
     let uv_z = p.xy;
@@ -498,11 +516,18 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
       + textureSample(metallic_roughness_texture, tex_sampler, uv_y) * blend.y
       + textureSample(metallic_roughness_texture, tex_sampler, uv_z) * blend.z;
 
+    // From far away the tiles repeat in a pattern the eye picks out: as they
+    // shrink on screen, give way to their mean color (the smallest mip).
+    let tile_pixels = 1.0 / max(tri_scale * footprint, 1e-6);
+    let near = smoothstep(TILE_FADE_PIXELS.x, TILE_FADE_PIXELS.y, tile_pixels);
+    base_sample = mix(textureSampleLevel(base_color_texture, tex_sampler, vec2(0.5), 16.0), base_sample, near);
+    mr_sample = mix(textureSampleLevel(metallic_roughness_texture, tex_sampler, vec2(0.5), 16.0), mr_sample, near);
+
     // Procedural 3D bump in local space: seamless, no tiling, no projection blend.
     var tri_local_n = tri_n_ff;
     if object.bump_shape.x > 0.0 {
       let share = select(1.0, in.surface.y, object.params.x == 0.0);
-      tri_local_n = apply_bump(tri_n_ff, in.local_position, footprint, select(-1.0, 1.0, front_facing), share);
+      tri_local_n = apply_bump(tri_n_ff, textured, footprint, select(-1.0, 1.0, front_facing), share);
     }
     n = normalize((object.model * vec4(tri_local_n, 0.0)).xyz);
   } else {

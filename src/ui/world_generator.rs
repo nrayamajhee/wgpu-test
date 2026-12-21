@@ -42,10 +42,21 @@ const LEGACY_LAST_WORLD_STORAGE_KEY: &str = "world.last";
 const LEGACY_WORLD_NAME: &str = "Last World";
 
 /// `localStorage` key for the level of detail settings, shared by every world.
-const LOD_STORAGE_KEY: &str = "world.lod";
+const LOD_STORAGE_KEY: &str = "world.lod.v2";
 
 /// `localStorage` key for the air and sun settings, shared by every world.
-const SKY_STORAGE_KEY: &str = "world.sky";
+const SKY_STORAGE_KEY: &str = "world.sky.v2";
+
+/// Where [`LOD_STORAGE_KEY`] and [`SKY_STORAGE_KEY`] were kept while the planet
+/// was [`Planet::LEGACY_RADIUS`] wide. Read, grown to this planet, when the new
+/// ones are missing.
+const LEGACY_LOD_STORAGE_KEY: &str = "world.lod";
+const LEGACY_SKY_STORAGE_KEY: &str = "world.sky";
+
+/// How many times wider the planet is than it was ([`Planet::LEGACY_RADIUS`]).
+fn growth() -> f32 {
+  Planet::RADIUS / Planet::LEGACY_RADIUS
+}
 
 /// Reads one JSON value from browser `localStorage`, or `None` if absent or invalid.
 #[cfg(target_arch = "wasm32")]
@@ -164,6 +175,7 @@ impl WorldGeneratorState {
         (worlds, last)
       }
     };
+    let worlds: BTreeMap<String, PlanetParams> = worlds.into_iter().map(|(name, p)| (name, p.for_this_planet())).collect();
     let last_name = last_name.filter(|name| worlds.contains_key(name));
     let initial = last_name.as_ref().and_then(|name| worlds.get(name).cloned());
 
@@ -172,8 +184,18 @@ impl WorldGeneratorState {
       // Start from the last launched world when there is one, so the menu backdrop
       // and the World Builder both show its full water and land configuration.
       params: ctx.create_signal(initial.unwrap_or_default()),
-      lod: ctx.create_signal(read_json::<LodParams>(LOD_STORAGE_KEY).unwrap_or_default().clamped()),
-      sky: ctx.create_signal(read_json::<SkyParams>(SKY_STORAGE_KEY).unwrap_or_default().clamped()),
+      lod: ctx.create_signal(
+        read_json::<LodParams>(LOD_STORAGE_KEY)
+          .or_else(|| read_json::<LodParams>(LEGACY_LOD_STORAGE_KEY).map(LodParams::from_legacy))
+          .unwrap_or_default()
+          .clamped(),
+      ),
+      sky: ctx.create_signal(
+        read_json::<SkyParams>(SKY_STORAGE_KEY)
+          .or_else(|| read_json::<SkyParams>(LEGACY_SKY_STORAGE_KEY).map(|s| s.grown(growth())))
+          .unwrap_or_default()
+          .clamped(),
+      ),
       view_place: ctx.create_signal([0., 0., 1.]),
       worlds: ctx.create_signal(worlds),
       active_world: ctx.create_signal(last_name.clone()),
@@ -985,7 +1007,7 @@ impl WorldGeneratorUI {
           Self::size_slider(
             state,
             "Strength",
-            (10.0, 5000.0),
+            (100.0, 50_000.0),
             |p| p.terrain.displacement_amp * Planet::RADIUS as f64,
             |p, v| p.terrain.displacement_amp = v / Planet::RADIUS as f64,
             |_, m| format_distance(m),
@@ -2341,7 +2363,7 @@ impl WorldGeneratorUI {
 /// range and the real-world units it is labelled with.
 #[derive(Clone, Copy)]
 enum NoiseDomain {
-  /// Evaluated directly on the planet sphere: sizes reach planet scale (~67 km).
+  /// Evaluated directly on the planet sphere: sizes reach planet scale (~670 km).
   Planet,
   /// Per-pixel normal map bump on the planet surface: from ~10 cm to planet scale.
   Bump,

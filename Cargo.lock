@@ -562,10 +562,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "parry3d"
+name = "parry3d-f64"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec1d9cc5a359352e2be7e47270cef9f9e175794c03302553353804a436228e7f"
+checksum = "ffeec9b9368a1e06997b467777f021a4cfa184eff3369764ebc72e8ae2c67135"
 dependencies = [
  "approx 0.5.1",
  "arrayvec",
@@ -681,10 +681,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "rapier3d"
+name = "rapier3d-f64"
 version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdfa17fa28a7a4cfaebf669f57ca34dce0e758b295bd8a2aa1fbac4e054fb836"
+checksum = "59ac87d027f7256255e982c6fd8cb9bc54f6422a90d5f3ba5200c19bef840730"
 dependencies = [
  "approx 0.5.1",
  "arrayvec",
@@ -697,7 +697,7 @@ dependencies = [
  "num-derive",
  "num-traits 0.2.19",
  "ordered-float",
- "parry3d",
+ "parry3d-f64",
  "rustc-hash",
  "simba",
  "thiserror",
@@ -979,7 +979,7 @@ dependencies = [
  "js-sys",
  "nalgebra",
  "noise",
- "rapier3d",
+ "rapier3d-f64",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",

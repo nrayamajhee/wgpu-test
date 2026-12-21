@@ -1,7 +1,7 @@
 # Planet LOD
 
-Covering a 6.4 km-radius planet in 3 m triangles everywhere would take about
-130 million triangles, plus colliders for all of them. The planet instead keeps
+Covering a 63.7 km-radius planet in 3 m triangles everywhere would take about
+13 billion triangles, plus colliders for all of them. The planet instead keeps
 full detail only near the player, the shuttle and the camera, and it coarsens
 smoothly with distance. A few hundred patches cover the whole globe at any
 moment.
@@ -36,14 +36,15 @@ rendering detail automatically.
 
 | | Terrain | Water |
 |---|---|---|
-| Deepest level | 12 (about 10 cm triangles); 6 to 13 in the settings | Same |
+| Deepest level | 14 (about 25 cm triangles); 9 to 16 in the settings | Same |
 | Triangles per leaf | 256 | Same |
 | Collider | Yes | No |
 | Build time per frame | 2 ms | 2 ms |
 
-Counted as subdivisions of the whole icosahedron, that's 12 + 4 = 16, since each
-leaf is 4 more subdivisions. The settings go up to 17 (5 cm). Beyond that,
-positions 6 km from the planet's centre round too coarsely for clean normals.
+Counted as subdivisions of the whole icosahedron, that's 14 + 4 = 18, since each
+leaf is 4 more subdivisions. The settings go up to 20 (6 cm). Finer than the
+default, a running player crosses patches so often that swapping them under
+their feet jolts the ground; the bump map carries the detail below that.
 
 Water lying under land can't be seen, so it stays coarse. Each water patch
 checks the ground at its middle, and only splits if the sea could surface

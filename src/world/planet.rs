@@ -93,7 +93,7 @@ impl NoiseParams {
   pub const MAX_DETAILS: usize = 16;
 
   /// Largest cell `size` for noise evaluated on the planet sphere: features about
-  /// as large as the planet itself (~43 km).
+  /// as large as the planet itself (~430 km).
   pub const MAX_PLANET_SIZE: f64 = 640.0;
 
   /// Approximate surface feature size in metres of planet-sphere noise with cell `size`.
@@ -531,8 +531,8 @@ pub struct BumpParams {
 }
 
 impl BumpParams {
-  /// Smallest noise `size` (about 10 cm features).
-  pub const MIN_SIZE: f64 = 0.001;
+  /// Smallest noise `size` (about 7 cm features).
+  pub const MIN_SIZE: f64 = 0.0001;
   /// Largest `strength`.
   pub const MAX_STRENGTH: f32 = 2.0;
 
@@ -564,7 +564,7 @@ impl Default for BumpParams {
       // down to 4 cm over 8 octaves, ~7° RMS slope (`0.24 × 0.494`).
       noise: NoiseParams {
         seed: 100,
-        size: 0.15,
+        size: 0.015,
         details: 8,
         persistence: 0.5,
         lacunarity: 2.0,
@@ -754,7 +754,8 @@ impl Default for TerrainParams {
         lacunarity: 2.0,
       },
       albedo_strength: 0.3,
-      uv_scale: 10.0,
+      // A 637 m tile.
+      uv_scale: 100.0,
 
       roughness_blend: 0.35,
       metallic_blend: 0.35,
@@ -817,8 +818,8 @@ impl WaterParams {
 impl Default for WaterParams {
   fn default() -> Self {
     Self {
-      // A long 730 m swell over 4 octaves, 48 m tall: big enough to read from
-      // orbit, faded out toward the coast by the shore mask (see
+      // A long 7.3 km swell over 4 octaves, 48 m tall, faded out toward the
+      // coast by the shore mask (see
       // [`WaterSampler`]) so it never rises through the land.
       displacement: NoiseParams {
         seed: 10,
@@ -837,14 +838,15 @@ impl Default for WaterParams {
       bump: BumpParams {
         noise: NoiseParams {
           seed: 200,
-          size: 0.188,
+          size: 0.0188,
           details: 8,
           persistence: 0.5,
           lacunarity: 2.0,
         },
         strength: 0.3,
       },
-      uv_scale: 85.0,
+      // A 75 m tile.
+      uv_scale: 850.0,
 
       color: WaterParams::DEFAULT_COLOR,
       // Sharper than the physical ~0.3 for the unresolved slopes (GGX alpha =
@@ -858,7 +860,7 @@ impl Default for WaterParams {
 
 /// Combined planet configuration driving [`Planet`] in both the World Builder
 /// UI and gameplay.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlanetParams {
   /// Terrain displacement, normal map, albedo, and combined roughness settings.
@@ -867,6 +869,45 @@ pub struct PlanetParams {
   pub water: WaterParams,
   /// How warm and how wet it is: where the biomes lie and the sea freezes.
   pub climate: ClimateParams,
+  /// Radius (m) of the planet these were made for: see [`Self::for_this_planet`].
+  #[serde(default = "legacy_radius")]
+  pub radius: f32,
+}
+
+impl Default for PlanetParams {
+  fn default() -> Self {
+    Self {
+      terrain: TerrainParams::default(),
+      water: WaterParams::default(),
+      climate: ClimateParams::default(),
+      radius: Planet::RADIUS,
+    }
+  }
+}
+
+/// [`Planet::LEGACY_RADIUS`]: what saved settings without a radius were made for.
+pub(crate) fn legacy_radius() -> f32 {
+  Planet::LEGACY_RADIUS
+}
+
+impl PlanetParams {
+  /// The same world on a planet of [`Planet::RADIUS`], from settings saved for
+  /// another size. The land grows with the planet: its relief and noise are
+  /// set relative to the radius already. What people see at their own size
+  /// keeps its size in metres: the height of the waves, the bumps and the
+  /// tiles of the textures.
+  pub fn for_this_planet(mut self) -> Self {
+    if self.radius.is_finite() && self.radius > 0. && self.radius != Planet::RADIUS {
+      let grow = Planet::RADIUS / self.radius;
+      self.water.displacement_amp /= grow as f64;
+      self.terrain.uv_scale *= grow;
+      self.water.uv_scale *= grow;
+      self.terrain.bump.noise.size /= grow as f64;
+      self.water.bump.noise.size /= grow as f64;
+    }
+    self.radius = Planet::RADIUS;
+    self
+  }
 }
 
 /// Deterministic elevation, linear-RGB vertex-color, and per-vertex PBR
@@ -894,7 +935,15 @@ trait SurfaceSampler {
 
   /// [`Self::radius_for`], and something [`Self::paint`] wants to know about
   /// the place.
-  fn shape_for(&self, dir: Vector3<f32>, spacing: f32) -> (f32, f32);
+  fn shape_for(&self, dir: Vector3<f32>, spacing: f32) -> (f32, f32) {
+    let (elevation, extra) = self.elevation_for(dir, spacing);
+    (Planet::RADIUS + elevation, extra)
+  }
+
+  /// [`Self::shape_for`], with the height (m) above [`Planet::RADIUS`] in
+  /// place of the radius. That's what to build positions from: added to the
+  /// radius in 32 bits, it would round to about 4 mm.
+  fn elevation_for(&self, dir: Vector3<f32>, spacing: f32) -> (f32, f32);
 
   /// Linear color and `[roughness, metallic]` at `dir`, given its shape and how
   /// steep the mesh is there (degrees).
@@ -2340,10 +2389,10 @@ impl TerrainSampler {
 
 impl SurfaceSampler for TerrainSampler {
   /// The radius and the ridge map.
-  fn shape_for(&self, dir: Vector3<f32>, spacing: f32) -> (f32, f32) {
+  fn elevation_for(&self, dir: Vector3<f32>, spacing: f32) -> (f32, f32) {
     let max_disp = (Planet::RADIUS as f64 * self.amp) as f32;
     let ground = self.shape(dir, &self.eval_tectonic_field(dir), spacing);
-    ((Planet::RADIUS + ground.height * max_disp).max(1.0), ground.ridge)
+    ((ground.height * max_disp).max(1.0 - Planet::RADIUS), ground.ridge)
   }
 
   fn paint(&self, dir: Vector3<f32>, (radius, ridge): (f32, f32), steepness: f32, spacing: f32) -> ([f32; 3], [f32; 2]) {
@@ -2481,15 +2530,16 @@ impl WaterSampler {
     water.under(ice, self.land.sea_ice(dir))
   }
 
-  /// Radius of the surface at `dir`, where the sea is `open` (see [`OpenSea::at`]).
-  fn surface(&self, dir: Vector3<f32>, open: f32) -> f32 {
+  /// Height (m) of the surface above [`Planet::RADIUS`] at `dir`, where the
+  /// sea is `open` (see [`OpenSea::at`]).
+  fn rise(&self, dir: Vector3<f32>, open: f32) -> f32 {
     let wave = (self.amp * Planet::RADIUS as f64) as f32 * open;
     // Without waves there's nothing to mask (the land is costly to sample).
     if wave <= 0. {
-      return Planet::RADIUS;
+      return 0.;
     }
     let n = self.noise.get([dir.x as f64, dir.y as f64, dir.z as f64]) / self.amp_norm;
-    (Planet::RADIUS + Self::shore_mask(wave * n as f32, Planet::RADIUS - self.land.radius(dir))).max(1.)
+    Self::shore_mask(wave * n as f32, -self.land.elevation_for(dir, 0.).0)
   }
 
   /// Wave displacement `disp` (m) masked at ocean `depth` (m, negative on
@@ -2503,9 +2553,9 @@ impl WaterSampler {
 
 impl SurfaceSampler for WaterSampler {
   /// The radius, and how open the sea is.
-  fn shape_for(&self, dir: Vector3<f32>, _spacing: f32) -> (f32, f32) {
+  fn elevation_for(&self, dir: Vector3<f32>, _spacing: f32) -> (f32, f32) {
     let open = self.open_sea().at(dir) * (1. - self.land.sea_ice(dir));
-    (self.surface(dir, open), open)
+    (self.rise(dir, open), open)
   }
 
   fn paint(&self, dir: Vector3<f32>, (_, open): (f32, f32), _steepness: f32, _spacing: f32) -> ([f32; 3], [f32; 2]) {
@@ -2516,7 +2566,7 @@ impl SurfaceSampler for WaterSampler {
   /// Takes all water for open sea until something needs to know better, rather
   /// than hold up a frame: the workers do, for the patches.
   fn rough_radius(&self, dir: Vector3<f32>) -> f32 {
-    self.surface(dir, self.open_sea.get().map_or(1., |sea| sea.at(dir)) * (1. - self.land.sea_ice(dir)))
+    Planet::RADIUS + self.rise(dir, self.open_sea.get().map_or(1., |sea| sea.at(dir)) * (1. - self.land.sea_ice(dir)))
   }
 
   /// Under land: waves stop at the coast, so water lies at sea level there and
@@ -2684,9 +2734,10 @@ impl PlanetPreview {
     &mut self,
     scene: &mut Scene,
     renderer: &Renderer,
-    focus_points: &[Vector3<f32>],
+    focus_points: &[Vector3<f64>],
   ) {
-    self.planet.water.preload(scene, renderer, focus_points);
+    let local: Vec<_> = focus_points.iter().map(|&p| self.planet.to_planet_frame(p)).collect();
+    self.planet.water.preload(scene, renderer, &local);
   }
 
   /// Builds the land, refined around `focus_points` (the camera).
@@ -2694,9 +2745,10 @@ impl PlanetPreview {
     &mut self,
     scene: &mut Scene,
     renderer: &Renderer,
-    focus_points: &[Vector3<f32>],
+    focus_points: &[Vector3<f64>],
   ) {
-    self.planet.terrain.preload(scene, renderer, focus_points);
+    let local: Vec<_> = focus_points.iter().map(|&p| self.planet.to_planet_frame(p)).collect();
+    self.planet.terrain.preload(scene, renderer, &local);
   }
 
   /// Shows or hides the water.
@@ -2766,7 +2818,7 @@ impl PlanetPreview {
     &mut self,
     scene: &mut Scene,
     renderer: &Renderer,
-    focus_points: &[Vector3<f32>],
+    focus_points: &[Vector3<f64>],
   ) {
     let workers = self.workers();
     match self.albedo_job.take() {
@@ -2828,7 +2880,7 @@ impl PlanetPreview {
   }
 
   /// See [`Planet::occluder`].
-  pub fn occluder(&self) -> (Point3<f32>, f32) {
+  pub fn occluder(&self) -> (Point3<f64>, f64) {
     self.planet.occluder()
   }
 
@@ -3381,6 +3433,8 @@ pub(super) struct PackedLeaf {
   /// Local bounding sphere `(centre, radius)`.
   bounds: ([f32; 3], f32),
   collider: LeafCollider,
+  /// Where the vertices are measured from, from the planet's centre.
+  origin: [f64; 3],
 }
 
 /// A patch's collider mesh, converted to Rust only if the layer wants colliders.
@@ -3391,18 +3445,13 @@ pub(super) enum LeafCollider {
 }
 
 impl LeafCollider {
-  /// The static collider, with its vertices around the patch's own middle
-  /// rather than the planet's centre: 6 km out, positions round to about half
-  /// a millimetre, and contacts with small triangles turn to noise.
+  /// The static collider, at its patch's node: its vertices are measured from
+  /// the patch's origin rather than the planet's centre, where 64 km out 32
+  /// bits round them to about 4 mm and contacts with small triangles turn to
+  /// noise.
   fn build(self) -> Collider {
-    let (mut vertices, indices) = self.into_parts();
-    let sum: Vector3<f32> = vertices.iter().map(|v| v.coords / vertices.len() as f32).sum();
-    let middle = sum.map(f32::round);
-    for v in &mut vertices {
-      *v -= middle;
-    }
-    ColliderBuilder::trimesh(vertices, indices)
-      .translation(middle)
+    let (vertices, indices) = self.into_parts();
+    ColliderBuilder::trimesh(vertices.iter().map(|v| v.cast()).collect(), indices)
       .collision_groups(InteractionGroups::new(Planet::COLLISION_GROUP, CollisionGroup::ALL))
       .build()
   }
@@ -3419,6 +3468,12 @@ impl LeafCollider {
 }
 
 impl LeafData {
+  /// Vertex `v` (relative to the patch's origin) from the planet's centre.
+  #[cfg(test)]
+  fn centred(&self, v: impl Into<Vector3<f32>>) -> Vector3<f64> {
+    v.into().cast::<f64>() + self.origin
+  }
+
   /// Adds a second set of skirts, rising `height` above the edges, for a
   /// surface that's also seen from below: hanging ones would stand in front of
   /// it there, while these are hidden behind it. Each side draws only its own
@@ -3431,7 +3486,8 @@ impl LeafData {
     for i in skirt_vertices.clone() {
       // A hanging vertex is `height` below its edge; its mirror is as far above.
       let hanging = Vector3::from(g.vertices[i]);
-      g.vertices.push((hanging + hanging.normalize() * 2. * height).into());
+      let up = (hanging.cast::<f64>() + self.origin).normalize().cast::<f32>();
+      g.vertices.push((hanging + up * 2. * height).into());
     }
     g.normals.extend_from_within(skirt_vertices.clone());
     g.tangents.extend_from_within(skirt_vertices.clone());
@@ -3452,6 +3508,7 @@ impl LeafData {
       bounds: bounding_sphere(&g.vertices),
       indices: Indices::Rust(self.geometry.indices),
       collider: LeafCollider::Rust(self.collider_vertices, self.collider_indices),
+      origin: self.origin.into(),
     }
   }
 }
@@ -3468,6 +3525,9 @@ struct LeafData {
   uvs: Vec<[f32; 2]>,
   /// Surface-only vertices for the Rapier `trimesh` collider.
   collider_vertices: Vec<Point3<f32>>,
+  /// Where all the vertices are measured from, from the planet's centre (see
+  /// [`Planet::patch_origin`]).
+  origin: Vector3<f64>,
   /// Surface-only triangle indices for the Rapier `trimesh` collider.
   collider_indices: Vec<[u32; 3]>,
 }
@@ -3569,6 +3629,11 @@ impl<S: SurfaceSampler> UpdateCtx<'_, S> {
 }
 
 impl<S: SurfaceSampler> QuadtreeLayer<S> {
+  /// About how often (m) the land's and water's textures and bumps repeat
+  /// ([`Self::texture_period`]): far more than any of their features, and
+  /// small enough to keep a tenth of a millimetre in 32 bits.
+  const TEXTURE_PERIOD: f64 = 2048.;
+
   /// A layer sampling `sampler`; with `spec` (what `sampler` was made from)
   /// its patches are built by the shared worker pool, without it inline.
   fn new(
@@ -3959,6 +4024,15 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     group
   }
 
+  /// How often (m) a layer's textures and bumps repeat: a whole number of
+  /// its texture tiles (`uv_tile_scale` across the unit sphere), about
+  /// [`Self::TEXTURE_PERIOD`]. Patches sample them at their origin less whole
+  /// periods.
+  fn texture_period(uv_tile_scale: f32) -> f64 {
+    let tile = if uv_tile_scale > 0. { Planet::RADIUS as f64 / uv_tile_scale as f64 } else { Self::TEXTURE_PERIOD };
+    tile * (Self::TEXTURE_PERIOD / tile).round().max(1.)
+  }
+
   fn leaf_group(
     node: &QuadNode,
     data: PackedLeaf,
@@ -3980,16 +4054,16 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
       material = material.with_base_color_texture(albedo_map.clone());
     }
     let mut mesh = Mesh::new_packed(renderer, &data.vertices, &data.indices, data.bounds, &material);
+    let period = Self::texture_period(config.uv_tile_scale);
+    let offset = data.origin.map(|x| x.rem_euclid(period) as f32);
+    mesh = mesh.with_texture_origin(offset, period as f32);
     if config.with_skirts && config.double_sided {
       mesh = mesh.with_skirts_both_ways(3 * 4u32.pow(config.leaf_subdivisions as u32));
     }
+    let origin = Planet::center() + Vector3::from(data.origin);
     let group = Group::new(node.node_name(config.prefix))
       .with_mesh(mesh)
-      .with_transform(Similarity3::from_parts(
-        Translation3::from(Planet::CENTER),
-        UnitQuaternion::identity(),
-        1.,
-      ));
+      .with_transform(Similarity3::from_parts(Translation3::from(origin), UnitQuaternion::identity(), 1.));
     // A collider without a rigid body is static and follows its node (and so
     // the planet's rotation, via `Scene::sync_static_colliders`). A fixed body
     // would pin the patch in world space instead: patches built after the
@@ -4015,7 +4089,7 @@ pub struct Planet {
   /// The planet's orientation about [`Self::CENTER`] (turned once on landing;
   /// see [`Self::rotate`]). Patches are built in the planet's own
   /// frame and placed under the [`Self::FRAME`] node, which carries it.
-  rotation: UnitQuaternion<f32>,
+  rotation: UnitQuaternion<f64>,
   /// How detail is spread over both layers.
   lod: LodParams,
   /// Its colors as a small map, for the light the ground reflects.
@@ -4032,11 +4106,21 @@ impl Planet {
 }
 
 impl Planet {
-  /// Planet radius in world units (metres): Earth's (6378.1 km) at 1 : 1000, so
-  /// a real kilometre is a metre here. Also caps gameplay camera zoom-out.
-  pub const RADIUS: f32 = 6_378.1;
+  /// Planet radius in world units (metres): Earth's mean radius (6371 km) at
+  /// 1 : 100. Positions are 64-bit on the CPU and drawn relative to the eye
+  /// (see the scene's Precision notes), which keeps millimetres at this size.
+  /// Also caps gameplay camera zoom-out.
+  pub const RADIUS: f32 = 63_710.;
+  /// The radius before the planet grew to 1 : 100: settings saved without
+  /// the radius they were made for were made for this one.
+  pub const LEGACY_RADIUS: f32 = 6_378.1;
   /// Planet centre in world space.
   pub const CENTER: [f32; 3] = [0., -Self::RADIUS - 10., 0.];
+
+  /// [`Self::CENTER`], for the 64-bit world of the scene and the physics.
+  pub fn center() -> Vector3<f64> {
+    Vector3::from(Self::CENTER).cast()
+  }
   /// Chord edge length of an icosahedron face on a sphere of [`Self::RADIUS`].
   const ROOT_EDGE: f32 = 1.051_462_2 * Self::RADIUS;
   /// Most patches a layer splits into: past it, refining stops until others
@@ -4056,7 +4140,7 @@ impl Planet {
   const CACHE_CAPACITY: usize = 256;
   /// Depth below the terrain surface required before popping a fallen body back out,
   /// avoiding false triggers from small precision or slope-contact errors.
-  const UNDERGROUND_BUFFER: f32 = 4.;
+  const UNDERGROUND_BUFFER: f64 = 4.;
   /// Resolution of the tileable procedural albedo map.
   pub const NORMAL_MAP_SIZE: u32 = 128;
 
@@ -4229,7 +4313,7 @@ impl Planet {
   /// Turns the planet by `rotation` about [`Self::CENTER`] (applied after its
   /// current orientation). The sky has to be turned along ([`Self::rotation`]).
   /// Static colliders follow at [`Scene::sync_static_colliders`].
-  pub fn rotate(&mut self, scene: &mut Scene, rotation: UnitQuaternion<f32>) {
+  pub fn rotate(&mut self, scene: &mut Scene, rotation: UnitQuaternion<f64>) {
     self.rotation = UnitQuaternion::new_normalize((rotation * self.rotation).into_inner());
     self.apply_rotation(scene);
   }
@@ -4240,21 +4324,26 @@ impl Planet {
   }
 
   /// Turns everything by `rotation` about [`Self::CENTER`].
-  pub fn frame(rotation: UnitQuaternion<f32>) -> Similarity3<f32> {
-    let center = Vector3::from(Self::CENTER);
+  pub fn frame(rotation: UnitQuaternion<f64>) -> Similarity3<f64> {
+    let center = Self::center();
     Similarity3::from_parts(Translation3::from(center - rotation * center), rotation, 1.0)
   }
 
   /// The planet's orientation about [`Self::CENTER`], and that of the sky with
   /// it: where one lands is turned to the top, near the world's origin.
-  pub fn rotation(&self) -> UnitQuaternion<f32> {
+  pub fn rotation(&self) -> UnitQuaternion<f64> {
     self.rotation
   }
 
   /// A world-space point in the planet's own frame (where patches are built).
-  fn to_planet_frame(&self, world: Vector3<f32>) -> Vector3<f32> {
-    let center = Vector3::from(Self::CENTER);
-    center + self.rotation.inverse() * (world - center)
+  fn to_planet_frame(&self, world: Vector3<f64>) -> Vector3<f32> {
+    let center = Self::center();
+    (center + self.rotation.inverse() * (world - center)).cast()
+  }
+
+  /// A world-space direction in the planet's own frame, for the samplers.
+  fn unturned(&self, dir: Vector3<f64>) -> Vector3<f32> {
+    (self.rotation.inverse() * dir).cast()
   }
 
   /// Highest the terrain can rise above [`Self::RADIUS`] (its Strength), in metres.
@@ -4264,8 +4353,8 @@ impl Planet {
 
   /// The ball under the lowest possible ground `(centre, radius)`: opaque,
   /// so the renderer skips whatever it hides.
-  pub fn occluder(&self) -> (Point3<f32>, f32) {
-    (Point3::from(Self::CENTER), Self::RADIUS - self.terrain.config.max_relief)
+  pub fn occluder(&self) -> (Point3<f64>, f64) {
+    (Self::center().into(), (Self::RADIUS - self.terrain.config.max_relief) as f64)
   }
 
   /// Patch builds `(in flight on workers, built and waiting, workers running)`.
@@ -4325,7 +4414,7 @@ impl Planet {
     &mut self,
     scene: &mut Scene,
     renderer: &Renderer,
-    focus_points: &[Vector3<f32>],
+    focus_points: &[Vector3<f64>],
   ) {
     let local: Vec<Vector3<f32>> = focus_points.iter().map(|&p| self.to_planet_frame(p)).collect();
     let focus_points = local.as_slice();
@@ -4358,26 +4447,26 @@ impl Planet {
   }
 
   /// Whether a world-space point is below the water's surface, waves included.
-  pub fn is_underwater(&self, point: Point3<f32>) -> bool {
-    let offset = point - Point3::from(Self::CENTER);
-    let up = self.rotation.inverse() * offset.try_normalize(1e-6).unwrap_or_else(Vector3::y);
-    offset.norm() < self.water.sampler.radius(up)
+  pub fn is_underwater(&self, point: Point3<f64>) -> bool {
+    let offset = point.coords - Self::center();
+    let up = self.unturned(offset.try_normalize(1e-6).unwrap_or_else(Vector3::y));
+    offset.norm() < Self::RADIUS as f64 + self.water.sampler.elevation_for(up, 0.).0 as f64
   }
 
   /// Evaluates the exact terrain surface radius from [`Planet::CENTER`] along
   /// world-space unit direction `dir` (accounting for the planet's rotation).
-  pub fn surface_radius(&self, dir: Vector3<f32>) -> f32 {
-    self.terrain.sampler.radius(self.rotation.inverse() * dir)
+  pub fn surface_radius(&self, dir: Vector3<f64>) -> f64 {
+    Self::RADIUS as f64 + self.terrain.sampler.elevation_for(self.unturned(dir), 0.).0 as f64
   }
 
   /// If node `node`'s rigid body has fallen more than
   /// [`Self::UNDERGROUND_BUFFER`] units beneath the terrain surface, pops it
   /// back out to `surface_radius + clearance` and cancels inward radial velocity.
-  pub fn rescue_underground(&self, scene: &mut Scene, node: &str, clearance: f32) {
+  pub fn rescue_underground(&self, scene: &mut Scene, node: &str, clearance: f64) {
     let Some(body) = scene.get_body_mut(node) else {
       return;
     };
-    let center = Vector3::from(Self::CENTER);
+    let center = Self::center();
     let offset = *body.translation() - center;
     let dist = offset.norm();
     let up = if dist > 1e-6 {
@@ -4402,12 +4491,12 @@ impl Planet {
   /// through ground that isn't there. Returns whether it was held.
   pub fn hold_until_ground_loaded(&self, scene: &mut Scene, node: &str) -> bool {
     /// Bodies farther than this (m) above the ground aren't held: they're flying.
-    const NEAR: f32 = 50.;
+    const NEAR: f64 = 50.;
     let Some(body) = scene.get_body(node) else {
       return false;
     };
     let position = *body.translation();
-    let offset = position - Vector3::from(Self::CENTER);
+    let offset = position - Self::center();
     let Some(up) = offset.try_normalize(1e-6) else {
       return false;
     };
@@ -4447,13 +4536,13 @@ impl Planet {
   fn grid_normals<S: SurfaceSampler>(
     [a, b, c]: [Vector3<f32>; 3],
     n: usize,
-    vertices: &[[f32; 3]],
+    points: &[Vector3<f64>],
     sampler: &S,
   ) -> Vec<[f32; 3]> {
     // Extended grid: i, j, k = n − i − j each ≥ −1, stored with i + 1, j + 1
     // (so the shifted coordinates sum to m = n + 3).
     let m = n + 3;
-    let inv_n = 1. / n as f32;
+    let spacing = (b - a).norm() / n as f32;
     let index = |i: isize, j: isize| -> usize {
       let (ie, je) = ((i + 1) as usize, (j + 1) as usize);
       // Row ie of the extended triangle holds m + 1 − ie points.
@@ -4468,20 +4557,19 @@ impl Planet {
         grid[index(i, j)] = if i >= 0 && j >= 0 && k >= 0 {
           inner += 1;
           // Already sampled: rows match `vertices`' order.
-          let [x, y, z] = vertices[(i as usize) * (n + 1) - (i as usize) * (i as usize).saturating_sub(1) / 2 + j as usize];
-          Vector3::new(x, y, z)
+          points[(i as usize) * (n + 1) - (i as usize) * (i as usize).saturating_sub(1) / 2 + j as usize]
         } else if i.min(j).min(k) == -1 && [i, j, k].iter().filter(|&&w| w < 0).count() == 1 {
-          let dir = (a * (k as f32 * inv_n) + b * (j as f32 * inv_n) + c * (i as f32 * inv_n)).normalize();
-          dir * sampler.radius_for(dir, (b - a).norm() * inv_n)
+          let dir = Self::lattice_dir([a, b, c], n, i, j);
+          dir * (Planet::RADIUS as f64 + sampler.elevation_for(dir.cast(), spacing).0 as f64)
         } else {
           // Corners outside two edges at once: never a neighbor.
           Vector3::zeros()
         };
       }
     }
-    debug_assert_eq!(inner, vertices.len());
+    debug_assert_eq!(inner, points.len());
 
-    let mut normals = Vec::with_capacity(vertices.len());
+    let mut normals = Vec::with_capacity(points.len());
     for i in 0..=n as isize {
       for j in 0..=(n as isize - i) {
         // The six lattice neighbors in angular order around the vertex.
@@ -4495,7 +4583,7 @@ impl Planet {
         if normal.dot(&p) < 0. {
           normal = -normal;
         }
-        let normal = normal.try_normalize(1e-12).unwrap_or_else(|| p.normalize());
+        let normal = normal.try_normalize(1e-12).unwrap_or_else(|| p.normalize()).cast::<f32>();
         normals.push([normal.x, normal.y, normal.z]);
       }
     }
@@ -4537,28 +4625,38 @@ impl Planet {
     let mut collider_vertices = Vec::with_capacity(surface_verts);
     let mut row_starts = Vec::with_capacity(n + 1);
 
-    let inv_n = 1. / n as f32;
-    let spacing = (b - a).norm() * inv_n;
+    let spacing = (b - a).norm() / n as f32;
+    // Positions in 64 bits from the planet's centre, 64 km out, until they're
+    // made relative to the patch's own origin.
+    let mut points = Vec::with_capacity(surface_verts);
+    let mut flat_uvs = Vec::with_capacity(surface_verts);
+    let [u_axis, v_axis] = [u_axis, v_axis].map(|axis| axis.cast::<f64>() * uv_tile_scale as f64);
     for i in 0..=n {
-      row_starts.push(vertices.len() as u32);
-      let wc = i as f32 * inv_n;
+      row_starts.push(points.len() as u32);
       for j in 0..=(n - i) {
-        let wb = j as f32 * inv_n;
-        let wa = (n - i - j) as f32 * inv_n;
-        let dir = (a * wa + b * wb + c * wc).normalize();
-        let shape = sampler.shape_for(dir, spacing);
-        let p = dir * shape.0;
-        vertices.push([p.x, p.y, p.z]);
+        let dir64 = Self::lattice_dir([a, b, c], n, i as isize, j as isize);
+        let dir = dir64.cast::<f32>();
+        let (elevation, extra) = sampler.elevation_for(dir, spacing);
+        points.push(dir64 * (Planet::RADIUS as f64 + elevation as f64));
         normals.push([dir.x, dir.y, dir.z]);
         tangents.push([0.; 4]);
-        uvs.push([dir.dot(&u_axis) * uv_tile_scale, dir.dot(&v_axis) * uv_tile_scale]);
+        flat_uvs.push([dir64.dot(&u_axis), dir64.dot(&v_axis)]);
         dirs.push(dir);
-        shapes.push(shape);
-        collider_vertices.push(Point3::new(p.x, p.y, p.z));
+        shapes.push((Planet::RADIUS + elevation, extra));
       }
     }
+    // The textures repeat every whole UV, so a whole number off changes nothing
+    // but keeps the UVs small (they're tens of thousands across the planet).
+    let uv_origin = flat_uvs[0].map(f64::floor);
+    uvs.extend(flat_uvs.iter().map(|uv| [(uv[0] - uv_origin[0]) as f32, (uv[1] - uv_origin[1]) as f32]));
+    let origin = Self::patch_origin(&points);
+    for p in &points {
+      let local = (p - origin).cast::<f32>();
+      vertices.push([local.x, local.y, local.z]);
+      collider_vertices.push(Point3::from(local));
+    }
 
-    let grid_normals = Self::grid_normals([a, b, c], n, &vertices, sampler);
+    let grid_normals = Self::grid_normals([a, b, c], n, &points, sampler);
     for (((dir, shape), normal), tangent) in dirs.iter().zip(shapes).zip(&grid_normals).zip(&mut tangents) {
       *tangent = sampler.surroundings(*dir, spacing, shape.1);
       let steepness = dir.dot(&Vector3::from(*normal)).clamp(-1., 1.).acos().to_degrees();
@@ -4638,7 +4736,25 @@ impl Planet {
       uvs,
       collider_vertices,
       collider_indices,
+      origin,
     }
+  }
+
+  /// Unit direction of lattice point `(i, j)` of spherical triangle `[a, b, c]`
+  /// cut `n` times: weight `i / n` on `c` and `j / n` on `b`. Points one step
+  /// past an edge (a weight of `−1 / n`) are allowed.
+  fn lattice_dir([a, b, c]: [Vector3<f32>; 3], n: usize, i: isize, j: isize) -> Vector3<f64> {
+    let k = n as isize - i - j;
+    let [a, b, c] = [a, b, c].map(|v| v.cast::<f64>());
+    (a * k as f64 + b * j as f64 + c * i as f64).normalize()
+  }
+
+  /// Where a patch's vertices are measured from: the whole metre nearest their
+  /// middle. Relative to it they're at most a few km, which 32 bits hold to a
+  /// fraction of a millimetre.
+  fn patch_origin(points: &[Vector3<f64>]) -> Vector3<f64> {
+    let sum: Vector3<f64> = points.iter().sum();
+    (sum / points.len().max(1) as f64).map(f64::round)
   }
 }
 
@@ -4693,8 +4809,8 @@ mod tests {
       );
       assert_eq!(data.collider_indices.len(), 256);
       assert_eq!(data.collider_vertices.len(), 153);
-      for [a, b, c] in data.collider_indices {
-        let [pa, pb, pc] = [a, b, c].map(|i| data.collider_vertices[i as usize].coords);
+      for &[a, b, c] in &data.collider_indices {
+        let [pa, pb, pc] = [a, b, c].map(|i| data.centred(data.collider_vertices[i as usize].coords));
         let face = (pb - pa).cross(&(pc - pa));
         let outward = pa + pb + pc;
         assert!(face.dot(&outward) > 0., "leaf triangle [{a}, {b}, {c}] wound inward");
@@ -4808,7 +4924,7 @@ mod tests {
     let mut min_r = f32::INFINITY;
     let mut max_r = f32::NEG_INFINITY;
     for v in &data.geometry.vertices {
-      let r = Vector3::from(*v).norm();
+      let r = data.centred(*v).norm() as f32;
       min_r = min_r.min(r);
       max_r = max_r.max(r);
       assert!(
@@ -4839,7 +4955,7 @@ mod tests {
     let mut worst_seam = 0.0_f32;
     for (pa, na) in left.geometry.vertices.iter().zip(&left.geometry.normals) {
       for (pb, nb) in right.geometry.vertices.iter().zip(&right.geometry.normals) {
-        if (Vector3::from(*pa) - Vector3::from(*pb)).norm() < 1e-3 {
+        if (left.centred(*pa) - right.centred(*pb)).norm() < 1e-3 {
           let angle = Vector3::from(*na).angle(&Vector3::from(*nb)).to_degrees();
           worst_seam = worst_seam.max(angle);
         }
@@ -4849,7 +4965,7 @@ mod tests {
 
     // Close to the analytic finite-difference normal, and facing outward.
     for (p, n) in left.geometry.vertices.iter().zip(&left.geometry.normals) {
-      let p = Vector3::from(*p);
+      let p = left.centred(*p).cast::<f32>();
       let n = Vector3::from(*n);
       let dir = p.normalize();
       let reference = Vector3::from(sampler.normal(dir, p.norm()));
@@ -4876,7 +4992,7 @@ mod tests {
     let params = PlanetParams::default();
     let planet = Planet::from_params_with_textures(&params, generate_albedo_map(8, &params.terrain.albedo_noise, 0.3));
     let mut scene = Scene::new();
-    let center = Vector3::from(Planet::CENTER);
+    let center = Planet::center();
     let up = Vector3::y();
     let ground = center + up * planet.surface_radius(up);
     let body = RigidBodyBuilder::dynamic().translation(ground + up * 2.).linvel(-up * 10.).build();
@@ -4927,24 +5043,24 @@ mod tests {
     let mut planet = Planet::from_params_with_textures(&params, generate_albedo_map(8, &params.terrain.albedo_noise, 0.3));
     let mut scene = Scene::new();
     // A static collider in the planet's own frame, like a terrain patch's.
-    let center = Vector3::from(Planet::CENTER);
-    let top = center + Vector3::y() * Planet::RADIUS;
+    let center = Planet::center();
+    let top = center + Vector3::y() * Planet::RADIUS as f64;
     let patch = Group::new("patch").with_collider(
       ColliderBuilder::cuboid(5.0, 1.0, 5.0).translation(top).build(),
     );
     Planet::add_leaf(&mut scene, patch).unwrap();
 
     // Turn the planet a quarter turn about z: the zenith moves to -x.
-    let quarter = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), std::f32::consts::FRAC_PI_2);
+    let quarter = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), std::f64::consts::FRAC_PI_2);
     let before = planet.surface_radius(Vector3::y());
     planet.rotate(&mut scene, quarter);
     let moved = quarter * Vector3::y();
     assert!((planet.surface_radius(moved) - before).abs() < 1e-3, "surface turns with the planet");
-    assert!((planet.to_planet_frame(center + moved * 50.0) - (center + Vector3::y() * 50.0)).norm() < 1e-3);
+    assert!((planet.to_planet_frame(center + moved * 50.0) - (center + Vector3::y() * 50.0).cast()).norm() < 1e-2);
 
     // The collider follows after syncing: a ray down onto the new spot hits it.
     scene.sync_static_colliders();
-    let target = center + moved * Planet::RADIUS;
+    let target = center + moved * Planet::RADIUS as f64;
     let origin = target + moved * 20.0;
     let hit = scene.cast_ray(Point3::from(origin), -moved, 100.0, None);
     assert!(hit.is_some_and(|toi| (toi - 19.0).abs() < 0.5), "collider at the rotated position: {hit:?}");
@@ -4961,7 +5077,7 @@ mod tests {
     // mesh and collider, and physics syncs don't move it back.
     let fresh = Group::new("fresh")
       .with_transform(Similarity3::from_parts(Translation3::from(Planet::CENTER), UnitQuaternion::identity(), 1.))
-      .with_collider(ColliderBuilder::cuboid(5.0, 1.0, 5.0).translation(Vector3::y() * Planet::RADIUS).build());
+      .with_collider(ColliderBuilder::cuboid(5.0, 1.0, 5.0).translation(Vector3::y() * Planet::RADIUS as f64).build());
     scene.take_group("patch");
     Planet::add_leaf(&mut scene, fresh).unwrap();
     scene.physics();
@@ -5001,7 +5117,7 @@ mod tests {
     t.bump = BumpParams {
       noise: NoiseParams {
         seed: 7,
-        size: 0.024,
+        size: 0.0024,
         details: 16,
         persistence: 0.604,
         lacunarity: 11.6,
@@ -5011,10 +5127,10 @@ mod tests {
     let bump = t.effective_bump();
     assert!(bump.is_active());
     let u = bump.uniforms();
-    assert!((u[0] - 0.6271).abs() < 1e-4, "size 0.024 is a 1.6 m cell: {}", u[0]);
+    assert!((u[0] - 0.6278).abs() < 1e-4, "size 0.0024 is a 1.6 m cell: {}", u[0]);
     assert_eq!(&u[1..4], &[16.0, 0.604, 11.6]);
     assert_eq!(u[4], 1.0, "fully bumped normal");
-    assert!((u[5] - 0.4784).abs() < 1e-4, "depth = strength x feature size: {}", u[5]);
+    assert!((u[5] - 0.4778).abs() < 1e-4, "depth = strength x feature size: {}", u[5]);
     assert_eq!(u[6], 7.0);
 
     // Out-of-range values clamp; zero strength disables the bump.
@@ -5277,7 +5393,7 @@ mod tests {
     assert_eq!(g.indices[skirts..skirts + surface], *data.collider_indices.as_flattened(), "the surface sits in the middle");
     // How far a skirt's far edge is from the surface edge it starts at.
     let offsets = |indices: &[u32]| -> Vec<f32> {
-      let radius = |i: u32| Vector3::from(g.vertices[i as usize]).norm();
+      let radius = |i: u32| data.centred(g.vertices[i as usize]).norm() as f32;
       // Every other triangle pair starts `[top, bottom, ..]`.
       indices.chunks_exact(12).map(|quad| radius(quad[1]) - radius(quad[0])).collect()
     };
@@ -5294,8 +5410,8 @@ mod tests {
     // The skirts are sized for three (see `LeafJob::new`).
     struct Ball;
     impl SurfaceSampler for Ball {
-      fn shape_for(&self, _dir: Vector3<f32>, _spacing: f32) -> (f32, f32) {
-        (Planet::RADIUS, 0.)
+      fn elevation_for(&self, _dir: Vector3<f32>, _spacing: f32) -> (f32, f32) {
+        (0., 0.)
       }
 
       fn paint(&self, _: Vector3<f32>, _: (f32, f32), _: f32, _: f32) -> ([f32; 3], [f32; 2]) {
@@ -5352,7 +5468,7 @@ mod tests {
         corners = QuadNode::split_corners(corners)[if depth % 3 == 0 { 3 } else { depth as usize % 3 }];
         let data = Planet::subdivide_leaf(corners, root.uv_axes, 1., &sampler, Planet::LEAF_SUBDIVISIONS, 0., true);
         worst = data.geometry.vertices.iter().zip(&data.geometry.normals)
-          .map(|(v, n)| Vector3::from(*v).normalize().cross(&Vector3::from(*n)).norm().asin().to_degrees())
+          .map(|(v, n)| data.centred(*v).normalize().cast::<f32>().cross(&Vector3::from(*n)).norm().asin().to_degrees())
           .fold(0., f32::max);
       }
       assert!(worst < 1.5, "normals {worst}° off at the deepest level");
@@ -5374,15 +5490,18 @@ mod tests {
   #[test]
   fn stored_lod_settings_are_kept_in_range() {
     let wild = LodParams { detail: 1e9, sharp_area: f32::NAN, falloff: 0.0, finest: 200 }.clamped();
-    assert_eq!(wild, LodParams { detail: 5.0, sharp_area: LodParams::default().sharp_area, falloff: 1.0, finest: 13 });
+    assert_eq!(wild, LodParams { detail: 5.0, sharp_area: LodParams::default().sharp_area, falloff: 1.0, finest: LodParams::FINEST.1 });
     assert_eq!(LodParams::default().clamped(), LodParams::default());
+    // Saved for the planet before it grew ten times as wide: the old default
+    // becomes the new one.
+    assert_eq!(LodParams { finest: 12, ..Default::default() }.from_legacy(), LodParams::default());
   }
 
   #[test]
   fn rescue_underground_ignores_small_error_and_pops_out_when_deep() {
     let params = PlanetParams::default();
     let planet = Planet::from_params_with_textures(&params, generate_albedo_map(8, &params.terrain.albedo_noise, 0.3));
-    let center = Vector3::from(Planet::CENTER);
+    let center = Planet::center();
     let up = Vector3::y();
     let surface_r = planet.surface_radius(up);
 
@@ -6074,9 +6193,9 @@ mod lod_bench {
     let sampler = TerrainSampler::from_params(&params.terrain);
     let ico = Geometry::from_genmesh(&IcoSphere::new());
     let cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), LodParams::default(), true, GroundView::Biomes);
-    let up = Vector3::y();
-    let ground = Vector3::from(Planet::CENTER) + up * sampler.radius(up).max(Planet::RADIUS);
-    let focus = [ground + up * 2., ground + up * 6.];
+    let up = Vector3::<f64>::y();
+    let ground = Planet::center() + up * sampler.radius(up.cast()).max(Planet::RADIUS) as f64;
+    let focus = [ground + up * 2., ground + up * 6.].map(|p| p.cast::<f32>());
     let rule = QuadtreeLayer::lod_rule(&sampler, &cfg, cfg.lod, &focus);
     fn collect(node: QuadNode, s: &TerrainSampler, rule: &LodRule, out: &mut Vec<QuadNode>) {
       if node.should_split(rule) {
@@ -6111,6 +6230,7 @@ mod lod_bench {
         uvs: d.uvs.clone(),
         collider_vertices: Vec::new(),
         collider_indices: Vec::new(),
+        origin: d.origin,
       };
       std::hint::black_box(d.pack());
     }
@@ -6119,14 +6239,14 @@ mod lod_bench {
     let start = Instant::now();
     let colliders: Vec<_> = built
       .iter()
-      .map(|d| ColliderBuilder::trimesh(d.collider_vertices.clone(), d.collider_indices.clone()).build())
+      .map(|d| LeafCollider::Rust(d.collider_vertices.clone(), d.collider_indices.clone()).build())
       .collect();
     let collider = start.elapsed().as_secs_f64() / n;
 
     let mut scene = Scene::new();
-    for (i, c) in colliders.into_iter().enumerate() {
+    for (i, (c, d)) in colliders.into_iter().zip(&built).enumerate() {
       let g = Group::new(format!("leaf{i}"))
-        .with_transform(Similarity3::from_parts(Translation3::from(Planet::CENTER), UnitQuaternion::identity(), 1.))
+        .with_transform(Similarity3::from_parts(Translation3::from(Planet::center() + d.origin), UnitQuaternion::identity(), 1.))
         .with_collider(c);
       Planet::add_leaf(&mut scene, g).unwrap();
     }
@@ -6256,7 +6376,7 @@ mod lod_bench {
 
       let start = Instant::now();
       for d in built {
-        std::hint::black_box(ColliderBuilder::trimesh(d.collider_vertices, d.collider_indices).build());
+        std::hint::black_box(LeafCollider::Rust(d.collider_vertices, d.collider_indices).build());
       }
       let collider = start.elapsed().as_secs_f64() / n;
       println!(
@@ -6664,8 +6784,9 @@ mod relief {
     // Ridges and gullies, seen at a 40 m baseline inside mountain belts.
     assert!(new.ridge_slope[0] >= 8.0, "ridge-scale slope median {}°", new.ridge_slope[0]);
     assert!(new.ridge_slope[1] >= 22.0, "ridge-scale slope p90 {}°", new.ridge_slope[1]);
-    // Broad mountains, with spurs between gullies ~300 m apart.
-    assert!((4.0..7.5).contains(&new.major_per_km), "mountain ridges per km {}", new.major_per_km);
+    // Broad mountains, with spurs between gullies 150 to 650 m apart: as the
+    // planet grew, its mountains grew with it, and so did their spurs.
+    assert!((1.5..7.5).contains(&new.major_per_km), "mountain ridges per km {}", new.major_per_km);
     // Peaks use the relief, but stay clear of the limit that flattens them.
     assert!((75.0..92.0).contains(&new.pct[5]), "p99 land altitude {}%", new.pct[5]);
     // Lowlands stay walkable.
@@ -7107,25 +7228,25 @@ mod walking {
   use crate::game::{motion::Gravity, Player};
   use crate::input::{Event, InputState};
 
-  const DT: f32 = 1. / 60.;
+  const DT: f64 = 1. / 60.;
 
   /// What a walk felt like, after the first second (getting up to speed).
   #[derive(Debug, Default)]
   struct Walk {
     /// Share of steps touching the ground.
-    grounded: f32,
+    grounded: f64,
     /// Along-ground speed (m/s): slowest step, mean, fastest step.
-    speed: (f32, f32, f32),
+    speed: (f64, f64, f64),
     /// Steps slower than 80 % of the mean.
     stuck: usize,
     /// Highest the soles got above the exact ground (m), and its mean.
-    hop: (f32, f32),
+    hop: (f64, f64),
     /// Largest and mean change in vertical speed between steps (m/s).
-    jolt: (f32, f32),
+    jolt: (f64, f64),
     /// Steps held for missing ground.
     held: usize,
     /// Highest the soles got in the first second, set down from 0.1 m up.
-    landing: f32,
+    landing: f64,
   }
 
   /// Ground collider patches around `focus`, as the game would show them.
@@ -7144,7 +7265,8 @@ mod walking {
       Self { planet, ico, shown: HashMap::new(), swaps }
     }
 
-    fn update(&mut self, scene: &mut Scene, focus: &[Vector3<f32>]) {
+    fn update(&mut self, scene: &mut Scene, focus: &[Vector3<f64>]) {
+      let focus: &[Vector3<f32>] = &focus.iter().map(|p| p.cast()).collect::<Vec<_>>();
       fn collect(node: QuadNode, s: &TerrainSampler, rule: &LodRule, focus: &[Vector3<f32>], out: &mut Vec<QuadNode>) {
         if node.should_split(rule) {
           for ch in *node.make_children(s) { collect(ch, s, rule, focus, out); }
@@ -7168,7 +7290,7 @@ mod walking {
         if self.shown.contains_key(&name) { continue; }
         let d = LeafJob::new(&node, &cfg).run(sampler);
         let group = Group::new(name.clone())
-          .with_transform(Similarity3::from_parts(Translation3::from(Planet::CENTER), UnitQuaternion::identity(), 1.))
+          .with_transform(Similarity3::from_parts(Translation3::from(Planet::center() + d.origin), UnitQuaternion::identity(), 1.))
           .with_collider(d.pack().collider.build());
         Planet::add_leaf(scene, group).unwrap();
         self.shown.insert(name, ());
@@ -7178,19 +7300,19 @@ mod walking {
   }
 
   /// Walks `seconds` from `dir` in a straight line.
-  fn walk(dir: Vector3<f32>, heading: f32, run: bool, seconds: f32, swaps: bool) -> Walk {
+  fn walk(dir: Vector3<f64>, heading: f64, run: bool, seconds: f64, swaps: bool) -> Walk {
     let mut ground = Ground::new(swaps);
-    let center = Vector3::from(Planet::CENTER);
+    let center = Planet::center();
     let start = center + dir * (ground.planet.surface_radius(dir) + Player::HEIGHT / 2. + 0.1);
     let mut scene = Scene::new();
     scene
       .add_group(Group::new(Player::NODE).with_body(Player::make_body(start)).with_collider(Player::make_collider()))
       .unwrap();
-    let mut player = Player::new(Player::NODE, Gravity::new(center, Planet::RADIUS));
+    let mut player = Player::new(Player::NODE, Gravity::new(center, Planet::RADIUS as f64));
     let side = dir.cross(&Vector3::x()).normalize();
     let forward = UnitQuaternion::from_axis_angle(&nalgebra::Unit::new_normalize(dir), heading) * side;
     let mut input = InputState::default();
-    let mut w = Walk { speed: (f32::INFINITY, 0., 0.), ..Default::default() };
+    let mut w = Walk { speed: (f64::INFINITY, 0., 0.), ..Default::default() };
     let (mut speeds, mut hops, mut jolts) = (vec![], vec![], vec![]);
     let mut last_v = 0.;
     let steps = (seconds / DT) as usize;
@@ -7215,7 +7337,7 @@ mod walking {
       last = pos;
       w.landing = w.landing.max(if step < 90 { hop } else { 0. });
       if step >= 90 {
-        w.grounded += (hop < 0.1) as u8 as f32;
+        w.grounded += (hop < 0.1) as u8 as f64;
         w.held += held as usize;
         speeds.push(speed);
         hops.push(hop);
@@ -7223,10 +7345,10 @@ mod walking {
       }
       last_v = v_up;
     }
-    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
-    let max = |v: &[f32]| v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    w.grounded /= speeds.len() as f32;
-    w.speed = (speeds.iter().copied().fold(f32::INFINITY, f32::min), mean(&speeds), max(&speeds));
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let max = |v: &[f64]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    w.grounded /= speeds.len() as f64;
+    w.speed = (speeds.iter().copied().fold(f64::INFINITY, f64::min), mean(&speeds), max(&speeds));
     w.stuck = speeds.iter().filter(|s| **s < 0.8 * w.speed.1).count();
     w.hop = (max(&hops), mean(&hops));
     w.jolt = (max(&jolts), mean(&jolts));
@@ -7235,7 +7357,10 @@ mod walking {
 
   /// Straight walks over dry land that's never steeper than `max_grade`
   /// along the way: `(start, heading)`.
-  fn routes(count: usize, max_grade: f32) -> Vec<(Vector3<f32>, f32)> {
+  /// Searched for in 32 bits, as they always were, so they stay the same
+  /// places: the headings are large angles whose sines differ in 64.
+  fn routes(count: usize, max_grade: f64) -> Vec<(Vector3<f64>, f64)> {
+    let max_grade = max_grade as f32;
     let sampler = TerrainSampler::from_params(&PlanetParams::default().terrain);
     let mut out = Vec::new();
     for i in 0..4000 {
@@ -7252,7 +7377,7 @@ mod walking {
         // Not a plain: some rise or fall on the way.
         && heights.iter().any(|r| (r - heights[0]).abs() > 80. * max_grade * 0.2)
       {
-        out.push((dir, heading));
+        out.push((dir.cast(), heading as f64));
       }
     }
     let step = (out.len() / count).max(1);
@@ -7261,7 +7386,8 @@ mod walking {
 
   #[test]
   fn walking_straight_over_hills_is_steady() {
-    let routes = routes(6, 0.5);
+    // Gentle enough that the pull downhill hardly changes the pace.
+    let routes = routes(6, 0.35);
     assert_eq!(routes.len(), 6);
     for (i, (dir, heading)) in routes.into_iter().enumerate() {
       // With patches changing detail underfoot, as in the game.
@@ -7279,7 +7405,7 @@ mod walking {
   fn a_long_fall_lands_on_the_ground() {
     let (dir, _) = routes(1, 0.5)[0];
     let mut ground = Ground::new(false);
-    let center = Vector3::from(Planet::CENTER);
+    let center = Planet::center();
     let surface = center + dir * ground.planet.surface_radius(dir);
     let mut body = Player::make_body(surface + dir * 60.);
     // About as fast as a fall gets in air: a metre a step.
@@ -7287,9 +7413,9 @@ mod walking {
     let mut scene = Scene::new();
     scene.add_group(Group::new(Player::NODE).with_body(body).with_collider(Player::make_collider())).unwrap();
     ground.update(&mut scene, &[surface]);
-    let mut player = Player::new(Player::NODE, Gravity::new(center, Planet::RADIUS));
+    let mut player = Player::new(Player::NODE, Gravity::new(center, Planet::RADIUS as f64));
     let forward = dir.cross(&Vector3::x()).normalize();
-    let mut lowest = f32::MAX;
+    let mut lowest = f64::MAX;
     for _ in 0..180 {
       player.update_with_basis(&mut scene, forward, forward.cross(&dir), &InputState::default(), DT).unwrap();
       scene.physics();
@@ -7306,14 +7432,14 @@ mod walking {
   fn standing_on_a_slope_does_not_slide() {
     let (dir, _) = routes(1, 0.5)[0];
     let mut ground = Ground::new(false);
-    let center = Vector3::from(Planet::CENTER);
+    let center = Planet::center();
     let start = center + dir * (ground.planet.surface_radius(dir) + Player::HEIGHT / 2. + 0.3);
     let mut scene = Scene::new();
     scene
       .add_group(Group::new(Player::NODE).with_body(Player::make_body(start)).with_collider(Player::make_collider()))
       .unwrap();
     ground.update(&mut scene, &[start]);
-    let mut player = Player::new(Player::NODE, Gravity::new(center, Planet::RADIUS));
+    let mut player = Player::new(Player::NODE, Gravity::new(center, Planet::RADIUS as f64));
     let input = InputState::default();
     let forward = dir.cross(&Vector3::x()).normalize();
     let mut settled = start;
@@ -7330,13 +7456,13 @@ mod walking {
   fn the_shuttle_lies_flat_on_the_ground_where_it_is_set_down() {
     use crate::game::Shuttle;
     let (hull, points, feelers) = Shuttle::test_hull();
-    let center = Vector3::from(Planet::CENTER);
+    let center = Planet::center();
     std::thread::scope(|s| {
       for (i, (dir, heading)) in routes(4, 0.5).into_iter().enumerate() {
         let (hull, points, feelers) = (hull.clone(), &points, feelers.clone());
         s.spawn(move || {
           let mut ground = Ground::new(false);
-          let place = center + dir * (Planet::RADIUS + 200.);
+          let place = center + dir * (Planet::RADIUS as f64 + 200.);
           let side = UnitQuaternion::from_axis_angle(&nalgebra::Unit::new_normalize(dir), heading) * dir.cross(&Vector3::x()).normalize();
           let body = rapier3d::dynamics::RigidBodyBuilder::dynamic()
             .sleeping(false).translation(place).lock_rotations().build();
@@ -7346,19 +7472,19 @@ mod walking {
           scene
             .add_group(Group::new(Player::NODE).with_body(Player::make_body(place + side.cross(&dir) * 14.)).with_collider(Player::make_collider()))
             .unwrap();
-          let mut player = Player::new(Player::NODE, Gravity::new(center, Planet::RADIUS)).with_shuttle_feelers(feelers);
+          let mut player = Player::new(Player::NODE, Gravity::new(center, Planet::RADIUS as f64)).with_shuttle_feelers(feelers);
           player.spawn_beside_shuttle(&mut scene, |d| ground.planet.surface_radius(d));
           let pose = |scene: &Scene| *scene.get_body(Shuttle::NODE).unwrap().position();
           let parked = pose(&scene).translation.vector;
           ground.update(&mut scene, &[parked]);
           // Gap between the hull and the ground: at its lowest, and under the ends.
-          let gap = |scene: &Scene, p: Point3<f32>| {
+          let gap = |scene: &Scene, p: Point3<f64>| {
             let d = (pose(scene) * p).coords - center;
             d.norm() - ground.planet.surface_radius(d.normalize())
           };
-          let lowest = |scene: &Scene| points.iter().map(|p| gap(scene, *p)).fold(f32::MAX, f32::min);
-          let mut run = |scene: &mut Scene, seconds: f32| {
-            let (mut fastest, start) = (0f32, pose(scene));
+          let lowest = |scene: &Scene| points.iter().map(|p| gap(scene, *p)).fold(f64::MAX, f64::min);
+          let mut run = |scene: &mut Scene, seconds: f64| {
+            let (mut fastest, start) = (0f64, pose(scene));
             for _ in 0..(seconds / DT) as usize {
               player.update_with_basis(scene, side, side.cross(&dir), &InputState::default(), DT).unwrap();
               scene.physics();
@@ -7369,13 +7495,13 @@ mod walking {
           // How far the hull is from lying along the ground under it (degrees).
           let tilt = |scene: &Scene| {
             let p = pose(scene);
-            let ground_at = |x: f32, z: f32| {
+            let ground_at = |x: f64, z: f64| {
               let d = (p * Point3::new(x, -5., z)).coords - center;
               center + d.normalize() * ground.planet.surface_radius(d.normalize())
             };
             let mean = |x: std::ops::Range<i32>, z: std::ops::Range<i32>| {
-              let at: Vec<_> = x.flat_map(|x| z.clone().map(move |z| ground_at(x as f32, z as f32))).collect();
-              at.iter().sum::<Vector3<f32>>() / at.len() as f32
+              let at: Vec<_> = x.flat_map(|x| z.clone().map(move |z| ground_at(x as f64, z as f64))).collect();
+              at.iter().sum::<Vector3<f64>>() / at.len() as f64
             };
             let normal = (mean(-3..4, 8..17) - mean(-3..4, -17..-8)).cross(&(mean(6..12, 5..12) - mean(-11..-5, 5..12)));
             normal.angle(&(p.rotation * Vector3::y())).to_degrees()

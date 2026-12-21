@@ -1,6 +1,6 @@
 # Clouds
 
-The clouds are ray-marched through a layer of air 60 to 180 m up, lit by the
+The clouds are ray-marched through a layer of air 600 to 1,800 m up, lit by the
 [atmosphere's](atmosphere.md) tables, and blown along by the wind. They cast
 shadows that move over the ground and the sea.
 
@@ -34,8 +34,8 @@ further out, as on Earth. Each band turns the pattern about the pole: a place
 looks upwind by an angle of (4s² − 1) · run / R, where s is the sine of its
 latitude.
 
-The pattern's largest features are 1.4 km across by default (the **Weather
-Size** setting), the size of weather systems at the planet's 1:1000 scale.
+The pattern's largest features are 14 km across by default (the **Weather
+Size** setting), the size of weather systems at the planet's 1:100 scale.
 Before it's read, it's carried in three short steps along the contours of a
 second noise (0.65 of the weather's size, plus one at 0.4 of that), each step
 moving it 0.08 of the weather's size times the **Swirl** setting.
@@ -48,7 +48,7 @@ one before, up to 2.6 radians (times **Swirl**) at the pole itself.
 
 Bands moving at different speeds stretch the pattern into stripes in time. So
 there are two copies of it, each started fresh in turn and faded in while the
-other fades out, every 2.4 km of wind. Neither lives long enough to shear far.
+other fades out, every 24 km of wind. Neither lives long enough to shear far.
 
 ## Drawing them
 
@@ -92,12 +92,12 @@ can be seen is worked on, and the far side of the world is never drawn:
   Each of those faces is redone about every 6 frames, in turn. Every 8th
   update is of a face out of view, so it's fresh when it turns into view. At the
   default wind the clouds move less than a metre between updates, and a texel
-  is 20 m or more.
-- **March.** Beyond 3 km the clouds are a few pixels across. The detail noise
-  fades out from 1.5 km to 3 km, light is marched in 3 longer steps instead
-  of 5 from somewhere between 1.8 and 4.2 km (it differs from pixel to pixel,
+  is 200 m or more.
+- **March.** Beyond 30 km the clouds are a few pixels across. The detail noise
+  fades out from 15 km to 30 km, light is marched in 3 longer steps instead
+  of 5 from somewhere between 18 and 42 km (it differs from pixel to pixel,
   and the frames' history smooths it), and the fewest steps along the ray goes
-  from 12 down to 6 by 9 km. Switched all at once at one distance, these drew
+  from 12 down to 6 by 90 km. Switched all at once at one distance, these drew
   a sharp circle around the point under the camera, with eroded, see-through
   clouds inside it.
 - **Resolve.** Where there are no clouds anywhere near a pixel, it writes clear
@@ -117,11 +117,15 @@ them all.
 ## How high
 
 The heights are set for how the sky looks from the ground, where the player
-spends their time. From 1.8 m up the horizon is only about 150 m away; on
-Earth it's 4.8 km, and the cloud base is about 0.3 of that. Here that's about
-45 m. So the clouds start at 60 m, below the tallest peaks (100 to 130 m),
-which rise into them as real high mountains do. From orbit the layer looks
-thin. The air goes on to 800 m.
+spends their time. From 1.8 m up the horizon is only about 480 m away (1.6 km
+from 20 m up); on Earth it's 4.8 km, and the cloud base is about 0.3 of that.
+So the clouds start at 600 m, below the tallest peaks (1 to 1.3 km), which
+rise into them as real high mountains do. From orbit the layer looks thin. The
+air goes on to 8 km.
+
+Everything about them is ten times the size it was when the planet was 1:1000,
+and they stop a tenth as much light per metre, so they look as they did, only
+bigger. Their shapes' noise tiles are 6.4 km and 900 m across.
 
 Cold air holds little water: about 7 % less for each degree colder. So a cloud's
 water, and how much light it stops, goes with the temperature where it is
@@ -138,10 +142,10 @@ are always clouds: no switch turns them off.
 | Setting | Default | What it does |
 |---|---:|---|
 | Cover | 1 × usual | How cloudy, relative to what the climate makes usual. Below 1 it scales the usual cover. Above 1 it moves the cover toward 85 % of the sky, wet places most, so there are always gaps and deserts stay clearer. It acts unevenly: a noise that stands still (2.5 × the weather's size) makes it count for more in some places and less in others, so changing it grows or clears patches rather than whole belts. At 1 it follows the climate everywhere. |
-| Density | 1 × real clouds | How much light a metre of cloud stops. |
-| Weather Size | 1.4 km | Width of the weather's largest features, so of the biggest clouds. The climate says how often a place is cloudy; this says how big each cloud is. Larger, they follow the climate's map more closely. |
-| Height | 60 m | Bottom of the layer. |
-| Thickness | 120 m | From the bottom to the tops of the tallest clouds. The top stays below the top of the air. |
+| Density | 1 × real clouds | How much light a metre of cloud stops. At 1, a tenth of what a real one does: they're ten times as big, so a whole cloud stops as much. |
+| Weather Size | 14 km | Width of the weather's largest features, so of the biggest clouds. The climate says how often a place is cloudy; this says how big each cloud is. Larger, they follow the climate's map more closely. |
+| Height | 600 m | Bottom of the layer. |
+| Thickness | 1.2 km | From the bottom to the tops of the tallest clouds. The top stays below the top of the air. |
 | Wind Speed | 8 m/s | How fast the weather moves. It stops when the game is paused. |
 | Swirl | 1 × Earth | How much the weather curls into eddies and polar vortices. At 0 there are none, and the cloudy belts' edges follow the climate's map. |
 

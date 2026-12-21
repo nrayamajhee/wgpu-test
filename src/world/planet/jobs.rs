@@ -78,7 +78,7 @@ mod wasm {
   use std::collections::{HashMap, HashSet};
   use std::rc::Rc;
 
-  use js_sys::{Array, Float32Array, Object, Reflect, Uint32Array, Uint8Array};
+  use js_sys::{Array, Float32Array, Float64Array, Object, Reflect, Uint32Array, Uint8Array};
   use wasm_bindgen::prelude::*;
   use wasm_bindgen::JsCast;
   use web_sys::{DedicatedWorkerGlobalScope, Event, MessageChannel, MessageEvent, MessagePort, Worker};
@@ -619,6 +619,7 @@ mod wasm {
     }
     let (c, r) = data.bounds;
     f32s("b", &[c[0], c[1], c[2], r]);
+    set(msg, "o", &Float64Array::from(&data.origin[..]));
     if let LeafCollider::Rust(v, i) = &data.collider {
       let flat: Vec<f32> = v.iter().flat_map(|p| [p.x, p.y, p.z]).collect();
       f32s("cv", &flat);
@@ -632,11 +633,13 @@ mod wasm {
     let f32s = |name| get(msg, name).unchecked_into::<Float32Array>();
     let u32s = |name| get(msg, name).unchecked_into::<Uint32Array>();
     let b = f32s("b").to_vec();
+    let o = get(msg, "o").unchecked_into::<Float64Array>().to_vec();
     PackedLeaf {
       vertices: Floats::Js(f32s("v")),
       indices: Indices::Js(u32s("i")),
       bounds: ([b[0], b[1], b[2]], b[3]),
       collider: LeafCollider::Js(f32s("cv"), u32s("ci")),
+      origin: [o[0], o[1], o[2]],
     }
   }
 }

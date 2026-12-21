@@ -1,7 +1,7 @@
 # Moksha
 
 Moksha is a planetary sandbox that runs in the browser. You design a planet in
-the **World Builder**, launch it, and explore a 6.4 km-radius world, Earth at 1:1000, on foot or
+the **World Builder**, launch it, and explore a 63.7 km-radius world, Earth at 1:100, on foot or
 by space shuttle. Everything is Rust compiled to WebAssembly, rendered with
 WebGPU and simulated with Rapier.
 

@@ -20,8 +20,9 @@ use crate::renderer::{
 /// Size of a PBR mesh's uniform block (`Object` in `pbr.wgsl`): model
 /// matrix, base color, `[metallic, roughness, normal_scale, occlusion_strength]`,
 /// emissive and the two [`ProceduralBump`] vectors (the last lane holds flags:
-/// flat normals, and whether the debug views show the mesh).
-pub const PBR_UNIFORM_SIZE: f64 = 144.;
+/// flat normals, and whether the debug views show the mesh), then where its
+/// textures are sampled from ([`Mesh::with_texture_origin`]).
+pub const PBR_UNIFORM_SIZE: f64 = 160.;
 /// Size of a cube map mesh's uniform block: one `mat4x4<f32>`.
 pub const CUBEMAP_UNIFORM_SIZE: f64 = 64.;
 
@@ -141,6 +142,8 @@ pub struct Mesh {
   pub transparent: bool,
   /// Triplanar texture tiling density (`> 0.0` enables seamless 3-axis projection).
   pub triplanar_scale: f32,
+  /// See [`Mesh::with_texture_origin`].
+  pub texture_origin: [f32; 4],
   /// Per-pixel procedural bump, written to uniforms every frame.
   pub bump: ProceduralBump,
   /// Shader-derived faceted normals, written to uniforms every frame.
@@ -264,6 +267,7 @@ impl Mesh {
       wireframe: material.wireframe,
       transparent: material.is_transparent(),
       triplanar_scale: material.triplanar_scale,
+      texture_origin: [0.; 4],
       bump: material.bump,
       flat_normals: material.flat_normals,
       vertex_buffers,
@@ -361,6 +365,7 @@ impl Mesh {
       wireframe: material.wireframe,
       transparent: material.is_transparent(),
       triplanar_scale: material.triplanar_scale,
+      texture_origin: [0.; 4],
       bump: material.bump,
       flat_normals: material.flat_normals,
       vertex_buffers: vec![vertex_buffer],
@@ -376,6 +381,15 @@ impl Mesh {
       last_uniforms: RefCell::new(Vec::new()),
       skin: None,
     }
+  }
+
+  /// Samples the triplanar textures and bumps at `offset` (m) plus the local
+  /// position, with both repeating every `period` metres: a mesh far from its
+  /// textures' origin gives its own origin less whole periods, which keeps
+  /// the numbers small enough for 32 bits.
+  pub fn with_texture_origin(mut self, offset: [f32; 3], period: f32) -> Self {
+    self.texture_origin = [offset[0], offset[1], offset[2], period];
+    self
   }
 
   /// Marks the indices as two equally long sets of seam skirts around

@@ -15,7 +15,7 @@ use crate::renderer::NearbyGround;
 #[derive(Default)]
 pub struct Underfoot {
   /// Where it last looked, and where the sun was.
-  looked: Option<(Vector3<f32>, Vector3<f32>)>,
+  looked: Option<(Vector3<f64>, Vector3<f32>)>,
   target: Option<NearbyGround>,
   shown: Option<NearbyGround>,
 }
@@ -30,9 +30,9 @@ impl Underfoot {
   const EASE: f32 = 0.15;
 
   /// The ground under `at` (world), with the sun toward `sun`, `dt` seconds on.
-  pub fn update(&mut self, planet: &Planet, at: Vector3<f32>, sun: Vector3<f32>, dt: f32) -> Option<NearbyGround> {
+  pub fn update(&mut self, planet: &Planet, at: Vector3<f64>, sun: Vector3<f32>, dt: f32) -> Option<NearbyGround> {
     let stale = self.looked.is_none_or(|(place, toward)| {
-      (place - at).norm() > Self::MOVED || (toward - sun).norm() > Self::TURNED
+      (place - at).norm() > Self::MOVED as f64 || (toward - sun).norm() > Self::TURNED
     });
     if stale {
       self.looked = Some((at, sun));
@@ -57,17 +57,18 @@ impl Underfoot {
 impl Planet {
   /// The ground (or water) under the world-space point `at`, if it's within
   /// `reach` metres.
-  fn ground_under(&self, at: Vector3<f32>, reach: f32, sun: Vector3<f32>) -> Option<NearbyGround> {
+  fn ground_under(&self, at: Vector3<f64>, reach: f32, sun: Vector3<f32>) -> Option<NearbyGround> {
     /// Distance (m) over which the slope is taken.
     const STEP: f32 = 2.;
-    let center = Vector3::from(Self::CENTER);
+    let center = Self::center();
     let up = (at - center).try_normalize(1e-6)?;
     let land = &self.terrain.sampler;
     let spacing = STEP / Self::RADIUS;
-    let dir = self.rotation.inverse() * up;
+    let dir = self.unturned(up);
     let lie = land.shape_for(dir, spacing);
+    let height = land.elevation_for(dir, spacing).0.max(0.) as f64;
     let radius = lie.0.max(Self::RADIUS);
-    if (at - center).norm() - radius > reach {
+    if (at - center).norm() - (Self::RADIUS as f64 + height) > reach as f64 {
       return None;
     }
     let color = if lie.0 < Self::RADIUS {
@@ -78,8 +79,8 @@ impl Planet {
       let steepness = slope(side).hypot(slope(dir.cross(&side))).atan().to_degrees();
       land.color(dir, lie, steepness, spacing)
     };
-    let sunlit = self.sunlight_share(dir * (radius + 1.), self.rotation.inverse() * sun);
-    Some(NearbyGround { point: Point3::from(center + up * radius), color, sunlit })
+    let sunlit = self.sunlight_share(dir * (radius + 1.), self.unturned(sun.cast()));
+    Some(NearbyGround { point: Point3::from(center + up * (Self::RADIUS as f64 + height)), color, sunlit })
   }
 
   /// Share of the sun that the land leaves in view from `from` (in the planet's
@@ -116,13 +117,13 @@ mod tests {
   fn the_ground_underfoot_is_found_lit_and_shaded() {
     let params = PlanetParams::default();
     let planet = Planet::from_params_with_textures(&params, generate_albedo_map(8, &params.terrain.albedo_noise, 0.3));
-    let center = Vector3::from(Planet::CENTER);
+    let center = Planet::center();
     let (mut shaded, mut lit) = (0, 0);
     for i in 0..300 {
       let y = 1. - (i as f32 + 0.5) / 150.;
       let ring = (1. - y * y).sqrt();
       let up = Vector3::new(ring * (i as f32 * 2.4).cos(), y, ring * (i as f32 * 2.4).sin());
-      let at = center + up * (planet.surface_radius(up).max(Planet::RADIUS) + 1.);
+      let at = center + up.cast() * (planet.surface_radius(up.cast()).max(Planet::RADIUS as f64) + 1.);
       let side = up.cross(&Vector3::x()).normalize();
       let noon = planet.ground_under(at, 60., up).unwrap();
       assert_eq!(noon.sunlit, 1., "nothing hides the sun overhead");
@@ -131,7 +132,7 @@ mod tests {
       // The sun 6° up.
       let evening = planet.ground_under(at, 60., (side + up * 0.1).normalize()).unwrap();
       if evening.sunlit < 0.1 { shaded += 1 } else if evening.sunlit > 0.9 { lit += 1 }
-      assert!(planet.ground_under(at + up * 100., 60., up).is_none());
+      assert!(planet.ground_under(at + up.cast() * 100., 60., up).is_none());
     }
     assert!(shaded > 5 && lit > 100, "{shaded} shaded, {lit} lit");
   }

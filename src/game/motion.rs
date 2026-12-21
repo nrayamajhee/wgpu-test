@@ -17,18 +17,18 @@ use nalgebra::{Unit, UnitQuaternion, Vector3};
 /// Inverse-square gravity toward a planet's centre.
 #[derive(Clone, Copy, Debug)]
 pub struct Gravity {
-  pub center: Vector3<f32>,
+  pub center: Vector3<f64>,
   /// Sea-level radius (m), where the pull is [`Self::surface_g`].
-  pub surface_radius: f32,
+  pub surface_radius: f64,
   /// Pull at [`Self::surface_radius`] (m/s²).
-  pub surface_g: f32,
+  pub surface_g: f64,
 }
 
 impl Gravity {
   /// Pull at sea level (m/s²): strong enough for snappy jumps.
-  pub const SURFACE_G: f32 = 25.0;
+  pub const SURFACE_G: f64 = 25.0;
 
-  pub fn new(center: Vector3<f32>, surface_radius: f32) -> Self {
+  pub fn new(center: Vector3<f64>, surface_radius: f64) -> Self {
     Self {
       center,
       surface_radius,
@@ -37,12 +37,12 @@ impl Gravity {
   }
 
   /// Unit vector pointing away from the centre at `pos` ("up").
-  pub fn up(&self, pos: Vector3<f32>) -> Vector3<f32> {
+  pub fn up(&self, pos: Vector3<f64>) -> Vector3<f64> {
     (pos - self.center).try_normalize(1e-6).unwrap_or_else(Vector3::y)
   }
 
   /// Gravitational acceleration at `pos`.
-  pub fn accel(&self, pos: Vector3<f32>) -> Vector3<f32> {
+  pub fn accel(&self, pos: Vector3<f64>) -> Vector3<f64> {
     let r = (pos - self.center).norm().max(1.0);
     let g = self.surface_g * (self.surface_radius / r).powi(2);
     -self.up(pos) * g
@@ -51,7 +51,7 @@ impl Gravity {
   /// Speed (m/s) of a circular orbit at distance `r` from the centre:
   /// gravity there exactly bends the path around the planet.
   #[cfg_attr(not(test), allow(dead_code))]
-  pub fn circular_speed(&self, r: f32) -> f32 {
+  pub fn circular_speed(&self, r: f64) -> f64 {
     (self.surface_g * self.surface_radius * self.surface_radius / r.max(1.0)).sqrt()
   }
 }
@@ -61,26 +61,27 @@ impl Gravity {
 #[derive(Clone, Copy, Debug)]
 pub struct Environment {
   /// Air density at sea level (`1` = normal air, `0` = no atmosphere).
-  pub air_density: f32,
+  pub air_density: f64,
   /// Height (m) over which the air thins by a factor of `e`.
-  pub scale_height: f32,
+  pub scale_height: f64,
   /// Height (m) above which there is no air at all (space).
-  pub top: f32,
+  pub top: f64,
   /// Density of the ocean below sea level.
-  pub water_density: f32,
+  pub water_density: f64,
 }
 
 impl Default for Environment {
-  /// Air up to 100 m: see [`Environment::with_top`].
+  /// The default sky's air: up to 8 km, thinning by `e` every kilometre (see
+  /// `SkyParams` and [`Environment::with_air`]).
   fn default() -> Self {
-    Self::with_top(100.0)
+    Self::with_air(8_000.0, 1_000.0)
   }
 }
 
 impl Environment {
   /// Sea-level air thinning by `e` every `top / 2` metres and ending at `top`,
   /// above which is space; water 25× as thick as air.
-  pub fn with_top(top: f32) -> Self {
+  pub fn with_top(top: f64) -> Self {
     Self {
       air_density: 1.0,
       scale_height: top / 2.0,
@@ -91,13 +92,13 @@ impl Environment {
 
   /// Sea-level air thinning by `e` every `scale_height` metres and ending at
   /// `top`, above which is space.
-  pub fn with_air(top: f32, scale_height: f32) -> Self {
+  pub fn with_air(top: f64, scale_height: f64) -> Self {
     Self { scale_height, ..Self::with_top(top) }
   }
 
   /// Density of the medium at `pos`: water below sea level, otherwise air
   /// thinning with height, and nothing above [`Self::top`].
-  pub fn density(&self, gravity: &Gravity, pos: Vector3<f32>) -> f32 {
+  pub fn density(&self, gravity: &Gravity, pos: Vector3<f64>) -> f64 {
     let height = (pos - gravity.center).norm() - gravity.surface_radius;
     if height < 0.0 {
       self.water_density
@@ -113,28 +114,28 @@ impl Environment {
 #[derive(Clone, Copy, Debug)]
 pub struct Handling {
   /// Acceleration (m/s²) at full control input.
-  pub thrust: f32,
+  pub thrust: f64,
   /// Share of [`Self::thrust`] available off the ground (`1` for engines,
   /// small for legs).
-  pub air_control: f32,
+  pub air_control: f64,
   /// Drag rate (1/s) in a medium of density `1`: speed decays by
   /// `exp(-drag × density × t)`. With thrust it sets a top speed of
   /// `thrust / (drag × density)`.
-  pub drag: f32,
+  pub drag: f64,
   /// Extra decay rate (1/s) of the along-ground velocity while touching it.
-  pub ground_friction: f32,
+  pub ground_friction: f64,
   /// Rate (rad/s at density `1`) at which the medium turns the velocity
   /// toward the nose, like wings do; `0` for bodies without one.
-  pub lift: f32,
+  pub lift: f64,
 }
 
 /// One body's state for a [`step`].
 pub struct Body {
-  pub position: Vector3<f32>,
-  pub velocity: Vector3<f32>,
+  pub position: Vector3<f64>,
+  pub velocity: Vector3<f64>,
   pub grounded: bool,
   /// Nose direction, for [`Handling::lift`].
-  pub nose: Option<Vector3<f32>>,
+  pub nose: Option<Vector3<f64>>,
 }
 
 /// Advances `body`'s velocity by `dt`: control `push` (a direction scaled by
@@ -142,12 +143,12 @@ pub struct Body {
 /// new velocity.
 pub fn step(
   body: &Body,
-  push: Vector3<f32>,
+  push: Vector3<f64>,
   handling: &Handling,
   gravity: &Gravity,
   environment: &Environment,
-  dt: f32,
-) -> Vector3<f32> {
+  dt: f64,
+) -> Vector3<f64> {
   let density = environment.density(gravity, body.position);
   let control = if body.grounded { 1.0 } else { handling.air_control };
   let mut v = body.velocity + gravity.accel(body.position) * dt;
@@ -176,7 +177,7 @@ pub fn step(
   let up = gravity.up(body.position);
   let drag = handling.drag * density;
   let friction = if body.grounded { handling.ground_friction } else { 0.0 };
-  let resist = |v: Vector3<f32>, a: Vector3<f32>, rate: f32| {
+  let resist = |v: Vector3<f64>, a: Vector3<f64>, rate: f64| {
     if rate > 1e-6 {
       a / rate + (v - a / rate) * (-rate * dt).exp()
     } else {
@@ -188,7 +189,7 @@ pub fn step(
 }
 
 /// Rotates `attitude` by `rate` (rad/s) about `axis` for `dt`.
-pub fn turn(attitude: UnitQuaternion<f32>, axis: Vector3<f32>, rate: f32, dt: f32) -> UnitQuaternion<f32> {
+pub fn turn(attitude: UnitQuaternion<f64>, axis: Vector3<f64>, rate: f64, dt: f64) -> UnitQuaternion<f64> {
   match Unit::try_new(axis, 1e-6) {
     Some(axis) if rate != 0.0 => UnitQuaternion::from_axis_angle(&axis, rate * dt) * attitude,
     _ => attitude,
@@ -206,7 +207,8 @@ mod tests {
   #[test]
   fn circular_orbit_in_vacuum_keeps_its_height_and_speed() {
     let gravity = planet();
-    let env = Environment::default();
+    // Air up to 100 m: the orbit is in space.
+    let env = Environment::with_top(100.0);
     let r = 11_500.0;
     let mut body = Body {
       position: Vector3::new(r, 0.0, 0.0),
@@ -223,7 +225,7 @@ mod tests {
     };
     let dt = 1.0 / 60.0;
     // One full orbit (~2.6 min), integrated like the game (velocity, then position).
-    let period = 2.0 * std::f32::consts::PI * r / gravity.circular_speed(r);
+    let period = 2.0 * std::f64::consts::PI * r / gravity.circular_speed(r);
     for _ in 0..(period / dt) as usize {
       body.velocity = step(&body, Vector3::zeros(), &handling, &gravity, &env, dt);
       body.position += body.velocity * dt;
@@ -269,8 +271,8 @@ mod tests {
   #[test]
   fn density_thins_with_height_and_thickens_in_water() {
     let gravity = planet();
-    let env = Environment::default();
-    let at = |h: f32| env.density(&gravity, Vector3::new(10_000.0 + h, 0.0, 0.0));
+    let env = Environment::with_top(100.0);
+    let at = |h: f64| env.density(&gravity, Vector3::new(10_000.0 + h, 0.0, 0.0));
     assert!((at(0.0) - 1.0).abs() < 1e-4);
     assert!(at(50.0) < 0.4 && at(50.0) > 0.35);
     assert_eq!(at(150.0), 0.0, "space above the atmosphere");

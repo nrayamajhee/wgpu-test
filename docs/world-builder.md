@@ -149,7 +149,7 @@ short status lines show over the globe:
    goes over the poles too, and upside down, in any direction. So
    you can fly around to the night side and land in the dark. Cmd + scroll
    (Ctrl + scroll off macOS) or a pinch zooms, from 40 m above the shuttle out
-   to 1.9 km up, well inside the builder's farthest, 6.4 km. Press
+   to 19 km up, well inside the builder's farthest, 64 km. Press
    **↵ Enter** or **Confirm Spawn Point** to land there. The button is there
    because the mouse isn't captured by the player controls yet; confirming
    captures it.

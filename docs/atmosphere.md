@@ -11,12 +11,12 @@ sunlight scatters, after Sébastien Hillaire's
 
 | Constituent | Does | Thins out by *e* every |
 |---|---|---|
-| Molecules (Rayleigh) | Scatter blue light about six times as much as red: blue skies, red sunsets | 1/8 of the air's height (100 m) |
-| Haze (Mie) | Scatters all colors, mostly forward: the glow around the sun | 1/20 of it (40 m) |
+| Molecules (Rayleigh) | Scatter blue light about six times as much as red: blue skies, red sunsets | 1/8 of the air's height (1 km) |
+| Haze (Mie) | Scatters all colors, mostly forward: the glow around the sun | 1/20 of it (400 m) |
 | Ozone | Absorbs some green and red, which keeps twilight blue | Not so: a layer around a quarter of the way up |
 
-The air is 800 m high by default. Earth's, at this planet's 1:1000, would end at
-about 100 m. This is far higher so that there is room to fly in it. What colors a sky is how much
+The air is 8 km high by default. Earth's, at this planet's 1:100, would end at
+about 1 km. This is far higher so that there is room to fly in it. What colors a sky is how much
 air the light crosses, so each constituent keeps the total it has above a point
 on Earth, whatever the height.
 
@@ -91,16 +91,16 @@ sun sets.
 The moon is [NASA's model](../gltf/README.md#moon), a real object in the scene
 that the sun lights, so its phases come about by themselves.
 
-| | Real moon | Shrunk like the planet (1:1000) | In the game |
+| | Real moon | Shrunk like the planet (1:100) | In the game |
 |---|---:|---:|---:|
-| Radius | 1,737 km | 1.74 km | 1.74 km |
-| Distance | 384,400 km | 384 km | 177 km |
+| Radius | 1,737 km | 17.4 km | 17.4 km |
+| Distance | 384,400 km | 3,844 km | 1,769 km |
 | Width in the sky | 0.52° | 0.52° | 1.15° |
 
 It looks exactly as wide as the sun, as the real one nearly does. The sky draws
 the sun's disc with a radius of 0.01 radians, about twice as wide as in life, to
-read as a disc rather than a dot. A 1.74 km moon looks that wide from
-1.74 / 0.01 = 174 km, which is why it's closer than scale. The ground is nearer to
+read as a disc rather than a dot. A 17.4 km moon looks that wide from
+17.4 / 0.01 = 1,740 km, which is why it's closer than scale. The ground is nearer to
 it at noon than at moonrise, by the planet's radius, so its orbit is half of
 that wider: the moon is 2% bigger than the sun overhead and 2% smaller on the
 horizon.

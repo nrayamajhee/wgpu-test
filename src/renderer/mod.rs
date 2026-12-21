@@ -35,7 +35,7 @@ pub use mesh::{bounding_sphere, interleave_pbr, Floats, Indices, Mesh, CUBEMAP_U
 pub use rig::{blend_rotations, Layer, Model, Part, Rig};
 pub use target_flight::TargetFlight;
 pub use textures::{Mipmapper, TextureCache, GROUND_MAP_SIZE};
-pub use viewport::{Viewport, ViewportFlight};
+pub use viewport::{EyeView, Viewport, ViewportFlight};
 
 use std::cell::RefCell;
 
@@ -81,7 +81,7 @@ const FRAME_UNIFORM_SIZE: usize =
 /// The ground under the player: a patch small enough to have one color.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NearbyGround {
-  pub point: Point3<f32>,
+  pub point: Point3<f64>,
   /// Linear RGB.
   pub color: [f32; 3],
   /// Share of the sun that shines on it.
@@ -142,7 +142,9 @@ pub struct Renderer {
   occlusion_view: bool,
   /// Opaque ball `(centre, radius)` that hides what's behind it, e.g. the
   /// planet below its lowest ground; see [`Renderer::set_occluder`].
-  occluder: Option<(Point3<f32>, f32)>,
+  occluder: Option<(Point3<f64>, f64)>,
+  /// The air as set, in the world; drawn relative to the eye.
+  air: Atmosphere,
   /// What the last [`Renderer::render`] did; see [`RenderStats`].
   stats: RenderStats,
   /// Skybox (cube map) pipeline.
@@ -578,6 +580,7 @@ impl Renderer {
       wireframe: false,
       occlusion_view: false,
       occluder: None,
+      air: Atmosphere::default(),
       stats: RenderStats::default(),
       pipeline_cubemap,
       pipeline_skin,
@@ -678,7 +681,7 @@ impl Renderer {
 
   /// Surrounds the planet with `air`, lit by the scene's first sun.
   pub fn set_atmosphere(&mut self, air: Atmosphere) {
-    self.atmosphere.air = air;
+    self.air = air;
   }
 
   /// Puts a layer of clouds in the air (`None`: clear skies), leaving out those
@@ -780,7 +783,7 @@ impl Renderer {
 
   /// Skips drawing meshes wholly hidden behind an opaque ball `(centre,
   /// radius)` from the camera, such as the planet's lowest possible ground.
-  pub fn set_occluder(&mut self, occluder: Option<(Point3<f32>, f32)>) {
+  pub fn set_occluder(&mut self, occluder: Option<(Point3<f64>, f64)>) {
     self.occluder = occluder;
   }
 
@@ -816,7 +819,9 @@ impl Renderer {
   pub fn render(&mut self, scene: &Scene, viewport: &Viewport) {
     let started = now_ms();
     let mut stats = RenderStats::default();
-    let mut meshes = scene.meshes();
+    // Everything from here on is relative to the eye, in 32 bits.
+    let view = viewport.eye_view();
+    let mut meshes: Vec<(&Mesh, Similarity3<f32>)> = scene.meshes().into_iter().map(|(m, t)| (m, view.pose(&t))).collect();
     // Opaque meshes grouped by pipeline, so it changes as rarely as possible.
     meshes.sort_by_key(|(m, _)| (m.material_type != MaterialType::CubeMap, m.double_sided));
     if let Some(stars) = meshes.iter().find_map(|(m, _)| m.environment.as_ref()) {
@@ -825,7 +830,7 @@ impl Renderer {
       }
     }
     // The strongest sun first: that one lights the sky. Others are moonlight.
-    let mut lights = scene.lights();
+    let mut lights: Vec<(&Light, Similarity3<f32>)> = scene.lights().into_iter().map(|(l, t)| (l, view.pose(&t))).collect();
     let strength = |light: &Light| if let Light::Sun(s) = light { s.intensity } else { 0. };
     lights.sort_by(|(a, _), (b, _)| strength(b).total_cmp(&strength(a)));
     let suns: Vec<_> = lights
@@ -842,17 +847,26 @@ impl Renderer {
     // One light casts shadows, through cascades fitted to this view: the sun,
     // or the moon once the sun has set here. The far cascades are re-rendered
     // every other frame.
-    let sun_up = self.atmosphere.air.sun_is_up(viewport.eye_position(), sunlight.toward);
+    let near_eye = |p: Point3<f32>| view.point(p.cast());
+    self.atmosphere.air = Atmosphere {
+      center: near_eye(self.air.center),
+      moon: (near_eye(self.air.moon.0), self.air.moon.1),
+      clouds: self.atmosphere.air.clouds,
+      ..self.air
+    };
+    let sun_up = self.atmosphere.air.sun_is_up(view.eye_position(), sunlight.toward);
     let caster = usize::from(!sun_up && suns.len() > 1);
     let (near, far) = self.shadows.range();
     let cascades = suns
       .get(caster)
-      .map(|(direction, _)| self.shadows.advance(shadows::fit_cascades(&viewport.frustum(), *direction, near, far)));
-    self.write_frame_uniforms(&lights, viewport, cascades.as_ref().map(|(c, _)| c), caster);
+      .map(|(direction, _)| {
+        self.shadows.advance(shadows::fit_cascades(&view.frustum, *direction, near, far, view.origin), view.origin)
+      });
+    self.write_frame_uniforms(&lights, &view, cascades.as_ref().map(|(c, _)| c), caster);
 
     // Which meshes the camera can see: inside the view, and not hidden
     // behind the occluder. The skybox is always drawn.
-    let culling = Culling::new(viewport, self.occluder);
+    let culling = Culling::new(&view, self.occluder.map(|(c, r)| (view.point(c), r as f32)));
     let visible: Vec<bool> = meshes
       .iter()
       .map(|(m, t)| {
@@ -869,7 +883,7 @@ impl Renderer {
     for (mesh, transform) in &meshes {
       data.clear();
       match mesh.material_type {
-        MaterialType::CubeMap => data.extend_from_slice((viewport.view_cube() * transform.to_homogeneous()).as_slice()),
+        MaterialType::CubeMap => data.extend_from_slice((view.view_proj * transform.isometry.rotation.to_homogeneous()).as_slice()),
         MaterialType::Pbr => {
           let (c, e) = (mesh.color, mesh.emissive);
           data.extend_from_slice(transform.to_homogeneous().as_slice());
@@ -881,6 +895,7 @@ impl Renderer {
           // and whether the debug views show it (the land and water do).
           bump[7] = f32::from(u8::from(mesh.flat_normals) | u8::from(mesh.wireframe) << 1);
           data.extend(bump);
+          data.extend(mesh.texture_origin);
         }
       }
       let mut last = mesh.last_uniforms.borrow_mut();
@@ -904,14 +919,14 @@ impl Renderer {
     // Surfaces are shaded by the clouds only once there are any.
     let layer = self.clouds.showing();
     self.atmosphere.air.clouds = layer.map(|l| (l.bottom, l.top));
-    self.atmosphere.update(&queue, &command_encoder, &sunlight, &viewport.frustum(), size);
+    self.atmosphere.update(&queue, &command_encoder, &sunlight, &view.frustum, size);
     let moon = suns.get(1).map_or((Vector3::y(), [0.; 3]), |(direction, s)| {
       (-direction, [s.color.r, s.color.g, s.color.b].map(|c| c * s.intensity))
     });
     let air = &self.atmosphere.air;
     let cloud_view = CloudView {
-      view_proj: viewport.view_proj(),
-      eye: viewport.eye_position(),
+      view_proj: view.view_proj,
+      eye: view.eye_position(),
       center: air.center,
       radius: air.radius,
       turn: air.turn,
@@ -939,7 +954,7 @@ impl Renderer {
       let pass = command_encoder.begin_render_pass(&near_pass);
       pass.set_pipeline(&self.pipeline_near_depth);
       pass.set_bind_group(0, Some(&self.frame_bind_group_near_depth));
-      let eye = viewport.eye_position();
+      let eye = view.eye_position();
       for ((mesh, transform), _) in meshes.iter().zip(&visible).filter(|(_, v)| **v) {
         // Meshes with see-through parts aren't in it, nor is what they'd hide.
         let solid = mesh.material_type == MaterialType::Pbr && !mesh.transparent && !mesh.double_sided;
@@ -961,7 +976,7 @@ impl Renderer {
         pass.draw_indexed(mesh.index_count);
       }
       pass.end();
-      self.contact.update(&queue, &command_encoder, &viewport.frustum(), Viewport::NEAR);
+      self.contact.update(&queue, &command_encoder, &view.frustum, Viewport::NEAR as f32);
       self.depth_attachment.depth_load_op(GpuLoadOp::Load);
     }
     self.render_pass_descriptor.depth_stencil_attachment(&self.depth_attachment);
@@ -1108,7 +1123,7 @@ impl Renderer {
   fn write_frame_uniforms(
     &self,
     lights: &[(&Light, Similarity3<f32>)],
-    viewport: &Viewport,
+    view: &EyeView,
     cascades: Option<&[shadows::Cascade; shadows::CASCADES]>,
     caster: usize,
   ) {
@@ -1137,11 +1152,11 @@ impl Renderer {
         _ => {}
       }
     }
-    let eye = viewport.eye_position();
+    let eye = view.eye_position();
     let max_mip = self.atmosphere.max_mip();
 
     let mut data = Vec::with_capacity(FRAME_UNIFORM_SIZE / 4);
-    data.extend_from_slice(viewport.view_proj().as_slice());
+    data.extend_from_slice(view.view_proj.as_slice());
     data.extend([eye.x, eye.y, eye.z, 1.]);
     data.extend([ambient[0], ambient[1], ambient[2], if self.occlusion_view { 1. } else { 0. }]);
     data.extend([(suns.len() / 8) as f32, (points.len() / 8) as f32, max_mip, caster as f32]);
@@ -1149,11 +1164,14 @@ impl Renderer {
     points.resize(MAX_POINT_LIGHTS * 8, 0.);
     data.extend(suns);
     data.extend(points);
-    let forward = viewport.forward();
+    let forward = view.forward;
     data.extend([forward.x, forward.y, forward.z, if self.contact_shading { 1. } else { 0. }]);
     data.extend(Shadows::frame_uniforms(cascades, self.shadows.range().0));
     match self.nearby_ground {
-      Some(NearbyGround { point: p, color: [r, g, b], sunlit }) => data.extend([p.x, p.y, p.z, sunlit, r, g, b, 1.]),
+      Some(NearbyGround { point, color: [r, g, b], sunlit }) => {
+        let p = view.point(point);
+        data.extend([p.x, p.y, p.z, sunlit, r, g, b, 1.])
+      }
       None => data.extend([0.; 8]),
     }
     debug_assert_eq!(data.len() * 4, FRAME_UNIFORM_SIZE);
@@ -1359,8 +1377,8 @@ struct Culling {
 }
 
 impl Culling {
-  fn new(viewport: &Viewport, occluder: Option<(Point3<f32>, f32)>) -> Self {
-    let m = viewport.view_proj();
+  fn new(view: &EyeView, occluder: Option<(Point3<f32>, f32)>) -> Self {
+    let m = view.view_proj;
     let row = |i: usize| Vector4::new(m[(i, 0)], m[(i, 1)], m[(i, 2)], m[(i, 3)]);
     let plane = |v: Vector4<f32>| {
       let n = Vector3::new(v.x, v.y, v.z);
@@ -1370,7 +1388,7 @@ impl Culling {
     let (r0, r1, r2, r3) = (row(0), row(1), row(2), row(3));
     // Reversed-Z, infinite far: the near plane is z ≤ w; there's no far plane.
     let planes = [plane(r3 + r0), plane(r3 - r0), plane(r3 + r1), plane(r3 - r1), plane(r3 - r2)];
-    let eye = viewport.eye_position();
+    let eye = view.eye_position();
     let occluder = occluder.and_then(|(c, r)| {
       let d2 = (c - eye).norm_squared();
       // From inside the ball nothing is hidden by it.

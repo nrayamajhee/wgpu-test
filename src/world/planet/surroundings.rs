@@ -118,8 +118,8 @@ impl GridPoint {
 impl Surroundings {
   /// Directions each point looks in.
   const WAYS: usize = 8;
-  /// The finest grid, of 10 m cells, and the coarsest, of 630 m.
-  const LEVELS: (u32, u32) = (4, 10);
+  /// The finest grid, of 12 m cells, and the coarsest, of 6.3 km.
+  const LEVELS: (u32, u32) = (4, 13);
   /// Cells of a patch's grid per triangle of the patch, in length.
   const CELL: f32 = 3.;
   /// How far out to look on each grid (cells).
@@ -284,8 +284,9 @@ mod tests {
 
   #[test]
   fn the_color_is_that_of_the_land_in_view() {
-    // A red wall on one side of a green plain.
-    let wall = Made(|d: Vector3<f32>| if d.x * Planet::RADIUS > 30. { 150. } else { 5. });
+    // A red wall on one side of a green plain, seen from its foot and from
+    // 19 km away, where it's below the horizon.
+    let wall = Made(|d: Vector3<f32>| if d.x * Planet::RADIUS > 300. { 1_500. } else { 5. });
     let around = Surroundings::default();
     let foot = around.at(&wall, Vector3::new(0., 0.8, 0.6), FINE);
     assert!(foot.hidden > 0.15 && foot.color[0] > 0.6, "{foot:?}");

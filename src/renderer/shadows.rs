@@ -40,8 +40,8 @@ pub const PCSS_CASCADES: usize = 2;
 pub const SUN_SOFTNESS: f32 = 0.0093;
 /// How much more each cascade's maps pull back toward the sun than the
 /// cascade's own size (m): casters outside the view (a mountain behind you
-/// toward the sun) still land in the map.
-const PULLBACK: f32 = 2000.;
+/// toward the sun) still land in the map: past the tallest mountains.
+const PULLBACK: f32 = 6000.;
 /// Share of the view slice split logarithmically (the rest evenly).
 const LOG_SPLIT: f32 = 0.98;
 /// First cascade that updates every other frame.
@@ -82,7 +82,11 @@ pub struct Cascade {
 
 /// Fits [`CASCADES`] cascades to the view between camera depths `near` and
 /// `far`, for sunlight travelling along `sun`.
-pub fn fit_cascades(camera: &CameraFrustum, sun: Vector3<f32>, near: f32, far: f32) -> [Cascade; CASCADES] {
+///
+/// The camera's frustum is relative to the eye, which is at `origin` in the
+/// world: the cascades snap to texels of the world, not of the eye, or their
+/// edges would crawl as it moves.
+pub fn fit_cascades(camera: &CameraFrustum, sun: Vector3<f32>, near: f32, far: f32, origin: Vector3<f64>) -> [Cascade; CASCADES] {
   let near = near.max(0.05);
   let far = far.max(near * 1.01);
   let splits: Vec<f32> = (0..=CASCADES)
@@ -96,6 +100,7 @@ pub fn fit_cascades(camera: &CameraFrustum, sun: Vector3<f32>, near: f32, far: f
   // its frame stays put as the camera turns.
   let up = if sun.y.abs() < 0.99 { Vector3::y() } else { Vector3::x() };
   let to_light = UnitQuaternion::look_at_rh(&sun, &up);
+  let lit_origin = to_light.cast::<f64>() * origin;
   // Squared tangent from the view axis to the slice's corners.
   let k2 = camera.tan_half_fov.powi(2) * (1. + camera.aspect.powi(2));
   std::array::from_fn(|i| {
@@ -108,8 +113,10 @@ pub fn fit_cascades(camera: &CameraFrustum, sun: Vector3<f32>, near: f32, far: f
     // Snap the centre to whole texels in the light's frame.
     let texel = 2. * radius / MAP_SIZE as f32;
     let mut c = to_light * center;
-    c.x = (c.x / texel).floor() * texel;
-    c.y = (c.y / texel).floor() * texel;
+    let world = |x: f32, at: f64| at + x as f64;
+    let snap = |x: f32, at: f64| (((world(x, at) / texel as f64).floor() * texel as f64) - at) as f32;
+    c.x = snap(c.x, lit_origin.x);
+    c.y = snap(c.y, lit_origin.y);
     let depth = 2. * radius + PULLBACK;
     let view = Matrix4::new_translation(&(Vector3::new(0., 0., -(radius + PULLBACK)) - c)) * to_light.to_homogeneous();
     let proj = Matrix4::new_nonuniform_scaling(&Vector3::new(1. / radius, 1. / radius, -1. / depth));
@@ -156,7 +163,8 @@ pub struct Shadows {
 /// re-render next; see [`CascadeCache::advance`].
 #[derive(Default)]
 struct CascadeCache {
-  current: Option<[Cascade; CASCADES]>,
+  /// The cascades, and where the eye they're relative to was.
+  current: Option<([Cascade; CASCADES], Vector3<f64>)>,
   /// Frames advanced, to alternate the far cascades.
   frame: u64,
 }
@@ -166,13 +174,20 @@ impl CascadeCache {
   /// re-render. The near cascades always update; the far two take turns,
   /// keeping last frame's map otherwise (it still covers its slice unless the
   /// view moved far, which forces an update).
-  fn advance(&mut self, fitted: [Cascade; CASCADES]) -> ([Cascade; CASCADES], [bool; CASCADES]) {
+  /// `fitted` are relative to the eye at `origin`; kept ones are moved there.
+  fn advance(&mut self, fitted: [Cascade; CASCADES], origin: Vector3<f64>) -> ([Cascade; CASCADES], [bool; CASCADES]) {
     self.frame += 1;
     let mut cascades = fitted;
     let mut fresh = [true; CASCADES];
-    if let Some(previous) = &self.current {
+    if let Some((previous, was)) = &self.current {
+      let moved = (origin - was).cast::<f32>();
       for i in FAR_FROM..CASCADES {
-        let (old, new) = (&previous[i], &fitted[i]);
+        let old = Cascade {
+          view_proj: previous[i].view_proj * Matrix4::new_translation(&moved),
+          center: previous[i].center - moved,
+          ..previous[i]
+        };
+        let (old, new) = (&old, &fitted[i]);
         let turn = (self.frame as usize + i) % 2 == 0;
         let drifted = (new.center - old.center).norm() > old.size * 0.05 || (new.size - old.size).abs() > old.size * 0.01;
         if !turn && !drifted {
@@ -182,7 +197,7 @@ impl CascadeCache {
         }
       }
     }
-    self.current = Some(cascades);
+    self.current = Some((cascades, origin));
     (cascades, fresh)
   }
 }
@@ -281,8 +296,8 @@ impl Shadows {
   }
 
   /// This frame's cascades and which maps to re-render; see [`CascadeCache::advance`].
-  pub fn advance(&mut self, fitted: [Cascade; CASCADES]) -> ([Cascade; CASCADES], [bool; CASCADES]) {
-    self.cache.advance(fitted)
+  pub fn advance(&mut self, fitted: [Cascade; CASCADES], origin: Vector3<f64>) -> ([Cascade; CASCADES], [bool; CASCADES]) {
+    self.cache.advance(fitted, origin)
   }
 
   /// The pipeline whose group 1 a casting mesh's shadow bind group is made for.
@@ -405,7 +420,7 @@ mod tests {
   #[test]
   fn each_cascade_covers_its_whole_view_slice() {
     let cam = camera();
-    let cascades = fit_cascades(&cam, Vector3::new(0.4, -1., 0.2), 0.1, 1500.);
+    let cascades = fit_cascades(&cam, Vector3::new(0.4, -1., 0.2), 0.1, 1500., Vector3::zeros());
     let mut last = 0.1;
     for c in &cascades {
       assert!((c.split.0 - last).abs() < 1e-3 && c.split.1 > c.split.0, "contiguous splits");
@@ -424,7 +439,7 @@ mod tests {
   fn casters_toward_the_sun_land_in_the_map() {
     let cam = camera();
     let sun = Vector3::new(0.4, -1., 0.2).normalize();
-    let c = fit_cascades(&cam, sun, 0.1, 1500.)[1];
+    let c = fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros())[1];
     // A peak 1 km up-sun of the view still renders into the map, nearer the sun.
     let center = cam.eye + cam.forward * (c.split.0 + c.split.1) / 2.;
     let peak = center - sun * 1000.;
@@ -437,9 +452,9 @@ mod tests {
   fn moving_the_camera_shifts_the_map_by_whole_texels() {
     let sun = Vector3::new(0.4, -1., 0.2);
     let mut cam = camera();
-    let a = fit_cascades(&cam, sun, 0.1, 1500.)[2];
+    let a = fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros())[2];
     cam.eye += Vector3::new(0.37, 0.11, -0.52);
-    let b = fit_cascades(&cam, sun, 0.1, 1500.)[2];
+    let b = fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros())[2];
     // A fixed world point moves by a whole number of texels in the map.
     let p = Vector4::new(10., 10_000., 5., 1.);
     let (pa, pb) = (a.view_proj * p, b.view_proj * p);
@@ -453,14 +468,14 @@ mod tests {
   #[test]
   fn far_cascades_alternate_unless_the_view_moves_far() {
     let (mut cache, sun) = (CascadeCache::default(), Vector3::new(0.4, -1., 0.2));
-    let mut advance = |fitted| cache.advance(fitted);
+    let mut advance = |fitted| cache.advance(fitted, Vector3::zeros());
     let mut cam = camera();
-    let (_, first) = advance(fit_cascades(&cam, sun, 0.1, 1500.));
+    let (_, first) = advance(fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros()));
     assert_eq!(first, [true; CASCADES], "everything renders the first time");
     let mut far_updates = [0; CASCADES];
     for _ in 0..10 {
       cam.eye += Vector3::new(0.05, 0., 0.);
-      let (used, fresh) = advance(fit_cascades(&cam, sun, 0.1, 1500.));
+      let (used, fresh) = advance(fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros()));
       assert!(fresh[0] && fresh[1], "near cascades every frame");
       assert!(fresh[2] != fresh[3], "far cascades take turns");
       for i in 0..CASCADES {
@@ -471,14 +486,14 @@ mod tests {
     assert_eq!((far_updates[2], far_updates[3]), (5, 5));
     // A sharp turn moves the far slices: both re-render at once.
     cam.forward = Vector3::new(-0.8, -0.2, 0.5).normalize();
-    let (_, fresh) = advance(fit_cascades(&cam, sun, 0.1, 1500.));
+    let (_, fresh) = advance(fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros()));
     assert_eq!(fresh, [true; CASCADES]);
   }
 
   #[test]
   fn culling_keeps_casters_near_the_map_only() {
     let cam = camera();
-    let c = fit_cascades(&cam, Vector3::new(0., -1., 0.), 0.1, 1500.)[0];
+    let c = fit_cascades(&cam, Vector3::new(0., -1., 0.), 0.1, 1500., Vector3::zeros())[0];
     let inside = cam.eye + cam.forward * c.split.1 * 0.5;
     assert!(overlaps(&c, inside, 1.));
     assert!(!overlaps(&c, inside + Vector3::x() * 5000., 1.));

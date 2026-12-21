@@ -229,24 +229,27 @@ A test compares the resulting elevation bands with Earth's. The fit is:
 - **Boundary Size 0.04, Edge Twist 0.54, Tilt 0.75.**
 - **Biomes** stay at the defaults, which go by [climate](climate.md).
 
-Only the *shape* is Earth's, not the scale. The planet is Earth at 1:1000,
-6.378 km in radius, where Everest would stand 9 m tall and the Mariana Trench
-would be 11 m deep. One unit of height is about 11 km of Earth relief, so true
-scale is a Strength of about 11 m, too flat to explore.
+Only the *shape* is Earth's, not the scale. The planet is Earth at 1:100,
+63.71 km in radius, where Everest would stand 88 m tall and the Mariana Trench
+would be 110 m deep. One unit of height is about 1.1 km of Earth relief, so true
+scale is a Strength of about 110 m, too flat to explore.
 
-The default Strength of **128 m** exaggerates relief about 12×. Exaggeration
-steepens every slope by the same factor, which is what makes terrain look
-wrong. Measured land slopes (3 m baseline) with the default terrain:
+The default Strength of **1.27 km** (0.02 of the radius) exaggerates relief
+about 12×. Exaggeration steepens every slope by the same factor, which is what
+makes terrain look wrong. Measured land slopes with the default terrain, on a
+30 m baseline (these were measured on the planet at 1:1000, on a 3 m baseline;
+the land has grown with the planet since, the same in every direction, so
+they hold ten times wider):
 
 | Strength | Exaggeration | Median | 90th percentile | 99th percentile | Steeper than 35° |
 |---|---|---|---|---|---|
-| 32 m | 3× | 1.1° | 9° | 23° | 0.2% |
-| 64 m | 6× | 2.1° | 18° | 40° | 2% |
-| 96 m | 9× | 3.2° | 26° | 51° | 5% |
-| **128 m** | **12×** | **4.2°** | **33°** | **59°** | **9%** |
-| 160 m | 15× | 5.3° | 39° | 64° | 13% |
+| 320 m | 3× | 1.1° | 9° | 23° | 0.2% |
+| 640 m | 6× | 2.1° | 18° | 40° | 2% |
+| 960 m | 9× | 3.2° | 26° | 51° | 5% |
+| **1.27 km** | **12×** | **4.2°** | **33°** | **59°** | **9%** |
+| 1.6 km | 15× | 5.3° | 39° | 64° | 13% |
 
-At 128 m, plains stay walkable (90 % of lowland ground is flatter than 8°), and
+At 1.27 km, plains stay walkable (90 % of lowland ground is flatter than 8°), and
 the steep ground is the sides of the mountains.
 
 ## 8. Surface: biomes and finish
@@ -334,8 +337,8 @@ and flat, with an edge that wanders like the biomes' borders.
 ## Realistic defaults
 
 The defaults are derived from the planet's real scale rather than tuned by eye:
-a 6.4 km radius, 128 m of relief, and triangles from 10 cm underfoot to 52 m from
-orbit. Everything is metric and 1:1 locally, so real-world
+a 63.7 km radius, 1.27 km of relief, and triangles from 25 cm underfoot to 520 m
+from orbit. Everything is metric and 1:1 locally, so real-world
 measurements apply directly. The tests in `realistic_defaults` check each
 target below.
 
@@ -432,8 +435,9 @@ roughness is 0.06, for a bright sun glint.
 
 #### Shore mask
 
-The default sea is shallow, a median of about 51 m under ±128 m of relief,
-so a 48 m swell is nearly as tall as the sea is deep. Unmasked, its crests rose
+When the planet was 1:1000 the default sea was shallow, a median of about
+51 m under ±128 m of relief, so a 48 m swell was nearly as tall as the sea was
+deep. (The sea has grown with the planet since; the swell hasn't.) Unmasked, its crests rose
 through low land as patches of water, and its troughs bared the seabed. The
 water sampler reads the land height under every water vertex and masks the
 waves by ocean depth:

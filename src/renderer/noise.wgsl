@@ -23,20 +23,36 @@ fn lattice_gradient(cell: vec3<i32>, seed: u32) -> vec3<f32> {
 // 3D gradient noise (quintic) with analytic derivatives (Quilez):
 // returns (value, d/dx, d/dy, d/dz), value roughly in [-0.8, 0.8].
 fn gradient_noise_d(x: vec3<f32>, seed: u32) -> vec4<f32> {
+  return gradient_noise_tiled(x, seed, 0);
+}
+
+// The lattice cell `c`, repeating every `cells` cells along each axis (never if
+// `cells` is 0).
+fn tile_cell(c: vec3<i32>, cells: i32) -> vec3<i32> {
+  if cells <= 0 {
+    return c;
+  }
+  return ((c % cells) + cells) % cells;
+}
+
+// `gradient_noise_d`, repeating every `cells` units along each axis (never if
+// `cells` is 0): a whole number of repeats then changes nothing, which lets a
+// surface far from the world's origin be sampled near it instead.
+fn gradient_noise_tiled(x: vec3<f32>, seed: u32, cells: i32) -> vec4<f32> {
   let i = floor(x);
   let f = x - i;
   let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
   let du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
   let c = vec3<i32>(i);
 
-  let ga = lattice_gradient(c, seed);
-  let gb = lattice_gradient(c + vec3(1, 0, 0), seed);
-  let gc = lattice_gradient(c + vec3(0, 1, 0), seed);
-  let gd = lattice_gradient(c + vec3(1, 1, 0), seed);
-  let ge = lattice_gradient(c + vec3(0, 0, 1), seed);
-  let gf = lattice_gradient(c + vec3(1, 0, 1), seed);
-  let gg = lattice_gradient(c + vec3(0, 1, 1), seed);
-  let gh = lattice_gradient(c + vec3(1, 1, 1), seed);
+  let ga = lattice_gradient(tile_cell(c, cells), seed);
+  let gb = lattice_gradient(tile_cell(c + vec3(1, 0, 0), cells), seed);
+  let gc = lattice_gradient(tile_cell(c + vec3(0, 1, 0), cells), seed);
+  let gd = lattice_gradient(tile_cell(c + vec3(1, 1, 0), cells), seed);
+  let ge = lattice_gradient(tile_cell(c + vec3(0, 0, 1), cells), seed);
+  let gf = lattice_gradient(tile_cell(c + vec3(1, 0, 1), cells), seed);
+  let gg = lattice_gradient(tile_cell(c + vec3(0, 1, 1), cells), seed);
+  let gh = lattice_gradient(tile_cell(c + vec3(1, 1, 1), cells), seed);
 
   let va = dot(ga, f);
   let vb = dot(gb, f - vec3(1.0, 0.0, 0.0));

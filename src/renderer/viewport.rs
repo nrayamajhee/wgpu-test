@@ -1,7 +1,7 @@
 //! Orbit camera. See [`Viewport`].
 
 use nalgebra::{Isometry3, Matrix4, Point3, Unit, UnitQuaternion, Vector2, Vector3};
-use std::f32::consts::PI;
+use std::f64::consts::PI;
 use web_sys::HtmlCanvasElement;
 
 use crate::input::InputState;
@@ -18,55 +18,55 @@ use crate::scene::Scene;
 #[derive(Clone)]
 pub struct Viewport {
   /// Eye transform relative to the target; its translation length is the effective orbit distance.
-  view: Isometry3<f32>,
+  view: Isometry3<f64>,
   /// World-space orbit center, updated by [`Viewport::follow`].
-  target: Isometry3<f32>,
+  target: Isometry3<f64>,
   /// Reversed-Z infinite perspective projection (`[0, 1]` WebGPU NDC).
-  proj: Matrix4<f32>,
+  proj: Matrix4<f64>,
   /// User's chosen orbit distance before terrain-collision zoom-in.
-  desired_distance: f32,
+  desired_distance: f64,
   /// Closest allowed manual zoom distance.
-  min_distance: f32,
+  min_distance: f64,
   /// Farthest allowed orbit distance.
-  max_distance: f32,
+  max_distance: f64,
   /// Minimum distance terrain-collision zoom-in will pull to; if the surface is
   /// closer than this, the camera stops zooming in and may dip below the surface.
-  collision_min_distance: f32,
+  collision_min_distance: f64,
   /// See [`Viewport::lock_axis`].
-  axis_limit: Option<f32>,
+  axis_limit: Option<f64>,
   /// See [`Viewport::set_surface`].
-  surface_radius: f32,
+  surface_radius: f64,
   /// Size the projection was built for; see [`Viewport::fit`].
   size: (u32, u32),
 }
 
 impl Viewport {
   /// Vertical field of view: 72°.
-  const FOV: f32 = PI * 0.4;
+  const FOV: f64 = PI * 0.4;
   /// Most the view turns (radians) for each pixel dragged.
-  const ORBIT_RATE: f32 = 0.002;
+  const ORBIT_RATE: f64 = 0.002;
   /// Near clip plane distance in metres (far plane is at infinity via Reversed-Z).
-  pub(super) const NEAR: f32 = 0.1;
+  pub(super) const NEAR: f64 = 0.1;
   /// Radius of the sphere swept for camera terrain-collision avoidance,
   /// keeping the near plane well clear of the ground surface.
-  const COLLISION_RADIUS: f32 = 0.45;
+  const COLLISION_RADIUS: f64 = 0.45;
   /// Upward offset from the target centre where the collision sweep starts,
   /// so the sweep sphere clears the ground under the player's feet.
-  const COLLISION_ORIGIN_UP: f32 = 0.4;
+  const COLLISION_ORIGIN_UP: f64 = 0.4;
   /// Least height (m) of the eye over the ground below it. The sweep keeps the
   /// line to the target clear, but not the eye's own footing: on a slope, or
   /// zoomed in past `collision_min_distance`, it could still sink in.
-  const GROUND_CLEARANCE: f32 = 0.6;
+  const GROUND_CLEARANCE: f64 = 0.6;
   /// How far above the eye (m) the look for the ground under it starts, so
   /// ground the eye has already sunk into is found too.
-  const GROUND_LOOK_ABOVE: f32 = 5.;
+  const GROUND_LOOK_ABOVE: f64 = 5.;
   /// Default closest distance terrain-collision avoidance will zoom in to.
-  const DEFAULT_COLLISION_MIN_DISTANCE: f32 = 1.5;
+  const DEFAULT_COLLISION_MIN_DISTANCE: f64 = 1.5;
 
   /// Right-handed infinite-far Reversed-Z perspective projection for WebGPU
   /// `[0, 1]` NDC (`z_ndc = NEAR / (-z_view)`): maps `NEAR → 1.0` and `∞ → 0.0`.
-  fn projection((width, height): (u32, u32)) -> Matrix4<f32> {
-    let aspect = width.max(1) as f32 / height.max(1) as f32;
+  fn projection((width, height): (u32, u32)) -> Matrix4<f64> {
+    let aspect = width.max(1) as f64 / height.max(1) as f64;
     let f = 1.0 / (Self::FOV * 0.5).tan();
     Matrix4::new(
       f / aspect, 0., 0., 0.,
@@ -81,7 +81,7 @@ impl Viewport {
     let target = Isometry3::identity();
     let size = (canvas.width(), canvas.height());
     let proj = Self::projection(size);
-    let eye: Point3<f32> = [0., 1.8, 5.].into();
+    let eye: Point3<f64> = [0., 1.8, 5.].into();
     let view = Isometry3::look_at_rh(&eye, &target.translation.vector.into(), &Vector3::y());
     let desired_distance = eye.coords.norm();
     Self {
@@ -90,7 +90,7 @@ impl Viewport {
       proj,
       desired_distance,
       min_distance: 0.,
-      max_distance: f32::INFINITY,
+      max_distance: f64::INFINITY,
       collision_min_distance: Self::DEFAULT_COLLISION_MIN_DISTANCE,
       axis_limit: None,
       surface_radius: 0.,
@@ -102,7 +102,7 @@ impl Viewport {
   /// (`+Y`) with `up`, the way away from the planet there, by the smallest turn
   /// (parallel transport). How the target itself is turned doesn't matter: the
   /// camera neither spins with a character nor rolls with the shuttle.
-  pub fn follow(&mut self, target: Vector3<f32>, up: Vector3<f32>) {
+  pub fn follow(&mut self, target: Vector3<f64>, up: Vector3<f64>) {
     self.target.translation = target.into();
     let current_up = self.target.rotation * Vector3::y();
     let desired_up = up;
@@ -118,36 +118,36 @@ impl Viewport {
   /// down, so it can't pass over the zenith (or a planet's pole) and end up upside
   /// down, nor tilt sideways. `None` frees it: it then turns about its own axes,
   /// like a trackball, and no direction is special.
-  pub fn lock_axis(&mut self, limit: Option<f32>) {
+  pub fn lock_axis(&mut self, limit: Option<f64>) {
     self.axis_limit = limit;
   }
 
   /// Says the target is a ball of `radius` metres, whose ground should move with
   /// the cursor when dragged from close up. 0 for anything else.
-  pub fn set_surface(&mut self, radius: f32) {
+  pub fn set_surface(&mut self, radius: f64) {
     self.surface_radius = radius;
   }
 
   /// Which way is up for the target, in the world.
-  pub fn up_axis(&self) -> Vector3<f32> {
+  pub fn up_axis(&self) -> Vector3<f64> {
     self.target.rotation * Vector3::y()
   }
 
   /// Where the camera looks, as angles (radians) in the target's frame: around
   /// its up axis, and above the horizon.
-  pub fn angles(&self) -> (f32, f32) {
+  pub fn angles(&self) -> (f64, f64) {
     self.angles_of(self.forward())
   }
 
   /// The [angles](Self::angles) of the world direction `d`.
-  pub fn angles_of(&self, d: Vector3<f32>) -> (f32, f32) {
+  pub fn angles_of(&self, d: Vector3<f64>) -> (f64, f64) {
     let d = self.target.rotation.inverse() * d.normalize();
-    (f32::atan2(-d.x, -d.z), d.y.clamp(-1., 1.).asin())
+    (f64::atan2(-d.x, -d.z), d.y.clamp(-1., 1.).asin())
   }
 
   /// Looks at the target from where the camera's [angles](Self::angles) are
   /// `around` and `elevation`, from as far as now.
-  pub fn set_angles(&mut self, around: f32, elevation: f32) {
+  pub fn set_angles(&mut self, around: f64, elevation: f64) {
     let looking = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), around)
       * UnitQuaternion::from_axis_angle(&Vector3::x_axis(), elevation);
     self.view.rotation = looking.inverse();
@@ -155,28 +155,25 @@ impl Viewport {
 
   /// Turns the whole camera, orbit center and all, about the world-space point
   /// `center`, e.g. along with a world turned the same way.
-  pub fn turn_about(&mut self, center: Point3<f32>, turn: UnitQuaternion<f32>) {
+  pub fn turn_about(&mut self, center: Point3<f64>, turn: UnitQuaternion<f64>) {
     let offset = self.target.translation.vector - center.coords;
     self.target = Isometry3::from_parts((center.coords + turn * offset).into(), turn * self.target.rotation);
   }
 
   /// World-to-camera rotation (combines target orientation and orbit rotation).
-  fn camera_rotation(&self) -> UnitQuaternion<f32> {
+  fn camera_rotation(&self) -> UnitQuaternion<f64> {
     self.view.rotation * self.target.rotation.inverse()
   }
 
-  /// Projection × camera rotation only, for the skybox (no translation).
-  pub fn view_cube(&self) -> Matrix4<f32> {
-    self.proj * self.camera_rotation().to_homogeneous()
-  }
-
   /// Camera position in world space (for view-dependent shading).
-  pub fn eye_position(&self) -> Point3<f32> {
+  pub fn eye_position(&self) -> Point3<f64> {
     (self.target * self.view.inverse()).translation.vector.into()
   }
 
-  /// Full world → clip-space matrix.
-  pub fn view_proj(&self) -> Matrix4<f32> {
+  /// Full world → clip-space matrix, in 64 bits. The GPU gets
+  /// [`Self::eye_view`]'s instead, relative to the eye.
+  #[cfg(test)]
+  pub fn view_proj(&self) -> Matrix4<f64> {
     self.proj * self.view.to_homogeneous() * self.target.inverse().to_homogeneous()
   }
 
@@ -190,25 +187,25 @@ impl Viewport {
   }
 
   /// Caps how close the camera can zoom in to its target.
-  pub fn set_min_distance(&mut self, min_distance: f32) {
+  pub fn set_min_distance(&mut self, min_distance: f64) {
     self.min_distance = min_distance;
     self.clamp_distance();
   }
 
   /// Caps how far the camera can zoom out from its target.
-  pub fn set_max_distance(&mut self, max_distance: f32) {
+  pub fn set_max_distance(&mut self, max_distance: f64) {
     self.max_distance = max_distance;
     self.clamp_distance();
   }
 
   /// Sets the desired orbit distance (clamped to `min_distance..=max_distance`).
-  pub fn set_distance(&mut self, distance: f32) {
+  pub fn set_distance(&mut self, distance: f64) {
     self.desired_distance = distance;
     self.clamp_distance();
   }
 
   /// Sets the closest distance terrain-collision avoidance will zoom in to.
-  pub fn set_collision_min_distance(&mut self, distance: f32) {
+  pub fn set_collision_min_distance(&mut self, distance: f64) {
     self.collision_min_distance = distance;
   }
 
@@ -216,9 +213,9 @@ impl Viewport {
   /// default viewing angle, restoring default terrain-collision behavior (used when
   /// returning from gameplay to the World Builder). Keeps the current distance
   /// limits; set them afterwards as needed.
-  pub fn reset_orbit(&mut self, center: Point3<f32>) {
+  pub fn reset_orbit(&mut self, center: Point3<f64>) {
     self.target = Isometry3::translation(center.x, center.y, center.z);
-    let eye: Point3<f32> = [0., 1.8, 5.].into();
+    let eye: Point3<f64> = [0., 1.8, 5.].into();
     self.view = Isometry3::look_at_rh(&eye, &Point3::origin(), &Vector3::y());
     self.collision_min_distance = Self::DEFAULT_COLLISION_MIN_DISTANCE;
     self.axis_limit = None;
@@ -234,9 +231,9 @@ impl Viewport {
     }
     let (dx, dy) = input.mouse_delta();
     if dx != 0 || dy != 0 {
-      self.orbit_by(dx as f32, dy as f32);
+      self.orbit_by(dx as f64, dy as f64);
     }
-    let wheel = input.wheel();
+    let wheel = input.wheel() as f64;
     if wheel != 0. {
       self.zoom(wheel);
     }
@@ -245,7 +242,7 @@ impl Viewport {
   /// Orbits by a drag of `(dx, dy)` pixels: what's under the cursor follows it.
   /// With the [axis locked](Self::lock_axis), `dx` turns around the target's up axis
   /// and `dy` goes over it, up to the limit. Else both turn about the camera's own.
-  pub fn orbit_by(&mut self, dx: f32, dy: f32) {
+  pub fn orbit_by(&mut self, dx: f64, dy: f64) {
     let (yaw_rate, pitch_rate) = self.orbit_rates();
     let (yaw, pitch) = (dx * yaw_rate, dy * pitch_rate);
     if let Some(limit) = self.axis_limit {
@@ -261,7 +258,7 @@ impl Viewport {
 
   /// Radians per pixel around the target and over it. Close above a
   /// [surface](Self::set_surface) the ground moves with the cursor, not faster.
-  fn orbit_rates(&self) -> (f32, f32) {
+  fn orbit_rates(&self) -> (f64, f64) {
     if self.surface_radius <= 0. {
       return (Self::ORBIT_RATE, Self::ORBIT_RATE);
     }
@@ -274,14 +271,14 @@ impl Viewport {
 
   /// Scales the orbit distance by `exp(amount)` (`> 0` out, `< 0` in),
   /// clamped to the min/max distance.
-  pub fn zoom_log(&mut self, amount: f32) {
+  pub fn zoom_log(&mut self, amount: f64) {
     self.desired_distance *= amount.exp();
     self.clamp_distance();
   }
 
   /// Zooms 5% per frame with scroll: `wheel > 0` out, `< 0` in. Clamped to
   /// the min/max distance.
-  fn zoom(&mut self, wheel: f32) {
+  fn zoom(&mut self, wheel: f64) {
     let factor = if wheel > 0. { 1.05 } else { 0.95 };
     self.desired_distance *= factor;
     self.clamp_distance();
@@ -296,10 +293,10 @@ impl Viewport {
   }
 
   /// Sets the rendered eye distance from the target without altering `desired_distance`.
-  fn set_effective_distance(&mut self, distance: f32) {
+  fn set_effective_distance(&mut self, distance: f64) {
     let offset = &mut self.view.translation.vector;
     let current = offset.norm();
-    if current <= f32::EPSILON {
+    if current <= f64::EPSILON {
       return;
     }
     *offset *= distance / current;
@@ -332,7 +329,7 @@ impl Viewport {
 
   /// Lifts the eye along `up` to [`Self::GROUND_CLEARANCE`] over the terrain
   /// (or anything else fixed) under it, still looking at the target.
-  fn keep_off_ground(&mut self, scene: &Scene, up: Vector3<f32>) {
+  fn keep_off_ground(&mut self, scene: &Scene, up: Vector3<f64>) {
     let eye = self.eye_position();
     let above = eye + up * Self::GROUND_LOOK_ABOVE;
     let Some((hit, _)) = scene.cast_ray_to_fixed(above, -up, Self::GROUND_LOOK_ABOVE + Self::GROUND_CLEARANCE) else {
@@ -344,29 +341,29 @@ impl Viewport {
     }
     let lifted = eye + up * (Self::GROUND_CLEARANCE - height);
     let offset = self.target.rotation.inverse() * (lifted - self.target_position());
-    if offset.norm() > f32::EPSILON && offset.normalize().y.abs() < 0.999 {
+    if offset.norm() > f64::EPSILON && offset.normalize().y.abs() < 0.999 {
       self.view = Isometry3::look_at_rh(&Point3::from(offset), &Point3::origin(), &Vector3::y());
     }
   }
 
   /// World-space length covered by one screen pixel at `distance` from the eye.
-  pub fn metres_per_pixel(&self, distance: f32) -> f32 {
-    distance * 2.0 * (Self::FOV * 0.5).tan() / self.size.1.max(1) as f32
+  pub fn metres_per_pixel(&self, distance: f64) -> f64 {
+    distance * 2.0 * (Self::FOV * 0.5).tan() / self.size.1.max(1) as f64
   }
 
   /// Camera up direction in world space (unit vector).
-  pub fn up(&self) -> Vector3<f32> {
+  pub fn up(&self) -> Vector3<f64> {
     self.camera_rotation().inverse() * Vector3::y()
   }
 
   /// World-space point the camera orbits and looks at.
-  pub fn target_position(&self) -> Point3<f32> {
+  pub fn target_position(&self) -> Point3<f64> {
     self.target.translation.vector.into()
   }
 
   /// Places the eye at `eye` looking at `look_at`, orbiting it with `up` as the
   /// target's up axis.
-  pub fn set_look_at(&mut self, eye: Point3<f32>, look_at: Point3<f32>, up: Vector3<f32>) {
+  pub fn set_look_at(&mut self, eye: Point3<f64>, look_at: Point3<f64>, up: Vector3<f64>) {
     self.target = Isometry3::translation(look_at.x, look_at.y, look_at.z);
     self.follow(look_at.coords, up.normalize());
     let offset = self.target.rotation.inverse() * (eye - look_at);
@@ -374,30 +371,36 @@ impl Viewport {
     self.desired_distance = (eye - look_at).norm();
   }
 
-  /// The view frustum's shape and placement, for fitting shadow cascades.
-  pub(crate) fn frustum(&self) -> super::shadows::CameraFrustum {
-    super::shadows::CameraFrustum {
-      eye: self.eye_position(),
-      forward: self.forward(),
-      right: self.right(),
-      tan_half_fov: (Self::FOV * 0.5).tan(),
-      aspect: self.size.0.max(1) as f32 / self.size.1.max(1) as f32,
+  /// What the renderer draws from: everything relative to the eye, in 32 bits.
+  pub fn eye_view(&self) -> EyeView {
+    let view_proj = (self.proj * self.camera_rotation().to_homogeneous()).cast();
+    EyeView {
+      origin: self.eye_position().coords,
+      view_proj,
+      forward: self.forward().cast(),
+      frustum: super::shadows::CameraFrustum {
+        eye: Point3::origin(),
+        forward: self.forward().cast(),
+        right: self.right().cast(),
+        tan_half_fov: (Self::FOV * 0.5).tan() as f32,
+        aspect: self.size.0.max(1) as f32 / self.size.1.max(1) as f32,
+      },
     }
   }
 
   /// Camera forward direction in world space (unit vector).
-  pub fn forward(&self) -> Vector3<f32> {
+  pub fn forward(&self) -> Vector3<f64> {
     self.camera_rotation().inverse() * (-Vector3::z())
   }
 
   /// Camera right direction in world space (unit vector).
-  pub fn right(&self) -> Vector3<f32> {
+  pub fn right(&self) -> Vector3<f64> {
     self.camera_rotation().inverse() * Vector3::x()
   }
 
   /// Camera forward direction projected onto the XZ plane, normalized.
   /// Falls back to `(0, -1)` when looking straight up/down.
-  pub fn facing_xz(&self) -> Vector2<f32> {
+  pub fn facing_xz(&self) -> Vector2<f64> {
     let forward_world = self.forward();
     let xz = Vector2::new(forward_world.x, forward_world.z);
     if xz.norm() < 1e-6 {
@@ -408,6 +411,45 @@ impl Viewport {
   }
 }
 
+/// The camera as the renderer sees it: at the origin, with everything else
+/// placed relative to it in 32 bits.
+///
+/// The world is 64-bit ([`Scene`](crate::scene::Scene)), but the GPU only has 32-bit
+/// floats, which 64 km from the world's origin keep about 4 mm. Subtracting
+/// the eye first, in 64 bits, leaves small numbers wherever the camera is:
+/// what's near it is placed to a fraction of a millimetre, and what's far is
+/// off by as little as it looks.
+#[derive(Clone, Debug)]
+pub struct EyeView {
+  /// Where the eye is in the world.
+  pub origin: Vector3<f64>,
+  /// Eye-relative position → clip space: projection × camera rotation.
+  pub view_proj: Matrix4<f32>,
+  /// Unit view direction.
+  pub forward: Vector3<f32>,
+  /// The view's shape, with the eye at the origin, for shadow cascades.
+  pub frustum: super::shadows::CameraFrustum,
+}
+
+impl EyeView {
+  /// The eye, at the origin.
+  pub fn eye_position(&self) -> Point3<f32> {
+    Point3::origin()
+  }
+
+  /// World point `p` relative to the eye.
+  pub fn point(&self, p: Point3<f64>) -> Point3<f32> {
+    (p.coords - self.origin).cast::<f32>().into()
+  }
+
+  /// World transform `t` relative to the eye.
+  pub fn pose(&self, t: &nalgebra::Similarity3<f64>) -> nalgebra::Similarity3<f32> {
+    let mut relative = *t;
+    relative.isometry.translation.vector -= self.origin;
+    relative.cast()
+  }
+}
+
 /// A camera flight between two viewport states around a planet: the eye swings
 /// around the planet `center` to above the destination while descending (on a
 /// logarithmic altitude scale, so the approach slows as it nears the ground),
@@ -415,24 +457,24 @@ impl Viewport {
 pub struct ViewportFlight {
   start: Viewport,
   end: Viewport,
-  center: Point3<f32>,
-  radius: f32,
-  duration: f32,
-  elapsed: f32,
+  center: Point3<f64>,
+  radius: f64,
+  duration: f64,
+  elapsed: f64,
 }
 
 impl ViewportFlight {
   /// Share of the flight spent swinging around the planet; descent spans all of it.
-  const SWING_SHARE: f32 = 0.6;
+  const SWING_SHARE: f64 = 0.6;
 
   /// Flight from `start` to `end` over `duration` seconds around a planet of
   /// `radius` at `center`.
-  pub fn new(start: Viewport, end: Viewport, center: Point3<f32>, radius: f32, duration: f32) -> Self {
+  pub fn new(start: Viewport, end: Viewport, center: Point3<f64>, radius: f64, duration: f64) -> Self {
     Self { start, end, center, radius, duration, elapsed: 0. }
   }
 
   /// Advances the flight by `dt` seconds.
-  pub fn advance(&mut self, dt: f32) {
+  pub fn advance(&mut self, dt: f64) {
     self.elapsed = (self.elapsed + dt).min(self.duration);
   }
 
@@ -448,11 +490,11 @@ impl ViewportFlight {
 
   /// Moves `viewport` to the flight's current position.
   pub fn apply(&mut self, viewport: &mut Viewport) {
-    let smooth = |x: f32| {
+    let smooth = |x: f64| {
       let x = x.clamp(0., 1.);
       x * x * x * (x * (x * 6. - 15.) + 10.)
     };
-    let t = self.elapsed / self.duration.max(f32::EPSILON);
+    let t = self.elapsed / self.duration.max(f64::EPSILON);
     let (swing, descent) = (smooth(t / Self::SWING_SHARE), smooth(t));
 
     let rel0 = self.start.eye_position() - self.center;
@@ -495,7 +537,7 @@ impl Viewport {
       proj,
       desired_distance: 10.,
       min_distance: 0.,
-      max_distance: f32::INFINITY,
+      max_distance: f64::INFINITY,
       collision_min_distance: Viewport::DEFAULT_COLLISION_MIN_DISTANCE,
       axis_limit: None,
       surface_radius: 0.,
@@ -531,7 +573,7 @@ mod tests {
     use nalgebra::Vector4;
 
     let proj = Viewport::projection((800, 600));
-    let ndc_z = |dist: f32| {
+    let ndc_z = |dist: f64| {
       let clip = proj * Vector4::new(0., 0., -dist, 1.);
       clip.z / clip.w
     };
@@ -553,7 +595,7 @@ mod tests {
   }
 
   /// The camera's up and how far the gaze is above the horizon (radians).
-  fn pose(vp: &Viewport, up: Vector3<f32>) -> (f32, f32) {
+  fn pose(vp: &Viewport, up: Vector3<f64>) -> (f64, f64) {
     (vp.up().dot(&up), vp.forward().dot(&up).clamp(-1., 1.).asin())
   }
 
@@ -582,7 +624,7 @@ mod tests {
 
   #[test]
   fn a_locked_axis_stops_short_of_the_zenith_and_stays_level() {
-    const LIMIT: f32 = PI * 85. / 180.;
+    const LIMIT: f64 = PI * 85. / 180.;
     for up in [Vector3::y(), Vector3::x(), -Vector3::y(), Vector3::new(0.3, -0.8, 0.5).normalize()] {
       let mut vp = test_viewport();
       vp.lock_axis(Some(LIMIT));
@@ -641,7 +683,7 @@ mod tests {
       let mut vp = test_viewport();
       vp.reset_orbit(Point3::origin());
       vp.set_surface(radius);
-      let (s, c) = f32::sin_cos(latitude);
+      let (s, c) = f64::sin_cos(latitude);
       vp.set_look_at(Point3::new(0., s, c) * (radius + height), Point3::origin(), Vector3::y());
       vp.lock_axis(limit);
       for drag in [(10., 0.), (0., 10.)] {
@@ -661,7 +703,7 @@ mod tests {
     vp.follow(Vector3::new(3., 40., 8.), Vector3::new(0.2, 1., 0.1).normalize());
     let turn = UnitQuaternion::from_euler_angles(0.4, 2., -0.7);
     let thing = Point3::new(4., 38., 1.);
-    let on_screen = |vp: &Viewport, p: Point3<f32>| vp.view_proj().transform_point(&p);
+    let on_screen = |vp: &Viewport, p: Point3<f64>| vp.view_proj().transform_point(&p);
     let before = on_screen(&vp, thing);
     vp.turn_about(center, turn);
     assert!((on_screen(&vp, center + turn * (thing - center)) - before).norm() < 1e-3);

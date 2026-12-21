@@ -2,7 +2,7 @@
 
 The renderer is a small WebGPU engine with one physically based shader for
 every mesh, plus a skybox. Most of the interesting parts exist because of the
-scale: a 2 m player on a 6.4 km planet, seen from a few centimetres up to orbit.
+scale: a 2 m player on a 63.7 km planet, seen from a few centimetres up to orbit.
 
 ## Depth at planetary scale: reversed-Z
 
@@ -259,8 +259,17 @@ take a different path through the same shader.
 - **Bump detail fades with distance.** Each pixel works out how much surface it
   covers and fades out octaves finer than about two pixels. Detail keeps
   appearing as the camera approaches, and distant ground doesn't shimmer.
-  Octaves below about 2 cm are dropped entirely, because 32-bit positions can't
-  resolve them 6 km from the center.
+  Octaves below about 2 cm are dropped entirely.
+- **Sampled near the origin.** Each planet patch keeps its vertices relative
+  to its own origin, 64 km from the planet's centre, where 32 bits can't place
+  a millimetre. The textures and bumps repeat every 2 km or so (a whole number
+  of texture tiles, each bump octave adjusted a hair to fit whole waves in), so
+  a patch samples them from its origin less whole repeats: a point within 2 km
+  of zero, sampled to a tenth of a millimetre.
+- **Tiles fade from afar.** From high up, hundreds of 637 m texture tiles fit
+  on screen and their repeats form a pattern. As a tile shrinks from 64 to 16
+  pixels across, it gives way to its mean color (its smallest mip); the color
+  of the land then comes from the biomes alone.
 - **Per-vertex material.** Roughness and metallic arrive per vertex from the
   biomes, so each can have its own finish within one mesh. The
   default values come from physical measurements: see
@@ -287,8 +296,8 @@ the up axis, dragging up or down goes toward it. The wheel zooms within limits t
 |---|---|---|---|
 | Player | 1 m | 5 m | 15 m |
 | Shuttle | 25 m | 35 m | 180 m |
-| World Builder globe | 320 m up | 6.4 km up | 6.4 km up |
-| Spawn point view | 40 m above the shuttle | 200 m above the shuttle | 1.9 km up |
+| World Builder globe | 3.2 km up | 64 km up | 64 km up |
+| Spawn point view | 40 m above the shuttle | 200 m above the shuttle | 19 km up |
 
 - **No spinning when you turn.** On a sphere, "up" changes as you travel. The
   camera rotates its frame by the smallest amount needed to match the new up,

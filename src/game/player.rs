@@ -4,7 +4,6 @@
 //! resistance); only their controls differ: walking is camera-relative WASD,
 //! flying is thrust along the nose with pitch, yaw and roll.
 
-use std::f32::consts::PI;
 
 use nalgebra::{vector, Isometry3, Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
 use rapier3d::{
@@ -40,7 +39,7 @@ impl MovementSpeed {
   }
 
   /// Thrust multiplier (and so top-speed multiplier).
-  fn factor(self) -> f32 {
+  fn factor(self) -> f64 {
     match self {
       MovementSpeed::Normal => 1.0,
       MovementSpeed::Fast => 1.5,
@@ -51,11 +50,11 @@ impl MovementSpeed {
 /// The ground under a point of the shuttle's hull.
 struct Felt {
   /// The ground straight below (or above, if it's buried).
-  point: Vector3<f32>,
+  point: Vector3<f64>,
   /// The ground's unit normal there.
-  normal: Vector3<f32>,
+  normal: Vector3<f64>,
   /// Distance (m) from the hull to the ground's surface; negative if buried.
-  gap: f32,
+  gap: f64,
 }
 
 /// Drives the player capsule, or the [`Shuttle`] when inside it, and steps
@@ -83,12 +82,12 @@ pub struct Player {
   /// Air and water around the planet; may change at any time.
   environment: Environment,
   /// Last world-space facing direction of the player capsule.
-  facing: Vector3<f32>,
+  facing: Vector3<f64>,
   /// Shuttle turn rates (rad/s) about its own right, up and back axes:
   /// pitch, yaw, roll.
-  shuttle_rates: Vector3<f32>,
+  shuttle_rates: Vector3<f64>,
   /// Points of the shuttle's hull that feel for the ground ([`Shuttle::new`]).
-  shuttle_feelers: Vec<Vector3<f32>>,
+  shuttle_feelers: Vec<Vector3<f64>>,
   /// Despawned player [`Group`] held while piloting the shuttle.
   stashed_player: Option<Group>,
   /// Animates the character, if its model can be.
@@ -101,45 +100,45 @@ impl Player {
   /// Default scene node id for the player capsule.
   pub const NODE: &'static str = "player";
   /// Height (m) from soles to crown; the node origin is halfway up.
-  pub const HEIGHT: f32 = 2.0;
+  pub const HEIGHT: f64 = 2.0;
   /// Physics capsule radius.
-  const RADIUS: f32 = 0.32;
+  const RADIUS: f64 = 0.32;
   /// Gap (m) between the soles and the bottom of the physics capsule. On
   /// walkable ground the legs carry the body ([`Self::walk_on`]), so the
   /// capsule never drags over the terrain's triangle edges; it only meets
   /// walls and steep slopes. Wide enough to clear a [`Self::MAX_SLOPE`] slope.
-  const LEG_GAP: f32 = 0.25;
+  const LEG_GAP: f64 = 0.25;
   /// Half-height of the physics capsule's cylindrical midsection: from
   /// [`Self::LEG_GAP`] above the soles up to the crown.
-  const HALF_HEIGHT: f32 = (Self::HEIGHT - Self::LEG_GAP) / 2. - Self::RADIUS;
+  const HALF_HEIGHT: f64 = (Self::HEIGHT - Self::LEG_GAP) / 2. - Self::RADIUS;
   /// Steepest ground that can be walked on, as rise over run (50°). Anything
   /// steeper is a wall going up and a slide coming down.
-  const MAX_SLOPE: f32 = 1.19;
+  const MAX_SLOPE: f64 = 1.19;
   /// How far (m) the soles may be off the ground and still stand on it.
-  const FOOTING: f32 = 0.05;
+  const FOOTING: f64 = 0.05;
   /// Largest bump (m) within a step that the feet glide over.
-  const EVEN_GROUND: f32 = 0.01;
+  const EVEN_GROUND: f64 = 0.01;
   /// How fast (1 / s) the body settles onto ground that moved under it, e.g.
   /// when a terrain patch changes detail.
-  const SETTLE_RATE: f32 = 15.;
+  const SETTLE_RATE: f64 = 15.;
 
   /// The character model, scaled to fill the body by [`Self::fit_model`], and
   /// the turn about +Y that brings it round to face the player's forward (−Z).
   /// Its `Idle`, `Walk` and `Run` clips animate it ([`Gait`]); without them it
   /// stands as modelled.
-  const MODEL: (&'static str, f32) = ("gltf/Character.glb", PI);
+  const MODEL: (&'static str, f32) = ("gltf/Character.glb", std::f32::consts::PI);
   /// Strength of its ambient occlusion maps. They were baked with the legs
   /// together, so at full strength a stride shows black inner thighs.
   const OCCLUSION: f32 = 0.4;
   /// Height of `"{node}_head"`, the camera's target on foot, above the node
   /// origin (the capsule's centre): about eye level.
-  const HEAD_HEIGHT: f32 = 0.82;
+  const HEAD_HEIGHT: f64 = 0.82;
 
   /// Fixed timestep matching Rapier's default `IntegrationParameters` (60 Hz).
   #[cfg(test)]
-  const DT: f32 = 1. / 60.;
+  const DT: f64 = 1. / 60.;
   /// Upward velocity imparted on jump (units / s).
-  const JUMP_SPEED: f32 = 12.;
+  const JUMP_SPEED: f64 = 12.;
   /// Walking: strong legs on the ground (top speed 7.5 m/s in sea-level air,
   /// friction stopping you within ~0.3 s), little control in the air; air
   /// drag caps falls at ~60 m/s.
@@ -160,22 +159,22 @@ impl Player {
     lift: 1.2,
   };
   /// Shuttle top turn rates (rad/s): pitch, yaw, roll.
-  const SHUTTLE_TURN_RATES: Vector3<f32> = Vector3::new(1.0, 1.6, 1.8);
+  const SHUTTLE_TURN_RATES: Vector3<f64> = Vector3::new(1.0, 1.6, 1.8);
   /// How fast the shuttle's turn rates follow the keys (1 / s).
-  const SHUTTLE_TURN_RESPONSE: f32 = 5.;
+  const SHUTTLE_TURN_RESPONSE: f64 = 5.;
   /// How fast a landed shuttle tips over to lie flat on the ground (1 / s).
-  const SHUTTLE_SETTLE_RATE: f32 = 1.5;
+  const SHUTTLE_SETTLE_RATE: f64 = 1.5;
   /// Maximum distance from the shuttle to board it with F.
-  const BOARD_DISTANCE: f32 = 25.;
+  const BOARD_DISTANCE: f64 = 25.;
   /// Sideways distance from the shuttle where the player respawns on exit.
-  const EXIT_OFFSET: f32 = 14.;
+  const EXIT_OFFSET: f64 = 14.;
   /// Slerp responsiveness for player capsule rotation (1 / s).
-  const PLAYER_ROT_SMOOTH: f32 = 12.;
+  const PLAYER_ROT_SMOOTH: f64 = 12.;
   /// Camera zoom on foot (m): closest, farthest, default, and the closest
   /// terrain collision may pull it in to.
-  const PLAYER_ZOOM: (f32, f32, f32, f32) = (1., 15., 5., 1.5);
+  const PLAYER_ZOOM: (f64, f64, f64, f64) = (1., 15., 5., 1.5);
   /// Camera zoom in the shuttle (m), as [`Self::PLAYER_ZOOM`].
-  const SHUTTLE_ZOOM: (f32, f32, f32, f32) = (25., 180., 35., 10.);
+  const SHUTTLE_ZOOM: (f64, f64, f64, f64) = (25., 180., 35., 10.);
 
   /// Controls node `node` under `gravity`, in the default [`Environment`].
   pub fn new(node: impl Into<String>, gravity: Gravity) -> Self {
@@ -217,9 +216,9 @@ impl Player {
   /// Sets the shuttle down at rest on the ground below it, and steps the
   /// player out beside it, facing it, on foot. `surface` gives the ground's
   /// distance from the planet's centre along a world direction.
-  pub fn spawn_beside_shuttle(&mut self, scene: &mut Scene, surface: impl Fn(Vector3<f32>) -> f32) {
+  pub fn spawn_beside_shuttle(&mut self, scene: &mut Scene, surface: impl Fn(Vector3<f64>) -> f64) {
     let gravity = self.gravity;
-    let ground = |pos: Vector3<f32>, height: f32| {
+    let ground = |pos: Vector3<f64>, height: f64| {
       let up = gravity.up(pos);
       let center = gravity.center;
       center + up * (surface(up) + height)
@@ -237,11 +236,11 @@ impl Player {
       let under: Vec<_> = self.shuttle_feelers.iter().map(|p| ground(shuttle_pos + attitude * p, 0.)).collect();
       attitude = Self::flat_on(attitude, up, &under).unwrap_or(attitude);
     }
-    let buried = |p: &Vector3<f32>| {
+    let buried = |p: &Vector3<f64>| {
       let p = shuttle_pos + attitude * p;
       (ground(p, 0.) - p).dot(&up)
     };
-    let lift = self.shuttle_feelers.iter().map(buried).fold(f32::MIN, f32::max);
+    let lift = self.shuttle_feelers.iter().map(buried).fold(f64::MIN, f64::max);
     if lift.is_finite() {
       shuttle_pos += up * (lift + 0.1);
     }
@@ -276,7 +275,7 @@ impl Player {
 
   /// Keeps these points of the shuttle's hull, from [`Shuttle::new`], out of the
   /// ground. Without any it falls through.
-  pub fn with_shuttle_feelers(mut self, feelers: Vec<Vector3<f32>>) -> Self {
+  pub fn with_shuttle_feelers(mut self, feelers: Vec<Vector3<f64>>) -> Self {
     self.shuttle_feelers = feelers;
     self
   }
@@ -307,7 +306,7 @@ impl Player {
   }
 
   /// Builds a fresh dynamic rigid body for the player at `position`.
-  pub(crate) fn make_body(position: Vector3<f32>) -> rapier3d::dynamics::RigidBody {
+  pub(crate) fn make_body(position: Vector3<f64>) -> rapier3d::dynamics::RigidBody {
     RigidBodyBuilder::dynamic()
       // A fall covers up to a metre a step: sweep it so it can't pass through
       // the thin terrain mesh.
@@ -378,9 +377,9 @@ impl Player {
 
   /// Plays the character's animation on for a frame of `dt` seconds, to match
   /// how it's moving. Call once a frame, after the physics steps.
-  pub fn animate(&mut self, scene: &mut Scene, dt: f32) {
+  pub fn animate(&mut self, scene: &mut Scene, dt: f64) {
     /// Soles this close (m) to the ground are on it.
-    const ON_GROUND: f32 = 0.3;
+    const ON_GROUND: f64 = 0.3;
     if self.in_shuttle() {
       return;
     }
@@ -392,7 +391,7 @@ impl Player {
     let up = self.gravity.up(position);
     // Falling doesn't move the legs.
     let speed = if grounded { velocity } else { velocity - up * velocity.dot(&up) }.norm();
-    gait.advance(speed, grounded, dt);
+    gait.advance(speed as f32, grounded, dt as f32);
     let pose = gait.pose();
     for i in 0.. {
       let Some(mesh) = scene.get_mesh_mut(&Self::part_node(i)) else {
@@ -419,10 +418,10 @@ impl Player {
     if lo.x > hi.x {
       return Similarity3::identity();
     }
-    let scale = Self::HEIGHT / (hi.y - lo.y).max(1e-6);
+    let scale = (Self::HEIGHT as f32) / (hi.y - lo.y).max(1e-6);
     let center = (lo + hi) / 2.;
     Similarity3::from_parts(
-      Translation3::new(-center.x * scale, -Self::HEIGHT / 2. - lo.y * scale, -center.z * scale),
+      Translation3::new(-center.x * scale, -(Self::HEIGHT as f32) / 2. - lo.y * scale, -center.z * scale),
       turn,
       scale,
     )
@@ -437,7 +436,7 @@ impl Player {
     scene: &mut Scene,
     viewport: &mut Viewport,
     input: &InputState,
-    dt: f32,
+    dt: f64,
   ) -> Option<()> {
     let was_in_shuttle = self.in_shuttle();
     let (forward, right) = if was_in_shuttle {
@@ -455,13 +454,13 @@ impl Player {
 
   /// The direction keys held: right (`D`, or `A` for left) and ahead (`W`, or
   /// `S` for back).
-  fn direction_keys(input: &InputState) -> (f32, f32) {
-    let axis = |plus, minus| (input.is_held(plus) as i8 - input.is_held(minus) as i8) as f32;
+  fn direction_keys(input: &InputState) -> (f64, f64) {
+    let axis = |plus, minus| (input.is_held(plus) as i8 - input.is_held(minus) as i8) as f64;
     (axis("KeyD", "KeyA"), axis("KeyW", "KeyS"))
   }
 
   /// Which way whoever is being played faces: the player, or the shuttle's nose.
-  fn ahead(&self, scene: &Scene) -> Vector3<f32> {
+  fn ahead(&self, scene: &Scene) -> Vector3<f64> {
     match scene.world_transform(Shuttle::NODE) {
       Some(shuttle) if self.in_shuttle() => shuttle.isometry.rotation * -Vector3::z(),
       _ => self.facing,
@@ -475,7 +474,7 @@ impl Player {
 
   /// Lets `camera` glide back there once it wasn't `moved` by hand for a while.
   /// Call once a frame of `dt` seconds.
-  pub fn steer_camera(&mut self, scene: &Scene, camera: &mut Viewport, moved: bool, dt: f32) {
+  pub fn steer_camera(&mut self, scene: &Scene, camera: &mut Viewport, moved: bool, dt: f64) {
     let ahead = self.ahead(scene);
     self.chase.steer(camera, ahead, moved, dt);
   }
@@ -501,10 +500,10 @@ impl Player {
   pub(crate) fn update_with_basis(
     &mut self,
     scene: &mut Scene,
-    cam_forward: Vector3<f32>,
-    cam_right: Vector3<f32>,
+    cam_forward: Vector3<f64>,
+    cam_right: Vector3<f64>,
     input: &InputState,
-    dt: f32,
+    dt: f64,
   ) -> Option<()> {
     if input.just_pressed("KeyF") {
       self.toggle_vehicle(scene);
@@ -534,7 +533,7 @@ impl Player {
   /// that it could pass through the thin terrain, and so has to be swept along
   /// its path. Sweeping costs a search of every collider each step, so it's
   /// only for falls and fast flight.
-  fn needs_sweep(velocity: Vector3<f32>, radius: f32, dt: f32) -> bool {
+  fn needs_sweep(velocity: Vector3<f64>, radius: f64, dt: f64) -> bool {
     velocity.norm() * dt > 0.75 * radius
   }
 
@@ -577,10 +576,10 @@ impl Player {
     scene: &Scene,
     node: &str,
     gravity: &Gravity,
-    position: Vector3<f32>,
-  ) -> Option<(f32, Vector3<f32>)> {
+    position: Vector3<f64>,
+  ) -> Option<(f64, Vector3<f64>)> {
     /// How far (m) below the soles to look.
-    const REACH: f32 = 1.5;
+    const REACH: f64 = 1.5;
     let up = gravity.up(position);
     let (distance, normal) = scene
       .cast_ray_to_surface(Point3::from(position), -up, Self::HEIGHT / 2. + REACH, Some(node))?;
@@ -598,11 +597,11 @@ impl Player {
     scene: &Scene,
     node: &str,
     gravity: &Gravity,
-    position: Vector3<f32>,
-    velocity: Vector3<f32>,
-    gap: f32,
-    dt: f32,
-  ) -> Option<Vector3<f32>> {
+    position: Vector3<f64>,
+    velocity: Vector3<f64>,
+    gap: f64,
+    dt: f64,
+  ) -> Option<Vector3<f64>> {
     let up = gravity.up(position);
     let mut along = velocity - up * velocity.dot(&up);
     // Walls the capsule leans on: walk beside them, not up them.
@@ -647,11 +646,11 @@ impl Player {
     node: &str,
     gravity: &Gravity,
     environment: &Environment,
-    facing_state: &mut Vector3<f32>,
-    cam_forward: Vector3<f32>,
-    cam_right: Vector3<f32>,
+    facing_state: &mut Vector3<f64>,
+    cam_forward: Vector3<f64>,
+    cam_right: Vector3<f64>,
     input: &InputState,
-    dt: f32,
+    dt: f64,
   ) -> Option<()> {
     let body = scene.get_body(node)?;
     let (position, last_velocity) = (*body.translation(), *body.linvel());
@@ -722,15 +721,15 @@ impl Player {
 
   /// The ground under each of the shuttle's `feelers` at `pose`. The ground never
   /// overhangs, so straight down is enough. Empty high above it.
-  fn feel_ground(scene: &Scene, gravity: &Gravity, pose: &Isometry3<f32>, feelers: &[Vector3<f32>]) -> Vec<Felt> {
+  fn feel_ground(scene: &Scene, gravity: &Gravity, pose: &Isometry3<f64>, feelers: &[Vector3<f64>]) -> Vec<Felt> {
     /// How far (m) above and below a point to look: more than it can move in a
     /// step.
-    const REACH: f32 = 15.;
+    const REACH: f64 = 15.;
     /// Feelers higher than this (m) over the node, like the tail fin's when
     /// upright, can't be the first to touch the ground.
-    const TOP: f32 = 1.5;
+    const TOP: f64 = 1.5;
     let up = gravity.up(pose.translation.vector);
-    let below = |p: Vector3<f32>, reach: f32| {
+    let below = |p: Vector3<f64>, reach: f64| {
       let top = p + up * reach;
       let (distance, normal) = scene.cast_ray_to_fixed(Point3::from(top), -up, 2. * reach)?;
       Some(Felt { point: top - up * distance, normal, gap: (distance - reach) * normal.dot(&up) })
@@ -744,8 +743,8 @@ impl Player {
 
   /// The smallest turn of `attitude` that lays a hull flat along the points
   /// `under` it: on the plane closest to them. `None` if that's steeper than 45°.
-  fn flat_on(attitude: UnitQuaternion<f32>, up: Vector3<f32>, under: &[Vector3<f32>]) -> Option<UnitQuaternion<f32>> {
-    let middle = under.iter().sum::<Vector3<f32>>() / under.len().max(1) as f32;
+  fn flat_on(attitude: UnitQuaternion<f64>, up: Vector3<f64>, under: &[Vector3<f64>]) -> Option<UnitQuaternion<f64>> {
+    let middle = under.iter().sum::<Vector3<f64>>() / under.len().max(1) as f64;
     let (right, back) = (attitude * Vector3::x(), attitude * Vector3::z());
     let (a, b) = (right - up * right.dot(&up), back - up * back.dot(&up));
     // Least squares: height = x·slope_a + y·slope_b.
@@ -772,12 +771,12 @@ impl Player {
 
   /// `velocity` changed just enough that none of the points felt over the
   /// `ground` is in it after `dt`, with friction along it.
-  fn keep_above(ground: &[Felt], velocity: Vector3<f32>, dt: f32) -> Vector3<f32> {
+  fn keep_above(ground: &[Felt], velocity: Vector3<f64>, dt: f64) -> Vector3<f64> {
     /// Sliding friction over weight: holds the hull still on slopes up to 35°.
-    const FRICTION: f32 = 0.7;
+    const FRICTION: f64 = 0.7;
     /// Part of the depth of a buried point to lift it by in a step, and the
     /// fastest to do so (m/s).
-    const LIFT: (f32, f32) = (0.2, 6.);
+    const LIFT: (f64, f64) = (0.2, 6.);
     let mut out = velocity;
     // Each point in turn can push it into another: a few rounds settle it.
     for _ in 0..6 {
@@ -808,10 +807,10 @@ impl Player {
     scene: &mut Scene,
     gravity: &Gravity,
     environment: &Environment,
-    feelers: &[Vector3<f32>],
-    rates: &mut Vector3<f32>,
+    feelers: &[Vector3<f64>],
+    rates: &mut Vector3<f64>,
     input: Option<&InputState>,
-    dt: f32,
+    dt: f64,
   ) -> Option<()> {
     let pose = *scene.get_body(Shuttle::NODE)?.position();
     let ground = Self::feel_ground(scene, gravity, &pose, feelers);
@@ -830,7 +829,7 @@ impl Player {
     let mut push = Vector3::zeros();
     let mut target = Vector3::zeros();
     if let Some(input) = input {
-      let axis = |plus, minus| (input.is_held(plus) as i8 - input.is_held(minus) as i8) as f32;
+      let axis = |plus, minus| (input.is_held(plus) as i8 - input.is_held(minus) as i8) as f64;
       target = Self::SHUTTLE_TURN_RATES.component_mul(&Vector3::new(
         axis("ArrowDown", "ArrowUp"),    // like a stick: ↓ pulls the nose up, ↑ pushes it down (about +X)
         axis("KeyA", "KeyD"),            // turn the nose left / right: about the ship's up (+Y)
@@ -865,7 +864,7 @@ mod tests {
   use super::*;
   use crate::input::Event;
 
-  fn scene_with_player(pos: Vector3<f32>) -> Scene {
+  fn scene_with_player(pos: Vector3<f64>) -> Scene {
     let mut scene = Scene::new();
     let body = RigidBodyBuilder::dynamic()
       .sleeping(false)
@@ -1084,21 +1083,21 @@ mod tests {
     let (path, yaw) = Player::MODEL;
     let model = Model::from_gltf(&std::fs::read(path).expect("model file")).expect("valid glb");
     let fit = Player::fit_model(&model.parts, yaw);
-    let placed: Vec<Vector3<f32>> = model
+    let placed: Vec<Vector3<f64>> = model
       .parts
       .iter()
-      .flat_map(|p| p.geometry.vertices.iter().map(move |v| (fit * (p.transform * Point3::from(*v))).coords))
+      .flat_map(|p| p.geometry.vertices.iter().map(move |v| (fit * (p.transform * Point3::from(*v))).coords.cast()))
       .collect();
-    let (lo, hi) = placed.iter().fold((Vector3::repeat(f32::MAX), Vector3::repeat(f32::MIN)), |(lo, hi), p| (lo.inf(p), hi.sup(p)));
+    let (lo, hi) = placed.iter().fold((Vector3::repeat(f64::MAX), Vector3::repeat(f64::MIN)), |(lo, hi), p| (lo.inf(p), hi.sup(p)));
     assert!((lo.y + Player::HEIGHT / 2.).abs() < 1e-3, "feet on the capsule's bottom: {}", lo.y);
     assert!((hi.y - Player::HEIGHT / 2.).abs() < 1e-3, "crown at its top: {}", hi.y);
     assert!(((lo.x + hi.x) / 2.).abs() < 1e-3 && ((lo.z + hi.z) / 2.).abs() < 1e-3, "centred");
     // T- or A-pose: the arms spread sideways (along X), and the toes are in front
     // of the ankles (−Z).
     assert!(hi.x - lo.x > 1.2 && hi.z - lo.z < 0.6, "arms along X: {lo:?} {hi:?}");
-    let ahead = |heights: std::ops::Range<f32>| {
-      let z: Vec<f32> = placed.iter().filter(|p| heights.contains(&(p.y + Player::HEIGHT / 2.))).map(|p| -p.z).collect();
-      z.iter().copied().fold(f32::MIN, f32::max)
+    let ahead = |heights: std::ops::Range<f64>| {
+      let z: Vec<f64> = placed.iter().filter(|p| heights.contains(&(p.y + Player::HEIGHT / 2.))).map(|p| -p.z).collect();
+      z.iter().copied().fold(f64::MIN, f64::max)
     };
     let (toes, shins) = (ahead(0.0..0.06), ahead(0.25..0.35));
     assert!(toes > shins + 0.03, "{path} faces −Z: toes {toes} vs shins {shins}");

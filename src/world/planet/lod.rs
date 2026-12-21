@@ -38,7 +38,7 @@ pub struct LodParams {
 
 impl Default for LodParams {
   fn default() -> Self {
-    Self { detail: 3.0, sharp_area: 1.5, falloff: 2.5, finest: 12 }
+    Self { detail: 3.0, sharp_area: 1.5, falloff: 2.5, finest: 14 }
   }
 }
 
@@ -48,10 +48,18 @@ impl LodParams {
   pub const DETAIL: (f32, f32) = (1.0, 5.0);
   pub const SHARP_AREA: (f32, f32) = (0.5, 3.0);
   pub const FALLOFF: (f32, f32) = (1.0, 4.0);
-  pub const FINEST: (u8, u8) = (6, 13);
+  pub const FINEST: (u8, u8) = (9, 16);
 
   /// Detail of the synchronous preloads, which build every patch inline.
   const PRELOAD_DETAIL: f32 = 1.0;
+
+  /// Settings saved for the planet at [`Planet::LEGACY_RADIUS`], ten times
+  /// smaller: two levels deeper. Three would bring the triangles back to
+  /// the size they were, but a running player then crosses patches so often
+  /// that the ground jolts as they're swapped (see the walking tests).
+  pub fn from_legacy(self) -> Self {
+    Self { finest: self.finest.saturating_add(2), ..self }
+  }
 
   /// The settings with each one inside its range (a stored one may not be).
   pub fn clamped(self) -> Self {

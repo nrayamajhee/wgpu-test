@@ -6,6 +6,8 @@ use rapier3d::prelude::{Collider, RigidBody};
 use crate::lights::Light;
 use crate::renderer::Mesh;
 
+use super::Pose;
+
 /// A named tree of scene content, built up front and inserted with
 /// [`Scene::add_group`](crate::scene::Scene::add_group) or
 /// [`Scene::add_group_to`](crate::scene::Scene::add_group_to).
@@ -38,7 +40,7 @@ pub struct Group {
   /// Unique node id in the scene.
   pub name: String,
   /// Local transform relative to the parent.
-  pub transform: Similarity3<f32>,
+  pub transform: Similarity3<f64>,
   /// Mesh drawn at this node.
   pub mesh: Option<Mesh>,
   /// Rigid body driving this node's transform.
@@ -71,14 +73,14 @@ impl Group {
   }
 
   /// Sets the local transform (replaces any scale set earlier).
-  pub fn with_transform(mut self, transform: Similarity3<f32>) -> Self {
-    self.transform = transform;
+  pub fn with_transform(mut self, transform: impl Pose) -> Self {
+    self.transform = transform.to_f64();
     self
   }
 
   /// Sets the uniform scale of the local transform.
   pub fn with_scale(mut self, scale: f32) -> Self {
-    self.transform.set_scaling(scale);
+    self.transform.set_scaling(scale as f64);
     self
   }
 

@@ -1,6 +1,6 @@
 //! Brings the gameplay camera back behind whoever is being played. See [`Chase`].
 
-use std::f32::consts::PI;
+use std::f64::consts::PI;
 
 use nalgebra::{Unit, UnitQuaternion, Vector3};
 
@@ -12,35 +12,35 @@ use crate::renderer::Viewport;
 #[derive(Default)]
 pub struct Chase {
   /// Time (s) since the camera was last moved by hand.
-  still: f32,
+  still: f64,
   /// How fast the camera is gliding (rad/s): around, and up or down.
-  speed: (f32, f32),
+  speed: (f64, f64),
   /// Where behind was last frame, as an angle around.
-  goal: Option<f32>,
+  goal: Option<f64>,
   /// How far (radians) the camera has glided around since the direction keys last
   /// changed.
-  glided: f32,
+  glided: f64,
   /// The direction keys as of the last step: right and ahead.
-  keys: (f32, f32),
+  keys: (f64, f64),
 }
 
 impl Chase {
   /// How far up or down the player can look: 85°.
-  pub const LIMIT: f32 = PI * 85. / 180.;
+  pub const LIMIT: f64 = PI * 85. / 180.;
   /// How long (s) the camera has to be left alone before it goes back.
-  const DELAY: f32 = 5.;
+  const DELAY: f64 = 5.;
   /// How far it looks down at rest: from 18° above, so the horizon is in view.
-  const ELEVATION: f32 = -PI * 18. / 180.;
+  const ELEVATION: f64 = -PI * 18. / 180.;
   /// How quickly it goes back (1 / s): about 2 s for a half turn.
-  const PULL: f32 = 2.5;
+  const PULL: f64 = 2.5;
   /// Fastest turn (rad/s) it keeps up with without falling behind.
-  const MAX_TURN: f32 = 2.;
+  const MAX_TURN: f64 = 2.;
   /// Pointing this close to straight up or down (the level part of a unit
   /// vector), there's no telling what's behind.
-  const STEEP: f32 = 0.2;
+  const STEEP: f64 = 0.2;
 
   /// Puts `camera` at rest right away, looking along `ahead`.
-  pub fn rest(camera: &mut Viewport, ahead: Vector3<f32>) {
+  pub fn rest(camera: &mut Viewport, ahead: Vector3<f64>) {
     camera.set_angles(camera.angles_of(ahead).0, Self::ELEVATION);
   }
 
@@ -51,7 +51,7 @@ impl Chase {
 
   /// Glides `camera` toward its rest behind something facing `ahead`, a frame of
   /// `dt` seconds on, unless it was `moved` by hand lately.
-  pub fn steer(&mut self, camera: &mut Viewport, ahead: Vector3<f32>, moved: bool, dt: f32) {
+  pub fn steer(&mut self, camera: &mut Viewport, ahead: Vector3<f64>, moved: bool, dt: f64) {
     if moved {
       self.restart();
       return;
@@ -66,7 +66,7 @@ impl Chase {
     let turning = self.goal.map_or(0., |last| (wrap(goal - last) / dt).clamp(-Self::MAX_TURN, Self::MAX_TURN));
     self.goal = Some(goal);
     // A spring that just doesn't overshoot: it starts and stops gently.
-    let pull = |speed: &mut f32, left: f32, goal_speed: f32| {
+    let pull = |speed: &mut f64, left: f64, goal_speed: f64| {
       *speed += (Self::PULL * Self::PULL * left + 2. * Self::PULL * (goal_speed - *speed)) * dt;
       *speed * dt
     };
@@ -80,7 +80,7 @@ impl Chase {
   /// `camera` when they were pressed. If it went by the camera as it glides, walking
   /// sideways would go round in circles, with the camera forever after the
   /// player's back.
-  pub fn walking_directions(&mut self, camera: &Viewport, keys: (f32, f32)) -> (Vector3<f32>, Vector3<f32>) {
+  pub fn walking_directions(&mut self, camera: &Viewport, keys: (f64, f64)) -> (Vector3<f64>, Vector3<f64>) {
     if keys != self.keys {
       self.keys = keys;
       self.glided = 0.;
@@ -92,7 +92,7 @@ impl Chase {
 }
 
 /// `angle` as the shortest way round: from -π to π.
-fn wrap(angle: f32) -> f32 {
+fn wrap(angle: f64) -> f64 {
   (angle + PI).rem_euclid(2. * PI) - PI
 }
 
@@ -100,7 +100,7 @@ fn wrap(angle: f32) -> f32 {
 mod tests {
   use super::*;
 
-  const FRAME: f32 = 1. / 60.;
+  const FRAME: f64 = 1. / 60.;
 
   /// A gameplay camera and how far (radians) it is from rest behind `ahead`.
   fn camera() -> Viewport {
@@ -109,7 +109,7 @@ mod tests {
     camera.follow(Vector3::new(30., 0., 0.), Vector3::x());
     camera
   }
-  fn off(camera: &Viewport, ahead: Vector3<f32>) -> f32 {
+  fn off(camera: &Viewport, ahead: Vector3<f64>) -> f64 {
     let (around, elevation) = camera.angles();
     wrap(around - camera.angles_of(ahead).0).abs().max((elevation - Chase::ELEVATION).abs())
   }
@@ -157,7 +157,7 @@ mod tests {
     }
     let before = camera.forward();
     for i in 0..60 {
-      chase.steer(&mut camera, Vector3::new(1., (i as f32).sin() * 0.1, (i as f32).cos() * 0.1), false, FRAME);
+      chase.steer(&mut camera, Vector3::new(1., (i as f64).sin() * 0.1, (i as f64).cos() * 0.1), false, FRAME);
     }
     assert!(before.angle(&camera.forward()) < 0.01);
   }

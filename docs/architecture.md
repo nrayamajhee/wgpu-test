@@ -92,13 +92,35 @@ you stand, so the player code pulls each body toward the planet's center
 (25 m/s²). Movement happens in the plane tangent to the surface, relative to
 where the camera faces.
 
-## The planet sits below the origin
+## Precision: 64 bits in the world, 32 on the GPU
 
-The planet's center is placed 6,388 m below the origin, so its north pole
-sits just under `(0, 0, 0)`. Play always starts there: when you confirm a spawn point
-elsewhere, the whole world (planet, sun, moon, stars, shuttle and camera) is
-turned about the planet's center in one go to bring that point to the top. Nothing
-changes on screen. Floats are most precise near
-zero, and a 32-bit float has about 0.5 mm of resolution at 6.4 km. Keeping the action near the origin avoids
-visible jitter. This same precision limit also caps how fine the shader's
-bump detail can get (see [Rendering](rendering.md)).
+The planet is 63.7 km across its radius, Earth at 1:100. A 32-bit float has
+only about 4 mm of resolution that far from zero, enough to make a walking
+player jitter, so the world isn't kept in 32 bits:
+
+- **The scene and the physics are 64-bit.** Every position, transform and
+  collider is `f64` (Rapier's `rapier3d-f64`), good to a fraction of a
+  micrometre anywhere on the planet, or on the moon.
+- **The GPU draws relative to the eye.** Each frame the eye's position is
+  subtracted from every transform in 64 bits, and only the difference is
+  rounded to 32. What's near the eye is placed to a fraction of a millimetre;
+  what's far, more coarsely, where it can't be seen. The view matrix holds the
+  camera's rotation only.
+- **Planet patches have their own origins.** A patch's vertices are relative
+  to its middle, rounded to the metre, and its scene node sits there. Its
+  textures and bumps are sampled from that origin less whole repeats (see
+  [Rendering](rendering.md)), so no shader works with a number near 64 km.
+- **Shadows snap in world space.** Cascades are fitted around the eye but
+  snapped to texels from the world's origin, so they don't swim as the eye
+  moves.
+
+The planet's center is still placed just below the origin (its radius plus
+10 m down), so its north pole sits just under `(0, 0, 0)`, and play still
+starts there: when you confirm a spawn point elsewhere, the whole world
+(planet, sun, moon, stars, shuttle and camera) is turned about the planet's
+center in one go to bring that point to the top. Nothing changes on screen.
+
+Settings saved while the planet was 1:1000 (6.4 km) are grown on load: the
+land, the air and the clouds by ten, the level of detail by two levels, while
+what's at a person's scale keeps its size in metres: the waves, the bumps and
+the texture tiles.

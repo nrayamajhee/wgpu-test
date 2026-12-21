@@ -235,9 +235,9 @@ impl Rig {
 }
 
 /// `t` of the way from `a` to `b`, the short way round.
-pub fn blend_rotations(a: &UnitQuaternion<f32>, b: &UnitQuaternion<f32>, t: f32) -> UnitQuaternion<f32> {
-  let b = if a.coords.dot(&b.coords) < 0. { -b.coords } else { b.coords };
-  Unit::try_new(Quaternion::from(a.coords.lerp(&b, t)), 1e-6).unwrap_or(*a)
+pub fn blend_rotations<T: nalgebra::RealField + Copy>(a: &UnitQuaternion<T>, b: &UnitQuaternion<T>, t: T) -> UnitQuaternion<T> {
+  let b = if a.coords.dot(&b.coords) < T::zero() { -b.coords } else { b.coords };
+  Unit::try_new(Quaternion::from(a.coords.lerp(&b, t)), nalgebra::convert(1e-6)).unwrap_or(*a)
 }
 
 #[cfg(test)]

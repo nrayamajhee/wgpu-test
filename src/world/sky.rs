@@ -32,7 +32,7 @@ pub struct SkyParams {
 impl Default for SkyParams {
   fn default() -> Self {
     Self {
-      height: 800.,
+      height: 8_000.,
       density: 1.,
       haze: 1.5,
       sunset: 1.5,
@@ -63,7 +63,7 @@ pub struct CloudParams {
   /// climate's map of usual clouds, 1 is Earth-like, 2 stormy.
   pub swirl: f32,
   /// Size (m) of the weather's largest features, so of the biggest clouds:
-  /// about weather systems' on Earth at the planet's 1:1000 scale. Larger,
+  /// about weather systems' on Earth at the planet's 1:100 scale. Larger,
   /// they follow the climate's map more closely.
   pub size: f32,
 }
@@ -71,23 +71,30 @@ pub struct CloudParams {
 impl Default for CloudParams {
   fn default() -> Self {
     // Set for how they look from the ground, where the horizon is only about
-    // 150 m away: on Earth the cloud base is about 0.3 of the way to it. The
-    // highest peaks rise into them, as real high mountains do.
-    Self { cover: 1., height: 60., thickness: 120., density: 1., wind: 8., swirl: 1., size: 1_400. }
+    // 500 m away (1.5 km from 20 m up): on Earth the cloud base is about 0.3
+    // of the way to it. The highest peaks rise into them, as real high
+    // mountains do.
+    Self { cover: 1., height: 600., thickness: 1_200., density: 1., wind: 8., swirl: 1., size: 14_000. }
   }
 }
 
 impl CloudParams {
   /// Range of each setting.
   pub const COVER: (f32, f32) = (0., 2.);
-  pub const HEIGHT: (f32, f32) = (20., 400.);
-  pub const THICKNESS: (f32, f32) = (30., 400.);
+  pub const HEIGHT: (f32, f32) = (200., 4_000.);
+  pub const THICKNESS: (f32, f32) = (300., 4_000.);
   pub const DENSITY: (f32, f32) = (0.1, 4.);
   pub const WIND: (f32, f32) = (0., 40.);
   pub const SWIRL: (f32, f32) = (0., 2.);
-  pub const SIZE: (f32, f32) = (300., 6_000.);
-  /// Light that real clouds stop per metre, at the densest (about 20 m to see into them).
-  const EXTINCTION: f32 = 0.05;
+  pub const SIZE: (f32, f32) = (3_000., 60_000.);
+  /// Light that clouds stop per metre, at the densest (about 200 m to see
+  /// into them): a tenth of what real ones do, as they're ten times as big.
+  const EXTINCTION: f32 = 0.005;
+
+  /// The same clouds over a planet `grow` times as wide.
+  fn grown(self, grow: f32) -> Self {
+    Self { height: self.height * grow, thickness: self.thickness * grow, size: self.size * grow, ..self }
+  }
 
   fn clamped(self) -> Self {
     let default = Self::default();
@@ -106,7 +113,7 @@ impl CloudParams {
 
 impl SkyParams {
   /// Range of each setting.
-  pub const HEIGHT: (f32, f32) = (300., 3_000.);
+  pub const HEIGHT: (f32, f32) = (3_000., 30_000.);
   pub const DENSITY: (f32, f32) = (0., 5.);
   pub const HAZE: (f32, f32) = (0., 20.);
   pub const SUNSET: (f32, f32) = (0., 3.);
@@ -119,6 +126,12 @@ impl SkyParams {
 
   /// Where the sun stands at `sun_hours` 0.
   pub const NOON: [f32; 3] = [0.4, 1., 0.6];
+
+  /// The same sky over a planet `grow` times as wide: the air and the clouds
+  /// grow with it.
+  pub fn grown(self, grow: f32) -> Self {
+    Self { height: self.height * grow, clouds: self.clouds.grown(grow), ..self }
+  }
 
   /// The settings with each one inside its range (a stored one may not be).
   pub fn clamped(self) -> Self {
@@ -140,7 +153,7 @@ impl SkyParams {
   pub fn cloud_layer(&self) -> Option<CloudLayer> {
     let c = &self.clouds;
     let top = (c.height + c.thickness).min(self.height * 0.95);
-    let bottom = c.height.min(top - 20.);
+    let bottom = c.height.min(top - 200.);
     (c.cover > 0. && bottom > 0.).then_some(CloudLayer {
       axis: Self::axis(),
       cover: c.cover,
@@ -324,7 +337,7 @@ mod tests {
       let ratio = (Moon::RADIUS / away).asin() / Atmosphere::SUN_RADIUS;
       assert!((0.98..1.02).contains(&ratio), "{ratio}");
     }
-    assert!((Moon::RADIUS - 1737.4).abs() < 0.1 && (Moon::DISTANCE - 176_900.).abs() < 100.);
+    assert!((Moon::RADIUS - 17_374.).abs() < 1. && (Moon::DISTANCE - 1_769_255.).abs() < 1_000.);
   }
 
   #[test]
@@ -368,10 +381,10 @@ mod tests {
   fn clouds_stay_inside_the_air() {
     let mut sky = SkyParams::default();
     let layer = sky.cloud_layer().unwrap();
-    assert_eq!((layer.bottom, layer.top), (60., 180.));
-    sky.height = 300.;
+    assert_eq!((layer.bottom, layer.top), (600., 1_800.));
+    sky.height = 3_000.;
     let layer = sky.cloud_layer().unwrap();
-    assert!(layer.top <= 285. && layer.bottom < layer.top, "{layer:?}");
+    assert!(layer.top <= 2_850. && layer.bottom < layer.top, "{layer:?}");
     sky.clouds.cover = 0.;
     assert!(sky.cloud_layer().is_none());
     // The switch they once had is ignored: there are always clouds.
@@ -383,21 +396,29 @@ mod tests {
   }
 
   #[test]
+  fn settings_saved_for_the_smaller_planet_grow_with_it() {
+    let old = SkyParams { height: 800., clouds: CloudParams { height: 60., thickness: 120., size: 1_400., ..CloudParams::default() }, ..SkyParams::default() };
+    let grown = old.grown(10.);
+    assert_eq!((grown.height, grown.clouds.height, grown.clouds.thickness, grown.clouds.size), (8_000., 600., 1_200., 14_000.));
+    assert_eq!((grown.clouds.wind, grown.sun_hours), (old.clouds.wind, old.sun_hours), "speeds and times stay");
+  }
+
+  #[test]
   fn stored_settings_are_kept_in_range() {
-    let clouds = CloudParams { cover: -1., height: 9_999., thickness: f32::INFINITY, density: 0., wind: 50., swirl: -1., size: 1. };
+    let clouds = CloudParams { cover: -1., height: 99_999., thickness: f32::INFINITY, density: 0., wind: 50., swirl: -1., size: 1. };
     let sky = SkyParams { height: 0., density: f32::NAN, haze: -3., sunset: 9., sun_hours: 25., moon_days: 30.53, day_minutes: 1e9, clouds }.clamped();
     let default = SkyParams::default();
     assert_eq!(
       sky,
       SkyParams {
-        height: 300.,
+        height: 3_000.,
         density: default.density,
         haze: 0.,
         sunset: 3.,
         sun_hours: 1.,
         moon_days: sky.moon_days,
         day_minutes: 60.,
-        clouds: CloudParams { cover: 0., height: 400., thickness: 120., density: 0.1, wind: 40., swirl: 0., size: 300. },
+        clouds: CloudParams { cover: 0., height: 4_000., thickness: 1_200., density: 0.1, wind: 40., swirl: 0., size: 3_000. },
       }
     );
     assert!((sky.moon_days - 1.).abs() < 1e-3);

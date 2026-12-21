@@ -14,24 +14,24 @@ use crate::world::Planet;
 
 /// Height (m) of the spawn view above the shuttle: farther out than the
 /// gameplay camera, so the ground around the place is in view.
-const VIEW_HEIGHT: f32 = 200.0;
+const VIEW_HEIGHT: f64 = 200.0;
 /// Closest the spawn view zooms to the shuttle (m).
-const VIEW_MIN_HEIGHT: f32 = 40.0;
+const VIEW_MIN_HEIGHT: f64 = 40.0;
 /// Farthest the spawn view zooms out, from the planet's centre (m).
-const VIEW_MAX_DISTANCE: f32 = Planet::RADIUS * 1.3;
+const VIEW_MAX_DISTANCE: f64 = Planet::RADIUS as f64 * 1.3;
 /// Gap (m) between the hovering shuttle and the highest possible terrain.
-const CLEARANCE: f32 = 5.0;
+const CLEARANCE: f64 = 5.0;
 
 /// Distance (m) from the planet's centre the shuttle hovers at: clear of the
 /// highest terrain possible (the planet's Strength).
-fn hover_radius(planet: &Planet) -> f32 {
-  Planet::RADIUS + planet.max_relief() + Shuttle::RIDE_HEIGHT + CLEARANCE
+fn hover_radius(planet: &Planet) -> f64 {
+  (Planet::RADIUS + planet.max_relief()) as f64 + Shuttle::RIDE_HEIGHT + CLEARANCE
 }
 
 /// Holds the shuttle upright and still on the line from the camera to the
 /// planet's centre: the middle of the screen, its nose toward the top.
 pub fn hover_below_camera(scene: &mut Scene, viewport: &Viewport, planet: &Planet) {
-  let center = Vector3::from(Planet::CENTER);
+  let center = Planet::center();
   let up = (viewport.eye_position().coords - center).normalize();
   if let Some(body) = scene.get_body_mut(Shuttle::NODE) {
     body.set_translation(center + up * hover_radius(planet), true);
@@ -47,7 +47,7 @@ pub fn hover_below_camera(scene: &mut Scene, viewport: &Viewport, planet: &Plane
 /// poles and upside down too, and zooms
 /// from [`VIEW_MIN_HEIGHT`] above the shuttle out to [`VIEW_MAX_DISTANCE`].
 pub fn spawn_view(viewport: &Viewport, planet: &Planet) -> Viewport {
-  let center = Point3::from(Planet::CENTER);
+  let center = Point3::from(Planet::center());
   let dir = (viewport.eye_position() - center).normalize();
   let up = (viewport.up() - dir * viewport.up().dot(&dir))
     .try_normalize(1e-3)
@@ -56,7 +56,7 @@ pub fn spawn_view(viewport: &Viewport, planet: &Planet) -> Viewport {
   let mut view = viewport.clone();
   view.set_min_distance(hover + VIEW_MIN_HEIGHT);
   view.set_max_distance(VIEW_MAX_DISTANCE);
-  view.set_surface(Planet::RADIUS);
+  view.set_surface(Planet::RADIUS as f64);
   view.lock_axis(None);
   view.set_look_at(center + dir * (hover + VIEW_HEIGHT), center, up);
   view
@@ -68,11 +68,11 @@ pub fn spawn_view(viewport: &Viewport, planet: &Planet) -> Viewport {
 /// The world is turned first, all at once, so nothing on screen changes: the
 /// place is at the top of the planet from now on ([`Planet::rotation`]).
 pub fn set_down(scene: &mut Scene, viewport: &mut Viewport, planet: &mut Planet, player: &mut Player) -> Viewport {
-  let center = Vector3::from(Planet::CENTER);
+  let center = Planet::center();
   if let Some(pose) = scene.get_body(Shuttle::NODE).map(|b| *b.position()) {
     let offset = pose.translation.vector - center;
     let turn = UnitQuaternion::rotation_between(&offset, &Vector3::y())
-      .unwrap_or_else(|| UnitQuaternion::from_axis_angle(&Vector3::x_axis(), std::f32::consts::PI));
+      .unwrap_or_else(|| UnitQuaternion::from_axis_angle(&Vector3::x_axis(), std::f64::consts::PI));
     planet.rotate(scene, turn);
     scene.sync_static_colliders();
     viewport.turn_about(center.into(), turn);
@@ -97,7 +97,7 @@ pub fn set_down(scene: &mut Scene, viewport: &mut Viewport, planet: &mut Planet,
 pub fn follow(camera: &mut Viewport, scene: &Scene, player: &Player) {
   if let Some(target) = scene.world_transform(player.camera_target_node()) {
     let place = target.isometry.translation.vector;
-    let up = Unit::try_new(place - Vector3::from(Planet::CENTER), 1e-6).unwrap_or(Vector3::y_axis());
+    let up = Unit::try_new(place - Planet::center(), 1e-6).unwrap_or(Vector3::y_axis());
     camera.follow(place, up.into_inner());
   }
 }
@@ -110,7 +110,7 @@ mod tests {
   use crate::scene::Group;
   use crate::world::SkyParams;
 
-  const CENTER: Vector3<f32> = Vector3::new(Planet::CENTER[0], Planet::CENTER[1], Planet::CENTER[2]);
+  const CENTER: Vector3<f64> = Vector3::new(Planet::CENTER[0] as f64, Planet::CENTER[1] as f64, Planet::CENTER[2] as f64);
 
   /// A planet, the player aboard the shuttle, and the builder's camera.
   fn launched() -> (Scene, Planet, Player, Viewport) {
@@ -122,17 +122,17 @@ mod tests {
       .with_body(Player::make_body(Vector3::zeros()))
       .with_collider(Player::make_collider())
       .with_child(Group::new(format!("{}_head", Player::NODE)));
-    let player = Player::new(Player::NODE, Gravity::new(CENTER, Planet::RADIUS))
+    let player = Player::new(Player::NODE, Gravity::new(CENTER, Planet::RADIUS as f64))
       .with_shuttle_start(on_foot)
       .with_shuttle_feelers(feelers);
     let mut camera = Viewport::for_tests();
     camera.reset_orbit(CENTER.into());
-    camera.set_distance(Planet::RADIUS * 2.);
+    camera.set_distance(Planet::RADIUS as f64 * 2.);
     (scene, Planet::for_tests(), player, camera)
   }
 
   /// Drags `view` until it's above `place` (a direction from the centre).
-  fn orbit_to(view: &mut Viewport, place: Vector3<f32>) {
+  fn orbit_to(view: &mut Viewport, place: Vector3<f64>) {
     let above = |v: &Viewport| (v.eye_position().coords - CENTER).normalize();
     for _ in 0..20_000 {
       let at = above(view);
@@ -164,7 +164,7 @@ mod tests {
 
   #[test]
   fn anywhere_can_be_landed_on_even_in_the_dark() {
-    let sun = SkyParams::default().toward_sun();
+    let sun = SkyParams::default().toward_sun().cast::<f64>();
     let side = sun.cross(&Vector3::y()).normalize();
     let south = Vector3::new(0.3, -0.9, 0.2).normalize();
     for place in [sun, -sun, (side - sun).normalize(), south] {
@@ -190,14 +190,15 @@ mod tests {
         let up = offset.normalize();
         assert!((0. ..height).contains(&(offset.norm() - planet.surface_radius(up))), "{node} on the ground");
         assert!((pose * Vector3::y()).dot(&up) > 0.7, "{node} upright");
-        assert!(pose.translation.vector.norm() < 200., "{node} near the origin");
+        // Above or below it by the height of the ground there.
+        assert!(pose.translation.vector.norm() < 200. + planet.max_relief() as f64, "{node} near the origin");
       }
       assert!(!player.in_shuttle());
       // The camera behind and above the player, level, looking over them at the shuttle.
       let up = (camera.target_position().coords - CENTER).normalize();
       assert!(camera.right().dot(&up).abs() < 1e-3 && camera.up().dot(&up) > 0.7);
       let shuttle = scene.get_body(Shuttle::NODE).unwrap().translation() - camera.target_position().coords;
-      let level = |d: Vector3<f32>| (d - up * d.dot(&up)).normalize();
+      let level = |d: Vector3<f64>| (d - up * d.dot(&up)).normalize();
       assert!(level(camera.forward()).dot(&level(shuttle)) > 0.95);
     }
   }
@@ -220,7 +221,7 @@ mod tests {
     let before = camera.forward();
     for (key, other) in [("ArrowLeft", "ArrowDown"), ("ArrowDown", "ArrowLeft")] {
       input.apply([Event::KeyUp(other.to_owned()), Event::KeyDown(key.to_owned())]);
-      let mut turned = 0f32;
+      let mut turned = 0f64;
       for _ in 0..240 {
         player.update(&mut scene, &mut camera, &input, 1. / 60.);
         scene.physics();
