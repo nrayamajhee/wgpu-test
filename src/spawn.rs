@@ -15,8 +15,9 @@ use crate::world::Planet;
 /// Height (m) of the spawn view above the shuttle: farther out than the
 /// gameplay camera, so the ground around the place is in view.
 const VIEW_HEIGHT: f64 = 200.0;
-/// Closest the spawn view zooms to the shuttle (m).
-const VIEW_MIN_HEIGHT: f64 = 40.0;
+/// Closest the World Builder's and the spawn view's cameras come to the
+/// hovering shuttle (m): as close as the camera behind it zooms in the game.
+pub const CLOSEST_VIEW: f64 = Player::SHUTTLE_ZOOM.0;
 /// Farthest the spawn view zooms out, from the planet's centre (m).
 const VIEW_MAX_DISTANCE: f64 = Planet::RADIUS as f64 * 1.3;
 /// Gap (m) between the hovering shuttle and the highest possible terrain.
@@ -26,6 +27,14 @@ const CLEARANCE: f64 = 5.0;
 /// highest terrain possible (the planet's Strength).
 fn hover_radius(planet: &Planet) -> f64 {
   (Planet::RADIUS + planet.max_relief()) as f64 + Shuttle::RIDE_HEIGHT + CLEARANCE
+}
+
+/// Closest (m from the planet's centre) the World Builder's and the spawn
+/// view's cameras come: [`CLOSEST_VIEW`] over the hovering shuttle, which is
+/// over the highest mountains the planet's Strength allows. So it's the same
+/// in both, and higher for a stronger Strength.
+pub fn closest_view(planet: &Planet) -> f64 {
+  hover_radius(planet) + CLOSEST_VIEW
 }
 
 /// Holds the shuttle upright and still on the line from the camera to the
@@ -44,8 +53,8 @@ pub fn hover_below_camera(scene: &mut Scene, viewport: &Viewport, planet: &Plane
 
 /// The view to choose a place from: what `viewport` looks at, from
 /// [`VIEW_HEIGHT`] above the shuttle. It orbits the planet's centre freely, over the
-/// poles and upside down too, and zooms
-/// from [`VIEW_MIN_HEIGHT`] above the shuttle out to [`VIEW_MAX_DISTANCE`].
+/// poles and upside down too, and zooms from [`closest_view`] out to
+/// [`VIEW_MAX_DISTANCE`].
 pub fn spawn_view(viewport: &Viewport, planet: &Planet) -> Viewport {
   let center = Point3::from(Planet::center());
   let dir = (viewport.eye_position() - center).normalize();
@@ -54,7 +63,7 @@ pub fn spawn_view(viewport: &Viewport, planet: &Planet) -> Viewport {
     .unwrap_or_else(|| dir.cross(&Vector3::x()).normalize());
   let hover = hover_radius(planet);
   let mut view = viewport.clone();
-  view.set_min_distance(hover + VIEW_MIN_HEIGHT);
+  view.set_min_distance(closest_view(planet));
   view.set_max_distance(VIEW_MAX_DISTANCE);
   view.set_surface(Planet::RADIUS as f64);
   view.lock_axis(None);
@@ -160,6 +169,28 @@ mod tests {
       assert!((pose * -Vector3::z()).angle(&view.up()) < 1e-2, "nose to the top of the screen");
       assert_eq!(planet.rotation(), UnitQuaternion::identity(), "the planet stands still");
     }
+  }
+
+  #[test]
+  fn zoomed_all_the_way_in_the_shuttle_is_as_close_as_in_the_game_and_over_every_mountain() {
+    let (mut scene, planet, _, camera) = launched();
+    let mut view = spawn_view(&camera, &planet);
+    for _ in 0..400 {
+      view.zoom_log(-0.1);
+    }
+    hover_below_camera(&mut scene, &view, &planet);
+    let shuttle = scene.world_transform(Shuttle::NODE).unwrap().isometry.translation.vector - CENTER;
+    let eye = view.eye_position().coords - CENTER;
+    assert!((eye.norm() - shuttle.norm() - Player::SHUTTLE_ZOOM.0).abs() < 1e-6, "{} m over the shuttle", eye.norm() - shuttle.norm());
+    assert!((eye.norm() - closest_view(&planet)).abs() < 1e-6);
+    // Over the highest the land can reach, and so over every mountain.
+    let highest = (0..2_000).map(|k| {
+      let y = 1. - 2. * (k as f64 + 0.5) / 2_000.;
+      let (r, turn) = ((1. - y * y).sqrt(), k as f64 * 2.399_963);
+      planet.surface_radius(Vector3::new(r * turn.cos(), y, r * turn.sin()))
+    }).fold(0., f64::max);
+    assert!(shuttle.norm() > highest + Shuttle::RIDE_HEIGHT, "{} over the highest ground at {highest}", shuttle.norm());
+    assert!(shuttle.norm() >= (Planet::RADIUS + planet.max_relief()) as f64 + Shuttle::RIDE_HEIGHT);
   }
 
   #[test]

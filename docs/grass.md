@@ -1,8 +1,7 @@
 # Grass
 
-Grass grows where the [biomes](terrain.md) say it should, over the rings of
-the land's level of detail nearest the eye: thickest where the land is finest,
-and out to about 300 m when standing. Each clump of blades is one GPU instance. A compute pass culls and
+Grass grows where the [biomes](terrain.md) say it should, out to 500 m from
+the eye, in four layers. Each clump of blades is one GPU instance. A compute pass culls and
 sorts them every frame, and indirect draws draw them, so the CPU never looks at
 a single blade.
 
@@ -25,51 +24,54 @@ Bare rock, cliffs, beaches, canyon floors washed with sand and the seabed have n
 Thickness blends across biome borders the same way their colors do, so grass
 thins out gradually towards a desert or a snowline.
 
-## Rings
+## Layers
 
-Grass follows the land's [level of detail](planet-lod.md). The land's patches
-are finest in a ring around the eye, and each coarser level is a ring around
-the one before. Grass grows over the five finest rings (`LodParams::rings`
-works out where they end). Standing, 2 m up:
+Grass is drawn in four layers by each clump's straight-line distance from the
+eye. Neither the land's [level of detail](planet-lod.md) nor how high the eye
+is changes them, so orbiting the shuttle or climbing a little only moves the
+grass a little further off. Each layer is one size of [tile](#tiles) and one
+way of drawing:
 
-| Ring | Land's patches | Ends    | Clumps drawn          | Drawn as                     |
-|------|----------------|---------|-----------------------|------------------------------|
-| 1    | 4 m (finest)   | ~32 m   | all                   | full, then simple past ~16 m |
-| 2    | 8 m            | ~56 m   | falling as 1/distance² | simple clumps                |
-| 3    | 16 m           | ~99 m   | falling as 1/distance² | simple clumps                |
-| 4    | 33 m           | ~174 m  | falling as 1/distance² | crossed cards                |
-| 5    | 65 m           | ~308 m  | falling as 1/distance² | crossed cards                |
+| Layer | Distance | Tile | Drawn as | Widened |
+|---|---|---|---|---|
+| 0 | 0 to 50 m | 8 m | full clumps: 11 curved blades | 1 to 4× |
+| 1 | 50 to 100 m | 16 m | simple clumps: 5 blades | 4 to 8× |
+| 2 | 100 to 200 m | 33 m | crossed cards: 3 quads of many blades | 8× |
+| 3 | 200 to 500 m | 65 m | one card, turned to face the eye | 8× |
 
-Past the first ring, a clump covers four times as much of the screen at half
-the distance, so drawing a share that falls with the square of the distance
-keeps grass about as thick on screen however far off. Those left are drawn
-wider (up to four times) to make up for it.
+Every clump is drawn within 12.5 m. Past that, a share falling with the square
+of the distance: a clump covers four times as much of the screen at half the
+distance, so this keeps about as many on screen. Those drawn are widened, both
+ways, by as much as they're thinned, up to eight times, so out to 100 m the
+ground is as thickly covered seen from above as from the side. Past 500 m, or
+from more than 500 m above the ground, the ground's own color carries the grass
+on.
 
-From higher up the rings grow with the land's (from 20 m up they end at 36
-to 400 m). The first ends at most 36 m out and the last 400 m, as far as there's
-room for tiles. Changing the level of detail settings moves them too.
+Thinning this early keeps the costliest clumps few: in the lushest grassland,
+all round the eye, about 80,000 full clumps, then about 30,000 for each
+doubling of the distance.
 
 ## Tiles
 
-Grass is scattered over quadtree triangles. Within the first ring they're 8 m on
-a side (depth 13, 29 m²); further out, a tile can be as wide as 8 m times its
-distance over the first ring's, from 16 m up to 130 m. Wider tiles are
-scattered thinner: a quarter as thick for each level, as thick as the first
-ring's grass at its nearest point or more, so the renderer can thin from there.
-Every tile holds about as many clumps, at most 1,280.
+Grass is scattered over quadtree triangles, one size for each layer: 8 m on a
+side (depth 13, 29 m²) to 50 m from the eye, then twice as wide each time the
+distance doubles, up to 65 m. Wider tiles are scattered thinner, a quarter as
+thick for each layer, so every tile holds about as many clumps, at most 1,280.
+Each layer starts where what's drawn has thinned to its tiles' thickness or
+less, so the renderer can thin from there. Distances are straight-line from the
+eye.
 
-Standing, about 1,300 tiles cover the rings, 1,650 from 20 m up. As the eye
+About a thousand tiles reach 500 m, fewer from higher up. As the eye
 moves, the planet works out which tiles it needs. It walks down the quadtree
 from the 20 roots, stopping at triangles small enough for their distance, and
-keeps only those near the eye. Tiles more than 15 m past the last ring are
+keeps only those near the eye. Tiles more than 15 m past 500 m are
 dropped; the margin stops tiles at the edge from coming and going. From higher
-above the ground than the last ring reaches, there are none.
+than 500 m above the ground, there are none.
 
 When the eye comes closer, a tile gives way to its four smaller children, or
 going away, four give way to their parent. The old tiles stay until every new
 one over them is scattered, so the ground is never bare. Their clumps differ,
-but drawn as thick, so the swap is hard to see, and it only happens past the
-first ring.
+but drawn as thick, so the swap is hard to see, and it only happens past 50 m.
 
 ## Scatter
 
@@ -106,25 +108,21 @@ tile's origin is worked out relative to the eye in 64 bits (see
 
 One compute pass (`grass_cull.wgsl`) looks at every clump:
 
-- **Thinning.** All the clumps within the first [ring](#rings), and past it
-  a share falling as the square of the distance, over the share the tile was
-  scattered with. The ones left are drawn wider to make up for it.
+- **Whole tiles first.** A tile out of view or past 500 m is passed over, and
+  so are a tile's clumps past the most any part of it draws, before they're
+  read.
+- **Thinning.** All the clumps within 12.5 m, and past it a share falling as
+  the square of the distance, over the share the tile was scattered with (see
+  [Layers](#layers)). The ones left are drawn wider, both ways, by as much, up
+  to eight times.
 - **View.** Clumps outside the view are left out.
-- **Look.** By distance:
+- **Look.** By the tile's layer: full clumps (11 curved, tapering blades of 4
+  segments), simple clumps (5 wider blades of 2 segments), crossed cards (3
+  quads textured with many blades) or one such card, turned to face the eye.
+  Over the last 60 m the clumps shrink into the ground.
 
-  | Where                | Drawn as                                              |
-  |----------------------|-------------------------------------------------------|
-  | First half of ring 1 | Full clumps: 11 curved, tapering blades of 4 segments |
-  | To the end of ring 3 | Simple clumps: 5 wider blades of 2 segments           |
-  | Rings 4 and 5        | Crossed cards: 3 quads textured with many blades      |
-  | Past ring 5          | Nothing: the ground's own color carries the grass on  |
-
-  Where one look gives way to the next is moved at random by up to 2.5 m per
-  clump, so the changes don't draw lines on the ground. Over the last 30 m the
-  clumps shrink into the ground.
-
-Each clump kept is counted into one of three indirect draws, with room for
-65,536 full clumps and 131,072 of each of the others. A second tiny pass cuts
+Each clump kept is counted into one of four indirect draws, with room for
+131,072 full clumps and 65,536 of each of the others. A second tiny pass cuts
 over-full draws back to their room.
 
 ## Look
@@ -139,6 +137,10 @@ over-full draws back to their room.
 - **Color.** Each clump takes the color of the ground it grows on, made a
   little lighter: the ground's color is that of grass seen from afar, with its
   shadows and soil blended in.
+- **Contact shading.** The nearest layer (full clumps, within 50 m) is drawn
+  into the depth that [contact shading](rendering.md#contact-shading) reads, so
+  clumps shade the ground between them, and each other's lower blades, as the
+  player shades the ground at their feet.
 - **Light** (`grass.wgsl`). Grass is lit like the ground: the sun with its
   cascaded and cloud shadows, the sky, light bounced off the ground, and the
   air in front. It's darker low in the clump, where the other blades hide the
@@ -153,6 +155,24 @@ over-full draws back to their room.
   parts bend more, and a blade sinks as it bends, keeping its length.
 - **The player.** Blades within 1.1 m of the ground under the player are
   pushed aside.
+
+## Level of detail view
+
+The top bar's grass button (next to the wireframe and ambient occlusion
+buttons, in any mode) gives each clump a color for its layer in place of its
+own, still lit as grass, and shows a key:
+
+| Color | Layer |
+|---|---|
+| Red | 0: full clumps, to 50 m |
+| Blue | 1: simple clumps, to 100 m |
+| Yellow | 2: crossed cards, to 200 m |
+| Purple | 3: one card, to 500 m |
+
+The colors are far apart and in blocks, none blended, so each change of layer
+shows as an edge. The culling pass picks them (`LAYER_COLORS` in
+`grass_cull.wgsl`, which the key in `src/ui/world_generator.rs` must match).
+The ambient occlusion view wins over it: there grass is plain white.
 
 ## Cost
 

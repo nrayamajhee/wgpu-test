@@ -136,6 +136,7 @@ impl AppState {
         let launching = launching.clone();
         let choosing_spawn = choosing_spawn.clone();
         let spawn_confirmed = spawn_confirmed.clone();
+        let tab = tab.clone();
         let document = document.clone();
         let canvas = canvas.clone();
         listen::<KeyboardEvent>(&window, "keydown", ListenerOptions::new(), move |e| {
@@ -145,6 +146,16 @@ impl AppState {
             choosing_spawn.set(false);
             spawn_confirmed.set(true);
             canvas.request_pointer_lock();
+            return;
+          }
+          // Escape goes back to the World Builder (the pointer isn't captured
+          // yet, so Escape has nothing else to do).
+          if choosing_spawn.value() && e.code() == "Escape" {
+            choosing_spawn.set(false);
+            spawn_confirmed.set(false);
+            launching.set_if_changed(false);
+            mode.set_if_changed(AppMode::Create);
+            tab.set_if_changed(BuilderTab::Planet);
             return;
           }
           if mode.value() != AppMode::Game || launching.value() {
@@ -299,6 +310,17 @@ impl AppState {
       self.choosing_spawn.set(false);
       self.spawn_confirmed.set(true);
       self.canvas.request_pointer_lock();
+    }
+  }
+
+  /// Leaves the spawn choice for the World Builder, the world discarded (the
+  /// frame loop tears it down and reopens the builder from the same view).
+  pub fn back_to_builder(&self) {
+    if self.choosing_spawn.value() {
+      self.choosing_spawn.set(false);
+      self.spawn_confirmed.set(false);
+      self.launching.set_if_changed(false);
+      self.create();
     }
   }
 

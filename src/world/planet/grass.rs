@@ -1,16 +1,19 @@
 //! Where grass grows, scattered into tiles for the renderer to draw (see
 //! [`crate::renderer::Grass`] and the book's *Grass* chapter).
 //!
-//! **Rings.** Grass follows the land's level of detail: it's thickest where
-//! the land's patches are finest, and thins out over the next levels, each a
-//! ring around the eye ([`LodParams::rings`]), out to the last of [`RINGS`].
-//! Past the first ring the share of clumps drawn falls with the square of the
-//! distance, so it looks about as thick on screen however far off.
+//! **Layers.** Grass is drawn in four layers by straight-line distance from
+//! the eye alone, not the land's level of detail nor how high the eye is, one
+//! for each size of tile: 8 m tiles to [`LAYER`] (50 m), 16 m ones to 100 m,
+//! 33 m ones to 200 m and 65 m ones to [`REACH`] (500 m). Each is scattered a
+//! quarter as thick as the last, and the renderer draws each its own way (see
+//! [`crate::renderer::Grass`]). Rising a little only moves the grass a little
+//! further off.
 //!
-//! **Tiles.** Grass is scattered over quadtree triangles: 8 m ones ([`DEPTH`])
-//! in the first ring, and further out bigger ones, twice as wide each time the
-//! distance doubles, scattered that much thinner. So a tile holds about as many
-//! clumps wherever it is, and a few hundred tiles reach a few hundred metres.
+//! **Tiles.** The renderer draws every clump within 12.5 m and a share
+//! falling with the square of the distance past it, so where each layer
+//! starts, its tiles are still at least as thick as what's drawn. A tile holds
+//! about as many clumps wherever it is, and about a thousand tiles reach
+//! [`REACH`].
 //! When the eye comes closer, a tile gives way to its four children; the old
 //! one stays until they're all there, so the ground is never bare.
 //!
@@ -27,21 +30,20 @@ use std::collections::{HashMap, HashSet};
 use nalgebra::Vector3;
 use serde::{Deserialize, Serialize};
 
-use super::{LeafWorkers, LodParams, Planet, QuadNode, SurfaceSampler};
+use super::{LeafWorkers, Planet, QuadNode, SurfaceSampler};
 #[cfg(doc)]
 use super::Biomes;
-use crate::renderer::{pack_clump, Floats, Renderer, GRASS_FLOATS, GRASS_RINGS, GRASS_TILE_CAPACITY};
+use crate::renderer::{pack_clump, Floats, Renderer, GRASS_FLOATS, GRASS_LAYER, GRASS_REACH, GRASS_TILE_CAPACITY};
 
 /// Quadtree depth of the smallest tiles: triangles about 8.2 m on a side, 29 m².
 pub(super) const DEPTH: u8 = 13;
-/// Depth of the biggest tiles (about 130 m on a side).
-const SHALLOWEST: u8 = 9;
-/// Levels of the land's detail that grass grows in, finest first.
-pub(super) const RINGS: usize = GRASS_RINGS;
-/// Furthest (m) that grass grows thickest, and that any grows, however high
-/// the eye: what the renderer has room for.
-const MOST_DENSE: f64 = 36.;
-const MOST_REACH: f64 = 400.;
+/// Depth of the biggest tiles (about 65 m on a side).
+const SHALLOWEST: u8 = 10;
+/// Distance (m) from the eye that the first layer's 8 m tiles reach, each
+/// layer after twice as far with tiles twice as wide; and that any grass is
+/// drawn within: the renderer's.
+const LAYER: f64 = GRASS_LAYER as f64;
+const REACH: f64 = GRASS_REACH as f64;
 /// Tiles further than the reach by this (m) are dropped, so ones at the edge
 /// don't come and go as the eye moves back and forth.
 const KEEP_MARGIN: f64 = 15.;
@@ -232,11 +234,9 @@ pub(super) struct GrassField {
   /// Where the eye was (planet frame, from the centre) when the tiles around it
   /// were last worked out.
   around: Option<Vector3<f64>>,
-  /// Where each ring ends (m), as last worked out.
-  rings: [f32; RINGS],
-  /// Tiles within the last ring, nearest first.
+  /// Tiles within [`REACH`], nearest first.
   wanted: Vec<Wanted>,
-  /// Tiles within the last ring and [`KEEP_MARGIN`].
+  /// Tiles within [`REACH`] and [`KEEP_MARGIN`].
   keep: HashSet<u64>,
   /// Sent to the workers and not yet back.
   pending: HashSet<u64>,
@@ -252,7 +252,6 @@ impl GrassField {
     Self {
       tag: 0,
       around: None,
-      rings: [0.; RINGS],
       wanted: Vec::new(),
       keep: HashSet::new(),
       pending: HashSet::new(),
@@ -261,22 +260,25 @@ impl GrassField {
     }
   }
 
-  /// Works the rings and tiles out again next update (the land's detail has
-  /// changed).
-  pub(super) fn reselect(&mut self) {
-    self.around = None;
+  /// Drops every tile, as while the land is hidden. Tiles the workers are
+  /// still scattering are ignored when they arrive.
+  pub(super) fn clear(&mut self, renderer: &Renderer) {
+    if self.shown.is_empty() && self.pending.is_empty() && self.around.is_none() {
+      return;
+    }
+    renderer.clear_grass();
+    *self = Self { tag: self.tag, ..Self::new() };
   }
 
   /// Brings the tiles up to date around `eye` (planet frame, from the
-  /// planet's centre) on the land `sampler` with tag `tag`, in the rings of
-  /// `lod`: drops those no longer wanted (once what replaces them is there),
+  /// planet's centre) on the land `sampler` with tag `tag`: drops those no
+  /// longer wanted (once what replaces them is there),
   /// takes in scattered ones (`results`: `(tag, key, tile)` from the workers)
   /// and asks for the missing ones nearest first.
   #[allow(clippy::too_many_arguments)]
   pub(super) fn update<S: SurfaceSampler>(
     &mut self,
     eye: Vector3<f64>,
-    lod: LodParams,
     roots: &[QuadNode],
     sampler: &S,
     tag: u32,
@@ -290,8 +292,7 @@ impl GrassField {
     }
     if self.around.is_none_or(|at| (at - eye).norm() > RESELECT) {
       self.around = Some(eye);
-      self.select(eye, roots, sampler, lod);
-      renderer.set_grass_rings(self.rings);
+      self.select(eye, roots, sampler);
       let gone: Vec<u64> = self.shown.iter().filter(|key| !self.keep.contains(key)).copied().collect();
       self.leaving.extend(gone);
       // A late tile that's no longer wanted is dropped when it arrives.
@@ -352,36 +353,21 @@ impl GrassField {
     }
   }
 
-  /// Where each ring ends (m) for `lod`, from `height` m up: the land's,
-  /// the first no further than [`MOST_DENSE`] and the last than
-  /// [`MOST_REACH`], each at least a metre past the one before.
-  fn rings(lod: LodParams, height: f64) -> [f32; RINGS] {
-    let mut rings: [f32; RINGS] = lod.rings(height.max(0.) as f32);
-    rings[0] = rings[0].min(MOST_DENSE as f32);
-    for i in 1..RINGS {
-      // Room for the rings after it under the cap, and past the one before.
-      let most = MOST_REACH as f32 - (RINGS - 1 - i) as f32;
-      rings[i] = rings[i].min(most).max(rings[i - 1] + 1.);
-    }
-    rings
-  }
-
-  /// Works out the rings around `eye` for `lod`, and the tiles in them: down
-  /// the quadtree from `roots`, stopping at triangles small enough for their
-  /// distance (as wide as [`DEPTH`]'s within the first ring, and growing with
-  /// the distance past it), out to the last ring (and [`KEEP_MARGIN`]).
-  fn select<S: SurfaceSampler>(&mut self, eye: Vector3<f64>, roots: &[QuadNode], sampler: &S, lod: LodParams) {
+  /// Works out the tiles around `eye`: down the quadtree from `roots`,
+  /// stopping at triangles small enough for their straight-line distance from
+  /// the eye (as wide as [`DEPTH`]'s within [`LAYER`], and twice as wide each
+  /// time the distance doubles past it), out to [`REACH`] (and
+  /// [`KEEP_MARGIN`]).
+  fn select<S: SurfaceSampler>(&mut self, eye: Vector3<f64>, roots: &[QuadNode], sampler: &S) {
     self.wanted.clear();
     self.keep.clear();
     let up = eye.normalize();
     let ground = Planet::RADIUS as f64 + sampler.elevation_for(up.cast(), 0.).0 as f64;
-    let height = eye.norm() - ground;
-    self.rings = Self::rings(lod, height);
-    let (dense, reach) = (self.rings[0] as f64, self.rings[RINGS - 1] as f64);
-    if height > reach {
+    let height = (eye.norm() - ground).max(0.);
+    if height > REACH {
       return;
     }
-    let keep = reach + KEEP_MARGIN;
+    let keep = REACH + KEEP_MARGIN;
     let smallest = Planet::edge_at(DEPTH) as f64;
     let mut stack: Vec<(u64, u8, [Vector3<f32>; 3])> =
       roots.iter().map(|r| (r.key, r.depth, r.corners)).collect();
@@ -390,11 +376,13 @@ impl GrassField {
       let [a, b, c] = corners.map(|v| v.cast::<f64>());
       let middle = (a + b + c).normalize();
       let spread = [a, b, c].iter().map(|v| v.angle(&middle)).fold(0., f64::max);
-      let near = (up.angle(&middle) - spread).max(0.) * ground;
+      // Nearest along the ground, then up to the eye.
+      let along = (up.angle(&middle) - spread).max(0.) * ground;
+      let near = along.hypot(height);
       if near > keep {
         continue;
       }
-      let small = Planet::edge_at(depth) as f64 <= smallest * (near / dense).max(1.);
+      let small = Planet::edge_at(depth) as f64 <= smallest * (2. * near / LAYER).max(1.);
       if depth == DEPTH || (depth >= SHALLOWEST && small) {
         found.insert(key, (depth, corners, near));
         continue;
@@ -407,7 +395,7 @@ impl GrassField {
     }
     for (key, (depth, corners, distance)) in found {
       self.keep.insert(key);
-      if distance < reach {
+      if distance < REACH {
         self.wanted.push(Wanted { key, depth, corners: corners.map(Into::into), distance });
       }
     }
@@ -529,23 +517,15 @@ mod tests {
   }
 
   #[test]
-  fn tiles_cover_the_rings_once_finest_near_the_eye() {
+  fn tiles_cover_the_reach_once_finest_near_the_eye() {
     let (sampler, roots) = land();
     let (lush, ..) = lushest_and_barest(&sampler);
     let ground = Planet::RADIUS as f64 + sampler.elevation_for(lush, 0.).0 as f64;
-    let lod = LodParams::default();
     let mut field = GrassField::new();
-    for up in [1.7, 20.] {
-      field.select(lush.cast::<f64>() * (ground + up), &roots, &sampler, lod);
-      let rings = field.rings;
-      assert!(rings.windows(2).all(|w| w[0] < w[1]), "rings {rings:?}");
-      assert!(rings[0] as f64 <= MOST_DENSE && rings[RINGS - 1] as f64 <= MOST_REACH);
-      let reach = rings[RINGS - 1] as f64;
-      if up < 2. {
-        assert!(reach > 250., "standing, grass reaches only {reach} m");
-      }
-      // Few enough for the renderer's pool (2048), however far they reach.
-      assert!(field.keep.len() < 1900, "{} tiles from {up} m up", field.keep.len());
+    for up in [1.7, 20., 120.] {
+      field.select(lush.cast::<f64>() * (ground + up), &roots, &sampler);
+      // Few enough for the renderer's pool (2048).
+      assert!(field.keep.len() < 1200, "{} tiles from {up} m up", field.keep.len());
       // No tile twice, none over another, nearest first, and the nearest are
       // the smallest.
       let keys: Vec<u64> = field.wanted.iter().map(|w| w.key).collect();
@@ -554,33 +534,44 @@ mod tests {
       }
       assert!(field.wanted.windows(2).all(|w| w[0].distance <= w[1].distance), "nearest first");
       assert!(field.wanted.iter().all(|w| (SHALLOWEST..=DEPTH).contains(&w.depth) && w.key & KEY_BIT == 0));
-      assert!(field.wanted.iter().filter(|w| w.distance < rings[0] as f64).all(|w| w.depth == DEPTH));
-      // Together they cover the disc out to the last ring (and a little past,
-      // the edge tiles reaching over it).
+      // Each layer's tiles from where it starts: 50, 100 and 200 m.
+      for w in &field.wanted {
+        let layer = (DEPTH - w.depth) as i32;
+        let starts = if layer == 0 { 0. } else { LAYER * 2f64.powi(layer - 1) };
+        assert!(w.distance >= starts - 1e-6, "a layer {layer} tile {} m off", w.distance);
+        // Finer than needed only just past where the next starts: the parent
+        // reached in before it.
+        if w.depth > SHALLOWEST {
+          let parent = 2. * Planet::edge_at(w.depth) as f64;
+          assert!(w.distance < 2. * starts.max(LAYER / 2.) + parent, "a layer {layer} tile {} m off", w.distance);
+        }
+      }
+      // Together they cover the ground within reach of the eye (and a little
+      // past, the edge tiles reaching over it).
       let area: f64 = field.wanted.iter().map(|w| 29. * 4f64.powi((DEPTH - w.depth) as i32)).sum();
-      let disc = std::f64::consts::PI * reach * reach;
-      assert!(area > 0.9 * disc && area < 2.0 * disc, "{area} m² of tiles for a disc of {disc}");
+      let disc = std::f64::consts::PI * (REACH * REACH - up * up);
+      assert!(area > 0.9 * disc && area < 2.0 * disc, "{area} m² of tiles for a disc of {disc} from {up} m up");
     }
-    // Higher up the rings grow, up to what there's room for.
-    field.select(lush.cast::<f64>() * (ground + 10.), &roots, &sampler, lod);
-    assert!(field.rings[0] > 30., "rings from 10 m up: {:?}", field.rings);
-
-    field.select(lush.cast::<f64>() * (ground + MOST_REACH + 1.), &roots, &sampler, lod);
-    assert!(field.wanted.is_empty(), "grass wanted from {} m up", MOST_REACH + 1.);
+    field.select(lush.cast::<f64>() * (ground + REACH + 1.), &roots, &sampler);
+    assert!(field.wanted.is_empty(), "grass wanted from {} m up", REACH + 1.);
   }
 
   #[test]
-  fn rings_rise_and_stay_capped_from_any_height() {
-    // From the ground to orbit, where the land's levels reach far past the
-    // cap (once a panic: clamping between a floor above the ceiling).
-    for lod in [LodParams::default(), LodParams { falloff: 1.0, sharp_area: 3.0, ..LodParams::default() }] {
-      let mut height = 0.;
-      while height < 100_000. {
-        let rings = GrassField::rings(lod, height);
-        assert!(rings.windows(2).all(|w| w[0] < w[1]), "rings {rings:?} from {height} m up");
-        assert!(rings[0] as f64 <= MOST_DENSE && rings[RINGS - 1] as f64 <= MOST_REACH, "{rings:?} from {height} m");
-        height = height * 1.2 + 0.5;
-      }
+  fn rising_a_little_keeps_most_tiles() {
+    // Orbiting the shuttle moves the eye up and down by a few metres: the
+    // tiles mustn't all change (once they followed the land's rings, which
+    // jump with height).
+    let (sampler, roots) = land();
+    let (lush, ..) = lushest_and_barest(&sampler);
+    let ground = Planet::RADIUS as f64 + sampler.elevation_for(lush, 0.).0 as f64;
+    let mut field = GrassField::new();
+    for (low, high) in [(1.7, 6.), (20., 30.), (60., 80.)] {
+      field.select(lush.cast::<f64>() * (ground + low), &roots, &sampler);
+      let before = field.keep.clone();
+      field.select(lush.cast::<f64>() * (ground + high), &roots, &sampler);
+      let same = field.keep.iter().filter(|k| before.contains(k)).count() as f64;
+      let share = same / before.len().max(field.keep.len()) as f64;
+      assert!(share > 0.6, "only {:.0} % of the tiles stay from {low} m to {high} m up", share * 100.);
     }
   }
 

@@ -1,16 +1,19 @@
 // Grass culling: every clump of every tile around the eye, each frame. Thins
-// them with distance past the land's finest ring, leaves out those outside the
-// view, sorts the rest into the three ways grass is drawn, and counts them into
-// the indirect draws. See
+// them with distance from the eye, leaves out those outside the view, sorts
+// the rest into the four ways grass is drawn by their tile's layer, and
+// counts them into the indirect draws. See
 // src/renderer/grass.rs and the book's *Grass* chapter. Follows `noise.wgsl`.
 
 // Must match GRASS_TILE_CAPACITY in src/renderer/grass.rs.
 const TILE_CAPACITY: u32 = 1280u;
-// How far (m) the distance a clump changes its look at is moved, either way, at
-// random: so the changes don't draw lines on the ground.
-const LOD_DITHER: f32 = 2.5;
 // Tallest a clump stands at height 1 (m), bent over and leaning out included.
 const CLUMP_REACH: f32 = 0.8;
+// Edge (m) of the smallest tiles, scattered thickest: a tile scattered with a
+// quarter as many is twice as wide. Its origin is its middle, so a ball this
+// wide around it holds it all.
+const FINEST_EDGE: f32 = 8.3;
+// Tallest a clump stands (m), widened included: what a tile's ball adds.
+const TALLEST: f32 = 2.0;
 // Wind gusts: cell size of their noise (m, a whole number of them in the
 // 1024 m the places repeat over) and how fast they roll along (m/s).
 const GUST_CELL: f32 = 16.0;
@@ -21,10 +24,10 @@ struct Cull {
   view_proj: mat4x4<f32>,    // eye-relative world → clip
   turn: array<vec4<f32>, 3>, // the planet's rotation, by column
   center: vec4<f32>,         // xyz: planet's centre, eye-relative; w: time (s)
-  ranges: vec4<f32>,         // where full clumps, simple clumps and cards end (m), fade length (m)
-  thin: vec4<f32>,           // x: where thinning starts (m), y: most a clump is widened
+  ranges: vec4<f32>,         // x: how far grass reaches (m), y: how far before it the last shrink away (m)
+  thin: vec4<f32>,           // x: where thinning starts (m), y: most a clump is widened, z: 1 = layer view
   wind: vec4<f32>,           // xyz: the planet's axis (world), w: wind strength
-  capacity: vec4<u32>,       // room for each look, and in each tile
+  capacity: vec4<u32>,       // room for each look
 };
 
 // A tile: xyz its origin (eye-relative), w its clump count; and its origin in
@@ -44,6 +47,15 @@ struct Clump {
 
 // Range of clump heights (m) the 5 bits hold; must match grass.rs.
 const HEIGHTS = vec2(0.2, 2.0);
+// The layer view: a color for each layer, nearest first, far apart from each
+// other and from grass green. Linear; must match the key in
+// src/ui/world_generator.rs.
+const LAYER_COLORS = array<vec3<f32>, 4>(
+  vec3(1.0, 0.0, 0.0),   // red
+  vec3(0.0, 0.1, 1.0),   // blue
+  vec3(1.0, 1.0, 0.0),   // yellow
+  vec3(0.45, 0.0, 1.0),  // purple
+);
 
 // As drawn: position (eye-relative), height; color (sqrt, packed), turn,
 // width, sway in the wind.
@@ -66,7 +78,7 @@ struct Draw {
 @group(0) @binding(0) var<uniform> cull: Cull;
 @group(0) @binding(1) var<storage, read> tiles: array<Tile>;
 @group(0) @binding(2) var<storage, read> pool: array<Clump>;
-@group(0) @binding(3) var<storage, read_write> draws: array<Draw, 3>;
+@group(0) @binding(3) var<storage, read_write> draws: array<Draw, 4>;
 @group(0) @binding(4) var<storage, read_write> shown: array<Shown>;
 
 fn hash(n: u32) -> f32 {
@@ -98,6 +110,18 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
   if i >= count {
     return;
   }
+  // The whole tile first, the same for all its clumps: passed over if it's
+  // out of view or reach, and its clumps past the most any of it draws.
+  let share = max(tile.place.w, 1e-6);
+  let edge = FINEST_EDGE * inverseSqrt(share);
+  let nearest = max(length(tile.origin.xyz) - edge, 1.0);
+  if nearest > cull.ranges.x || !in_view(tile.origin.xyz, edge + TALLEST) {
+    return;
+  }
+  let most = min(1.0, pow(cull.thin.x / nearest, 2.0));
+  if f32(i) >= ceil(min(most / share, 1.0) * f32(count)) {
+    return;
+  }
   let index = slot * TILE_CAPACITY + i;
   let clump = pool[index];
   let bits = bitcast<u32>(clump.a.w);
@@ -105,29 +129,25 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
   let turn = mat3x3(cull.turn[0].xyz, cull.turn[1].xyz, cull.turn[2].xyz);
   let p = tile.origin.xyz + turn * clump.a.xyz;
   let d = length(p);
-  if d > cull.ranges.z {
+  if d > cull.ranges.x {
     return;
   }
-  // Its distance, moved at random a little clump by clump, says how it's
-  // drawn. Past the land's finest ring, fewer are drawn the further off (as
-  // the square, so it looks as thick on screen), wider to make up for it; a
-  // tile scattered thinner has fewer to start with. They're in a random order,
-  // so the first so many are spread evenly; the last of them shrinks away
-  // rather than popping.
-  let at = d + (hash(index) - 0.5) * 2.0 * LOD_DITHER;
-  var look = 2u;
-  if at < cull.ranges.x {
-    look = 0u;
-  } else if at < cull.ranges.y {
-    look = 1u;
-  }
-  let keep = min(1.0, pow(cull.thin.x / max(at, 1.0), 2.0));
-  let kept = min(keep / max(tile.place.w, 1e-6), 1.0) * f32(count) - f32(i);
+  // Its tile's layer, from the share it was scattered with (1 in the nearest,
+  // a quarter for each further), says how it's drawn: full clumps, simple
+  // clumps, crossed cards, one card.
+  let layer = min(u32(round(log(share) / log(0.25))), 3u);
+  // Past the thickest, fewer are drawn the further off (as the square, so
+  // they look as many on screen), wider by as much (both ways, so the ground
+  // is as covered from above); a tile scattered thinner has fewer to start
+  // with. They're in a random order, so the first so many are spread evenly;
+  // the last of them shrinks away rather than popping.
+  let keep = min(1.0, pow(cull.thin.x / max(d, 1.0), 2.0));
+  let kept = min(keep / share, 1.0) * f32(count) - f32(i);
   if kept <= 0.0 {
     return;
   }
   // The furthest shrink into the ground, which carries the grass on from there.
-  let height = tall * min(kept, 1.0) * saturate((cull.ranges.z - d) / cull.ranges.w);
+  let height = tall * min(kept, 1.0) * saturate((cull.ranges.x - d) / cull.ranges.y);
   if height < 0.03 {
     return;
   }
@@ -135,16 +155,13 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
   if !in_view(p + up * 0.4 * CLUMP_REACH * height, CLUMP_REACH * height + 0.2) {
     return;
   }
-  let k = atomicAdd(&draws[look].instance_count, 1u);
-  if k >= cull.capacity[look] {
+  let k = atomicAdd(&draws[layer].instance_count, 1u);
+  if k >= cull.capacity[layer] {
     return;
   }
   var base = 0u;
-  if look > 0u {
-    base += cull.capacity.x;
-  }
-  if look > 1u {
-    base += cull.capacity.y;
+  for (var l = 0u; l < layer; l++) {
+    base += cull.capacity[l];
   }
   // Gusts roll over the land: a noise in the planet's frame, moving.
   let place = tile.place.xyz + clump.a.xyz;
@@ -156,8 +173,22 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
   out.a = vec4(p, height);
   // Its color as is; how open the ground is, from 3 bits to 8.
   out.color = (bits & 0xffffffu) | (u32(round(f32(bits >> 29u) / 7.0 * 255.0)) << 24u);
+  if cull.thin.z > 0.5 {
+    // Its layer's color in place of its own (square roots, as packed); how
+    // open the ground is stays.
+    out.color = (pack4x8unorm(vec4(sqrt(LAYER_COLORS[layer]), 0.0)) & 0xffffffu) | (out.color & 0xff000000u);
+  }
   out.turn = hash(index ^ 0x9e3779b9u) * 6.2831853;
-  out.width = min(mix(1.0, inverseSqrt(keep), 0.6), cull.thin.y);
+  if layer == 3u {
+    // One card: turned about the up to face the eye, in the frame the
+    // drawing builds (`vs_grass` in grass.wgsl).
+    let side = select(vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), abs(up.x) > 0.9);
+    let x0 = normalize(cross(up, side));
+    let z0 = cross(x0, up);
+    let across = cross(up, -p);
+    out.turn = atan2(dot(across, z0), dot(across, x0));
+  }
+  out.width = clamp(inverseSqrt(keep), 1.0, cull.thin.y);
   out.sway = sway;
   shown[base + k] = out;
 }
@@ -165,7 +196,7 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
 // Over-full draws are cut back to what their room holds.
 @compute @workgroup_size(1)
 fn clamp_draws() {
-  for (var i = 0u; i < 3u; i++) {
+  for (var i = 0u; i < 4u; i++) {
     let n = atomicLoad(&draws[i].instance_count);
     atomicStore(&draws[i].instance_count, min(n, cull.capacity[i]));
   }

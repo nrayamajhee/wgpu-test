@@ -44,6 +44,8 @@ const PUSH: f32 = 0.55;
 // softly across a clump, as it does across a lawn.
 const SKYWARD: f32 = 0.4;
 const GRASS_ROUGHNESS: f32 = 0.55;
+// How light the level of detail view's colors are, as albedo.
+const LOD_VIEW_ALBEDO: f32 = 0.7;
 
 struct GrassVertex {
   @location(0) position: vec3<f32>, // in the clump: y up, metres at height 1
@@ -53,7 +55,9 @@ struct GrassVertex {
 };
 
 struct GrassOut {
-  @builtin(position) clip_position: vec4<f32>,
+  // Invariant: the near depth pass and the shading pass must find the same
+  // depths for the same blade.
+  @builtin(position) @invariant clip_position: vec4<f32>,
   @location(0) world_position: vec3<f32>,
   @location(1) normal: vec3<f32>,
   @location(2) across: vec3<f32>,
@@ -141,6 +145,11 @@ fn grass_uses_the_frame() {
 
 fn grass_shade(in: GrassOut, front_facing: bool, albedo_sample: vec3<f32>, normal_sample: vec3<f32>) -> vec3<f32> {
   grass_uses_the_frame();
+  // The ambient occlusion view: plain white, as the water is, so the shade
+  // on the ground shows between and through the blades.
+  if frame.ambient.w > 0.5 {
+    return vec3(1.0);
+  }
   var n = normalize(in.normal) * select(-1.0, 1.0, front_facing);
   let t = normalize(in.across - n * dot(n, in.across));
   let b = cross(n, t);
@@ -149,7 +158,12 @@ fn grass_shade(in: GrassOut, front_facing: bool, albedo_sample: vec3<f32>, norma
   // sky as its top: mirrored, it's lit like it.
   n -= 2.0 * min(dot(n, in.up), 0.0) * in.up;
   n = normalize(mix(n, in.up, SKYWARD));
-  let albedo = in.color * GRASS_LIFT * albedo_sample;
+  // In the level of detail view, the color the culling chose for it, lit as
+  // grass is.
+  var albedo = in.color * GRASS_LIFT * albedo_sample;
+  if grass.thin.z > 0.5 {
+    albedo = in.color * LOD_VIEW_ALBEDO;
+  }
   let v = normalize(frame.camera_position.xyz - in.world_position);
 
   let from_center = in.world_position - atmosphere.planet.xyz;
@@ -158,6 +172,13 @@ fn grass_shade(in: GrassOut, front_facing: bool, albedo_sample: vec3<f32>, norma
   let uneclipsed = outside_eclipse(from_center);
   // Low in the clump, the other blades hide the sky and the sun.
   let open = mix(0.35, 1.0, in.rise);
+  // Near, contact shading: what's around within 2 m (the clumps nearby, the
+  // player, the shuttle) hides some of the sky, as it does from the ground.
+  var contact = 1.0;
+  if frame.camera_forward.w > 0.5 {
+    let view_distance = 1.0 / in.clip_position.w;
+    contact = contact_openness(in.clip_position.xy, view_distance, 0.01 * view_distance + 2.0 * fwidth(view_distance));
+  }
 
   var color = vec3(0.0);
   for (var i = 0u; i < min(u32(frame.counts.x), MAX_SUNS); i++) {
@@ -190,13 +211,21 @@ fn grass_shade(in: GrassOut, front_facing: bool, albedo_sample: vec3<f32>, norma
   // does from the ground under the clump, and shines back in its place.
   let sky_share = (0.5 + 0.5 * dot(n, up)) * in.ground_open;
   let starlight = atmosphere.shape.w * STARLIGHT + frame.ambient.rgb;
-  color += (sky * sky_share + ground * (1.0 - sky_share) + starlight * in.ground_open) * albedo * open;
+  color += (sky * sky_share + ground * (1.0 - sky_share) + starlight * in.ground_open) * albedo * open
+    * with_bounces(contact, albedo);
 
   if atmosphere.camera.w < 0.5 {
     let haze = haze_to(aerial_light_lut, aerial_clear_lut, length(frame.camera_position.xyz - in.world_position), in.clip_position.xy);
     color = color * haze.clear + haze.light * full_sun;
   }
   return tone_map(color * atmosphere.sun_light.w);
+}
+
+// The near clumps' depth, ahead of the frame, for contact shading: their
+// shade falls on the ground between them as the player's does.
+@fragment
+fn fs_grass_depth() {
+  grass_uses_the_frame();
 }
 
 // Full and simple clumps: their blades are their shape.

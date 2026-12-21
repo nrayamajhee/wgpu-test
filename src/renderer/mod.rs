@@ -32,7 +32,7 @@ mod viewport;
 pub use atmosphere::Atmosphere;
 pub use clouds::{CloudLayer, USUAL_CLOUDS_SIZE};
 pub use geometry::Geometry;
-pub use grass::{pack_clump, GRASS_FLOATS, GRASS_RINGS, GRASS_TILE_CAPACITY};
+pub use grass::{pack_clump, GRASS_FLOATS, GRASS_LAYER, GRASS_REACH, GRASS_TILE_CAPACITY};
 #[cfg(test)]
 pub use grass::unpack_clump;
 pub use material::{Material, MaterialType, ProceduralBump, TextureSource};
@@ -694,10 +694,10 @@ impl Renderer {
     self.grass.borrow_mut().set_frame(center, rotation);
   }
 
-  /// Where the rings of the land's detail around the eye end (m), finest
-  /// first: grass thins over them (see [`grass::Grass::set_rings`]).
-  pub fn set_grass_rings(&self, rings: [f32; GRASS_RINGS]) {
-    self.grass.borrow_mut().set_rings(rings);
+  /// Shows each clump of grass in a color for its layer (see
+  /// [`grass::Grass::set_lod_view`]).
+  pub fn set_grass_lod_view(&self, on: bool) {
+    self.grass.borrow_mut().set_lod_view(on);
   }
 
   /// The ground under the player, for the light it reflects onto things there.
@@ -939,9 +939,8 @@ impl Renderer {
           data.extend([mesh.metallic, mesh.roughness, mesh.normal_scale, mesh.occlusion_strength]);
           data.extend([e.r, e.g, e.b, mesh.triplanar_scale]);
           let mut bump = mesh.bump.uniforms();
-          // Flags (`OBJECT_FLAT`, `OBJECT_DEBUG` in `pbr.wgsl`): flat normals,
-          // and whether the debug views show it (the land and water do).
-          bump[7] = f32::from(u8::from(mesh.flat_normals) | u8::from(mesh.wireframe) << 1);
+          // Flags (`OBJECT_FLAT` in `pbr.wgsl`): flat normals.
+          bump[7] = f32::from(u8::from(mesh.flat_normals));
           data.extend(bump);
           data.extend(mesh.texture_origin);
         }
@@ -1024,6 +1023,8 @@ impl Renderer {
         pass.set_index_buffer(&mesh.index_buffer, GpuIndexFormat::Uint32);
         pass.draw_indexed(mesh.index_count);
       }
+      // The nearest grass too, so it shades the ground as the player does.
+      self.grass.borrow().draw_depth(&pass);
       pass.end();
       self.contact.update(&queue, &command_encoder, &view.frustum, Viewport::NEAR as f32);
       self.depth_attachment.depth_load_op(GpuLoadOp::Load);

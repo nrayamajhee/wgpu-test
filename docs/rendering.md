@@ -114,9 +114,13 @@ passes at half resolution (`contact.wgsl`):
 2. Average over the neighbors on the same surface, which hides the pattern.
 
 The passes need the depth before anything is shaded, so solid meshes within 120 m are
-drawn once more ahead of the frame, depth only. The main pass keeps that depth, and
-shades each of those pixels once. Meshes with see-through parts (hair) are left out, and
-pixels that find nobody on their own surface in the map count as open.
+drawn once more ahead of the frame, depth only, and so is the nearest layer of
+[grass](grass.md) (full clumps, within 50 m): the clumps shade the ground between them
+and each other's lower blades as the player shades the ground at their feet. The main
+pass keeps that depth, and shades each of those pixels once; for the grass that's
+cheaper than without it, as blades hidden behind others are no longer shaded. Meshes
+with see-through parts (hair) are left out, and pixels that find nobody on their own
+surface in the map count as open.
 
 Only indirect light is dimmed, since the sun casts its own shadows. Bright
 surfaces are dimmed less, as light bounces between them. At 1470 × 700 on the
@@ -138,6 +142,11 @@ doesn't need:
 - **State set only when it changes.** Opaque meshes are sorted by pipeline,
   and the pipeline and frame bind group are set only when they differ from
   the last draw's.
+- **Nothing drawn while frozen.** Paused, or behind the main menu, nothing
+  on screen changes. Once the patches and the clouds are in, the frame loop
+  draws about a second more with the wind stopped, so the clouds' blend of
+  frames settles, then stops: the canvas keeps the last frame. A resize, or a
+  debug view switched on or off, draws again.
 - **Nearest first.** Within each pipeline, opaque meshes are drawn nearest
   first, so what they hide fails the depth test before it's shaded. Among
   mountains, slope behind slope fills the view: drawn in any order, a landing
@@ -233,11 +242,16 @@ its own.
 The button next to it shows ambient occlusion alone, as gray in place of color
 and light: white sees all of its surroundings, black none. It's the product of
 all a pixel can have (see [Indirect light](#indirect-light)): the land's own
-shading, per vertex, and contact shading. It shows only on the land and the
-water, as the wireframe does: the player, the shuttle, the moon and the clouds
-are drawn as usual. It works in any mode and together with the wireframe. Hills and valleys hide little of the sky (a few
+shading, per vertex, a mesh's own occlusion map, and contact shading. It isn't
+laid over the picture: in the normal view the same share dims the light from the
+sky and the ground around (not the sun, which casts its own shadows), and this
+view shows that share alone. It shows on every mesh: the land, the water, the
+player, the shuttle and the moon. The clouds and the sky are drawn as usual. It
+works in any mode and together with the wireframe. Hills and valleys hide little of the sky (a few
 percent, 17 % in the deepest places measured), so from afar the land is nearly white.
-The sky stays as it is, and water is plain white: hide it to see the seabed.
+Water and grass are plain white, so the shade on what's under them shows: hide
+the water to see the seabed. Under grass the ground is gray to 50 m, where the
+nearest layer ends, and white past it.
 
 ## Animated meshes
 

@@ -174,7 +174,7 @@ impl Player {
   /// terrain collision may pull it in to.
   const PLAYER_ZOOM: (f64, f64, f64, f64) = (1., 15., 5., 1.5);
   /// Camera zoom in the shuttle (m), as [`Self::PLAYER_ZOOM`].
-  const SHUTTLE_ZOOM: (f64, f64, f64, f64) = (25., 180., 35., 10.);
+  pub(crate) const SHUTTLE_ZOOM: (f64, f64, f64, f64) = (25., 180., 35., 10.);
 
   /// Controls node `node` under `gravity`, in the default [`Environment`].
   pub fn new(node: impl Into<String>, gravity: Gravity) -> Self {

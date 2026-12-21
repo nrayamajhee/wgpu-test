@@ -769,6 +769,9 @@ pub struct WaterParams {
   pub displacement: NoiseParams,
   /// Ocean wave displacement amplitude (fraction of [`Planet::RADIUS`]).
   pub displacement_amp: f64,
+  /// Ocean depth (m) over which waves fade in from the coast: wider is
+  /// smoother along steep coasts, but leaves shallow seas calmer.
+  pub shore_fade: f32,
   /// Uses faceted per-triangle normals when `true`, smooth analytic normals when `false`.
   pub flat_shading: bool,
 
@@ -790,6 +793,9 @@ pub struct WaterParams {
 }
 
 impl WaterParams {
+  /// Widest [`Self::shore_fade`] the World Builder offers (m).
+  pub const MAX_SHORE_FADE: f32 = 200.0;
+
   /// Default ocean color (sRGB): a dark open-water blue (linear
   /// `[0.006, 0.030, 0.062]`), a little brighter than measured open-ocean
   /// reflectance because this scene's sky (the Milky Way) is dark and gives
@@ -822,6 +828,8 @@ impl Default for WaterParams {
       },
       // A short decimal, so it comes back the same from JSON.
       displacement_amp: 0.0002,
+      // Most of the sea is far deeper (median 128 m, 10th percentile 29 m).
+      shore_fade: 100.0,
       flat_shading: false,
 
       normal_enabled: true,
@@ -2409,9 +2417,12 @@ impl Land for TerrainSampler {
 /// a uniform [`WaterParams::color`] albedo.
 ///
 /// **Shore mask:** waves fade with ocean depth, from none at the coastline
-/// to full strength [`Self::SHORE_DEPTH`] down, so the water never rises
+/// to full strength [`WaterParams::shore_fade`] down, so the water never rises
 /// through the land and the coastline stays where the land meets sea level.
-/// Troughs stop short of the seabed, so they never bare it as fake islands.
+/// Crests and troughs both bend over softly before a share of the depth
+/// ([`Self::DEPTH_SHARE`]): the water then slopes no more than that share of
+/// the seabed, so it doesn't stand up in a wall along steep coasts, and
+/// troughs never bare the seabed as fake islands.
 ///
 /// **Ice** covers the sea where it's cold enough, and lies flat.
 ///
@@ -2421,6 +2432,8 @@ struct WaterSampler {
   noise: Fbm<OpenSimplex>,
   amp_norm: f64,
   amp: f64,
+  /// See [`WaterParams::shore_fade`].
+  shore_fade: f32,
   color: [f32; 3],
   /// Roughness of ice, relative to that of the water.
   ice_roughness: f32,
@@ -2438,14 +2451,11 @@ thread_local! {
 }
 
 impl WaterSampler {
-  /// Ocean depth (m) at which waves reach full strength. The default sea is
-  /// shallow (median depth about 38 m under ±96 m of relief), so this
-  /// leaves most of it at full strength and fades the shelves.
-  const SHORE_DEPTH: f32 = 13.0;
   /// Steepest average slope down to the sea that [`Self::buried`] allows for.
   const STEEPEST_SHORE: f32 = 0.5;
-  /// Share of the depth a trough may sink to, keeping the seabed covered.
-  const TROUGH_LIMIT: f32 = 0.8;
+  /// Share of the depth a crest may rise or a trough sink, keeping the seabed
+  /// covered and the water no steeper than this share of the seabed.
+  const DEPTH_SHARE: f32 = 0.3;
   /// Share of the fine ripples (the normal map) that lakes keep.
   const LAKE_RIPPLES: f32 = 0.1;
   /// Old sea ice with snow on it (linear RGB), and its roughness.
@@ -2459,6 +2469,7 @@ impl WaterSampler {
       noise,
       amp_norm,
       amp: p.displacement_amp,
+      shore_fade: p.shore_fade,
       color: p.linear_color(),
       ice_roughness: Self::ICE_ROUGHNESS / p.roughness.max(0.04),
       land: TerrainSampler::from_params(land),
@@ -2498,31 +2509,42 @@ impl WaterSampler {
   }
 
   /// Height (m) of the surface above [`Planet::RADIUS`] at `dir`, where the
-  /// sea is `open` (see [`OpenSea::at`]).
-  fn rise(&self, dir: Vector3<f32>, open: f32) -> f32 {
+  /// sea is `open` (see [`OpenSea::at`]), on a mesh `spacing` radians apart.
+  /// The depth is the land's on a mesh as fine: a coarse water patch fades its
+  /// waves by the seabed its vertices would see, not by bumps between them.
+  fn rise(&self, dir: Vector3<f32>, open: f32, spacing: f32) -> f32 {
     let wave = (self.amp * Planet::RADIUS as f64) as f32 * open;
     // Without waves there's nothing to mask (the land is costly to sample).
     if wave <= 0. {
       return 0.;
     }
     let n = self.noise.get([dir.x as f64, dir.y as f64, dir.z as f64]) / self.amp_norm;
-    Self::shore_mask(wave * n as f32, -self.land.elevation_for(dir, 0.).0)
+    Self::shore_mask(wave * n as f32, -self.land.elevation_for(dir, spacing).0, self.shore_fade)
   }
 
   /// Wave displacement `disp` (m) masked at ocean `depth` (m, negative on
   /// land): faded toward the coast, troughs kept above the seabed.
-  fn shore_mask(disp: f32, depth: f32) -> f32 {
+  fn shore_mask(disp: f32, depth: f32, fade: f32) -> f32 {
     let depth = depth.max(0.);
-    let x = (depth / Self::SHORE_DEPTH).min(1.);
-    (disp * x * x * (3. - 2. * x)).max(-Self::TROUGH_LIMIT * depth)
+    let x = (depth / fade.max(0.1)).min(1.);
+    let faded = disp * x * x * (3. - 2. * x);
+    // Crests and troughs both stay under a share of the depth, so the water
+    // slopes no more than that share of the seabed. Softly: well under the
+    // cap a wave is left as it is, and nearer it bends over smoothly, so the
+    // surface has no kinks.
+    let cap = Self::DEPTH_SHARE * depth;
+    if cap <= 0. {
+      return 0.;
+    }
+    faded / (1. + (faded / cap).powi(4)).powf(0.25)
   }
 }
 
 impl SurfaceSampler for WaterSampler {
   /// The radius, and how open the sea is.
-  fn elevation_for(&self, dir: Vector3<f32>, _spacing: f32) -> (f32, f32) {
+  fn elevation_for(&self, dir: Vector3<f32>, spacing: f32) -> (f32, f32) {
     let open = self.open_sea().at(dir) * (1. - self.land.sea_ice(dir));
-    (self.rise(dir, open), open)
+    (self.rise(dir, open, spacing), open)
   }
 
   fn paint(&self, dir: Vector3<f32>, (_, open): (f32, f32), _steepness: f32, _spacing: f32) -> ([f32; 3], [f32; 2]) {
@@ -2533,7 +2555,7 @@ impl SurfaceSampler for WaterSampler {
   /// Takes all water for open sea until something needs to know better, rather
   /// than hold up a frame: the workers do, for the patches.
   fn rough_radius(&self, dir: Vector3<f32>) -> f32 {
-    Planet::RADIUS + self.rise(dir, self.open_sea.get().map_or(1., |sea| sea.at(dir)) * (1. - self.land.sea_ice(dir)))
+    Planet::RADIUS + self.rise(dir, self.open_sea.get().map_or(1., |sea| sea.at(dir)) * (1. - self.land.sea_ice(dir)), 0.)
   }
 
   /// Under land: waves stop at the coast, so water lies at sea level there and
@@ -2668,6 +2690,11 @@ pub struct PlanetPreview {
 }
 
 impl PlanetPreview {
+  /// The planet being previewed.
+  pub fn planet(&self) -> &Planet {
+    &self.planet
+  }
+
   /// Time (ms) per frame spent generating a new albedo texture.
   const ALBEDO_BUDGET_MS: f64 = 2.0;
   /// Least time (ms) between resamples of a layer. A slider fires every
@@ -4346,7 +4373,6 @@ impl Planet {
     self.lod = lod;
     self.terrain.retune(|c| c.lod = lod);
     self.water.retune(|c| c.lod = lod);
-    self.grass.reselect();
   }
 
   /// Water layer tuning.
@@ -4422,11 +4448,14 @@ impl Planet {
       .update_with_budget(scene, renderer, focus_points, water_budget);
     // Grass needs the land's patches no more than they need it: it's sampled
     // apart, and goes to the workers once the patches have had their turn.
-    if let Some(eye) = eye {
+    // None while the land is hidden (World Builder's Hide Land).
+    if let Some(eye) = eye.filter(|_| self.terrain.visible) {
       renderer.set_grass_frame(Self::center(), self.rotation);
       let workers = self.terrain.builds.workers.clone().filter(|w| w.alive());
       let land = &self.terrain;
-      self.grass.update(eye, self.lod, &land.roots, &land.sampler, land.tag, workers.as_deref(), grass, renderer);
+      self.grass.update(eye, &land.roots, &land.sampler, land.tag, workers.as_deref(), grass, renderer);
+    } else if !self.terrain.visible {
+      self.grass.clear(renderer);
     }
     scene.refresh_queries();
   }
@@ -4827,7 +4856,7 @@ mod tests {
         if water.open_sea().at(dir) == 0. {
           on_lakes += 1;
           assert_eq!(sea, Planet::RADIUS, "no waves on lakes at {dir:?}");
-        } else if Planet::RADIUS - ground > WaterSampler::SHORE_DEPTH {
+        } else if Planet::RADIUS - ground > params.water.shore_fade {
           open_sea += 1;
           tallest = tallest.max((sea - Planet::RADIUS).abs());
         }
@@ -4836,9 +4865,82 @@ mod tests {
     assert!(on_lakes > 200 && on_lakes < open_sea / 10, "lakes {on_lakes}, open sea {open_sea}");
     assert!(on_land > 1000 && open_sea > 1000, "land {on_land}, open sea {open_sea}");
     assert!(tallest > 0.5 * wave, "full waves in the open sea: {tallest} of {wave}");
-    assert_eq!(WaterSampler::shore_mask(wave, 0.), 0., "none at the coast");
-    assert_eq!(WaterSampler::shore_mask(wave, -50.), 0., "none on land");
-    assert_eq!(WaterSampler::shore_mask(wave, WaterSampler::SHORE_DEPTH), wave, "full strength offshore");
+    let fade = params.water.shore_fade;
+    assert_eq!(WaterSampler::shore_mask(wave, 0., fade), 0., "none at the coast");
+    assert_eq!(WaterSampler::shore_mask(wave, -50., fade), 0., "none on land");
+    let deep = WaterSampler::shore_mask(wave, 4. * fade, fade);
+    assert!((deep - wave).abs() < 0.01 * wave, "full strength offshore: {deep} of {wave}");
+    // Smooth in depth, crests and troughs alike: no kinks where the fade or
+    // the cap set in (once a hard cut-off for troughs).
+    for disp in [wave, -wave, 0.3 * wave] {
+      let at = |depth: f32| WaterSampler::shore_mask(disp, depth, fade);
+      let mut last = 0.;
+      for k in 1..(fade * 30.) as usize {
+        let depth = k as f32 * 0.05;
+        let slope = (at(depth) - at(depth - 0.05)) / 0.05;
+        assert!((slope - last).abs() < 0.01, "kink at {depth} m deep for {disp}: {last} to {slope}");
+        assert!(at(depth).abs() < depth, "{} at {depth} m bares the seabed", at(depth));
+        last = slope;
+      }
+    }
+  }
+
+  /// Water surface slopes (rise per metre) walking across coasts, 2 m apart:
+  /// within `near` m of land, and in the open sea; and the highest rise within
+  /// 30 m of land.
+  fn coast_profile(water: &WaterSampler, land: &TerrainSampler, near: f32) -> ([f32; 3], [f32; 3], f32, usize) {
+    const STEP: f32 = 2.0;
+    let (mut coast, mut open, mut highest, mut crossings) = (vec![], vec![], 0f32, 0);
+    for k in 0..400 {
+      let y = 1. - 2. * (k as f32 + 0.5) / 400.;
+      let a = k as f32 * 2.399_963;
+      let start = Vector3::new((1. - y * y).sqrt() * a.cos(), y, (1. - y * y).sqrt() * a.sin());
+      let (t1, _) = tangent_frame(start);
+      // 6 km lines.
+      let n = 3000;
+      let at = |i: usize| (start + t1 * (i as f32 * STEP / Planet::RADIUS)).normalize();
+      let ground: Vec<f32> = (0..n).map(|i| land.radius(at(i)) - Planet::RADIUS).collect();
+      if ground.iter().all(|g| *g < 0.) || ground.iter().all(|g| *g >= 0.) {
+        continue;
+      }
+      let sea: Vec<f32> = (0..n).map(|i| water.radius(at(i)) - Planet::RADIUS).collect();
+      // Distance (m) to the nearest land along the line.
+      let mut to_land = vec![f32::MAX; n];
+      let mut last = f32::MAX;
+      for i in 0..n { last = if ground[i] >= 0. { 0. } else { last + STEP }; to_land[i] = last; }
+      last = f32::MAX;
+      for i in (0..n).rev() { last = if ground[i] >= 0. { 0. } else { last + STEP }; to_land[i] = to_land[i].min(last); }
+      crossings += ground.windows(2).filter(|w| (w[0] >= 0.) != (w[1] >= 0.)).count();
+      for i in 1..n {
+        // Sea ice flattens the waves under it, along its own, wandering edge.
+        if ground[i] >= 0. || ground[i - 1] >= 0. || land.sea_ice(at(i)) > 0. || land.sea_ice(at(i - 1)) > 0. { continue; }
+        let slope = (sea[i] - sea[i - 1]).abs() / STEP;
+        if to_land[i] <= near { coast.push(slope) } else if to_land[i] > 1000. { open.push(slope) }
+        if to_land[i] <= 30. { highest = highest.max(sea[i]); }
+      }
+    }
+    let q = |v: &mut Vec<f32>| {
+      v.sort_by(f32::total_cmp);
+      [0.5, 0.99, 1.0].map(|p| v.get(((v.len().max(1) - 1) as f32 * p) as usize).copied().unwrap_or(0.))
+    };
+    (q(&mut coast), q(&mut open), highest, crossings)
+  }
+
+  /// No wall of water along the coasts: the swell fades in smoothly, and
+  /// stands no taller by the shore than a wave out at sea is steep. (With
+  /// waves faded over the first 13 m of depth, and troughs cut off hard, the
+  /// water rose as steep as 0.99 by the shore, and 3.2 m high within 30 m of
+  /// it.)
+  #[test]
+  fn water_slopes_gently_against_the_coast() {
+    let params = PlanetParams::default();
+    let land = TerrainSampler::from_params(&params.terrain);
+    let water = WaterSampler::from_params(&params.water, &params.terrain);
+    let ([_, p99, most], _, highest, crossings) = coast_profile(&water, &land, 200.);
+    println!("coast: slope p99 {p99}, most {most}; highest within 30 m {highest} m; {crossings} coasts crossed");
+    assert!(crossings > 100, "{crossings} coasts crossed");
+    assert!(p99 < 0.05 && most < 0.3, "slopes by the coast: p99 {p99}, most {most}");
+    assert!(highest < 1.5, "{highest} m high within 30 m of the coast");
   }
 
   #[test]

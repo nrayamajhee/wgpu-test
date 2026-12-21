@@ -99,8 +99,8 @@ pixels across everywhere, for about a quarter of the patches (estimated by
 | Patches standing / 20 m up | 351 / 683 | 1,244 / 2,609 |
 
 With the defaults, a frame on the ground in the World Builder's default world
-takes about 3 ms of CPU and 11.5 ms of GPU (Apple GPU). The grass follows these
-rings too (see [Grass](grass.md)).
+takes about 3 ms of CPU and 11.5 ms of GPU (Apple GPU). Grass has its own
+level of detail, by distance from the eye alone (see [Grass](grass.md)).
 Settings saved before the change stay as they were: **Reset** on the tab picks
 up the defaults.
 

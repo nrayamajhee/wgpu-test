@@ -34,6 +34,9 @@ pub mod icons {
   /// A ball on the ground: ambient occlusion view off.
   pub const OCCLUSION: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" class="h-4 w-4" aria-hidden="true"><circle cx="12" cy="10.5" r="7"/><path d="M3 20.5h18"/></svg>"#;
   /// The same ball, shaded toward the ground: ambient occlusion view on.
+  /// Grass level of detail view: three blades, off and filled.
+  pub const GRASS_LOD: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M6 20.5c0-6 -1.5-9 -3-12c3 2 4.5 6 5 12M12 20.5c0-7 0-11 0-16c1.5 4 1.5 10 1 16M18 20.5c0-6 1.5-9 3-12c-3 2-4.5 6-5 12"/><path d="M3 20.5h18"/></svg>"#;
+  pub const GRASS_LOD_ON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M6 20.5c0-6 -1.5-9 -3-12c3 2 4.5 6 5 12z" fill="currentColor" fill-opacity="0.6"/><path d="M12 20.5c0-7 0-11 0-16c1.5 4 1.5 10 1 16z" fill="currentColor" fill-opacity="0.6"/><path d="M18 20.5c0-6 1.5-9 3-12c-3 2-4.5 6-5 12z" fill="currentColor" fill-opacity="0.6"/><path d="M3 20.5h18"/></svg>"#;
   pub const OCCLUSION_ON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" class="h-4 w-4" aria-hidden="true"><circle cx="12" cy="10.5" r="7"/><path d="M5 10.5a7 7 0 0 0 14 0z" fill="currentColor" fill-opacity="0.6" stroke="none"/><path d="M3 20.5h18"/></svg>"#;
   /// The same mesh, filled: wireframe view on.
   pub const WIREFRAME_ON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M12 3.5L21 19.5H3z" fill="currentColor" fill-opacity="0.35"/><path d="M7.5 11.5h9M12 19.5L7.5 11.5M12 19.5l4.5-8"/></svg>"#;
@@ -329,6 +332,32 @@ pub fn card_stack(cards: Vec<Element>) -> Element {
   html! {
     div class="panel-scroll pointer-events-auto flex min-h-0 flex-col gap-2.5 overflow-y-auto" {
       { cards }
+    }
+  }
+}
+
+/// Collapsible group of one noise's settings (seed, size, details,
+/// persistence, lacunarity and what shapes it) inside a [`section`]: a native
+/// `<details>`, closed at first, headed by what the noise makes (`title`) and
+/// what kind of noise it is (`kind`, e.g. `fBm · OpenSimplex`).
+pub fn noise_group(title: &str, kind: &str, children: Vec<Element>) -> Element {
+  let (title, kind) = (title.to_owned(), kind.to_owned());
+  let chevron = html! {
+    span class="grid shrink-0 place-items-center text-white/50 transition-transform -rotate-90 group-open/noise:rotate-0" {}
+  };
+  chevron.set_inner_html(icons::CHEVRON);
+  html! {
+    details class="group/noise mt-2 rounded-[6px] border border-white/10 bg-white/5 px-2" {
+      summary class="flex cursor-pointer list-none select-none items-center justify-between gap-2 py-1.5 [&::-webkit-details-marker]:hidden" {
+        span class="flex min-w-0 flex-col" {
+          span class="text-xs font-semibold text-white/85" { { title } }
+          span class="text-[10px] leading-tight text-white/50" { { kind } }
+        }
+        { chevron }
+      }
+      div class="pb-2" {
+        { children }
+      }
     }
   }
 }

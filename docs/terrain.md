@@ -440,14 +440,37 @@ water sampler reads the land height under every water vertex and masks the
 waves by ocean depth:
 
 - **On land**, the water stays at sea level, hidden under the ground.
-- **Toward the coast** the waves fade (a smoothstep over the first **13 m**
-  of depth), so the coastline stays where the land meets sea level.
-- **Troughs** sink at most 80 % of the depth, so the seabed stays covered.
+- **Toward the coast** the waves fade, a smoothstep over the first
+  **Shore Fade** metres of depth (100 m by default, in the World Builder's
+  Water card), so the coastline stays where the land meets sea level.
+- **Crests and troughs** both stay under 30 % of the depth, so the seabed
+  stays covered and the water slopes no more than 30 % as steeply as the
+  seabed under it. The cap is soft, `x / (1 + (x / cap)⁴)^¼`: a wave well
+  under it is left as it is, and nearer it bends over smoothly.
+- **At the mesh's own detail.** A water vertex reads the depth of the land as
+  a mesh as fine as its own would have it. A coarse water patch fades its
+  waves by the seabed its vertices see, not by bumps between them that its
+  triangles can't follow.
 
-Most of the ocean is deeper than 13 m and gets the full swell. The mask
-costs a land lookup per water vertex: a water patch takes about 180 µs to
-build instead of 13 µs, on the workers. It's skipped when the swell
-strength is 0, and a land change rebuilds the water too while it's on.
+Nothing in the mask is cut off hard, so the surface has no kinks. Each step
+was once harder: waves faded over just 13 m of depth, which steep coasts
+reach within a few metres, and troughs stopped at 80 % of the depth with a
+hard limit. Crests then stood against the beach as walls of water. Walking
+lines across the default world's coasts 2 m at a time
+(`water_slopes_gently_against_the_coast`):
+
+| | Before | Now |
+|---|---:|---:|
+| Steepest water within 200 m of land | 0.99 (45°) | 0.16 |
+| 99th percentile | 0.086 | 0.027 |
+| Highest water within 30 m of land | 3.2 m | 0.6 m |
+
+Most of the sea is deeper than 100 m (a median of 128 m) and gets the full
+swell. A narrower Shore Fade keeps shallow seas rougher, at the cost of
+steeper water by steep coasts. The mask costs a land lookup per water
+vertex: a water patch takes about 180 µs to build instead of 13 µs, on the
+workers. It's skipped when the swell strength is 0, and a land change
+rebuilds the water too while it's on.
 
 #### Lakes
 

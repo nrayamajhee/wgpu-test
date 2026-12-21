@@ -100,6 +100,13 @@ impl FpsCounter {
     &self.root
   }
 
+  /// Forgets the last frame, so the time until the next isn't counted as one
+  /// long frame: call while nothing is drawn (paused, behind the main menu).
+  /// The counter keeps showing what it last measured.
+  pub fn skip(&mut self) {
+    self.last_frame_ms = None;
+  }
+
   /// Records a completed frame using `performance.now()` (`fluid::now()`),
   /// measuring true frame-to-frame latency (including update, physics, render
   /// and vsync wait) so FPS accurately reflects the display-synced frame rate.

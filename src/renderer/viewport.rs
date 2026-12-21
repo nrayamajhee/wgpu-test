@@ -270,18 +270,38 @@ impl Viewport {
   }
 
   /// Scales the orbit distance by `exp(amount)` (`> 0` out, `< 0` in),
-  /// clamped to the min/max distance.
+  /// clamped to the min/max distance. Over a [surface](Self::set_surface) it's
+  /// the height above it that scales, so each step near the ground is as
+  /// small, in proportion, as one far out.
   pub fn zoom_log(&mut self, amount: f64) {
-    self.desired_distance *= amount.exp();
-    self.clamp_distance();
+    self.scale_distance(amount.exp());
   }
 
   /// Zooms 5% per frame with scroll: `wheel > 0` out, `< 0` in. Clamped to
   /// the min/max distance.
   fn zoom(&mut self, wheel: f64) {
-    let factor = if wheel > 0. { 1.05 } else { 0.95 };
-    self.desired_distance *= factor;
+    self.scale_distance(if wheel > 0. { 1.05 } else { 0.95 });
+  }
+
+  /// Scales the distance, or the height above the surface if there is one, by
+  /// `factor`, then clamps it.
+  fn scale_distance(&mut self, factor: f64) {
+    if self.surface_radius > 0. {
+      let height = (self.desired_distance - self.surface_radius).max(1.);
+      self.desired_distance = self.surface_radius + height * factor;
+    } else {
+      self.desired_distance *= factor;
+    }
     self.clamp_distance();
+  }
+
+  /// Raises the closest the camera may come to `min_distance`, moving it out
+  /// if it's nearer, as when the ground under it rises.
+  pub fn keep_above(&mut self, min_distance: f64) {
+    self.min_distance = min_distance;
+    if self.desired_distance < min_distance {
+      self.clamp_distance();
+    }
   }
 
   /// Clamps `desired_distance` into `min_distance..=max_distance` and updates
@@ -694,6 +714,31 @@ mod tests {
         assert!((metres / cursor - 1.).abs() < 0.02, "{height} m up: {metres} m for {cursor} m");
       }
     }
+  }
+
+  #[test]
+  fn zooming_over_a_surface_steps_by_the_height_above_it() {
+    let radius = 60_000.;
+    let mut vp = test_viewport();
+    vp.reset_orbit(Point3::origin());
+    vp.set_surface(radius);
+    vp.set_max_distance(radius * 2.5);
+    vp.set_min_distance(radius + 180.);
+    vp.set_look_at(Point3::new(0., 0., radius + 3_000.), Point3::origin(), Vector3::y());
+    // In 5 % steps from 3 km up: about 60 to get down to 180 m, not one.
+    let mut steps = 0;
+    while vp.eye_position().coords.norm() > radius + 181. {
+      let before = vp.eye_position().coords.norm() - radius;
+      vp.zoom_log(-0.05);
+      let after = vp.eye_position().coords.norm() - radius;
+      assert!(after >= before * 0.94 && after < before, "{before} m to {after} m");
+      steps += 1;
+    }
+    assert!(steps > 40, "{steps} steps");
+    assert!((vp.eye_position().coords.norm() - radius - 180.).abs() < 1e-6, "stops at the closest");
+    // Rising ground under it lifts it.
+    vp.keep_above(radius + 400.);
+    assert!((vp.eye_position().coords.norm() - radius - 400.).abs() < 1e-6);
   }
 
   #[test]

@@ -8,18 +8,23 @@
 //! - **Culling** (`grass_cull.wgsl`, compute). Every clump is looked at every
 //!   frame: thinned with distance (the clumps of a tile are in a random order,
 //!   so this draws only the first so many, wider), left out if it's outside
-//!   the view, and sorted into the three ways grass is drawn, each counted into
-//!   an indirect draw. Both follow the [`GRASS_RINGS`] rings of the land's
-//!   detail around the eye ([`Grass::set_rings`]); standing, they end about 32,
-//!   56, 99, 174 and 308 m out, further from higher up:
+//!   the view, and drawn as its tile's layer says, each counted into an
+//!   indirect draw. There are four layers, one for each size of tile, by
+//!   straight-line distance from the eye alone, however high it is:
 //!
-//!   | Where                     | Clumps drawn          | Drawn as                                   |
-//!   |---------------------------|-----------------------|--------------------------------------------|
-//!   | first half of ring 1      | all                   | full clumps: 11 curved blades of 4 segments |
-//!   | rest of ring 1            | all                   | simple clumps: 5 wider blades of 2 segments |
-//!   | rings 2 and 3             | falling as 1/distance² | simple clumps                              |
-//!   | rings 4 and 5             | falling as 1/distance² | crossed cards: 3 quads of many blades      |
-//!   | past ring 5               | none                  | the ground's own color carries the grass on |
+//!   | Layer | Distance     | Tile | Drawn as                                    | Widened |
+//!   |-------|--------------|------|---------------------------------------------|---------|
+//!   | 0     | to 50 m      | 8 m  | full clumps: 11 curved blades of 4 segments | 1–4×    |
+//!   | 1     | 50 to 100 m  | 16 m | simple clumps: 5 wider blades of 2 segments | 4–8×    |
+//!   | 2     | 100 to 200 m | 33 m | crossed cards: 3 quads of many blades       | 8×      |
+//!   | 3     | 200 to 500 m | 65 m | one card, turned to face the eye            | 8×      |
+//!
+//!   Within [`GRASS_THICK`] every clump is drawn; past it a share falling with
+//!   the square of the distance, widened (both ways) by as much, up to
+//!   [`WIDEST`], so the ground is as thickly covered from above as from the
+//!   side out to 100 m. Past 500 m the ground's own color carries the grass on.
+//!   Whole tiles out of view or past the reach, and the clumps of a tile past
+//!   the most any of it draws, are passed over before being read.
 //!
 //!   Where one way gives way to the next moves at random by a few metres a
 //!   clump, so there's no line; the last clumps shrink into the ground.
@@ -80,23 +85,30 @@ pub fn unpack_clump(packed: f32) -> (f32, [f32; 3], f32) {
 const HEIGHTS: (f32, f32) = (0.2, 2.0);
 /// Most clumps in one tile; must match `TILE_CAPACITY` in `grass_cull.wgsl`.
 pub const GRASS_TILE_CAPACITY: usize = 1280;
-/// Rings of the land's detail that grass grows in.
-pub const GRASS_RINGS: usize = 5;
-/// Most tiles at once: the planet keeps about 1300 standing, 1650 from 20 m
-/// up. With [`GRASS_TILE_CAPACITY`] clumps each, the pool takes 42 MB.
+/// Most tiles at once: the planet keeps about a thousand. With
+/// [`GRASS_TILE_CAPACITY`] clumps each, the pool takes 42 MB.
 const MAX_TILES: usize = 2048;
-/// Where the rings of the land's detail end (m) until the planet says, as
-/// they are standing on the ground.
-const RINGS: [f32; GRASS_RINGS] = [32., 56., 99., 174., 308.];
-/// Share of the first ring that full clumps are drawn in.
-const FULL: f32 = 0.5;
-/// How far (m) before the last ring's end the last clumps shrink into the
-/// ground, at most.
-const FADE: f32 = 30.;
-/// How much wider far clumps are drawn at most, making up for those left out.
-const WIDEST: f32 = 4.;
-/// Clumps drawn each way at most.
-const CAPACITY: [u32; 3] = [65_536, 131_072, 131_072];
+/// Distance (m) from the eye that every clump is drawn within; past it a
+/// share falling with the square of the distance.
+const GRASS_THICK: f32 = 12.5;
+/// Distance (m) the first layer reaches; each after reaches twice as far as
+/// the last, but the last, which reaches [`GRASS_REACH`]. At least twice
+/// [`GRASS_THICK`], so each layer's tiles hold as many clumps as are drawn
+/// where it starts.
+pub const GRASS_LAYER: f32 = 50.;
+/// Distance (m) from the eye that grass is drawn within.
+pub const GRASS_REACH: f32 = 500.;
+/// How far (m) before [`GRASS_REACH`] the last clumps shrink into the ground.
+const FADE: f32 = 60.;
+/// How much wider far clumps are drawn at most, making up for those left out:
+/// the ground stays as covered out to this many times [`GRASS_THICK`].
+const WIDEST: f32 = 8.;
+/// Ways grass is drawn: one for each layer.
+const LOOKS: usize = 4;
+/// Clumps drawn each way at most. In the lushest grassland, all round the eye,
+/// about 80,000 full clumps, then about 30,000 for each doubling of the
+/// distance.
+const CAPACITY: [u32; LOOKS] = [131_072, 65_536, 65_536, 65_536];
 /// How far (m) a blade's top leans over in a steady wind of 1.
 const WIND: f32 = 0.22;
 /// The places of clumps repeat over this (m), for what moves with the land.
@@ -138,13 +150,17 @@ pub struct Grass {
   clamp_group: GpuBindGroup,
   blades: GpuRenderPipeline,
   cards: GpuRenderPipeline,
+  /// The nearest layer's clumps, depth only (see [`Self::draw_depth`]).
+  depth: GpuRenderPipeline,
   /// Group 1 of each way of drawing: its part of the culled clumps.
-  look_groups: [GpuBindGroup; 3],
-  /// Group 0 of `blades` and `cards`: the frame's, made by the renderer.
-  pub(super) frame_groups: Option<[GpuBindGroup; 2]>,
+  look_groups: [GpuBindGroup; LOOKS],
+  /// Group 1 of `depth`: the nearest layer's part.
+  depth_group: GpuBindGroup,
+  /// Group 0 of `blades`, `cards` and `depth`: the frame's, made by the renderer.
+  pub(super) frame_groups: Option<[GpuBindGroup; 3]>,
   vertices: GpuBuffer,
   indices: GpuBuffer,
-  parts: [Part; 3],
+  parts: [Part; LOOKS],
   slots: HashMap<u64, Slot>,
   free: Vec<u32>,
   /// Slots ever used: the culling looks at these.
@@ -152,10 +168,10 @@ pub struct Grass {
   /// The planet's centre and rotation: tiles are in its frame.
   center: Vector3<f64>,
   rotation: UnitQuaternion<f64>,
-  /// Where the rings of the land's detail end (m).
-  rings: [f32; GRASS_RINGS],
   /// Whether this frame culled anything to draw.
   active: bool,
+  /// Whether each clump shows its layer in color (see [`Grass::set_lod_view`]).
+  lod_view: bool,
 }
 
 impl Grass {
@@ -165,7 +181,7 @@ impl Grass {
     let pool = buffer((MAX_TILES * GRASS_TILE_CAPACITY * GRASS_FLOATS * 4) as u64, storage);
     let tiles = buffer((MAX_TILES * 8 * 4) as u64, storage);
     let uniform = buffer(UNIFORM_FLOATS as u64 * 4, gpu_buffer_usage::UNIFORM | gpu_buffer_usage::COPY_DST);
-    let draws = buffer(3 * 5 * 4, storage | gpu_buffer_usage::INDIRECT);
+    let draws = buffer(LOOKS as u64 * 5 * 4, storage | gpu_buffer_usage::INDIRECT);
     let shown_total: u32 = CAPACITY.iter().sum();
     let shown = buffer(shown_total as u64 * SHOWN_BYTES, gpu_buffer_usage::STORAGE);
 
@@ -191,8 +207,9 @@ impl Grass {
     let clamp_group = group(&clamp_pass.get_bind_group_layout(0), vec![whole(0, &uniform), whole(3, &draws)]);
 
     let draw_module = module(concat!(with_atmosphere!("pbr.wgsl"), include_str!("grass.wgsl")));
-    let blades = Self::pipeline(device, &draw_module, "fs_blade", format);
-    let cards = Self::pipeline(device, &draw_module, "fs_card", format);
+    let blades = Self::pipeline(device, &draw_module, "fs_blade", Some(format));
+    let cards = Self::pipeline(device, &draw_module, "fs_card", Some(format));
+    let depth = Self::pipeline(device, &draw_module, "fs_grass_depth", None);
 
     let (albedo, normals) = Self::bake(device);
     let mut sampler = GpuSamplerDescriptor::new();
@@ -204,13 +221,17 @@ impl Grass {
       .mipmap_filter(GpuMipmapFilterMode::Linear)
       .max_anisotropy(4);
     let sampler: GpuSampler = device.create_sampler_with_descriptor(&sampler);
+    let mut near = GpuBufferBinding::new(&shown);
+    near.offset(0.).size((CAPACITY[0] as u64 * SHOWN_BYTES) as f64);
+    let depth_group =
+      group(&depth.get_bind_group_layout(1), vec![GpuBindGroupEntry::new(20, &near), whole(21, &uniform)]);
     let mut offset = 0u64;
-    let look_groups = [0, 1, 2].map(|look| {
+    let look_groups = [0, 1, 2, 3].map(|look| {
       let size = CAPACITY[look] as u64 * SHOWN_BYTES;
       let mut part = GpuBufferBinding::new(&shown);
       part.offset(offset as f64).size(size as f64);
       offset += size;
-      let pipeline = if look == 2 { &cards } else { &blades };
+      let pipeline = if look >= 2 { &cards } else { &blades };
       group(
         &pipeline.get_bind_group_layout(1),
         vec![
@@ -242,7 +263,9 @@ impl Grass {
       clamp_group,
       blades,
       cards,
+      depth,
       look_groups,
+      depth_group,
       frame_groups: None,
       vertices,
       indices,
@@ -252,19 +275,25 @@ impl Grass {
       top: 0,
       center: Vector3::zeros(),
       rotation: UnitQuaternion::identity(),
-      rings: RINGS,
       active: false,
+      lod_view: false,
     }
   }
 
-  /// The pipelines group 0 is made for: blades, then cards.
-  pub(super) fn pipelines(&self) -> [&GpuRenderPipeline; 2] {
-    [&self.blades, &self.cards]
+  /// The pipelines group 0 is made for: blades, cards, then depth.
+  pub(super) fn pipelines(&self) -> [&GpuRenderPipeline; 3] {
+    [&self.blades, &self.cards, &self.depth]
   }
 
   /// A pipeline drawing clumps with fragment entry `fragment`: double-sided,
-  /// depth tested and written like any opaque surface.
-  fn pipeline(device: &GpuDevice, module: &GpuShaderModule, fragment: &str, format: GpuTextureFormat) -> GpuRenderPipeline {
+  /// depth tested and written like any opaque surface; into `format`, or
+  /// depth only.
+  fn pipeline(
+    device: &GpuDevice,
+    module: &GpuShaderModule,
+    fragment: &str,
+    format: Option<GpuTextureFormat>,
+  ) -> GpuRenderPipeline {
     let mut vertex = GpuVertexState::new(module);
     vertex.entry_point("vs_grass");
     let attributes = [
@@ -277,7 +306,8 @@ impl Grass {
       (VERTEX_FLOATS * 4) as f64,
       &iter_to_array(attributes.iter().map(|&(format, offset, location)| GpuVertexAttribute::new(format, offset, location))),
     )]));
-    let mut fragment_state = GpuFragmentState::new(module, &iter_to_array([GpuColorTargetState::new(format)]));
+    let targets = iter_to_array(format.map(GpuColorTargetState::new));
+    let mut fragment_state = GpuFragmentState::new(module, &targets);
     fragment_state.entry_point(fragment);
     let mut descriptor = GpuRenderPipelineDescriptor::new(&"auto".into(), &vertex);
     descriptor
@@ -356,10 +386,11 @@ impl Grass {
     self.rotation = rotation;
   }
 
-  /// Where the rings of the land's detail end (m), finest first: grass is
-  /// thickest in the first, thinner after, and none past the last.
-  pub fn set_rings(&mut self, rings: [f32; GRASS_RINGS]) {
-    self.rings = rings;
+  /// Gives each clump a color for its layer in place of its own, still lit
+  /// as grass: red the nearest, then blue, yellow, and purple the furthest.
+  /// For seeing where the layers change.
+  pub fn set_lod_view(&mut self, on: bool) {
+    self.lod_view = on;
   }
 
   /// Puts tile `key`'s clumps ([`GRASS_FLOATS`] floats each, from `origin`, which
@@ -438,12 +469,10 @@ impl Grass {
       uniform.extend([column.x, column.y, column.z, 0.]);
     }
     uniform.extend([center.x, center.y, center.z, (time % 3600.) as f32]);
-    let r = self.rings;
-    let end = r[GRASS_RINGS - 1];
-    uniform.extend([r[0] * FULL, r[2], end, FADE.min(0.5 * (end - r[GRASS_RINGS - 2]))]);
-    uniform.extend([r[0], WIDEST, 0., 0.]);
+    uniform.extend([GRASS_REACH, FADE, 0., 0.]);
+    uniform.extend([GRASS_THICK, WIDEST, if self.lod_view { 1. } else { 0. }, 0.]);
     uniform.extend([axis.x, axis.y, axis.z, wind * WIND]);
-    uniform.extend([CAPACITY[0], CAPACITY[1], CAPACITY[2], GRASS_TILE_CAPACITY as u32].map(f32::from_bits));
+    uniform.extend(CAPACITY.map(f32::from_bits));
     debug_assert_eq!(uniform.len(), UNIFORM_FLOATS);
     queue.write_buffer_with_u32_and_u8_array(&self.uniform, 0, as_bytes(&uniform));
 
@@ -465,9 +494,25 @@ impl Grass {
     pass.end();
   }
 
+  /// Draws the nearest layer's depth (full clumps, within 50 m), in the pass
+  /// ahead of the frame that contact shading reads: so clumps shade the ground
+  /// between them, and each other, as the player does. The main pass then
+  /// shades only the nearest of what's there.
+  pub fn draw_depth(&self, pass: &GpuRenderPassEncoder) {
+    let Some([.., depth_frame]) = self.frame_groups.as_ref().filter(|_| self.active) else {
+      return;
+    };
+    pass.set_vertex_buffer(0, Some(&self.vertices));
+    pass.set_index_buffer(&self.indices, GpuIndexFormat::Uint32);
+    pass.set_pipeline(&self.depth);
+    pass.set_bind_group(0, Some(depth_frame));
+    pass.set_bind_group(1, Some(&self.depth_group));
+    pass.draw_indexed_indirect_with_u32(&self.draws, 0);
+  }
+
   /// Draws what [`Self::prepare`] culled, in the main pass.
   pub fn draw(&self, pass: &GpuRenderPassEncoder) {
-    let Some([blade_frame, card_frame]) = self.frame_groups.as_ref().filter(|_| self.active) else {
+    let Some([blade_frame, card_frame, _]) = self.frame_groups.as_ref().filter(|_| self.active) else {
       return;
     };
     pass.set_vertex_buffer(0, Some(&self.vertices));
@@ -480,8 +525,10 @@ impl Grass {
     }
     pass.set_pipeline(&self.cards);
     pass.set_bind_group(0, Some(card_frame));
-    pass.set_bind_group(1, Some(&self.look_groups[2]));
-    pass.draw_indexed_indirect_with_u32(&self.draws, 40);
+    for look in 2..LOOKS {
+      pass.set_bind_group(1, Some(&self.look_groups[look]));
+      pass.draw_indexed_indirect_with_u32(&self.draws, look as u32 * 20);
+    }
   }
 }
 
@@ -500,9 +547,9 @@ impl Random {
   }
 }
 
-/// The three meshes ([`VERTEX_FLOATS`] floats a vertex) in one vertex and one
-/// index list: a full clump, a simple clump and crossed cards.
-fn meshes() -> (Vec<f32>, Vec<u32>, [Part; 3]) {
+/// The four meshes ([`VERTEX_FLOATS`] floats a vertex) in one vertex and one
+/// index list: a full clump, a simple clump, crossed cards and one card.
+fn meshes() -> (Vec<f32>, Vec<u32>, [Part; LOOKS]) {
   let (mut vertices, mut indices) = (Vec::new(), Vec::new());
   let mut part = |build: &dyn Fn(&mut Vec<f32>, &mut Vec<u32>)| {
     let (mut v, mut i) = (Vec::new(), Vec::new());
@@ -519,7 +566,8 @@ fn meshes() -> (Vec<f32>, Vec<u32>, [Part; 3]) {
   let full = part(&|v, i| clump(11, 4, 1.0, 0x2545_f491, v, i));
   let simple = part(&|v, i| clump(5, 2, 1.8, 0x9e37_79b9, v, i));
   let cards = part(&|v, i| crossed_cards(3, v, i));
-  (vertices, indices, [full, simple, cards])
+  let card = part(&|v, i| crossed_cards(1, v, i));
+  (vertices, indices, [full, simple, cards, card])
 }
 
 /// A clump of `blades` curved, tapering blades of `segments` segments each,

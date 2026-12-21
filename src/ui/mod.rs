@@ -15,7 +15,7 @@ mod world_generator;
 pub use app_state::{AppMode, AppState, BuilderTab};
 pub use breadcrumb::breadcrumb;
 pub use components::{
-  accordion, button, card_stack, icon_button, icons, link_button, section, toggle,
+  accordion, button, card_stack, icon_button, icons, link_button, noise_group, section, toggle,
   toggle_buttons, toggle_icon_button, ToggleButton,
 };
 pub use fps_counter::FpsCounter;

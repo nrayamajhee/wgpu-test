@@ -9,11 +9,11 @@ TODO
 ----
 
 ### Overall
-- Fine tune all default parameters.
+- ~~Fine tune all default parameters~~.
  
 ### Planet
 - ~~Erosion is still not good. Ridges too pointy, gully's aren't finer~~
-- Water displacement is too large
+- ~~Water displacement is too large~~
 
 ### Biomes
 

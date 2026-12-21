@@ -325,8 +325,9 @@ fn configure_builder_camera(viewport: &mut Viewport) {
   viewport.lock_axis(Some(POLES.to_radians()));
   // Raise the limit first: gameplay leaves `max_distance` at `RADIUS`, below the builder minimum.
   viewport.set_max_distance(BUILDER_MAX_DISTANCE);
-  // Low enough (500 m up) to show the ridges on the mountains.
-  viewport.set_min_distance((Planet::RADIUS as f64) * 1.05);
+  // As close as the spawn view's; the run loop sets it from the Strength
+  // (`spawn::closest_view`).
+  viewport.set_min_distance(Planet::RADIUS as f64 + spawn::CLOSEST_VIEW);
   viewport.set_distance((Planet::RADIUS as f64) * 2.55);
   viewport.set_surface(Planet::RADIUS as f64);
 }
@@ -390,7 +391,11 @@ fn return_to_builder(
   renderer: &Renderer,
   params: &world::PlanetParams,
   lod: LodParams,
+  keep_view: bool,
 ) {
+  // Where the camera looks at the planet from, to come back to the same view.
+  let center = Point3::from(Planet::center());
+  let (from, distance) = (viewport.eye_position() - center, (viewport.eye_position() - center).norm());
   let previous = std::mem::replace(
     phase,
     WorldPhase::Builder {
@@ -406,6 +411,12 @@ fn return_to_builder(
   let _ = scene.take_group(Player::NODE);
   Planet::set_builder_ambient(scene, true);
   configure_builder_camera(viewport);
+  if keep_view {
+    // Not quite over a pole, as the builder's drags stop short of them.
+    let (around, elevation) = viewport.angles_of(-from);
+    viewport.set_angles(around, elevation.clamp(-89.5f64.to_radians(), 89.5f64.to_radians()));
+    viewport.set_distance(distance);
+  }
   *phase = WorldPhase::Builder {
     preview: Some({
       let focus = [viewport.eye_position().coords];
@@ -539,6 +550,10 @@ fn run_loop(
   const SUN_TURN_SPEED: f64 = 1.5;
   /// Cap catch-up sub-steps per render frame.
   const MAX_STEPS_PER_FRAME: usize = 4;
+  /// Frames drawn once everything has frozen, before drawing stops: about a
+  /// second, for the clouds, which take in a tenth of each new frame, to
+  /// settle.
+  const PAUSED_FRAMES: u32 = 60;
 
   let mut input = InputState::default();
   // Clouds left out around the camera while a spawn point is chosen (m).
@@ -546,6 +561,9 @@ fn run_loop(
   let mut last_time_ms = fluid::now();
   let mut underfoot = Underfoot::default();
   let mut last_frame_ms = frame_time_ms();
+  // While paused: frames drawn since, and what was drawn last.
+  let mut paused_frames = 0u32;
+  let mut drawn = ((0, 0), (false, false, false));
 
   on_animation_frame(
     move |_| {
@@ -588,11 +606,44 @@ fn run_loop(
         phase,
       } = &mut *rt;
 
-      // **Create** from a paused game: discard the running world and reopen the builder.
+      // **Create** from a paused game, or **Back** while choosing where to
+      // land: discard the running world and reopen the builder (from the
+      // same view, when coming back from choosing).
       if matches!(phase, WorldPhase::Playing { .. }) && app_state.generating() {
-        return_to_builder(scene, viewport, phase, &r, &world_gen.params(), world_gen.lod());
+        let choosing = matches!(phase, WorldPhase::Playing { launch: Some(LaunchStage::ToSpawnView(_) | LaunchStage::ChoosingSpawn), .. });
+        return_to_builder(scene, viewport, phase, &r, &world_gen.params(), world_gen.lod(), choosing);
         app_state.discard_world();
       }
+
+      // Paused, or behind the main menu, nothing on screen changes once the
+      // detail has settled and the clouds are in: the frame stops here, and
+      // the canvas keeps showing the last one. A resize or a debug view
+      // switched on or off draws again.
+      let halted = match &*phase {
+        WorldPhase::Playing { launch: None, .. } => app_state.paused() || app_state.mode() != AppMode::Game,
+        WorldPhase::Builder { preview: Some(_), launching: false, moon_visit: None } => app_state.mode() == AppMode::Menu,
+        _ => false,
+      };
+      let views = (
+        world_gen.show_wireframe(app_state.viewing(BuilderTab::Lod)),
+        world_gen.show_occlusion(),
+        world_gen.show_grass_lod(),
+      );
+      let queue = match &*phase {
+        WorldPhase::Playing { planet, .. } => planet.build_queue(),
+        WorldPhase::Builder { preview: Some(preview), .. } => preview.build_queue(),
+        _ => (0, 0, 0),
+      };
+      let clouds_coming = world_gen.sky().cloud_layer().is_some() && !r.clouds_ready();
+      // Builds still out with the workers. (Finished ones waiting in the cache
+      // aren't: some are never wanted again, and the cache doesn't empty.)
+      let settling = queue.0 > 0 || clouds_coming;
+      if halted && !settling && paused_frames >= PAUSED_FRAMES && drawn == (size, views) {
+        fps_counter.skip();
+        return;
+      }
+      paused_frames = if halted { paused_frames.saturating_add(1) } else { 0 };
+      drawn = (size, views);
 
       app_state.set_camera_away(matches!(phase, WorldPhase::Builder { moon_visit: Some(_), .. }));
 
@@ -624,6 +675,11 @@ fn run_loop(
           if !flying && zoom != 0. {
             viewport.zoom_log(zoom as f64);
           }
+          // As close as the spawn view: over the highest mountains the
+          // Strength allows, as the shuttle hovers there.
+          if let (false, None, Some(preview)) = (flying, moon_visit.as_ref(), preview.as_ref()) {
+            viewport.keep_above(spawn::closest_view(preview.planet()));
+          }
           // The planet keeps the detail of the view to come back to.
           if let Some(visit) = moon_visit {
             planet_eye = visit.planet_view.eye_position();
@@ -644,7 +700,7 @@ fn run_loop(
             let climate_map = matches!(view, GroundView::Temperature | GroundView::Rain | GroundView::Clouds);
             let show_water = !creating || !(world_gen.hide_water_in_terrain() || climate_map);
             preview.set_water_visible(scene, show_water);
-            preview.set_terrain_visible(scene, true);
+            preview.set_terrain_visible(scene, !creating || !world_gen.hide_land());
             let params = world_gen.params();
             preview.sync(&params, view);
             preview.set_lod(world_gen.lod());
@@ -687,6 +743,9 @@ fn run_loop(
               if zoom != 0. {
                 viewport.zoom_log(zoom as f64);
               }
+              // As close as in the builder: the game's closest zoom on the
+              // shuttle, over the highest mountains.
+              viewport.keep_above(spawn::closest_view(planet));
               if app_state.take_spawn_confirm() {
                 // Physics starts once the camera lands.
                 let end = spawn::set_down(scene, viewport, planet, player);
@@ -793,6 +852,7 @@ fn run_loop(
       r.set_transparent_back_faces(underwater);
       r.set_wireframe(wireframe);
       r.set_occlusion_view(occlusion);
+      r.set_grass_lod_view(world_gen.show_grass_lod());
       // Playing: the planet's occluder and queue (set in the match arms above
       // for the builder and launch).
       if let WorldPhase::Playing { planet, .. } = &*phase {
@@ -854,10 +914,8 @@ fn run_loop(
         && matches!(world_gen.ground_view(in_lod), GroundView::Temperature | GroundView::Rain | GroundView::Clouds);
       let hidden = app_state.mode() == AppMode::Create && (world_gen.hide_clouds(in_lod) || map_up);
       r.set_clouds(sky.cloud_layer().filter(|_| !hidden), clear_around as f32);
-      // The wind stops with the game.
-      let stopped = matches!(&*phase, WorldPhase::Playing { launch: None, .. })
-        && (app_state.paused() || app_state.mode() != AppMode::Game);
-      if !stopped {
+      // The wind stops with the game, and behind the main menu.
+      if !halted {
         r.pass_clouds(dt as f32);
       }
       r.render(scene, viewport);

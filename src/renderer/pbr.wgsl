@@ -49,10 +49,8 @@ struct Frame {
   place_color: vec4<f32>,    // rgb: its color, w: 1 = known
 };
 
-// Flags in `Object.bump_shape.w`: flat normals, and whether the debug views
-// (the ambient occlusion view) apply to it: the land and the water.
+// Flags in `Object.bump_shape.w`: flat normals.
 const OBJECT_FLAT: u32 = 1u;
-const OBJECT_DEBUG: u32 = 2u;
 
 // Group 1: per mesh.
 struct Object {
@@ -61,7 +59,7 @@ struct Object {
   params: vec4<f32>,      // metallic, roughness, normal_scale, occlusion_strength
   emissive: vec4<f32>,    // rgb: emissive factor, w: triplanar_scale (> 0 enables triplanar)
   bump_noise: vec4<f32>,  // procedural bump fBM: 1/size, octaves, persistence, lacunarity
-  bump_shape: vec4<f32>,  // procedural bump: strength (0 = off), distance, seed; w: flags (OBJECT_FLAT, OBJECT_DEBUG)
+  bump_shape: vec4<f32>,  // procedural bump: strength (0 = off), distance, seed; w: flags (OBJECT_FLAT)
   // Where the textures and bumps are sampled from: xyz is added to the local
   // position, w is how often (m) they repeat (0: never). A planet's patches
   // keep their vertices near their own origin, 64 km from the planet's
@@ -646,8 +644,9 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
   if frame.camera_forward.w > 0.5 && object.base_color.a >= 1.0 {
     contact = contact_openness(in.clip_position.xy, view_distance, 0.01 * view_distance + 2.0 * view_slope);
   }
-  if frame.ambient.w > 0.5 && (u32(object.bump_shape.w) & OBJECT_DEBUG) != 0u {
-    // As the target encodes it, the share that's open is the gray on screen.
+  if frame.ambient.w > 0.5 {
+    // The ambient occlusion view, on every mesh: as the target encodes it,
+    // the share that's open is the gray on screen.
     return vec4(vec3(pow(open * contact * occlusion, 2.2)), base.a);
   }
   let mirrored = saturate(pow(n_dot_v + contact, exp2(-16.0 * roughness - 1.0)) - 1.0 + contact);

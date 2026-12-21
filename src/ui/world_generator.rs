@@ -21,11 +21,11 @@ use web_sys::{
 };
 
 use crate::ui::{
-  accordion, breadcrumb, button, card_stack, icon_button, icons, section, toggle,
+  accordion, breadcrumb, button, card_stack, icon_button, icons, noise_group, section, toggle,
   toggle_buttons, toggle_icon_button, ToggleButton,
   AppState, BuilderTab,
 };
-use crate::world::{Biomes, ClimateBiome, Finish, TectonicParams, LodOutlook, LodParams, BumpParams, NoiseParams, Planet, PlanetParams, SkyParams};
+use crate::world::{Biomes, ClimateBiome, Finish, TectonicParams, LodOutlook, LodParams, BumpParams, NoiseParams, Planet, PlanetParams, SkyParams, WaterParams};
 use crate::world::{CloudParams, GroundView};
 
 /// `localStorage` key storing the map of saved worlds (`name -> PlanetParams`).
@@ -130,6 +130,8 @@ pub struct WorldGeneratorState {
   /// Name of the last launched world, whose settings the menu backdrop shows.
   last_world: Rc<Signal<Option<String>>>,
   hide_water_in_terrain: Rc<Signal<bool>>,
+  /// Whether the land is hidden in the World Builder (to see the sea alone).
+  hide_land: Rc<Signal<bool>>,
   hide_clouds: Rc<Signal<bool>>,
   /// The same while the LOD tab is open, which starts with them hidden.
   hide_lod_clouds: Rc<Signal<bool>>,
@@ -142,6 +144,8 @@ pub struct WorldGeneratorState {
   show_lod_wireframe: Rc<Signal<bool>>,
   /// Whether surfaces show their ambient occlusion alone.
   show_occlusion: Rc<Signal<bool>>,
+  /// What the grass's colors show (top bar): its own, or its level of detail.
+  show_grass_lod: Rc<Signal<bool>>,
   launch_requested: Cell<bool>,
   seed_nonce: Cell<u32>,
   id_nonce: Cell<u32>,
@@ -202,6 +206,7 @@ impl WorldGeneratorState {
       save_draft: ctx.create_signal(None),
       last_world: ctx.create_signal(last_name),
       hide_water_in_terrain: ctx.create_signal(false),
+      hide_land: ctx.create_signal(false),
       hide_clouds: ctx.create_signal(false),
       hide_lod_clouds: ctx.create_signal(true),
       ground_view: ctx.create_signal(GroundView::Biomes),
@@ -209,6 +214,7 @@ impl WorldGeneratorState {
       show_wireframe: ctx.create_signal(false),
       show_lod_wireframe: ctx.create_signal(true),
       show_occlusion: ctx.create_signal(false),
+      show_grass_lod: ctx.create_signal(false),
       launch_requested: Cell::new(false),
       seed_nonce: Cell::new(1),
       id_nonce: Cell::new(0),
@@ -506,6 +512,17 @@ impl WorldGeneratorState {
     self.hide_water_in_terrain.update(|hidden| *hidden = !*hidden);
   }
 
+  /// Whether the land is hidden in the World Builder (to see the sea and its
+  /// waves alone).
+  pub fn hide_land(&self) -> bool {
+    self.hide_land.value()
+  }
+
+  /// Toggles whether the land is hidden in the World Builder.
+  pub fn toggle_hide_land(&self) {
+    self.hide_land.update(|hidden| *hidden = !*hidden);
+  }
+
   /// Whether the clouds are hidden in the World Builder (to see the ground).
   /// The LOD tab (`in_lod`) has its own switch, as for
   /// [`Self::show_wireframe`].
@@ -571,6 +588,16 @@ impl WorldGeneratorState {
   /// Toggles the ambient occlusion view.
   pub fn toggle_occlusion(&self) {
     self.show_occlusion.update(|shown| *shown = !*shown);
+  }
+
+  /// What the grass's colors show.
+  pub fn show_grass_lod(&self) -> bool {
+    self.show_grass_lod.value()
+  }
+
+  /// Toggles the grass layer view.
+  pub fn toggle_grass_lod(&self) {
+    self.show_grass_lod.update(|shown| *shown = !*shown);
   }
 
   /// Restores the settings on `tab` to their defaults, and no others.
@@ -670,6 +697,13 @@ struct NumberSpec {
 pub struct WorldGeneratorUI;
 
 impl WorldGeneratorUI {
+  /// What [`noise_group`]s say the noise is: fBm sums of OpenSimplex noise
+  /// (`Fbm<OpenSimplex>` and `SimplexFbm` in `planet.rs`).
+  const OPEN_SIMPLEX_FBM: &str = "fBm · OpenSimplex";
+  /// Domain warps (`WarpField`): two octaves of SuperSimplex bending where
+  /// the noise is read.
+  const SUPER_SIMPLEX_WARP: &str = "Domain warp · SuperSimplex fBm";
+
   /// Builds the top bar (title left, FPS right) and the World Generator overlay
   /// (one scrollable section panel per side below the top bar, saved preset list
   /// on bottom left, actions along the bottom bar), all owned by `ctx`. Append both elements to
@@ -711,9 +745,20 @@ impl WorldGeneratorUI {
         move || occlusion_state.show_occlusion(),
         move |_| on_occlusion.toggle_occlusion(),
       );
+      // Debug: grass in a color for its level of detail, in any mode.
+      let grass_lod_state = state.clone();
+      let on_grass_lod = state.clone();
+      let grass_lod_button = toggle_icon_button(
+        icons::GRASS_LOD,
+        icons::GRASS_LOD_ON,
+        "Grass Level of Detail",
+        move || grass_lod_state.show_grass_lod(),
+        move |_| on_grass_lod.toggle_grass_lod(),
+      );
       let launching = app_state.clone();
       let launching_wire = app_state.clone();
       let launching_occlusion = app_state.clone();
+      let launching_grass_lod = app_state.clone();
       let (tabs_show, tabs_hide) = (app_state.clone(), app_state.clone());
       let (tab_state, on_tab, on_tab_views) = (app_state.clone(), app_state.clone(), state.clone());
       let top_bar = html! {
@@ -739,8 +784,10 @@ impl WorldGeneratorUI {
             // Buttons appear last: hidden while a world launches.
             span class="pointer-events-auto" class:hidden={ move || launching_wire.launching() } { { wireframe_button } }
             span class="pointer-events-auto" class:hidden={ move || launching_occlusion.launching() } { { occlusion_button } }
+            span class="pointer-events-auto" class:hidden={ move || launching_grass_lod.launching() } { { grass_lod_button } }
             span class="pointer-events-auto" class:hidden={ move || launching.launching() } { { fullscreen_button } }
           }
+          { Self::grass_lod_key(state, app_state) }
         }
       };
 
@@ -758,11 +805,23 @@ impl WorldGeneratorUI {
           set: |p, v| p.water.displacement_amp = v.clamp(0., 1000.) / Planet::RADIUS as f64,
         },
       )];
-      water_disp_controls.extend(Self::noise_controls(
+      water_disp_controls.push(noise_group(
+        "Waves",
+        Self::OPEN_SIMPLEX_FBM,
+        Self::noise_controls(state, NoiseDomain::Planet, |p| &p.water.displacement, |p| &mut p.water.displacement),
+      ));
+      // How far out from the coast the waves take to build up.
+      water_disp_controls.push(Self::slider(
         state,
-        NoiseDomain::Planet,
-        |p| &p.water.displacement,
-        |p| &mut p.water.displacement,
+        SliderSpec {
+          label: "Shore Fade",
+          min: 1.,
+          max: WaterParams::MAX_SHORE_FADE as f64,
+          step: 1.,
+          decimals: 0,
+          get: |p| p.water.shore_fade as f64,
+          set: |p, v| p.water.shore_fade = v.clamp(1., WaterParams::MAX_SHORE_FADE as f64) as f32,
+        },
       ));
       water_disp_controls.push(Self::shading_toggle(
         state,
@@ -826,24 +885,40 @@ impl WorldGeneratorUI {
       let terrain_boundaries = section(
         "Plate Boundaries",
         vec![
-          Self::seed_field(
-            state,
-            "Plate Seed",
-            |p| p.terrain.tectonics.seed as f64,
-            |p, v| p.terrain.tectonics.seed = v.round().max(0.) as u32,
-          ),
-          Self::slider(
-            state,
-            SliderSpec {
-              label: "Edge Twist",
-              min: 0.0,
-              max: 1.0,
-              step: 0.01,
-              decimals: 2,
-              get: |p| p.terrain.tectonics.edge_twist as f64,
-              set: |p, v| p.terrain.tectonics.edge_twist = v.clamp(0.0, 1.0) as f32,
-            },
-          ),
+          noise_group("Plates", "Spherical Voronoi", vec![
+            Self::seed_field(
+              state,
+              "Plate Seed",
+              |p| p.terrain.tectonics.seed as f64,
+              |p, v| p.terrain.tectonics.seed = v.round().max(0.) as u32,
+            ),
+            Self::slider(
+              state,
+              SliderSpec {
+                label: "Plates",
+                min: 4.,
+                max: 48.,
+                step: 1.,
+                decimals: 0,
+                get: |p| p.terrain.tectonics.plate_count as f64,
+                set: |p, v| p.terrain.tectonics.plate_count = v.round().clamp(4., 48.) as usize,
+              },
+            ),
+          ]),
+          noise_group("Edge Twist", Self::SUPER_SIMPLEX_WARP, vec![
+            Self::slider(
+              state,
+              SliderSpec {
+                label: "Edge Twist",
+                min: 0.0,
+                max: 1.0,
+                step: 0.01,
+                decimals: 2,
+                get: |p| p.terrain.tectonics.edge_twist as f64,
+                set: |p, v| p.terrain.tectonics.edge_twist = v.clamp(0.0, 1.0) as f32,
+              },
+            ),
+          ]),
           Self::slider(
             state,
             SliderSpec {
@@ -871,18 +946,6 @@ impl WorldGeneratorUI {
           Self::slider(
             state,
             SliderSpec {
-              label: "Plates",
-              min: 4.,
-              max: 48.,
-              step: 1.,
-              decimals: 0,
-              get: |p| p.terrain.tectonics.plate_count as f64,
-              set: |p, v| p.terrain.tectonics.plate_count = v.round().clamp(4., 48.) as usize,
-            },
-          ),
-          Self::slider(
-            state,
-            SliderSpec {
               label: "Land Ratio",
               min: 0.0,
               max: 1.0,
@@ -896,13 +959,15 @@ impl WorldGeneratorUI {
       );
 
       // Tier 2: ridged mountains and billowed canyons inside the boundary mask.
-      let mut terrain_ridge_controls = Self::noise_controls(
+      // One noise makes both: mountains from its ridged multifractal sum, rifts
+      // from its billow sum. Contrast and sharpness shape them.
+      let mut terrain_ridge_noise = Self::noise_controls(
         state,
         NoiseDomain::Planet,
         |p| &p.terrain.tectonics.ridge,
         |p| &mut p.terrain.tectonics.ridge,
       );
-      terrain_ridge_controls.extend([
+      terrain_ridge_noise.extend([
         Self::slider(
           state,
           SliderSpec {
@@ -915,7 +980,6 @@ impl WorldGeneratorUI {
             set: |p, v| p.terrain.tectonics.ridge_contrast = v.clamp(0.0, TectonicParams::MAX_CONTRAST as f64) as f32,
           },
         ),
-        // How the ridged mountains and billowed canyons look.
         Self::slider(
           state,
           SliderSpec {
@@ -928,30 +992,37 @@ impl WorldGeneratorUI {
             set: |p, v| p.terrain.tectonics.sharpness = v.clamp(0.0, 1.0) as f32,
           },
         ),
-        Self::slider(
-          state,
-          SliderSpec {
-            label: "Roughness",
-            min: 0.0,
-            max: 1.0,
-            step: 0.05,
-            decimals: 2,
-            get: |p| p.terrain.tectonics.roughness as f64,
-            set: |p, v| p.terrain.tectonics.roughness = v.clamp(0.0, 1.0) as f32,
-          },
-        ),
-        Self::slider(
-          state,
-          SliderSpec {
-            label: "Warp",
-            min: 0.0,
-            max: 1.0,
-            step: 0.05,
-            decimals: 2,
-            get: |p| p.terrain.tectonics.warp as f64,
-            set: |p, v| p.terrain.tectonics.warp = v.clamp(0.0, 1.0) as f32,
-          },
-        ),
+      ]);
+      let terrain_ridges = section("Mountains & Rifts", vec![
+        noise_group("Ridges & Rifts", "Ridged Multifractal + Billow · OpenSimplex", terrain_ridge_noise),
+        noise_group("Roughness", Self::OPEN_SIMPLEX_FBM, vec![
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Roughness",
+              min: 0.0,
+              max: 1.0,
+              step: 0.05,
+              decimals: 2,
+              get: |p| p.terrain.tectonics.roughness as f64,
+              set: |p, v| p.terrain.tectonics.roughness = v.clamp(0.0, 1.0) as f32,
+            },
+          ),
+        ]),
+        noise_group("Warp", Self::SUPER_SIMPLEX_WARP, vec![
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Warp",
+              min: 0.0,
+              max: 1.0,
+              step: 0.05,
+              decimals: 2,
+              get: |p| p.terrain.tectonics.warp as f64,
+              set: |p, v| p.terrain.tectonics.warp = v.clamp(0.0, 1.0) as f32,
+            },
+          ),
+        ]),
         Self::slider(
           state,
           SliderSpec {
@@ -965,7 +1036,6 @@ impl WorldGeneratorUI {
           },
         ),
       ]);
-      let terrain_ridges = section("Mountains & Rifts", terrain_ridge_controls);
 
       // First on the left: the overall relief, then how tall mountains and
       // deep rifts get within it.
@@ -1031,12 +1101,16 @@ impl WorldGeneratorUI {
         ),
       );
 
-      let mut terrain_albedo_noise_controls = Self::noise_controls(
-        state,
-        NoiseDomain::Texture(terrain_tile_m),
-        |p| &p.terrain.albedo_noise,
-        |p| &mut p.terrain.albedo_noise,
-      );
+      let mut terrain_albedo_noise_controls = vec![noise_group(
+        "Albedo Noise",
+        Self::OPEN_SIMPLEX_FBM,
+        Self::noise_controls(
+          state,
+          NoiseDomain::Texture(terrain_tile_m),
+          |p| &p.terrain.albedo_noise,
+          |p| &mut p.terrain.albedo_noise,
+        ),
+      )];
       terrain_albedo_noise_controls.push(Self::slider(
         state,
         SliderSpec {
@@ -1080,12 +1154,11 @@ impl WorldGeneratorUI {
         },
       ));
       let terrain_biomes = section("Biomes by Shape", biome_controls);
-      let mut border_controls = Self::noise_controls(
-        state,
-        NoiseDomain::Planet,
-        |p| &p.terrain.border_noise,
-        |p| &mut p.terrain.border_noise,
-      );
+      let mut border_controls = vec![noise_group(
+        "Border Noise",
+        Self::OPEN_SIMPLEX_FBM,
+        Self::noise_controls(state, NoiseDomain::Planet, |p| &p.terrain.border_noise, |p| &mut p.terrain.border_noise),
+      )];
       border_controls.insert(0, Self::slider(
         state,
         SliderSpec {
@@ -1336,17 +1409,24 @@ impl WorldGeneratorUI {
     }
   }
 
-  /// **Hide Water** and **Hide Clouds**, each pressed and reading **Show …**
-  /// while its layer is hidden.
+  /// **Hide Land**, **Hide Water** and **Hide Clouds**, each pressed and
+  /// reading **Show …** while its layer is hidden.
   fn hide_buttons(state: &Rc<WorldGeneratorState>, app_state: &Rc<AppState>) -> Element {
     let in_lod = |app_state: &Rc<AppState>| {
       let app_state = app_state.clone();
       move || app_state.viewing(BuilderTab::Lod)
     };
+    let (land, land_click) = (state.clone(), state.clone());
     let (water, water_click) = (state.clone(), state.clone());
     let (clouds, clouds_lod) = (state.clone(), in_lod(app_state));
     let (clouds_click, clouds_click_lod) = (state.clone(), in_lod(app_state));
     toggle_buttons("Hide", vec![
+      ToggleButton {
+        off_label: "Hide Land",
+        on_label: "Show Land",
+        is_on: Rc::new(move || land.hide_land()),
+        on_click: Box::new(move |_| land_click.toggle_hide_land()),
+      },
       ToggleButton {
         off_label: "Hide Water",
         on_label: "Show Water",
@@ -1380,6 +1460,62 @@ impl WorldGeneratorUI {
       })
       .collect();
     html! { div class="contents" { { keys } } }
+  }
+
+  /// Key to the grass layer view, while it's on: a block of color for each
+  /// layer, none blended (`LAYER_COLORS` in `grass_cull.wgsl` as the screen
+  /// shows them).
+  fn grass_lod_key(state: &Rc<WorldGeneratorState>, app_state: &Rc<AppState>) -> Element {
+    /// Each layer, nearest first: where it ends, how it's drawn, its color.
+    const LAYERS: [(&str, &str, &str); 4] = [
+      ("to 50 m", "Full clumps", "#ff0000"),
+      ("to 100 m", "Simple clumps", "#0059ff"),
+      ("to 200 m", "Crossed cards", "#ffff00"),
+      ("to 500 m", "One card", "#b400ff"),
+    ];
+    // Hard stops: each block its own color, from edge to edge.
+    let share = 100. / LAYERS.len() as f32;
+    let stops: Vec<String> = LAYERS
+      .iter()
+      .enumerate()
+      .map(|(i, (.., c))| format!("{c} {:.2}% {:.2}%", i as f32 * share, (i + 1) as f32 * share))
+      .collect();
+    let bar = format!("background: linear-gradient(to right, {})", stops.join(", "));
+    // One under the top bar in the game, one under a climate map's key in the
+    // World Builder: whichever is where it's showing.
+    let key = |building: bool, place: &'static str| {
+      let (show, hide) = ((state.clone(), app_state.clone()), (state.clone(), app_state.clone()));
+      let class = format!("pointer-events-none fixed left-1/2 {place} z-20 w-[420px] -translate-x-1/2 flex-col gap-1 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/55 px-4 pb-2 pt-2 backdrop-blur-[10px]");
+      let names: Vec<Element> = LAYERS
+        .iter()
+        .map(|(reach, look, _)| {
+          let (reach, look) = (reach.to_string(), look.to_string());
+          html! {
+            span class="flex flex-1 flex-col items-center text-[10px] leading-tight text-white/80" {
+              span { { look } }
+              span class="text-white/55" { { reach } }
+            }
+          }
+        })
+        .collect();
+      let bar = bar.clone();
+      html! {
+        div
+          class={ class }
+          class:flex={ move || show.0.show_grass_lod() && show.1.generating() == building }
+          class:hidden={ move || !hide.0.show_grass_lod() || hide.1.generating() != building }
+        {
+          span class="text-xs font-semibold text-white" { "Grass layers" }
+          div class="h-2.5 rounded-full border border-white/30" style={ bar } {}
+          div class="flex" { { names } }
+          span class="text-[10px] leading-snug text-white/70" {
+            "By distance from the eye. Each layer is scattered on tiles twice as wide as the last, a quarter as thick; fewer are drawn the further off, wider to cover the ground."
+          }
+        }
+      }
+    };
+    let (game, builder) = (key(false, "top-[72px]"), key(true, "top-[160px]"));
+    html! { div class="contents" { { game } { builder } } }
   }
 
   /// Key to a climate map: its colors from one end to the other, with values
@@ -1688,11 +1824,10 @@ impl WorldGeneratorUI {
       ),
       slider("Rain ±mm", (0., 1_500.), 25., 0, |p| p.climate.rain_variation as f64, |p, v| p.climate.rain_variation = v as f32),
     ];
-    variation.extend(Self::noise_controls(
-      state,
-      NoiseDomain::Planet,
-      |p| &p.climate.variation,
-      |p| &mut p.climate.variation,
+    variation.push(noise_group(
+      "Variation Noise",
+      Self::OPEN_SIMPLEX_FBM,
+      Self::noise_controls(state, NoiseDomain::Planet, |p| &p.climate.variation, |p| &mut p.climate.variation),
     ));
     [temperature, rain, variation]
   }
@@ -1916,7 +2051,12 @@ impl WorldGeneratorUI {
     get_noise: fn(&PlanetParams) -> &NoiseParams,
     get_noise_mut: fn(&mut PlanetParams) -> &mut NoiseParams,
   ) -> Vec<Element> {
-    let mut controls = Self::noise_controls(state, NoiseDomain::Bump, get_noise, get_noise_mut);
+    // Worked out per pixel in the PBR shader (`bump_height_gradient`).
+    let mut controls = vec![noise_group(
+      "Bump Noise",
+      "Gradient fBm (Perlin) · per pixel",
+      Self::noise_controls(state, NoiseDomain::Bump, get_noise, get_noise_mut),
+    )];
     let max = BumpParams::MAX_STRENGTH as f64;
     controls.push(Self::slider_field(
       state,
@@ -2172,10 +2312,22 @@ impl WorldGeneratorUI {
       Self::sky_slider(state, range("Cover", CloudParams::COVER, 0.05), |s| format!("{:.2} × usual", s.clouds.cover), |s| s.clouds.cover as f64, |s, v| s.clouds.cover = v as f32),
       Self::sky_slider(state, range("Density", CloudParams::DENSITY, 0.05), |s| format!("{:.2} × real clouds", s.clouds.density), |s| s.clouds.density as f64, |s, v| s.clouds.density = v as f32),
     ];
-    let shape = vec![
+    // The weather: gradient noise (`weather_pattern` in `clouds.wgsl`),
+    // swirled, carried by the wind.
+    let weather = noise_group("Weather", "Gradient fBm (Perlin), swirled · per texel", vec![
       Self::sky_slider(state, range("Weather Size", CloudParams::SIZE, 50.), |s| format_distance(s.clouds.size as f64), |s| s.clouds.size as f64, |s, v| s.clouds.size = v as f32),
+      Self::sky_slider(
+        state,
+        range("Swirl", CloudParams::SWIRL, 0.05),
+        |s| if s.clouds.swirl > 0. { format!("{:.2} × Earth", s.clouds.swirl) } else { "follows the climate".to_owned() },
+        |s| s.clouds.swirl as f64,
+        |s, v| s.clouds.swirl = v as f32,
+      ),
+    ]);
+    let shape = vec![
       Self::sky_slider(state, range("Height", CloudParams::HEIGHT, 10.), |s| format_distance(s.clouds.height as f64), |s| s.clouds.height as f64, |s, v| s.clouds.height = v as f32),
       Self::sky_slider(state, range("Thickness", CloudParams::THICKNESS, 10.), |s| format_distance(s.clouds.thickness as f64), |s| s.clouds.thickness as f64, |s, v| s.clouds.thickness = v as f32),
+      weather,
     ];
     let wind = vec![Self::sky_slider(
       state,
@@ -2183,13 +2335,6 @@ impl WorldGeneratorUI {
       |s| if s.clouds.wind > 0. { format!("{:.1} m/s", s.clouds.wind) } else { "calm".to_owned() },
       |s| s.clouds.wind as f64,
       |s, v| s.clouds.wind = v as f32,
-    ),
-    Self::sky_slider(
-      state,
-      range("Swirl", CloudParams::SWIRL, 0.05),
-      |s| if s.clouds.swirl > 0. { format!("{:.2} × Earth", s.clouds.swirl) } else { "follows the climate".to_owned() },
-      |s| s.clouds.swirl as f64,
-      |s, v| s.clouds.swirl = v as f32,
     )];
     [
       accordion("Clouds", amount),
