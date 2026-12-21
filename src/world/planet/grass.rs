@@ -4,7 +4,13 @@
 //! **Tiles.** Grass is scattered over quadtree triangles of one fixed depth
 //! ([`DEPTH`], about 8 m across), whatever detail the land around them is
 //! drawn with: so it never moves or pops when the land's patches split or
-//! merge. Only the tiles within [`REACH`] of the eye are kept.
+//! merge.
+//!
+//! **Rings.** Grass follows the land's level of detail: it's thickest where
+//! the land's patches are finest, and thins over the next [`RINGS`]` - 1`
+//! levels, each a ring around the eye ([`LodParams::rings`]), drawn more
+//! simply in each. Past the last ring there's none. Only the tiles within that
+//! ring (at most [`MOST_REACH`]) are kept.
 //!
 //! **Scatter.** A [`GrassJob`] samples the land on a small lattice over its
 //! tile (on a worker, like the land's own patches), then scatters clumps of
@@ -19,26 +25,28 @@ use std::collections::{HashMap, HashSet};
 use nalgebra::Vector3;
 use serde::{Deserialize, Serialize};
 
-use super::{LeafWorkers, Planet, QuadNode, SurfaceSampler};
+use super::{LeafWorkers, LodParams, Planet, QuadNode, SurfaceSampler};
 #[cfg(doc)]
 use super::Biomes;
 use crate::renderer::{Floats, Renderer, GRASS_FLOATS, GRASS_TILE_CAPACITY};
 
 /// Quadtree depth of the tiles: triangles about 8.2 m on a side, 29 m².
 pub(super) const DEPTH: u8 = 13;
-/// Distance (m, along the ground) around the eye that tiles are scattered in:
-/// a little past where the renderer's last grass fades out.
-pub(super) const REACH: f64 = 75.;
-/// Tiles further than this (m) are dropped: a margin past [`REACH`], so ones
-/// at the edge don't come and go as the eye moves back and forth.
-const KEEP: f64 = REACH + 10.;
+/// Levels of the land's detail that grass grows in, finest first.
+pub(super) const RINGS: usize = 4;
+/// Furthest (m, along the ground) that tiles are scattered, however high the
+/// eye: as far as the renderer has room for tiles.
+pub(super) const MOST_REACH: f64 = 85.;
+/// Tiles further than the reach by this (m) are dropped, so ones at the edge
+/// don't come and go as the eye moves back and forth.
+const KEEP_MARGIN: f64 = 10.;
 /// How far (m) the eye moves before the tiles around it are worked out again.
 const RESELECT: f64 = 2.;
 /// The lattice the land is sampled on, in each tile: edges cut `2³` times
 /// (about 1 m apart). Grass between its points sits on flat triangles.
 const LATTICE: usize = 3;
 /// Clumps per m² where grass grows thickest.
-pub(super) const DENSITY: f32 = 14.;
+pub(super) const DENSITY: f32 = 22.;
 /// Size (m) of the patches that the grass grows thicker and thinner in, and
 /// of the taller and shorter stands.
 const PATCHES: f64 = 3.;
@@ -188,9 +196,11 @@ pub(super) struct GrassField {
   /// Where the eye was (planet frame, from the centre) when the tiles around it
   /// were last worked out.
   around: Option<Vector3<f64>>,
-  /// Tiles within [`REACH`], nearest first, not yet scattered or sent.
+  /// Where each ring ends (m), as last worked out.
+  rings: [f32; RINGS],
+  /// Tiles within the last ring, nearest first, not yet scattered or sent.
   wanted: Vec<Wanted>,
-  /// Tiles within [`KEEP`].
+  /// Tiles within the last ring and [`KEEP_MARGIN`].
   keep: HashSet<u64>,
   /// Sent to the workers and not yet back.
   pending: HashSet<u64>,
@@ -200,16 +210,26 @@ pub(super) struct GrassField {
 
 impl GrassField {
   pub(super) fn new() -> Self {
-    Self { tag: 0, around: None, wanted: Vec::new(), keep: HashSet::new(), pending: HashSet::new(), shown: HashSet::new() }
+    Self {
+      tag: 0,
+      around: None,
+      rings: [0.; RINGS],
+      wanted: Vec::new(),
+      keep: HashSet::new(),
+      pending: HashSet::new(),
+      shown: HashSet::new(),
+    }
   }
 
   /// Brings the tiles up to date around `eye` (planet frame, from the
-  /// planet's centre) on the land `sampler` with tag `tag`: drops those too far,
-  /// takes in scattered ones (`results`: `(tag, key, tile)` from the workers) and
-  /// asks for the missing ones nearest first.
+  /// planet's centre) on the land `sampler` with tag `tag`, in the rings of
+  /// `lod`: drops those too far, takes in scattered ones (`results`: `(tag,
+  /// key, tile)` from the workers) and asks for the missing ones nearest first.
+  #[allow(clippy::too_many_arguments)]
   pub(super) fn update<S: SurfaceSampler>(
     &mut self,
     eye: Vector3<f64>,
+    lod: LodParams,
     roots: &[QuadNode],
     sampler: &S,
     tag: u32,
@@ -223,7 +243,8 @@ impl GrassField {
     }
     if self.around.is_none_or(|at| (at - eye).norm() > RESELECT) {
       self.around = Some(eye);
-      self.select(eye, roots, sampler);
+      self.select(eye, roots, sampler, lod);
+      renderer.set_grass_rings(self.rings);
       for key in self.shown.iter().filter(|key| !self.keep.contains(key)) {
         renderer.drop_grass(*key);
       }
@@ -269,17 +290,27 @@ impl GrassField {
     }
   }
 
-  /// Works out the tiles around `eye`: down the quadtree from `roots`, into
-  /// the triangles that reach within [`KEEP`] of it along the ground.
-  fn select<S: SurfaceSampler>(&mut self, eye: Vector3<f64>, roots: &[QuadNode], sampler: &S) {
+  /// Works the rings and tiles out again next update (the land's detail has
+  /// changed).
+  pub(super) fn reselect(&mut self) {
+    self.around = None;
+  }
+
+  /// Works out the rings around `eye` for `lod`, and the tiles in them: down
+  /// the quadtree from `roots`, into the triangles that reach within the last
+  /// ring (and [`KEEP_MARGIN`]) of it along the ground.
+  fn select<S: SurfaceSampler>(&mut self, eye: Vector3<f64>, roots: &[QuadNode], sampler: &S, lod: LodParams) {
     self.wanted.clear();
     self.keep.clear();
     let up = eye.normalize();
     let ground = Planet::RADIUS as f64 + sampler.elevation_for(up.cast(), 0.).0 as f64;
     let height = eye.norm() - ground;
-    if height > REACH {
+    self.rings = lod.rings(height.max(0.) as f32).map(|r| r.min(MOST_REACH as f32));
+    let reach = self.rings[RINGS - 1] as f64;
+    if height > reach {
       return;
     }
+    let keep = reach + KEEP_MARGIN;
     let mut stack: Vec<(u64, u8, [Vector3<f32>; 3])> =
       roots.iter().map(|r| (r.key, r.depth, r.corners)).collect();
     let mut found = HashMap::new();
@@ -288,7 +319,7 @@ impl GrassField {
       let middle = (a + b + c).normalize();
       let spread = [a, b, c].iter().map(|v| v.angle(&middle)).fold(0., f64::max);
       let distance = up.angle(&middle) * ground;
-      if distance - spread * ground > KEEP {
+      if distance - spread * ground > keep {
         continue;
       }
       if depth == DEPTH {
@@ -303,7 +334,7 @@ impl GrassField {
     }
     for (key, (corners, distance)) in found {
       self.keep.insert(key);
-      if distance < REACH {
+      if distance < reach {
         self.wanted.push(Wanted { key, corners: corners.map(Into::into), distance });
       }
     }
@@ -427,10 +458,15 @@ mod tests {
     let (sampler, roots) = land();
     let (lush, ..) = lushest_and_barest(&sampler);
     let ground = Planet::RADIUS as f64 + sampler.elevation_for(lush, 0.).0 as f64;
+    let lod = LodParams::default();
     let mut field = GrassField::new();
-    field.select(lush.cast::<f64>() * (ground + 1.7), &roots, &sampler);
-    // A disc of REACH m, in tiles of about 29 m².
-    let disc = std::f64::consts::PI * REACH * REACH / 29.;
+    field.select(lush.cast::<f64>() * (ground + 1.7), &roots, &sampler, lod);
+    // The land's rings, finest first, ending past where it's finest.
+    let reach = field.rings[RINGS - 1] as f64;
+    assert!(field.rings.windows(2).all(|w| w[0] < w[1]), "rings {:?}", field.rings);
+    assert!((60. ..=MOST_REACH).contains(&reach), "standing, grass reaches {reach} m");
+    // A disc of the last ring, in tiles of about 29 m².
+    let disc = std::f64::consts::PI * reach * reach / 29.;
     let n = field.wanted.len() as f64;
     assert!(n > 0.8 * disc && n < 1.5 * disc, "{n} tiles for a disc of {disc}");
     assert!(field.keep.len() >= field.wanted.len());
@@ -439,7 +475,12 @@ mod tests {
     assert_eq!(keys.len(), field.wanted.len(), "a tile twice");
     assert!(keys.iter().all(|k| (k >> 5) & 15 == DEPTH as u64 && k & KEY_BIT == 0));
 
-    field.select(lush.cast::<f64>() * (ground + REACH + 1.), &roots, &sampler);
-    assert!(field.wanted.is_empty(), "grass wanted from {REACH} m up");
+    // Higher up, the rings grow, as far as there's room for tiles.
+    field.select(lush.cast::<f64>() * (ground + 10.), &roots, &sampler, lod);
+    assert!(field.rings[0] as f64 > 1.5 * 13., "rings from 10 m up: {:?}", field.rings);
+    assert!(field.rings.iter().all(|r| *r as f64 <= MOST_REACH));
+
+    field.select(lush.cast::<f64>() * (ground + MOST_REACH + 1.), &roots, &sampler, lod);
+    assert!(field.wanted.is_empty(), "grass wanted from {} m up", MOST_REACH + 1.);
   }
 }

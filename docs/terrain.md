@@ -22,9 +22,8 @@ flowchart TD
     P --> T["Tilt: slope each plate by what its edges do"]
     P --> B["Boundaries: mountains, rifts, trenches<br/>from relative plate motion"]
     T --> H["Height"]
-    B --> R["OpenSimplex fBm varies belt height"] --> H
-    H --> E["Erosion carves branching gullies<br/>into the boundary relief"]
-    E --> C["Soft clamp, then × Strength (metres)"]
+    B --> R["Ridged noise for mountains,<br/>terraced billow noise for rifts"] --> H
+    H --> C["Soft clamp, then × Strength (metres)"]
     C --> Bio["Biome color, roughness, metallic"]
 ```
 
@@ -84,68 +83,64 @@ Sliding boundaries of any type get a fault scarp texture.
 
 Each feature has a smooth cross-section profile. **Boundary Size** sets how
 wide these belts are, and **Mountain Height** and **Rift Depth** scale them.
-Boundary features are then scaled by plain **OpenSimplex fBm** (the
-**Mountain Noise** panel): smooth octaves summed, with no ridging or folding.
-It only varies how tall or deep a belt is from place to place. The sharp ridges
-and gullies all come from the erosion filter in the next step, which carves
-them into this smooth relief, so the two never stack two kinds of ridges.
-**Contrast** (0 to 5, 4 by default) sets how much of a belt's height the noise
-decides. At 0, the lowest spots keep a quarter of the uplift, so a belt is one
+Boundary features are then shaped by the noise of the next step (the
+**Mountains & Rifts** panel): ridged mountains on the belts that rise, canyons
+in the rifts and trenches that sink. **Contrast** (0 to 5, 1.5 by default) sets
+how much of a belt's height the noise decides. At 0, the lowest spots keep a quarter of the uplift, so a belt is one
 long plateau. The higher it is, the more the belt breaks up into separate peaks
 with low passes between them. The average height stays the same above 1, and the
 passes level off at the belt's foot instead of turning into pits. Saves made
 before the setting existed load at 0.
 
-## 5. Erosion: gullies without simulation
+## 5. Mountains and canyons: ridged and billow noise
 
-Real mountains are cut by branching gullies separated by sharp ridges. Water
-simulation would make them, but it is slow and needs the whole map at once,
-while this terrain is evaluated one point at a time. So the gullies come from
-an *erosion filter* (after runevision's "fast and gorgeous erosion filter"):
-noise that only needs the height and slope at the point.
+Real mountains are long ridges with sharp crests, branching into smaller ones,
+over valleys that are smooth by comparison. Rift valleys and trenches are the
+other way round: flat floors cut by canyons, with walls that come down in steps.
+Both come from OpenSimplex noise, evaluated one point at a time, with no
+simulation.
 
-- **Stripes running downhill.** Space is split into cells, each with a random
-  pivot. Around each pivot, wave stripes run straight down the local slope,
-  and neighboring cells' stripes are blended. Crests become ridges, troughs
-  become gullies. The blend is renormalized so gullies keep their depth where
-  neighboring cells disagree.
-- **Fading keeps it clean.** Where the ground is flat (peaks, valley floors,
-  and each octave's own ridge crests and gully floors), stripes fade toward a
-  target instead: up at peaks, down at valley floors. Finer octaves therefore
-  don't scribble over existing ridges and gully floors, peaks stay sharp, and
-  valleys stay V-shaped. The fade builds up over the whole side of a gully. If
-  it's over too soon, finer gullies cut right through the ridges and the
-  branching is lost.
-- **Octaves that branch.** Each octave repeats this at half the size. The
-  slope that steers the next octave includes the sides of the gullies just
-  made, so finer gullies leave their parents at an angle, like tributaries.
-  That steering slope uses a constant steepness, which keeps the branches
-  straight instead of curling along their parents.
-- **A smooth base.** The filter follows the slope of the relief under it, so
-  that relief has to be broad and clean. Its own small bumps would only send
-  gullies in all directions. The detail is the filter's job.
-- **Only what the mesh can hold.** An octave fades out once its gullies are less
-  than 5 triangles across, and is gone at 2.5. From far away only the widest
-  gullies are left, with smooth sides, where they would turn into random lumps.
+- **Ridged multifractal for mountains** (after Musgrave). Each octave is
+  `(1 − |n|)²`: the noise's zero lines, where `|n|` is lowest, become crests.
+  Each octave is weighted by the one before it, so finer ridges grow along the
+  crests and high slopes, while valleys stay smooth, much as erosion leaves
+  them.
+- **Billow for canyons.** Each octave is `|n|`, lowest along the same kind of
+  zero lines: rifts and trenches are cut deepest there. A canyon's depth comes
+  down in **Rift Terraces** steps, each a flat tread and a steep wall (0 turns
+  them off).
+- **Sharpness.** `|n|` is a soft `√(n² + k²) − k`: the larger `k`, the rounder
+  the crests and canyon floors. Sharpness 1 makes knife edges, 0 rounded hills.
+- **Warp.** Both noises are looked up through one domain warp, a low-frequency
+  noise that pushes the lookup point sideways by up to about a ridge spacing
+  (**Warp** 1). Straight noise ridges then bend, curve and fork.
+- **Only what the mesh can hold.** An octave fades out once its cells are less
+  than 4 vertices of the mesh across, and is gone at 1.5. In between, it gives
+  way to its average, so a coarse patch has the height the finer ones average
+  to, and the ground doesn't jump as patches split. From far away only the
+  widest ridges are left, smooth, where they would turn into random lumps.
+- **Always the same range.** How high the sums run depends on the sharpness
+  and the octaves, so each terrain measures the 5th and 95th percentile of both
+  noises over 1,500 points when it's made, and maps them to 0 and 1. Contrast
+  means the same whatever the other settings.
 
-Gully depth follows the local boundary relief, so mountains, arcs and rift
-walls are carved while plate interiors stay smooth. **Strength** sets the depth,
-**Detail** how much finer octaves may cut into coarser ones, and **Gully Weight**
-how deep gullies are next to the peaks and valleys they connect. **Ridge** and
-**Crease Rounding** set how wide the smooth band along ridge crests and gully
-floors is.
+**Size** is the spacing of the largest ridges (4 km by default), **Details** the
+number of octaves (8, down to about 30 m) and **Persistence** how strongly each
+finer octave shows.
 
-The filter also keeps a **ridge map**: 1 on ridges, −1 in the creases where water
-would run. The creases branch like rivers, and get their own color (see
+The noise also gives a **ridge map**: 1 on mountain crests, −1 on canyon floors,
+0 elsewhere. Snow gathers on the crests and sand washes into the canyons (see
 [Surface](#8-surface-biomes-and-finish)).
 
-The filter needs the slope, so it differentiates the relief. That only works
-if the underlying noise is continuous. The mountain ridge noise is OpenSimplex,
-but not the `noise` crate's: that version adds up only the corners of the
-lattice cell containing the point. Its kernel also reaches lattice points in
-neighboring cells, so values jump at cell boundaries, and differentiating turns
-the jumps into abrupt gully turns. Moksha's own OpenSimplex sums all 26 lattice
+It is OpenSimplex, but not the `noise` crate's: that version adds up only the
+corners of the lattice cell containing the point. Its kernel also reaches
+lattice points in neighboring cells, so values jump at cell boundaries, which
+shows as steps in the ground. Moksha's own OpenSimplex sums all 26 lattice
 points the kernel can reach, so it's continuous everywhere.
+
+Saves from before this noise, which had an erosion filter instead, load with
+their erosion settings ignored. If their mountain noise and contrast were the
+defaults of the time (smooth hills for the filter to carve), they get today's.
 
 ## 6. Tilt: coastlines inside plates
 
@@ -170,37 +165,35 @@ effect; at 0, plates are flat.
 
 ### Mountain defaults
 
-The mountains are smooth and stand in 300 m cells, and the erosion filter cuts
-them: gullies about 130 m apart that branch down to 4 m, a few on each side of a
-mountain. For rock to show, the mountains themselves have to be steep. With
-broad, low ones, the gullies only look like scratches. Measured on the default
-planet (`relief` tests in `planet.rs`; slopes on a 40 m baseline inside belts):
+Long ridges about 1.4 km apart stand across the belts, with smaller ones
+branching off their crests down to about 30 m. A lower persistence keeps the
+slopes between them clean: at 0.5 the finer octaves crumple the whole
+mountainside. Measured on the default planet (`relief` tests in `planet.rs`;
+slopes on a 60 m baseline inside belts):
 
 | | Default |
 |---|---|
-| Mountain noise | plain fBm, 300 m, 3 octaves, persistence 0.2, contrast 4 |
+| Mountain noise | ridged, 4 km, 8 octaves, persistence 0.4, contrast 1.5 |
+| Sharpness, Warp, Rift Terraces | 0.8, 0.5, 4 |
 | Boundary Size, Mountain Height | 0.16, 0.5 |
-| Erosion strength, gully size, octaves | 0.45, 130 m, 6 |
-| Gully Weight, Ridge / Crease Rounding | 0.5, 0.1 / 0 |
-| Ridge slope, median / 90th percentile | 12° / 28° |
-| Ridges per km across a belt | 5.2 |
-| Highest 1 % of land | above 82 % of Strength |
-| Lowland ground steeper than 35° | 0.5 % |
-
-The filter takes the slope from both sides of a point, and counts hollows as
-valleys and crests as peaks, wherever they are. That keeps crests sharp and
-clean, and lets snow follow them.
+| Ridge slope, median / 90th percentile | 11° / 34° |
+| Ridges per km across a belt | 0.7 |
+| Highest 1 % of land | above 83 % of Strength |
+| Lowland ground steeper than 35° | 0.3 % |
 
 Mountain Height is well below 1 because the height limit of the next step
 flattens what comes close to it, and peaks turned into plateaus. The lowlands
-barely change: erosion and ridges only act inside the boundary belts, so plains,
+barely change: the ridges only grow inside the boundary belts, so plains,
 coasts and plate interiors stay walkable.
+
+The noise is cheap next to the erosion filter it replaced: a land patch takes
+about 290 µs to build, against 630 µs before (`leaf_build_breakdown`).
 
 To see what a setting does without starting the game, draw the mountains from
 above (`VIEWS` takes pairs of metres per pixel and per triangle):
 
 ```sh
-OUT=/tmp TERRAIN='{"tectonics":{"erosion":{"strength":0.8}}}' VIEWS='4,4 14,82' \
+OUT=/tmp TERRAIN='{"tectonics":{"sharpness":1.0,"warp":0.8}}' VIEWS='4,4 14,82' \
   cargo test --release draw_relief -- --ignored
 ```
 
@@ -287,13 +280,11 @@ Where two biomes are about as near, they blend (**Blend**), so there are no hard
 borders for coarse triangles to break up.
 
 It gets colder uphill, so a mountain by the equator has forest, then rock, then
-snow on top. A ridge counts as higher than it is and a gully as lower: wind packs snow along
-the ridges and it slides off into the gullies. Snow also lies on beaches.
+snow on top. A crest counts as higher than it is and a canyon floor as lower: wind packs snow
+along the ridges and it slides off into the canyons. Snow also lies on beaches.
 
-The steepness is that of the triangles you see. The erosion filter knows the
-slope of the relief it starts from, but not of what it makes: its octaves cut
-into each other, and estimating that from the filter's own gradients found fewer
-than half of the cliffs. Coarse triangles cut corners, so from afar a cliff
+The steepness is that of the triangles you see, not of the noise: what the
+mesh can't hold shouldn't make a cliff. Coarse triangles cut corners, so from afar a cliff
 counts as one at a lower angle (about 23° for 52 m triangles). That way the
 share of cliff stays about the same at any distance.
 
@@ -348,7 +339,7 @@ Each layer covers the range of scales the layer above it can't:
 
 | Layer | Scales | Carries |
 |---|---|---|
-| Land mesh | 6 km → 10 cm | Plates, mountains, erosion gullies |
+| Land mesh | 6 km → 10 cm | Plates, mountains, ridges and canyons |
 | Albedo texture | 240 m → 5 m | Patchy soil and vegetation (640 m tile, 5 m texels) |
 | Land normal map | 10 m → 4 cm | Clods, stones, ruts the mesh can't hold |
 | Land roughness | < 4 cm | Grain, grass blades: matte |
@@ -483,8 +474,8 @@ These remain judgement calls:
   tile).
 - **Where the beach ends** (4 %), where rock replaces tundra (20 %), and how much
   colder peaks are (45 °C).
-- **The mountain targets**: ridge slopes of about 10° and up at 40 m, ridge
-  spacing of 200–300 m, and the ridge and erosion settings that reach them.
+- **The mountain targets**: ridge slopes of about 10° and up at 60 m, long
+  ridges a kilometre or two apart, and the ridge settings that reach them.
 - **Seabed depth stop** (−25 %): the best linear stand-in for exponential
   absorption between 3 m and fully dark.
 

@@ -109,6 +109,19 @@ impl LodParams {
   }
 }
 
+impl LodParams {
+  /// How far (m) each of the `N` finest levels reaches around a point `height`
+  /// m up, finest first: where the land's patches give way to the next
+  /// coarser level. Grass follows these rings (see `planet::grass`).
+  pub fn rings<const N: usize>(self, height: f32) -> [f32; N] {
+    let eye = LodEye::new(self, Vector3::zeros(), height);
+    std::array::from_fn(|i| {
+      let depth = (self.finest as usize).saturating_sub(i + 1);
+      eye.split[depth] + patch_radius(depth as u8)
+    })
+  }
+}
+
 /// See [`LodParams::outlook`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LodOutlook {

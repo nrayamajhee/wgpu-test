@@ -692,6 +692,12 @@ impl Renderer {
     self.grass.borrow_mut().set_frame(center, rotation);
   }
 
+  /// Where the rings of the land's detail around the eye end (m), finest
+  /// first: grass thins over them (see [`grass::Grass::set_rings`]).
+  pub fn set_grass_rings(&self, rings: [f32; 4]) {
+    self.grass.borrow_mut().set_rings(rings);
+  }
+
   /// The ground under the player, for the light it reflects onto things there.
   pub fn set_nearby_ground(&mut self, ground: Option<NearbyGround>) {
     self.nearby_ground = ground;

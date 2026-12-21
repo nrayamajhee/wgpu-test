@@ -373,11 +373,13 @@ impl Default for Biomes {
 ///    `boundary_width`). The mask decides *where* ridges, rifts, trenches, and
 ///    mid-ocean ridges form. Each plate also tilts from edge to edge by
 ///    boundary type (`tilt`, see [`TerrainSampler::edge_offset`]).
-/// 2. **Boundary noise** — plain OpenSimplex fBm applied only inside that mask,
-///    rendering bumps (convergent mountains, arcs, mid-ocean ridges) and holes
-///    (rifts, trenches) (`ridge`, `mountain_height`, `rift_depth`), relative to
-///    the planet's displacement strength. Ridges and gullies are carved by the
-///    erosion filter, not by this noise.
+/// 2. **Boundary noise** — OpenSimplex noise applied only inside that mask,
+///    relative to the planet's displacement strength (`ridge`,
+///    `mountain_height`, `rift_depth`): ridged multifractal noise for the
+///    mountains (convergent belts, arcs, mid-ocean ridges), billow noise for
+///    the canyons cut into rifts and trenches, whose walls step down in
+///    terraces. Both are bent by one domain warp, so ridges and canyons curve and
+///    fork. See [`Ridges`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TectonicParams {
@@ -399,9 +401,9 @@ pub struct TectonicParams {
   /// quiet or separating ones, so coastlines form inside plates.
   pub tilt: f32,
 
-  // --- Tier 2: Boundary noise (OpenSimplex fBm inside the boundary mask) ---
-  /// Boundary noise (`Seed`, `Size`, `Details`, `Persistence`); named `ridge`
-  /// for save compatibility, though it's plain fBm now.
+  // --- Tier 2: Boundary noise (OpenSimplex inside the boundary mask) ---
+  /// Mountain and canyon noise (`Seed`, `Size` = the spacing of the largest
+  /// ridges, `Details`, `Persistence`, `Lacunarity`).
   pub ridge: NoiseParams,
   /// How much the boundary noise shapes the belts (`0.0` keeps a quarter of
   /// the uplift where the noise is lowest .. `1.0` lets it drop almost to the
@@ -413,64 +415,31 @@ pub struct TectonicParams {
   pub mountain_height: f32,
   /// Divergent rift valley and subduction trench hole depth (`0.0..=1.0`).
   pub rift_depth: f32,
-
-  // --- Erosion (gullies and ridges carved into the boundary relief) ---
-  /// Erosion filter carving branching gullies into mountains, arcs, and rifts.
-  pub erosion: ErosionParams,
-}
-
-/// Erosion filter settings: branching gullies and sharp ridges carved into the
-/// boundary relief (mountains, arcs, ridges, rifts, trenches) without simulating
-/// water. See [`ErosionFilter`] for how it works.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ErosionParams {
-  /// Carves gullies when `true`; leaves the boundary relief untouched when `false`.
-  pub enabled: bool,
-  /// Gully pattern: `Seed`, `Size` (largest gully spacing), `Details` (octaves of
-  /// ever finer branching gullies), `Persistence` (depth kept per octave), and
-  /// `Lacunarity` (spacing shrink per octave).
-  pub noise: NoiseParams,
-  /// Gully depth as a fraction of the local relief (`0.0` none .. `1.0` as deep
-  /// as the mountain is high).
-  pub strength: f32,
-  /// How much finer octaves may carve into coarser gullies' ridges and valley
-  /// floors (`0.5` crisp, sparse branching .. `3.0` busy, intricate).
-  pub detail: f32,
-  /// Depth of the gullies relative to the peaks and valleys they run between
-  /// (`0.0` sharpens peaks and valleys only .. `1.0` as deep as those are high).
-  pub gully_weight: f32,
-  /// Width of the smooth band along ridge crests (`0.0` knife-edge .. `1.0` rounded).
-  pub ridge_rounding: f32,
-  /// Width of the smooth band along gully floors (`0.0` V-shaped .. `1.0` rounded).
-  pub crease_rounding: f32,
-}
-
-impl Default for ErosionParams {
-  fn default() -> Self {
-    Self {
-      enabled: true,
-      // ~130 m gullies, a few down each side of a mountain, branching to ~4 m: wide
-      // enough for the 13 m triangles seen from 1 km up.
-      noise: NoiseParams {
-        seed: 5,
-        size: 2.0,
-        details: 6,
-        persistence: 0.5,
-        lacunarity: 2.0,
-      },
-      strength: 0.45,
-      detail: 1.5,
-      gully_weight: 0.5,
-      ridge_rounding: 0.1,
-      crease_rounding: 0.0,
-    }
-  }
+  /// How sharp mountain crests and canyon floors are (`0.0` rounded ..
+  /// `1.0` knife-edged).
+  pub sharpness: f32,
+  /// How far ridges and canyons are bent, so they curve and fork (`0.0`
+  /// straight noise .. `1.0` about a ridge spacing).
+  pub warp: f32,
+  /// Steps the walls of rifts and trenches come down in (`0` smooth ..
+  /// [`Self::MAX_TERRACES`]).
+  pub terraces: u32,
 }
 
 impl TectonicParams {
   /// Most that [`Self::ridge_contrast`] can be.
   pub const MAX_CONTRAST: f32 = 5.0;
+  /// Most that [`Self::terraces`] can be.
+  pub const MAX_TERRACES: u32 = 8;
+  /// Ridges about 4 km apart (cells of 6 / 96 radians), branching down to
+  /// about 30 m in 8 details.
+  const RIDGES: NoiseParams = NoiseParams { seed: 1, size: 6.0, details: 8, persistence: 0.4, lacunarity: 2.0 };
+  const CONTRAST: f32 = 1.5;
+  /// The mountain noise and contrast before the erosion filter gave way to
+  /// ridged noise: smooth hills for it to carve.
+  const ERODED_RIDGES: NoiseParams = NoiseParams { seed: 1, size: 4.5, details: 3, persistence: 0.2, lacunarity: 2.0 };
+  const ERODED_CONTRAST: f32 = 4.0;
+
   /// Tangent warp amplitude at `edge_twist = 1`.
   const MAX_WARP: f32 = 0.5;
   /// Bend width as a fraction of the mean plate spacing.
@@ -501,20 +470,14 @@ impl Default for TectonicParams {
       tilt: 0.5,
       boundary_width: 0.16,
 
-      // Smooth mountains in ~300 m cells, steep enough for rock to show: the
-      // erosion filter needs clean slopes to follow, and adds the detail itself.
-      ridge: NoiseParams {
-        seed: 1,
-        size: 4.5,
-        details: 3,
-        persistence: 0.2,
-        lacunarity: 2.0,
-      },
-      ridge_contrast: 4.0,
+      ridge: Self::RIDGES,
+      ridge_contrast: Self::CONTRAST,
       // Low enough that peaks stay clear of the height limit, which flattens them.
       mountain_height: 0.5,
       rift_depth: 0.4,
-      erosion: ErosionParams::default(),
+      sharpness: 0.8,
+      warp: 0.5,
+      terraces: 4,
     }
   }
 }
@@ -614,7 +577,7 @@ pub struct TerrainParams {
   /// How far the borders wander (`0.0` not at all .. `1.0` about half their own
   /// elevation up or down, and as far as 6 °C or 400 mm of rain go).
   pub border_strength: f32,
-  /// How much sand and gravel lies in the gullies (`0.0` none .. `1.0` covers their floors).
+  /// How much sand and gravel lies on canyon floors (`0.0` none .. `1.0` covers their floors).
   pub drainage: f32,
   /// Width (% of Strength) of the blend between two kinds of land up a slope, at
   /// the [`Climate`]'s default cooling. The beach ends within this far below
@@ -674,6 +637,8 @@ impl TerrainParams {
   ///   becomes the Single mode at 0, the default now. It looks the same.
   /// - **Biomes by elevation alone** (with a `green`, or a `palette` of six
   ///   elevation stops): see [`Biomes::migrate`].
+  /// - **Eroded mountains** (with `erosion` settings): the mountain noise and
+  ///   contrast, if they were the defaults then, become the defaults now.
   pub fn migrate(&mut self, raw: &serde_json::Value) {
     self.biomes.migrate(raw);
     if self.metallic_layered && self.biomes.finishes().all(|(_, finish)| finish.metallic == 0.0) {
@@ -682,6 +647,17 @@ impl TerrainParams {
     }
     let tectonics = raw.get("tectonics");
     let number = |key: &str| tectonics.and_then(|t| t.get(key)).and_then(serde_json::Value::as_f64);
+    if tectonics.is_some_and(|t| t.get("erosion").is_some()) {
+      // Its smooth hills, made for the erosion filter to carve, would make few,
+      // broad ridges.
+      let t = &mut self.tectonics;
+      if t.ridge == TectonicParams::ERODED_RIDGES {
+        t.ridge = TectonicParams::RIDGES;
+      }
+      if t.ridge_contrast == TectonicParams::ERODED_CONTRAST {
+        t.ridge_contrast = TectonicParams::CONTRAST;
+      }
+    }
     if raw.get("displacement_amp").is_none() {
       if let (Some(mountain_m), Some(rift_m)) = (number("mountain_height"), number("rift_depth")) {
         if mountain_m > 2.0 || rift_m > 2.0 {
@@ -1205,11 +1181,10 @@ impl ContinuousOpenSimplex {
 }
 
 /// Plain OpenSimplex fBm (octaves summed, no ridging) normalized into
-/// `[0.0, 1.0]`: the smooth base relief of the boundary belts. Ridges and
-/// gullies come only from the [`ErosionFilter`] carved into it.
+/// `[0.0, 1.0]`.
 ///
-/// Uses [`ContinuousOpenSimplex`]: the erosion filter differentiates this
-/// field, so any jump in it would become an abrupt gully direction change.
+/// Uses [`ContinuousOpenSimplex`]: the `noise` crate's OpenSimplex jumps,
+/// which shows as steps in the ground.
 pub(super) struct SimplexFbm {
   octaves: Vec<ContinuousOpenSimplex>,
   base_freq: f64,
@@ -1271,7 +1246,7 @@ fn tangent_frame(dir: Vector3<f32>) -> (Vector3<f32>, Vector3<f32>) {
   (t1, dir.cross(&t1))
 }
 
-/// Integer lattice hash (`x`, `y`, `z`, `seed`) for erosion cell pivots.
+/// Integer lattice hash (`x`, `y`, `z`, `seed`), for the noise's gradients.
 #[inline]
 fn hash_cell(x: i32, y: i32, z: i32, seed: u32) -> u32 {
   let mut h = seed.wrapping_mul(0x9E37_79B9)
@@ -1286,235 +1261,194 @@ fn hash_cell(x: i32, y: i32, z: i32, seed: u32) -> u32 {
   h
 }
 
-/// `1 − (1 − t)²` on `t ∈ [0, 1]`: rises from `0` with a finite slope (unlike `√t`),
-/// so masks built from it fade without creases at peaks and valley floors.
-#[inline]
-fn ease_out(t: f32) -> f32 {
-  let v = 1.0 - t.clamp(0.0, 1.0);
-  1.0 - v * v
+/// Mountains and canyons inside the plate boundaries: OpenSimplex noise of
+/// two kinds, bent by one domain warp so ridges and canyons curve and fork.
+///
+/// - **Mountains: ridged multifractal** (Musgrave). Each octave is
+///   `(1 − |n|)²`, so the noise's zero lines become crests, and is weighted
+///   by the octave above it: crests and peaks get fine detail, valleys stay
+///   smooth, much as erosion leaves them. `|n|` is a soft `|·|` (`√(n² + k²) − k`),
+///   which rounds the crests by [`TectonicParams::sharpness`].
+/// - **Canyons: billow.** Each octave is the soft `|n|`, which is lowest along
+///   the zero lines: rifts and trenches are cut deepest there, and their walls
+///   step down in [`TectonicParams::terraces`].
+///
+/// Octaves finer than the mesh sampling them give way to their average, so a
+/// coarse patch has the height the finer ones average to.
+struct Ridges {
+  mountains: Vec<ContinuousOpenSimplex>,
+  canyons: Vec<ContinuousOpenSimplex>,
+  /// Cells per radian of the first octave.
+  freq: f64,
+  persistence: f64,
+  lacunarity: f64,
+  /// `k` of the soft `|·|`, and what it makes of `|1|`.
+  soft: f64,
+  soft_one: f64,
+  warp: WarpField,
+  terraces: u32,
+  /// What an octave too fine for the mesh adds on average, before weighting:
+  /// of the mountains and of the canyons.
+  means: [f64; 2],
+  /// Usual extremes (5th and 95th percentile) of the mountains' and the
+  /// canyons' sums, mapped to `0..1`.
+  spans: [(f64, f64); 2],
 }
 
-/// `1 − (1 − t)^p`: raises a mask (`p > 1`) or thins it (`p < 1`).
-#[inline]
-fn pow_inv(t: f32, p: f32) -> f32 {
-  1.0 - (1.0 - t.clamp(0.0, 1.0)).powf(p)
-}
-
-/// One gully octave: lattice frequency (cells per unit-sphere radian), height
-/// weight, and hash seed.
-struct ErosionOctave {
-  freq: f32,
-  weight: f32,
-  seed: u32,
-}
-
-/// What [`ErosionFilter::gullies`] finds at a point.
-struct Gullies {
-  /// Height in `[-1, 1]`.
+/// What [`TerrainSampler::landform`] finds at a point.
+struct Landform {
+  /// Height in `[-1, 1]` (before the soft clamp).
   height: f32,
-  /// The ridge map: `1` on ridges, `-1` in the creases that water would run
-  /// down, `0` on the sides between.
+  /// The ridge map: `1` on mountain crests, `-1` on canyon floors, `0`
+  /// elsewhere.
   ridge: f32,
 }
 
-/// Procedural erosion filter (after runevision's "fast and gorgeous erosion
-/// filter"): branching gullies and sharp ridges carved into a height field
-/// from its slope alone, so every point is evaluated independently.
-///
-/// - **Directional stripes.** Each octave scatters one pivot per lattice cell
-///   and draws cosine stripes running downhill through it; neighbouring cells'
-///   stripes are blended by a compact kernel. The blended `(cos, sin)` pair is
-///   normalized so gullies keep full depth where neighbouring cells disagree.
-/// - **Stacked fading.** A fade target (`-1` valley .. `+1` peak) and a mask
-///   (`0` flat .. `1` steep) carry through the octaves. Each octave blends its
-///   stripes toward the target where the mask is low, then marks its own crests
-///   and troughs in both, so finer gullies branch off coarser ones instead of
-///   scribbling over their ridges and valley floors.
-/// - **Straight gullies.** The slope that steers the next octave uses a
-///   constant magnitude for the base slope and each gully side (the sign of the
-///   stripe's sine), so child gullies leave their parents at a clean angle.
-struct ErosionFilter {
-  octaves: Vec<ErosionOctave>,
-  /// Gully depth as a fraction of the local relief.
-  strength: f32,
-  /// Mask carry-over exponent between octaves.
-  detail: f32,
-  gully_weight: f32,
-  ridge_rounding: f32,
-  crease_rounding: f32,
-  /// Finite-difference step (radians) for the input slope: a quarter of the
-  /// coarsest gully cell, so the slope sees the mountain, not its texture.
-  slope_step: f32,
-}
+impl Ridges {
+  /// Each mountain octave's weight on the next, as the signal grows.
+  const GAIN: f64 = 2.0;
+  /// Points over the sphere that [`Self::means`] and [`Self::spans`] are
+  /// measured on.
+  const SAMPLES: usize = 1500;
+  /// Vertices across an octave's cell below which it fades out, and at which
+  /// it's whole.
+  const FADE: (f64, f64) = (1.5, 4.0);
+  /// Share of a terrace step taken by the wall between treads.
+  const TERRACE_WALL: f32 = 0.35;
 
-impl ErosionFilter {
-  /// Maximum pivot offset from its cell center (per axis).
-  const JITTER: f32 = 0.2;
-  /// Squared kernel radius: covers every pivot that can reach a point from
-  /// the surrounding `3 × 3 × 3` cells and nothing beyond (`2 − 0.5 − JITTER`).
-  const KERNEL_R2: f32 = 1.3 * 1.3;
-  /// Slope each gully side adds to the next octave's steering slope, relative
-  /// to the base slope's `1` (`1` turns child gullies ~45° off their parents).
-  const GULLY_SLOPE: f32 = 1.0;
-  /// How soon gullies reach full depth away from peaks, ridges and creases.
-  const ONSET: f32 = 1.25;
-  /// Rounding of the base relief's own peaks and valleys.
-  const PEAK_ROUNDING: f32 = 0.1;
-  /// Gullies fade out between these numbers of mesh vertices across: fewer
-  /// can't hold their shape, and would show as random lumps.
-  const VERTICES: (f32, f32) = (2.5, 5.0);
-  /// The same for the ridge map, whose creases are a small part of a gully's
-  /// width, and would show as rows of dots.
-  const RIDGE_VERTICES: (f32, f32) = (12.0, 40.0);
-
-  /// The fade mask for a slope of `x` (`0` flat .. `1` steepest), eased in over
-  /// `rounding`. It has to build up over the whole side of a gully: if it's full
-  /// right beside the crest, finer gullies cut through the ridge, and the mask's
-  /// own edge shows as a step.
-  fn fade_mask(x: f32, rounding: f32) -> f32 {
-    let (x, width) = (x * Self::ONSET, (rounding * Self::ONSET).max(1e-4));
-    ease_out(if x < width { x * x / (2.0 * width) } else { x - 0.5 * width })
+  fn new(t: &TectonicParams) -> Self {
+    let p = &t.ridge;
+    let count = p.details.clamp(1, NoiseParams::MAX_DETAILS);
+    let seeds = |base: u32| (0..count).map(|i| ContinuousOpenSimplex::new(base.wrapping_add(i as u32 * 1013))).collect();
+    let size = p.size.max(1.0);
+    let soft = 0.25 * (1.0 - t.sharpness.clamp(0.0, 1.0) as f64).powi(2);
+    Self {
+      mountains: seeds(p.seed),
+      canyons: seeds(p.seed.wrapping_add(50_021)),
+      freq: SPHERE_NOISE_SPAN / size,
+      persistence: p.persistence.clamp(0.0, 1.0),
+      lacunarity: p.clamped_lacunarity(),
+      soft,
+      soft_one: (1.0 + soft * soft).sqrt() - soft,
+      // Bends a few ridge spacings long, up to about one spacing deep.
+      warp: WarpField::new(p.seed.wrapping_add(7), 4.0 * size, (t.warp.clamp(0.0, 1.0) as f64 * size / SPHERE_NOISE_SPAN) as f32),
+      terraces: t.terraces.min(TectonicParams::MAX_TERRACES),
+      means: [0.5, 0.25],
+      spans: [(0.0, 1.0); 2],
+    }
+    .measured()
   }
 
-  fn from_params(p: &ErosionParams) -> Option<Self> {
-    if !p.enabled || p.strength <= 0.0 {
-      return None;
-    }
-    let n = &p.noise;
-    let count = n.details.clamp(1, NoiseParams::MAX_DETAILS);
-    let base_freq = (SPHERE_NOISE_SPAN / n.size.max(1.0)) as f32;
-    let lacunarity = n.clamped_lacunarity() as f32;
-    let persistence = n.persistence.clamp(0.0, 1.0) as f32;
-    let mut octaves = Vec::with_capacity(count);
-    let (mut freq, mut weight, mut total) = (base_freq, 1.0_f32, 0.0_f32);
-    for i in 0..count {
-      octaves.push(ErosionOctave {
-        freq,
-        weight,
-        seed: n.seed.wrapping_add((i as u32).wrapping_mul(1013)),
-      });
-      total += weight;
-      freq *= lacunarity;
-      weight *= persistence;
-    }
-    for octave in &mut octaves {
-      octave.weight /= total;
-    }
-    Some(Self {
-      octaves,
-      strength: p.strength.clamp(0.0, 1.0),
-      detail: p.detail.clamp(0.1, 8.0),
-      gully_weight: p.gully_weight.clamp(0.0, 1.0),
-      ridge_rounding: p.ridge_rounding.clamp(0.0, 1.0),
-      crease_rounding: p.crease_rounding.clamp(0.0, 1.0),
-      slope_step: 0.25 / base_freq,
-    })
-  }
-
-  /// Blended stripe `(cos, sin)` at lattice point `q`, stripes running across
-  /// unit tangent `across` (phase advances one cycle per cell along it).
-  fn stripes(q: Vector3<f32>, across: Vector3<f32>, seed: u32) -> (f32, f32) {
-    let (bx, by, bz) = (q.x.round() as i32, q.y.round() as i32, q.z.round() as i32);
-    let (mut c, mut s, mut w_sum) = (0.0_f32, 0.0_f32, 0.0_f32);
-    for dz in -1..=1 {
-      for dy in -1..=1 {
-        for dx in -1..=1 {
-          let (x, y, z) = (bx + dx, by + dy, bz + dz);
-          let h = hash_cell(x, y, z, seed);
-          let jitter = |bits: u32| ((bits & 0x3FF) as f32 / 1023.0 - 0.5) * 2.0 * Self::JITTER;
-          let pivot = Vector3::new(
-            x as f32 + jitter(h),
-            y as f32 + jitter(h >> 10),
-            z as f32 + jitter(h >> 20),
-          );
-          let off = q - pivot;
-          let d2 = off.norm_squared();
-          if d2 >= Self::KERNEL_R2 {
-            continue;
-          }
-          let t = 1.0 - d2 / Self::KERNEL_R2;
-          let w = t * t * t;
-          let (sin, cos) = (std::f32::consts::TAU * off.dot(&across)).sin_cos();
-          c += w * cos;
-          s += w * sin;
-          w_sum += w;
-        }
-      }
-    }
-    if w_sum <= 1e-12 {
-      return (1.0, 0.0);
-    }
-    let (c, s) = (c / w_sum, s / w_sum);
-    // Normalize the pair so misaligned neighbours do not wash gullies out; below
-    // half length (closed loops of ridges and creases) only double it, to avoid spikes.
-    let len = (c * c + s * s).sqrt();
-    let k = if len > 1e-6 { (2.0_f32).min(1.0 / len) } else { 2.0 };
-    (c * k, s * k)
-  }
-
-  /// Gullies at `dir` from the uneroded `slope` (tangent gradient, uphill),
-  /// `altitude` (`-1` foot .. `+1` top of the relief), and
-  /// `steepness` (`~1` on a typical flank), for a mesh with `spacing` (radians)
-  /// between vertices. `t1` is a fallback stripe axis on flats.
-  fn gullies(
-    &self,
-    dir: Vector3<f32>,
-    t1: Vector3<f32>,
-    slope: Vector3<f32>,
-    altitude: f32,
-    steepness: f32,
-    spacing: f32,
-  ) -> Gullies {
-    let (mut target, mut mask) = (altitude, Self::fade_mask(steepness, Self::PEAK_ROUNDING));
-    // The ridge map fades the same way, but with full, sharp gullies.
-    let (mut ridge, mut ridge_mask) = (altitude, Self::fade_mask(steepness, 0.0));
-    let slope_len = slope.norm();
-    // Straight gullies: steer by the slope's direction only.
-    let mut steer = if slope_len > 1e-9 {
-      slope / slope_len
-    } else {
-      Vector3::zeros()
+  /// With [`Self::means`] and [`Self::spans`] measured: they change with the
+  /// sharpness and the octaves, so both noises stay `0..1` whatever those are.
+  fn measured(mut self) -> Self {
+    let points: Vec<[f64; 3]> = (0..Self::SAMPLES)
+      .map(|k| {
+        // A Fibonacci sphere.
+        let y = 1.0 - 2.0 * (k as f64 + 0.5) / Self::SAMPLES as f64;
+        let (r, turn) = ((1.0 - y * y).sqrt(), k as f64 * 2.399_963);
+        [r * turn.cos(), y, r * turn.sin()]
+      })
+      .collect();
+    let first = |octaves: &[ContinuousOpenSimplex], p: &[f64; 3]| octaves[0].get(p.map(|c| c * self.freq));
+    let mean = |v: Vec<f64>| v.iter().sum::<f64>() / v.len() as f64;
+    self.means = [
+      mean(points.iter().map(|p| (1.0 - self.soft_abs(first(&self.mountains, p))).powi(2)).collect()),
+      mean(points.iter().map(|p| self.soft_abs(first(&self.canyons, p))).collect()),
+    ];
+    let span = |mut v: Vec<f64>| {
+      v.sort_by(f64::total_cmp);
+      let (low, high) = (v[v.len() / 20], v[v.len() * 19 / 20]);
+      (low, high.max(low + 1e-6))
     };
-    let mut height = 0.0;
-    let mut weight_left = 1.0;
-    // How well the mesh holds the widest creases.
-    let mut creases = 0.0;
-    for (i, octave) in self.octaves.iter().enumerate() {
-      let vertices = 1.0 / (octave.freq * spacing.max(1e-9));
-      let shows = |(none, all): (f32, f32)| smooth_step((vertices - none) / (all - none));
-      let (visible, crease_visible) = (shows(Self::VERTICES), shows(Self::RIDGE_VERTICES));
-      if visible <= 0.0 {
-        break;
-      }
-      if i == 0 {
-        creases = crease_visible;
-      }
-      let across = dir.cross(&steer);
-      let across_len = across.norm();
-      let across = if across_len > 1e-6 {
-        across / across_len
-      } else {
-        t1
-      };
-      let (cos, sin) = Self::stripes(dir * octave.freq, across, octave.seed);
-      target += (cos * self.gully_weight - target) * mask * visible;
-      height += octave.weight * target;
-      weight_left -= octave.weight;
+    self.spans = [
+      span(points.iter().map(|p| self.mountain_sum(*p, 0.0).0).collect()),
+      span(points.iter().map(|p| self.canyon_sum(*p, 0.0).0).collect()),
+    ];
+    self
+  }
 
-      // Mark this octave's crests and troughs (where its own slope vanishes) so
-      // finer octaves fade toward them instead of carving across them.
-      let rounding = self.crease_rounding + (self.ridge_rounding - self.crease_rounding) * (cos * 0.5 + 0.5);
-      mask = pow_inv(mask, self.detail) * Self::fade_mask(sin.abs(), rounding);
+  /// Soft `|n|`, `0` at `0` and `1` at `±1`.
+  fn soft_abs(&self, n: f64) -> f64 {
+    ((n * n + self.soft * self.soft).sqrt() - self.soft) / self.soft_one
+  }
 
-      ridge += (cos - ridge) * ridge_mask * crease_visible;
-      let finer = pow_inv(ridge_mask, self.detail) * Self::fade_mask(sin.abs(), 0.0);
-      ridge_mask += (finer - ridge_mask) * crease_visible;
-      // Uphill side of the stripe: `d cos / d across = -sin`.
-      steer -= across * (Self::GULLY_SLOPE * sin.signum());
+  /// Share (`0` faded out .. `1` whole) of octave `i`, for a mesh with
+  /// `spacing` (radians) between vertices.
+  fn fade(&self, i: usize, spacing: f32) -> f64 {
+    if spacing <= 0.0 {
+      return 1.0;
     }
-    // Octaves too fine to show leave the level they would have carved around.
-    height += weight_left * target;
-    Gullies { height, ridge: ridge * (1.0 - ridge_mask) * creases }
+    let cell = 1.0 / (self.freq * self.lacunarity.powi(i as i32));
+    smooth_step(((cell / spacing as f64 - Self::FADE.0) / (Self::FADE.1 - Self::FADE.0)) as f32) as f64
+  }
+
+  /// Sums `octaves` at `p`: each octave's `signal` of the noise, faded towards
+  /// `mean` past the mesh's detail, then weighted by `weight` of what came
+  /// before. Returns the sum in `0..1` and the first octave's signal.
+  fn sum(
+    &self,
+    octaves: &[ContinuousOpenSimplex],
+    p: [f64; 3],
+    spacing: f32,
+    mean: f64,
+    signal: impl Fn(f64) -> f64,
+    weight: impl Fn(f64) -> f64,
+  ) -> (f64, f64) {
+    let (mut freq, mut amp, mut sum, mut norm, mut carry, mut first) = (self.freq, 1.0, 0.0, 0.0, 1.0, 0.0);
+    for (i, noise) in octaves.iter().enumerate() {
+      let share = self.fade(i, spacing);
+      let s = if share > 0.0 { signal(noise.get(p.map(|c| c * freq))) } else { mean };
+      let s = (mean + (s - mean) * share) * carry;
+      if i == 0 {
+        first = s;
+      }
+      sum += s * amp;
+      norm += amp;
+      carry = weight(s);
+      freq *= self.lacunarity;
+      amp *= self.persistence;
+    }
+    (sum / norm, first)
+  }
+
+  /// The ridged sum at `p` (see [`Self::sum`]).
+  fn mountain_sum(&self, p: [f64; 3], spacing: f32) -> (f64, f64) {
+    let ridged = |n: f64| (1.0 - self.soft_abs(n)).powi(2);
+    self.sum(&self.mountains, p, spacing, self.means[0], ridged, |s| (s * Self::GAIN).clamp(0.0, 1.0))
+  }
+
+  /// The billowed sum at `p` (see [`Self::sum`]).
+  fn canyon_sum(&self, p: [f64; 3], spacing: f32) -> (f64, f64) {
+    self.sum(&self.canyons, p, spacing, self.means[1], |n| self.soft_abs(n), |_| 1.0)
+  }
+
+  /// The mountains at `p` (a warped direction): `0..1` across their usual
+  /// range, and how much of a crest this is (`0..1`).
+  fn mountains(&self, p: [f64; 3], spacing: f32) -> (f32, f32) {
+    let (m, first) = self.mountain_sum(p, spacing);
+    let (low, high) = self.spans[0];
+    (((m - low) / (high - low)) as f32, smooth_step(((first - 0.8) / 0.15) as f32))
+  }
+
+  /// The canyons at `p`: how deep (`0..1` across their usual range, deepest
+  /// on the canyon floors), and how much of a canyon floor this is (`0..1`).
+  fn canyons(&self, p: [f64; 3], spacing: f32) -> (f32, f32) {
+    let (b, first) = self.canyon_sum(p, spacing);
+    let (low, high) = self.spans[1];
+    let depth = (1.0 - (b - low) / (high - low)) as f32;
+    (depth, 1.0 - smooth_step((first / 0.08) as f32))
+  }
+
+  /// `depth` (`0..1`) in [`Self::terraces`] steps: flat treads, steep walls.
+  fn terrace(&self, depth: f32) -> f32 {
+    if self.terraces == 0 {
+      return depth;
+    }
+    let x = depth.clamp(0.0, 1.0) * self.terraces as f32;
+    let step = x.floor();
+    let wall = smooth_step((x - step - (1.0 - Self::TERRACE_WALL)) / Self::TERRACE_WALL);
+    (step + wall) / self.terraces as f32
   }
 }
 
@@ -1696,27 +1630,12 @@ impl WarpField {
   }
 }
 
-impl TectonicField {
-  /// The relief on the other side of here from `ahead`, if it goes on straight.
-  fn mirrored(&self, ahead: &Self) -> Self {
-    let across = |here: f32, ahead: f32| 2.0 * here - ahead;
-    Self {
-      base_elev: across(self.base_elev, ahead.base_elev),
-      uplift: across(self.uplift, ahead.uplift).max(0.0),
-      rift_carve: across(self.rift_carve, ahead.rift_carve).max(0.0),
-      shoulder_uplift: across(self.shoulder_uplift, ahead.shoulder_uplift).max(0.0),
-      transform_weight: across(self.transform_weight, ahead.transform_weight).max(0.0),
-      ..*self
-    }
-  }
-}
-
 /// Deterministic two-tier spherical-tectonic terrain sampler on the unit sphere
 /// (elevation, biome vertex-color, debug plate overlay, and per-biome PBR):
 ///
 /// 1. **Plate boundaries** — warped spherical Voronoi plates form the boundary mask.
-/// 2. **Boundary noise** — plain OpenSimplex fBm inside the mask renders bumps
-///    and holes; the erosion filter then carves ridges and gullies into them.
+/// 2. **Boundary noise** — ridged mountains and terraced canyons inside the
+///    mask ([`Ridges`]).
 struct TerrainSampler {
   plates: Vec<Plate>,
 
@@ -1731,17 +1650,13 @@ struct TerrainSampler {
   edge_scale: Vec<f32>,
 
   // --- Tier 2: Boundary Ridges ---
-  boundary_noise: SimplexFbm,
+  ridges: Ridges,
   /// Share of the uplift kept where the boundary noise is lowest (`r = 0`).
   ridge_floor: f32,
   /// Uplift added per unit of boundary noise `r`.
   ridge_gain: f32,
-  /// Size (radians) of the boundary noise's cells: about half the distance between
-  /// mountains.
-  mountain_size: f32,
   mountain_height: f32,
   rift_depth: f32,
-  erosion: Option<ErosionFilter>,
 
   amp: f64,
   climate: Climate,
@@ -1890,13 +1805,11 @@ impl TerrainSampler {
       },
       boundary_width: t.boundary_width.clamp(0.04, 0.45),
 
-      boundary_noise: SimplexFbm::from_noise(&t.ridge, SPHERE_NOISE_SPAN),
+      ridges: Ridges::new(t),
       ridge_floor,
       ridge_gain,
-      mountain_size: (t.ridge.size.max(1.0) / SPHERE_NOISE_SPAN) as f32,
       mountain_height: t.mountain_height.clamp(0.0, 1.0),
       rift_depth: t.rift_depth.clamp(0.0, 1.0),
-      erosion: ErosionFilter::from_params(&t.erosion),
 
       amp: p.displacement_amp,
       climate: Climate::new(&ClimateParams::default(), p.highest()),
@@ -2172,20 +2085,33 @@ impl TerrainSampler {
     }
   }
 
-  /// Tier 2: plate base elevation plus OpenSimplex fBm inside the boundary mask —
-  /// bumps on convergent belts, arcs, and mid-ocean ridges; holes in rifts and
-  /// trenches; a scarp texture along transform faults.
-  fn boundary_height(&self, dir: Vector3<f32>, ts: &TectonicField) -> f32 {
-    let has_boundary =
-      ts.uplift > 1e-5 || ts.rift_carve > 1e-5 || ts.transform_weight > 1e-5;
-    if !has_boundary {
-      return ts.base_elev;
+  /// Tier 2: plate base elevation plus the [`Ridges`] inside the boundary mask
+  /// (from field `ts` at `dir`), for a mesh with `spacing` (radians) between
+  /// vertices: ridged mountains on convergent belts, arcs and mid-ocean ridges,
+  /// terraced canyons in rifts and trenches, a scarp along transform faults.
+  fn landform(&self, dir: Vector3<f32>, ts: &TectonicField, spacing: f32) -> Landform {
+    let relief = ts.uplift + ts.shoulder_uplift + ts.rift_carve;
+    if relief < 1e-5 && ts.transform_weight < 1e-5 {
+      return Landform { height: ts.base_elev, ridge: 0.0 };
     }
-    let r = self.boundary_noise.sample(dir);
-    let bumps = ts.uplift * self.mountain(r) + ts.shoulder_uplift;
-    let holes = ts.rift_carve * (0.35 + 0.65 * r);
-    let fault = ts.transform_weight * 0.12 * self.mountain_height * (r - 0.45);
-    ts.base_elev + bumps - holes + fault
+    let warped = self.ridges.warp.apply(dir);
+    let p = [warped.x as f64, warped.y as f64, warped.z as f64];
+    let (mut height, mut crests, mut floors) = (ts.base_elev + ts.shoulder_uplift, 0.0, 0.0);
+    let mut mountains = 0.5;
+    if ts.uplift > 1e-5 || ts.transform_weight > 1e-5 {
+      let crest;
+      (mountains, crest) = self.ridges.mountains(p, spacing);
+      height += ts.uplift * self.mountain(mountains);
+      crests = ts.uplift * crest;
+    }
+    if ts.rift_carve > 1e-5 {
+      let (depth, floor) = self.ridges.canyons(p, spacing);
+      height -= ts.rift_carve * (0.35 + 0.65 * self.ridges.terrace(depth));
+      floors = ts.rift_carve * floor;
+    }
+    height += ts.transform_weight * 0.12 * self.mountain_height * (mountains - 0.45);
+    let ridge = if relief > 1e-5 { (crests - floors) / relief * smooth_step(relief / 0.15) } else { 0.0 };
+    Landform { height, ridge }
   }
 
   /// Share of a belt's height that mountains reach where the noise is `r`. It
@@ -2196,77 +2122,33 @@ impl TerrainSampler {
     0.5 * (share + share.hypot(LEVEL_OFF))
   }
 
-  /// [`Self::boundary_height`] at `dir`, evaluating its tectonic field.
-  fn uneroded_height(&self, dir: Vector3<f32>) -> f32 {
-    self.boundary_height(dir, &self.eval_tectonic_field(dir))
+  /// Roughly the height at `dir`, without detail under [`Self::COARSE`]: good
+  /// enough to tell land from sea by.
+  fn coarse_height(&self, dir: Vector3<f32>) -> f32 {
+    self.landform(dir, &self.eval_tectonic_field(dir), Self::COARSE).height
   }
 
-  /// How strongly a mountain top curves, in reliefs per mountain size squared.
-  const SHARP_BULGE: f32 = 1.5;
-
-  /// Carves [`ErosionFilter`] gullies into the boundary relief of height `h`
-  /// (from field `ts` at `dir`). The filter needs the slope, taken by finite
-  /// differences of the uneroded height; gully depth follows the local relief,
-  /// so plate interiors stay untouched. `spacing` as for
-  /// [`ErosionFilter::gullies`].
-  fn erode(&self, dir: Vector3<f32>, ts: &TectonicField, h: f32, spacing: f32) -> Gullies {
-    let untouched = Gullies { height: h, ridge: 0.0 };
-    let Some(erosion) = &self.erosion else {
-      return untouched;
-    };
-    let relief = ts.uplift + ts.shoulder_uplift + ts.rift_carve;
-    if relief < 1e-4 {
-      return untouched;
-    }
-    let (t1, t2) = tangent_frame(dir);
-    let step = erosion.slope_step;
-    // Heights one step to each side along `t`. Plates are costly to evaluate and
-    // smooth at this scale, so the second side continues straight from the first.
-    let sides = |t: Vector3<f32>| {
-      let (ahead, behind) = ((dir + t * step).normalize(), (dir - t * step).normalize());
-      let field = self.eval_tectonic_field(ahead);
-      (self.boundary_height(ahead, &field), self.boundary_height(behind, &ts.mirrored(&field)))
-    };
-    let ((a1, b1), (a2, b2)) = (sides(t1), sides(t2));
-    let slope = (t1 * (a1 - b1) + t2 * (a2 - b2)) / (2.0 * step);
-    // Fade target: -1 on valley floors, +1 on peaks, going by the heights that
-    // the boundary noise reaches here between its usual extremes.
-    let at_noise = |r: f32| ts.uplift * self.mountain(r) - ts.rift_carve * (0.35 + 0.65 * r);
-    let (low, high) = (at_noise(0.3), at_noise(0.7));
-    let middle = ts.base_elev + ts.shoulder_uplift + 0.5 * (low + high);
-    let half = (0.5 * (high - low).abs()).max(0.1 * relief);
-    let altitude = ((h - middle) / half).clamp(-1.0, 1.0);
-    // A hollow is a valley however high it lies, and a crest is one however low.
-    let bulge = (4.0 * h - a1 - b1 - a2 - b2) / (step * step);
-    let bulge = (bulge * self.mountain_size * self.mountain_size / (Self::SHARP_BULGE * relief)).clamp(-1.0, 1.0);
-    let altitude = altitude + (bulge - altitude) * bulge.abs();
-    // Steepness relative to a typical flank: of the belt, or of a mountain in it.
-    let flank = (1.0 / self.boundary_width).max(0.35 * self.ridge_gain / self.mountain_size);
-    let steepness = slope.norm() / (flank * relief);
-    let gullies = erosion.gullies(dir, t1, slope, altitude, steepness, spacing);
-    Gullies {
-      height: h + erosion.strength * relief * gullies.height,
-      // Fades with the relief at its foot.
-      ridge: gullies.ridge * smooth_step(relief / 0.15),
-    }
-  }
+  /// Detail (radians, about 600 m) that a coast hardly moves for.
+  const COARSE: f32 = 0.01;
 
   /// Evaluates the normalized soft-clamped terrain elevation in `(-1.0, 1.0)` at `dir`
-  /// by running both tiers in order: boundary mask → boundary ridges → erosion.
+  /// by running both tiers in order: boundary mask → mountains and canyons.
+  #[cfg(test)]
   fn evaluate_height(&self, dir: Vector3<f32>) -> f32 {
     self.height_from_field(dir, &self.eval_tectonic_field(dir), 0.0)
   }
 
   /// [`Self::evaluate_height`] from an already evaluated tectonic field `ts` at
   /// `dir`, for a mesh with `spacing` (radians) between vertices.
+  #[cfg(test)]
   fn height_from_field(&self, dir: Vector3<f32>, ts: &TectonicField, spacing: f32) -> f32 {
     self.shape(dir, ts, spacing).height
   }
 
   /// [`Self::height_from_field`], with the ridge map.
-  fn shape(&self, dir: Vector3<f32>, ts: &TectonicField, spacing: f32) -> Gullies {
-    let ground = self.erode(dir, ts, self.boundary_height(dir, ts), spacing);
-    Gullies { height: Self::soft_clamp(ground.height), ..ground }
+  fn shape(&self, dir: Vector3<f32>, ts: &TectonicField, spacing: f32) -> Landform {
+    let ground = self.landform(dir, ts, spacing);
+    Landform { height: Self::soft_clamp(ground.height), ..ground }
   }
 
   /// Keeps heights within `(-1.0, 1.0)`.
@@ -2285,7 +2167,7 @@ impl TerrainSampler {
     const COARSER: f32 = 0.07;
     /// Triangles (radians, about 6 m) up to which the ground's shape is whole.
     const FINE: f32 = 1e-3;
-    /// How much higher (% of Strength) a ridge counts as than it is, and a gully as
+    /// How much higher (% of Strength) a ridge counts as than it is, and a canyon floor as
     /// lower.
     const RIDGE_LIFT: f32 = 14.0;
     /// Most the noise moves the steepness cliffs begin at (degrees).
@@ -2296,7 +2178,7 @@ impl TerrainSampler {
       return self.seabed(altitude);
     }
     let wander = self.border_wander(dir);
-    // Wind packs snow along the ridges and it slides off into the gullies.
+    // Wind packs snow along the ridges and it slides off into the canyons.
     let crest = ridge * RIDGE_LIFT * smooth_step((altitude - 25.0) / 25.0);
     let climate = self.climate.at(dir, (altitude + crest) * 0.01 * self.highest());
     let shares = self.biomes.shares(Conditions {
@@ -2317,7 +2199,7 @@ impl TerrainSampler {
     let start = self.cliff.0 * (1.0 - COARSER * coarse).max(0.4) + wander * CLIFF_WANDER;
     // Beaches and the seabed have no cliffs.
     let cliff = smooth_step((steepness - start) / CLIFF_EDGE + 0.5) * smooth_step(altitude / 3.0);
-    // Sand and gravel washed down the gullies, below the snow. On coarse
+    // Sand and gravel washed into the canyons, below the snow. On coarse
     // triangles the lines are wider (and fainter, see `RIDGE_VERTICES`), or
     // vertices would miss parts of them and leave rows of dots.
     let fine = 1.0 - smooth_step(spacing / FINE - 0.5);
@@ -2451,12 +2333,12 @@ impl SurfaceSampler for TerrainSampler {
   }
 
   fn surroundings(&self, dir: Vector3<f32>, spacing: f32, ridge: f32) -> [f32; 4] {
-    /// Share of the sky that the sides of a gully hide from its floor: more than
+    /// Share of the sky that the walls of a canyon hide from its floor: more than
     /// the grid can tell, whose points are too far apart.
-    const GULLY: f32 = 0.35;
+    const CANYON: f32 = 0.35;
     let view = self.surroundings.at(self, dir, spacing);
     let [r, g, b] = view.color;
-    [r, g, b, 1. - (1. - view.hidden) * (1. - GULLY * smooth_step(-ridge))]
+    [r, g, b, 1. - (1. - view.hidden) * (1. - CANYON * smooth_step(-ridge))]
   }
 }
 
@@ -2549,8 +2431,8 @@ impl WaterSampler {
       LAST_SEA.with_borrow_mut(|last| match last {
         Some((land, sea)) if *land == self.tectonics => sea.clone(),
         _ => {
-          // Gullies hardly move a coast, and cost a lot to work out.
-          let sea = Rc::new(OpenSea::new(|dir| self.land.uneroded_height(dir) < 0.));
+          // Fine detail hardly moves a coast, and costs a lot to work out.
+          let sea = Rc::new(OpenSea::new(|dir| self.land.coarse_height(dir) < 0.));
           *last = Some((self.tectonics.clone(), sea.clone()));
           sea
         }
@@ -2743,7 +2625,7 @@ impl PlanetPreview {
   /// Least time (ms) between resamples of a layer. A slider fires every
   /// frame while dragged, and each resample discards the patches still being
   /// built for the last one: without a pause nothing would ever land (slow
-  /// settings like erosion froze the surface until the drag ended).
+  /// settings froze the surface until the drag ended).
   const RESAMPLE_INTERVAL_MS: f64 = 250.0;
 
   /// Builds the builder planet for `params`. Nothing is in the scene yet:
@@ -4416,6 +4298,7 @@ impl Planet {
     self.lod = lod;
     self.terrain.retune(|c| c.lod = lod);
     self.water.retune(|c| c.lod = lod);
+    self.grass.reselect();
   }
 
   /// Water layer tuning.
@@ -4495,7 +4378,7 @@ impl Planet {
       renderer.set_grass_frame(Self::center(), self.rotation);
       let workers = self.terrain.builds.workers.clone().filter(|w| w.alive());
       let land = &self.terrain;
-      self.grass.update(eye, &land.roots, &land.sampler, land.tag, workers.as_deref(), grass, renderer);
+      self.grass.update(eye, self.lod, &land.roots, &land.sampler, land.tag, workers.as_deref(), grass, renderer);
     }
     scene.refresh_queries();
   }
@@ -5659,8 +5542,9 @@ mod tests {
     params.tectonics.rift_depth = 0.45;
     params.tectonics.ridge.size = 37.0;
     params.tectonics.ridge_contrast = 1.0;
-    // Erosion detail is covered by its own test.
-    params.tectonics.erosion.enabled = false;
+    // Straight, smooth-walled: the warp and terraces have tests of their own.
+    params.tectonics.warp = 0.0;
+    params.tectonics.terraces = 0;
     params
   }
 
@@ -5694,15 +5578,26 @@ mod tests {
     ]
   }
 
-  /// Two antipodal plates (seam on the `x = 0` great circle) with tiers 1–2 only.
-  /// Land–land collision belt along the `x = 0` great circle, with or without erosion.
-  fn collision_sampler(erosion: bool) -> TerrainSampler {
+  /// The default mountains and canyons over two antipodal plates (seam on the
+  /// `x = 0` great circle), colliding (a mountain belt) or `apart` (a rift),
+  /// with the ridges bent by `warp`.
+  fn belt_sampler(apart: bool, warp: f32) -> TerrainSampler {
     let mut params = two_plate_params();
-    params.tectonics.erosion.enabled = erosion;
+    let defaults = TectonicParams::default();
+    params.tectonics.ridge = defaults.ridge;
+    params.tectonics.terraces = defaults.terraces;
+    params.tectonics.warp = warp;
+    let spin = if apart { 0.5 } else { -0.5 };
     TerrainSampler::from_params_and_plates(
       &params,
-      two_plates(true, 0.0, Vector3::new(0.0, -0.5, 0.0), true, 0.0, Vector3::new(0.0, 0.5, 0.0)),
+      two_plates(true, 0.0, Vector3::new(0.0, spin, 0.0), true, 0.0, Vector3::new(0.0, -spin, 0.0)),
     )
+  }
+
+  /// Point `k` of a line `step` radians apart along the belt, `x` out from its middle.
+  fn along_belt(x: f32, k: usize, step: f32) -> Vector3<f32> {
+    let phi = k as f32 * step;
+    Vector3::new(x, phi.cos(), phi.sin()).normalize()
   }
 
   #[test]
@@ -5740,63 +5635,152 @@ mod tests {
   }
 
   #[test]
-  fn boundary_noise_is_continuous() {
-    // The erosion filter differentiates the boundary relief, so its noise must
-    // not jump (the `noise` crate's OpenSimplex does, by up to ~0.01 per 1e-5;
-    // ContinuousOpenSimplex doesn't).
-    let ridged = SimplexFbm::from_noise(&TectonicParams::default().ridge, SPHERE_NOISE_SPAN);
-    let mut prev: Option<f32> = None;
-    let mut max_step = 0.0_f32;
-    for k in 0..100_000 {
-      let phi = k as f32 * 1e-5;
-      let v = ridged.sample(Vector3::new(0.3, phi.cos(), phi.sin()).normalize());
-      if let Some(p) = prev {
-        max_step = max_step.max((v - p).abs());
+  fn ridges_and_canyons_are_continuous_and_stay_inside_the_boundaries() {
+    for apart in [false, true] {
+      let s = belt_sampler(apart, 0.5);
+      // Another seed changes the belt, not the plate interiors beyond it.
+      let mut other = two_plate_params();
+      other.tectonics.ridge.seed += 1;
+      let spin = if apart { 0.5 } else { -0.5 };
+      let other = TerrainSampler::from_params_and_plates(
+        &other,
+        two_plates(true, 0.0, Vector3::new(0.0, spin, 0.0), true, 0.0, Vector3::new(0.0, -spin, 0.0)),
+      );
+      for x in [0.6, 1.0] {
+        for k in 0..200 {
+          let dir = along_belt(x, k, 1e-2);
+          assert_eq!(s.evaluate_height(dir), other.evaluate_height(dir), "apart={apart}: interior changed");
+        }
       }
-      prev = Some(v);
+      // No jumps: at 0.1 m apart, the surface moves smoothly (terrace walls
+      // and crests included).
+      for x in [0.0, 0.03, 0.08, 0.15] {
+        let mut max_step = 0.0_f32;
+        let mut prev = s.evaluate_height(along_belt(x, 0, 1.5e-6));
+        for k in 1..20_000 {
+          let h = s.evaluate_height(along_belt(x, k, 1.5e-6));
+          assert!(h.is_finite());
+          max_step = max_step.max((h - prev).abs());
+          prev = h;
+        }
+        assert!(max_step < 2e-3, "apart={apart}: height jumps by {max_step} over 0.1 m at x = {x}");
+      }
     }
-    assert!(max_step < 2e-3, "boundary noise jumps by {max_step} over 0.1 m");
   }
 
   #[test]
-  fn erosion_carves_continuous_gullies_only_into_boundary_relief() {
-    let (plain, eroded) = (collision_sampler(false), collision_sampler(true));
-    // Lines along the collision belt (crest at x = 0, flanks out to x ≈ 0.25).
-    let line = |x: f32, k: usize, step: f32| {
-      let phi = k as f32 * step;
-      Vector3::new(x, phi.cos(), phi.sin()).normalize()
-    };
+  fn mountains_have_crests_and_rifts_have_canyon_floors() {
+    for apart in [false, true] {
+      let s = belt_sampler(apart, 0.5);
+      let ridges: Vec<f32> = (0..4000)
+        .map(|k| {
+          let dir = along_belt(0.02, k, 2e-4);
+          s.shape(dir, &s.eval_tectonic_field(dir), 0.0).ridge
+        })
+        .collect();
+      let share = |test: fn(f32) -> bool| ridges.iter().filter(|r| test(**r)).count() as f32 / ridges.len() as f32;
+      let (crests, floors) = (share(|r| r > 0.5), share(|r| r < -0.5));
+      if apart {
+        assert!(floors > 0.01 && crests == 0.0, "rift: {floors} canyon floor, {crests} crest");
+      } else {
+        assert!(crests > 0.01 && floors == 0.0, "belt: {crests} crest, {floors} canyon floor");
+      }
+      // Along the belt the height goes up and down.
+      let heights: Vec<f32> = (0..4000).map(|k| s.evaluate_height(along_belt(0.02, k, 2e-4))).collect();
+      let (lo, hi) = heights.iter().fold((f32::MAX, f32::MIN), |(a, b), &h| (a.min(h), b.max(h)));
+      assert!(hi - lo > 0.05, "apart={apart}: the belt is flat ({lo}..{hi})");
+    }
+  }
 
-    // Plate interiors, beyond the belt, are untouched.
-    for x in [0.6, 1.0] {
-      for k in 0..200 {
-        let dir = line(x, k, 1e-2);
-        assert_eq!(eroded.evaluate_height(dir), plain.evaluate_height(dir));
+  #[test]
+  fn ridge_noise_spans_its_usual_range() {
+    // Whatever the sharpness and octaves, the 5th and 95th percentiles of
+    // both noises land near 0 and 1, on many more points than they're
+    // measured on.
+    let mut settings = Vec::new();
+    for (sharpness, persistence, details) in [(0.8, 0.4, 8), (0.0, 0.4, 8), (1.0, 0.7, 8), (0.5, 0.2, 3)] {
+      let mut t = TectonicParams::default();
+      (t.sharpness, t.ridge.persistence, t.ridge.details) = (sharpness, persistence, details);
+      settings.push(t);
+    }
+    for t in settings {
+      let ridges = Ridges::new(&t);
+      let (mut mountains, mut canyons) = (Vec::new(), Vec::new());
+      for k in 0..20_000 {
+        let y = 1.0 - 2.0 * (k as f64 + 0.5) / 20_000.0;
+        let (r, turn) = ((1.0 - y * y).sqrt(), k as f64 * 2.399_963);
+        let p = [r * turn.cos(), y, r * turn.sin()];
+        mountains.push(ridges.mountains(p, 0.0).0);
+        canyons.push(1.0 - ridges.canyons(p, 0.0).0);
+      }
+      for (name, mut v) in [("mountains", mountains), ("canyons", canyons)] {
+        v.sort_by(f32::total_cmp);
+        let (low, high) = (v[v.len() / 20], v[v.len() * 19 / 20]);
+        assert!(
+          low.abs() < 0.06 && (high - 1.0).abs() < 0.06,
+          "{name} at sharpness {}, persistence {}: 5% at {low}, 95% at {high}",
+          t.sharpness,
+          t.ridge.persistence
+        );
       }
     }
+  }
 
-    // Gullies and ridges alternate along the flank.
-    let diffs: Vec<f32> = (0..2000)
-      .map(|k| {
-        let dir = line(0.12, k, 2e-4);
-        eroded.evaluate_height(dir) - plain.evaluate_height(dir)
-      })
-      .collect();
-    let (lo, hi) = diffs.iter().fold((f32::MAX, f32::MIN), |(a, b), &d| (a.min(d), b.max(d)));
-    assert!(lo < -0.02 && hi > 0.02, "flank should be carved both ways: {lo}..{hi}");
-
-    // No jumps: at 0.1 m spacing the eroded surface moves smoothly.
-    for x in [0.0, 0.05, 0.12, 0.2] {
-      let mut max_step = 0.0_f32;
-      let mut prev = eroded.evaluate_height(line(x, 0, 1e-5));
-      for k in 1..20_000 {
-        let h = eroded.evaluate_height(line(x, k, 1e-5));
-        assert!(h.is_finite());
-        max_step = max_step.max((h - prev).abs());
-        prev = h;
+  #[test]
+  fn coarse_meshes_average_the_detail_they_leave_out() {
+    // A patch too coarse for the finest ridges has their average height there,
+    // not a different terrain: the land doesn't jump when patches split.
+    let s = belt_sampler(false, 0.5);
+    let fine_step = 1.0 / Planet::RADIUS;
+    let mut worst = 0f32;
+    for k in 0..40 {
+      let dir = along_belt(0.03, k, 3e-3);
+      let ts = s.eval_tectonic_field(dir);
+      let coarse = s.landform(dir, &ts, 60.0 / Planet::RADIUS).height;
+      // The fine surface averaged over about one coarse triangle.
+      let (t1, t2) = tangent_frame(dir);
+      let mut sum = 0.0;
+      for i in -15..=15 {
+        for j in -15..=15 {
+          let d = (dir + (t1 * i as f32 + t2 * j as f32) * fine_step * 2.0).normalize();
+          sum += s.landform(d, &s.eval_tectonic_field(d), 0.0).height;
+        }
       }
-      assert!(max_step < 6e-3, "eroded height jumps by {max_step} over 0.1 m at x = {x}");
+      worst = worst.max((coarse - sum / 961.0).abs());
     }
+    let relief = TectonicParams::default().mountain_height;
+    assert!(worst < 0.15 * relief, "coarse patches are {worst} off the fine average (relief {relief})");
+  }
+
+  #[test]
+  fn terraces_step_rift_walls_and_keep_their_ends() {
+    let mut t = TectonicParams::default();
+    t.terraces = 4;
+    let ridges = Ridges::new(&t);
+    assert_eq!(ridges.terrace(0.0), 0.0);
+    assert_eq!(ridges.terrace(1.0), 1.0);
+    // Treads are flat, walls steep, and it never goes back up.
+    assert!((ridges.terrace(0.30) - ridges.terrace(0.40)).abs() < 1e-6, "tread");
+    assert!(ridges.terrace(0.49) - ridges.terrace(0.42) > 0.15, "wall");
+    let mut prev = 0.0;
+    for k in 0..=1000 {
+      let v = ridges.terrace(k as f32 / 1000.0);
+      assert!(v >= prev - 1e-6);
+      prev = v;
+    }
+    t.terraces = 0;
+    assert_eq!(Ridges::new(&t).terrace(0.37), 0.37);
+  }
+
+  #[test]
+  fn eroded_saves_get_the_ridged_defaults_unless_changed() {
+    let old = r#"{"tectonics": {"ridge": {"seed": 1, "size": 4.5, "details": 3, "persistence": 0.2, "lacunarity": 2.0},
+      "ridge_contrast": 4.0, "erosion": {"enabled": true}}}"#;
+    let p: TerrainParams = serde_json::from_str(old).unwrap();
+    assert_eq!((p.tectonics.ridge.clone(), p.tectonics.ridge_contrast), (TectonicParams::RIDGES, TectonicParams::CONTRAST));
+    let tuned = old.replace("\"size\": 4.5", "\"size\": 9.0").replace("4.0, \"erosion", "2.5, \"erosion");
+    let p: TerrainParams = serde_json::from_str(&tuned).unwrap();
+    assert_eq!((p.tectonics.ridge.size, p.tectonics.ridge_contrast), (9.0, 2.5), "changed settings stay");
   }
 
   fn two_plate_sampler(
@@ -6388,9 +6372,9 @@ mod lod_bench {
   #[ignore]
   fn leaf_build_breakdown() {
     let params = PlanetParams::default();
-    for erosion in [false, true] {
+    for warp in [0.0, 0.5] {
       let mut t = params.terrain.clone();
-      t.tectonics.erosion.enabled = erosion;
+      t.tectonics.warp = warp;
       let sampler = TerrainSampler::from_params(&t);
       let ico = Geometry::from_genmesh(&IcoSphere::new());
       let roots = QuadtreeLayer::build_roots(&ico, &sampler);
@@ -6438,7 +6422,7 @@ mod lod_bench {
       }
       let collider = start.elapsed().as_secs_f64() / n;
       println!(
-        "erosion={erosion}: {} leaves, {} samples/leaf | heights only {:.0} µs | smooth leaf {:.0} µs | flat leaf {:.0} µs | collider {:.0} µs",
+        "warp={warp}: {} leaves, {} samples/leaf | heights only {:.0} µs | smooth leaf {:.0} µs | flat leaf {:.0} µs | collider {:.0} µs",
         n, samples / n as usize, heights * 1e6, full * 1e6, flat * 1e6, collider * 1e6
       );
     }
@@ -6839,12 +6823,12 @@ mod relief {
   #[test]
   fn default_mountains_are_ridged_and_lowlands_walkable() {
     let new = measure(&TerrainParams::default(), 20_000);
-    // Ridges and gullies, seen at a 40 m baseline inside mountain belts.
+    // Steep ridges and valleys inside mountain belts.
     assert!(new.ridge_slope[0] >= 8.0, "ridge-scale slope median {}°", new.ridge_slope[0]);
     assert!(new.ridge_slope[1] >= 22.0, "ridge-scale slope p90 {}°", new.ridge_slope[1]);
-    // Broad mountains, with spurs between gullies 150 to 650 m apart: as the
-    // planet grew, its mountains grew with it, and so did their spurs.
-    assert!((1.5..7.5).contains(&new.major_per_km), "mountain ridges per km {}", new.major_per_km);
+    // Long ridges 250 m to 2 km apart, as the ridged noise's coarsest octaves
+    // make them, with finer ones branching off along their crests.
+    assert!((0.5..4.0).contains(&new.major_per_km), "mountain ridges per km {}", new.major_per_km);
     // Peaks use the relief, but stay clear of the limit that flattens them.
     assert!((75.0..92.0).contains(&new.pct[5]), "p99 land altitude {}%", new.pct[5]);
     // Lowlands stay walkable.
@@ -7598,3 +7582,4 @@ mod walking {
     });
   }
 }
+

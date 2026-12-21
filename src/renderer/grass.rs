@@ -8,17 +8,20 @@
 //! - **Culling** (`grass_cull.wgsl`, compute). Every clump is looked at every
 //!   frame: thinned with distance (the clumps of a tile are in a random order,
 //!   so this draws only the first so many, wider), left out if it's outside
-//!   the view, and sorted by distance into the three ways grass is drawn,
-//!   each counted into an indirect draw:
+//!   the view, and sorted into the three ways grass is drawn, each counted into
+//!   an indirect draw. Both follow the rings of the land's detail around the
+//!   eye ([`Grass::set_rings`]); standing, they end about 13, 22, 39 and 75 m
+//!   out, further from higher up:
 //!
-//!   | Distance (m) | Drawn as                                            |
-//!   |--------------|-----------------------------------------------------|
-//!   | 0–12         | full clumps: 11 curved blades of 4 segments          |
-//!   | 12–35        | simple clumps: 5 wider blades of 2 segments           |
-//!   | 35–70        | crossed cards: 3 quads textured with many blades      |
-//!   | past 70      | nothing: the ground's own color carries the grass on |
+//!   | Ring (land's level) | Clumps drawn | Drawn as                               |
+//!   |---------------------|--------------|----------------------------------------|
+//!   | finest              | all          | full clumps: 11 curved blades of 4 segments |
+//!   | next                | half         | simple clumps: 5 wider blades of 2 segments |
+//!   | third               | a quarter    | simple clumps                          |
+//!   | fourth              | an eighth    | crossed cards: 3 quads of many blades  |
+//!   | past it             | none         | the ground's own color carries the grass on |
 //!
-//!   Where one way gives way to the next moves at random by a few metres a
+//!   Where one ring gives way to the next moves at random by a few metres a
 //!   clump, so there's no line; the last clumps shrink into the ground.
 //! - **Look** (`grass.wgsl`). Blades bend in the wind (gusts rolling over the
 //!   land, each blade fluttering on its own) and away from the player. They take
@@ -49,18 +52,20 @@ use crate::utils::iter_to_array;
 /// Floats per scattered clump: position (from its tile's origin), height,
 /// linear color, turn (radians).
 pub const GRASS_FLOATS: usize = 8;
-/// Most clumps in one tile.
-pub const GRASS_TILE_CAPACITY: usize = 512;
-/// Most tiles at once: a disc of 75 m is about 600.
-const MAX_TILES: usize = 1024;
-/// Where full clumps, simple clumps and cards end (m), and how far before
-/// the end the last shrink into the ground.
-const RANGES: [f32; 4] = [12., 35., 70., 12.];
-/// Thinning: from this distance (m) the share of clumps drawn falls as
-/// `(distance / it)^-power`, down to at least `least`.
-const THIN: [f32; 3] = [10., 1.1, 0.12];
+/// Most clumps in one tile; must match `TILE_CAPACITY` in `grass_cull.wgsl`.
+pub const GRASS_TILE_CAPACITY: usize = 768;
+/// Most tiles at once: the planet keeps those within 95 m, about 1000.
+const MAX_TILES: usize = 1280;
+/// Where the rings of the land's detail end (m) until the planet says, as
+/// they are standing on the ground.
+const RINGS: [f32; 4] = [13., 22., 39., 75.];
+/// Share of the clumps drawn in each ring but the first, which has them all.
+const SHARES: [f32; 3] = [0.5, 0.25, 0.125];
+/// How far (m) before the last ring's end the last clumps shrink into the
+/// ground, at most.
+const FADE: f32 = 12.;
 /// Clumps drawn each way at most.
-const CAPACITY: [u32; 3] = [32_768, 65_536, 65_536];
+const CAPACITY: [u32; 3] = [49_152, 65_536, 65_536];
 /// How far (m) a blade's top leans over in a steady wind of 1.
 const WIND: f32 = 0.22;
 /// The places of clumps repeat over this (m), for what moves with the land.
@@ -114,6 +119,8 @@ pub struct Grass {
   /// The planet's centre and rotation: tiles are in its frame.
   center: Vector3<f64>,
   rotation: UnitQuaternion<f64>,
+  /// Where the rings of the land's detail end (m).
+  rings: [f32; 4],
   /// Whether this frame culled anything to draw.
   active: bool,
 }
@@ -212,6 +219,7 @@ impl Grass {
       top: 0,
       center: Vector3::zeros(),
       rotation: UnitQuaternion::identity(),
+      rings: RINGS,
       active: false,
     }
   }
@@ -315,6 +323,12 @@ impl Grass {
     self.rotation = rotation;
   }
 
+  /// Where the rings of the land's detail end (m), finest first: grass is
+  /// thickest in the first, thinner in each after, and none past the last.
+  pub fn set_rings(&mut self, rings: [f32; 4]) {
+    self.rings = rings;
+  }
+
   /// Puts tile `key`'s clumps ([`GRASS_FLOATS`] floats each, from `origin`, which
   /// is from the planet's centre) in a slot, replacing any it had. Past
   /// [`MAX_TILES`] tiles it's left out.
@@ -390,8 +404,9 @@ impl Grass {
       uniform.extend([column.x, column.y, column.z, 0.]);
     }
     uniform.extend([center.x, center.y, center.z, (time % 3600.) as f32]);
-    uniform.extend(RANGES);
-    uniform.extend([THIN[0], THIN[1], THIN[2], 0.]);
+    uniform.extend(self.rings);
+    let fade = FADE.min(0.5 * (self.rings[3] - self.rings[2]));
+    uniform.extend([SHARES[0], SHARES[1], SHARES[2], fade]);
     uniform.extend([axis.x, axis.y, axis.z, wind * WIND]);
     uniform.extend([CAPACITY[0], CAPACITY[1], CAPACITY[2], GRASS_TILE_CAPACITY as u32].map(f32::from_bits));
     debug_assert_eq!(uniform.len(), UNIFORM_FLOATS);

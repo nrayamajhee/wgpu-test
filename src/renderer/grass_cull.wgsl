@@ -1,11 +1,12 @@
 // Grass culling: every clump of every tile around the eye, each frame. Thins
-// them with distance, leaves out those outside the view, sorts the rest into
-// the three ways grass is drawn, and counts them into the indirect draws. See
+// them over the rings of the land's detail, leaves out those outside the view,
+// sorts the rest into the three ways grass is drawn, and counts them into the
+// indirect draws. See
 // src/renderer/grass.rs and the book's *Grass* chapter. Follows `noise.wgsl`.
 
 // Must match GRASS_TILE_CAPACITY in src/renderer/grass.rs.
-const TILE_CAPACITY: u32 = 512u;
-// How far (m) the distance a clump changes its look at is moved, either way, at
+const TILE_CAPACITY: u32 = 768u;
+// How far (m) the distance a clump changes ring at is moved, either way, at
 // random: so the changes don't draw lines on the ground.
 const LOD_DITHER: f32 = 2.5;
 // Tallest a clump stands at height 1 (m), bent over and leaning out included.
@@ -20,8 +21,8 @@ struct Cull {
   view_proj: mat4x4<f32>,    // eye-relative world → clip
   turn: array<vec4<f32>, 3>, // the planet's rotation, by column
   center: vec4<f32>,         // xyz: planet's centre, eye-relative; w: time (s)
-  ranges: vec4<f32>,         // where full clumps, simple clumps and cards end (m), fade length (m)
-  thin: vec4<f32>,           // x: distance (m) thinning starts, y: its power, z: least share kept
+  rings: vec4<f32>,          // where the rings of the land's detail end (m), finest first
+  shares: vec4<f32>,         // xyz: share of clumps drawn in rings 2–4, w: fade length (m)
   wind: vec4<f32>,           // xyz: the planet's axis (world), w: wind strength
   capacity: vec4<u32>,       // room for each look, and in each tile
 };
@@ -98,35 +99,38 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
   let turn = mat3x3(cull.turn[0].xyz, cull.turn[1].xyz, cull.turn[2].xyz);
   let p = tile.origin.xyz + turn * clump.a.xyz;
   let d = length(p);
-  if d > cull.ranges.z {
+  if d > cull.rings.w {
     return;
   }
-  // Fewer clumps further off, wider to make up for it. They're in a random
-  // order, so the first so many are spread evenly; the last of them shrinks
-  // away rather than popping.
+  // The ring it's in (its edges moved at random a little, clump by clump), and
+  // so how it's drawn: all the clumps in the finest ring, fewer in each after,
+  // wider to make up for it. They're in a random order, so the first so many
+  // are spread evenly; the last of them shrinks away rather than popping.
+  let at = d + (hash(index) - 0.5) * 2.0 * LOD_DITHER;
   var keep = 1.0;
-  if d > cull.thin.x {
-    keep = max(pow(cull.thin.x / d, cull.thin.y), cull.thin.z);
+  var look = 0u;
+  if at >= cull.rings.z {
+    keep = cull.shares.z;
+    look = 2u;
+  } else if at >= cull.rings.y {
+    keep = cull.shares.y;
+    look = 1u;
+  } else if at >= cull.rings.x {
+    keep = cull.shares.x;
+    look = 1u;
   }
   let kept = keep * f32(count) - f32(i);
   if kept <= 0.0 {
     return;
   }
   // The furthest shrink into the ground, which carries the grass on from there.
-  let height = clump.a.w * min(kept, 1.0) * saturate((cull.ranges.z - d) / cull.ranges.w);
+  let height = clump.a.w * min(kept, 1.0) * saturate((cull.rings.w - d) / cull.shares.w);
   if height < 0.03 {
     return;
   }
   let up = normalize(p - cull.center.xyz);
   if !in_view(p + up * 0.4 * CLUMP_REACH * height, CLUMP_REACH * height + 0.2) {
     return;
-  }
-  let at = d + (hash(index) - 0.5) * 2.0 * LOD_DITHER;
-  var look = 2u;
-  if at < cull.ranges.x {
-    look = 0u;
-  } else if at < cull.ranges.y {
-    look = 1u;
   }
   let k = atomicAdd(&draws[look].instance_count, 1u);
   if k >= cull.capacity[look] {

@@ -325,7 +325,7 @@ fn configure_builder_camera(viewport: &mut Viewport) {
   viewport.lock_axis(Some(POLES.to_radians()));
   // Raise the limit first: gameplay leaves `max_distance` at `RADIUS`, below the builder minimum.
   viewport.set_max_distance(BUILDER_MAX_DISTANCE);
-  // Low enough (500 m up) to show erosion gullies on the mountains.
+  // Low enough (500 m up) to show the ridges on the mountains.
   viewport.set_min_distance((Planet::RADIUS as f64) * 1.05);
   viewport.set_distance((Planet::RADIUS as f64) * 2.55);
   viewport.set_surface(Planet::RADIUS as f64);

@@ -163,7 +163,7 @@ mod tests {
     let land = TerrainSampler::from_params(&PlanetParams::default().terrain);
     let (mut seas, mut lakes) = (0, 0);
     OpenSea::bodies(
-      |d| land.uneroded_height(d) < 0.,
+      |d| land.coarse_height(d) < 0.,
       |_, share| {
         // Nothing is close to the limit either way.
         assert!(!(0.5..2.).contains(&(share / OpenSea::SMALLEST_SEA)), "{share}");

@@ -1,7 +1,8 @@
 # Grass
 
-Grass grows where the [biomes](terrain.md) say it should, out to 70 m around
-the eye. Each clump of blades is one GPU instance. A compute pass culls and
+Grass grows where the [biomes](terrain.md) say it should, over the rings of
+the land's level of detail nearest the eye: thickest where the land is finest,
+and out to about 75 m when standing. Each clump of blades is one GPU instance. A compute pass culls and
 sorts them every frame, and indirect draws draw them, so the CPU never looks at
 a single blade.
 
@@ -20,7 +21,7 @@ Each biome has a grass thickness from 0 to 1 (`Biomes::GRASS`):
 | Desert     | 0.04  | The odd tuft                                 |
 | Snow       | 0     |                                              |
 
-Bare rock, cliffs, beaches, gullies washed with sand and the seabed have none.
+Bare rock, cliffs, beaches, canyon floors washed with sand and the seabed have none.
 Thickness blends across biome borders the same way their colors do, so grass
 thins out gradually towards a desert or a snowline.
 
@@ -30,11 +31,30 @@ Grass is scattered over quadtree triangles of one fixed depth (13, about 8 m on
 a side and 29 m² each), no matter how detailed the land around them is drawn.
 So grass never moves or pops when the land's patches split or merge.
 
-About 600 tiles lie within 75 m of the eye. As the eye moves, the planet works
-out which tiles it needs. It walks down the quadtree from the 20 roots and
-keeps only the triangles near the eye. Tiles further than 85 m are dropped; the
-10 m margin stops tiles at the edge from coming and going. From more than 75 m
-above the ground there are none.
+## Rings
+
+Grass follows the land's [level of detail](planet-lod.md). The land's patches
+are finest in a ring around the eye, and each coarser level is a ring around
+the one before. Grass grows in the four finest rings, thickest in the first and
+thinner in each after (`LodParams::rings` works out where they end). Standing,
+2 m up:
+
+| Ring | Land's triangles | Ends   | Clumps drawn | Drawn as      |
+|------|------------------|--------|--------------|---------------|
+| 1    | 4 m (finest)     | ~13 m  | all          | Full clumps   |
+| 2    | 8 m              | ~22 m  | half         | Simple clumps |
+| 3    | 16 m             | ~39 m  | a quarter    | Simple clumps |
+| 4    | 33 m             | ~75 m  | an eighth    | Crossed cards |
+
+From higher up the rings grow with the land's (from 10 m up, the first ends
+at 26 m), out to at most 85 m, as far as there's room for tiles. Changing the
+level of detail settings moves them too.
+
+About 600 tiles lie within the last ring, standing. As the eye moves, the
+planet works out which tiles it needs. It walks down the quadtree from the 20
+roots and keeps only the triangles near the eye. Tiles more than 10 m past the
+last ring are dropped; the margin stops tiles at the edge from coming and
+going. From higher above the ground than the last ring reaches, there are none.
 
 ## Scatter
 
@@ -45,7 +65,7 @@ own patches and in the same nearest-first queue:
    about 1 m apart. This gives heights, colors and grass thickness. Between
    the lattice points, clumps sit on flat triangles; a test keeps them within
    25 cm of the true ground.
-2. Each lattice triangle gets up to 14 clumps a m², times its thickness. A
+2. Each lattice triangle gets up to 22 clumps a m², times its thickness. A
    3 m noise thins them into patches, so thin grass has more bare ground than
    thick. A 9 m noise makes some stands taller than others.
 3. Each clump gets a height, a random turn and the color of the ground under
@@ -58,32 +78,32 @@ time.
 
 ## Drawing
 
-All tiles share one pool on the GPU: 1,024 slots of up to 512 clumps each. A
+All tiles share one pool on the GPU: 1,280 slots of up to 768 clumps each. A
 clump's position is stored relative to its tile's origin. Each frame, every
 tile's origin is worked out relative to the eye in 64 bits (see
 [Precision](architecture.md)), so the clumps themselves never move.
 
 One compute pass (`grass_cull.wgsl`) looks at every clump:
 
-- **Thinning.** Past 10 m, the share of clumps drawn falls as
-  `(distance / 10)^-1.1`, down to 12 %. The ones left are drawn wider to make
-  up for it. The last clump kept shrinks away rather than popping.
+- **Thinning.** By [ring](#rings): all the clumps in the first, half in the
+  second, a quarter in the third, an eighth in the fourth. The ones left are
+  drawn wider to make up for it.
 - **View.** Clumps outside the view are left out.
-- **Look.** By distance:
+- **Look.** By ring:
 
-  | Distance (m) | Drawn as                                                |
-  |--------------|---------------------------------------------------------|
-  | 0–12         | Full clumps: 11 curved, tapering blades of 4 segments   |
-  | 12–35        | Simple clumps: 5 wider blades of 2 segments             |
-  | 35–70        | Crossed cards: 3 quads textured with many blades        |
-  | Past 70      | Nothing: the ground's own color carries the grass on    |
+  | Ring     | Drawn as                                                |
+  |----------|---------------------------------------------------------|
+  | 1        | Full clumps: 11 curved, tapering blades of 4 segments   |
+  | 2 and 3  | Simple clumps: 5 wider blades of 2 segments             |
+  | 4        | Crossed cards: 3 quads textured with many blades        |
+  | Past 4   | Nothing: the ground's own color carries the grass on    |
 
-  The distance where one look gives way to the next is moved at random by up
-  to 2.5 m per clump, so the changes don't draw lines on the ground. Over the
-  last 12 m the clumps shrink into the ground.
+  Where one ring gives way to the next is moved at random by up to 2.5 m per
+  clump, so the changes don't draw lines on the ground. Over the last 12 m
+  (less if the last ring is narrow) the clumps shrink into the ground.
 
 Each clump kept is counted into one of three indirect draws, with room for
-32,768 full clumps and 65,536 of each of the others. A second tiny pass cuts
+49,152 full clumps and 65,536 of each of the others. A second tiny pass cuts
 over-full draws back to their room.
 
 ## Look
@@ -112,9 +132,10 @@ over-full draws back to their room.
 
 ## Cost
 
-On an Apple GPU, a landed view of thick grassland takes about 2 ms more per
-frame with grass than with every clump culled (15.2 ms against 13.3 ms for
-the whole frame).
+On an Apple GPU, landed in thick grassland, whole frames took 11.0–11.1 ms with
+grass and 13.0 ms with every clump culled: the grass costs less than frames
+vary from one run to the next. Before grass followed the land's rings (sparser,
+out to 70 m), a run measured it at about 2 ms.
 
 ## Limits
 

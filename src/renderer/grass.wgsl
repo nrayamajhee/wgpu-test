@@ -10,8 +10,8 @@ struct GrassCull {
   view_proj: mat4x4<f32>,
   turn: array<vec4<f32>, 3>,
   center: vec4<f32>,
-  ranges: vec4<f32>,
-  thin: vec4<f32>,
+  rings: vec4<f32>,
+  shares: vec4<f32>,
   wind: vec4<f32>,
   capacity: vec4<u32>,
 };

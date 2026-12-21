@@ -895,109 +895,65 @@ impl WorldGeneratorUI {
         ],
       );
 
-      // Tier 2: ridged noise inside the boundary mask (bumps and holes).
+      // Tier 2: ridged mountains and billowed canyons inside the boundary mask.
       let mut terrain_ridge_controls = Self::noise_controls(
         state,
         NoiseDomain::Planet,
         |p| &p.terrain.tectonics.ridge,
         |p| &mut p.terrain.tectonics.ridge,
       );
-      terrain_ridge_controls.push(Self::slider(
-        state,
-        SliderSpec {
-          label: "Contrast",
-          min: 0.0,
-          max: TectonicParams::MAX_CONTRAST as f64,
-          step: 0.1,
-          decimals: 1,
-          get: |p| p.terrain.tectonics.ridge_contrast as f64,
-          set: |p, v| p.terrain.tectonics.ridge_contrast = v.clamp(0.0, TectonicParams::MAX_CONTRAST as f64) as f32,
-        },
-      ));
-      let terrain_ridges = section("Mountain Noise", terrain_ridge_controls);
-
-      // Erosion filter: branching gullies carved into the boundary relief.
-      // Strength first, then the gully noise and shaping.
-      let mut terrain_erosion_controls = vec![
+      terrain_ridge_controls.extend([
         Self::slider(
           state,
           SliderSpec {
-            label: "Strength",
+            label: "Contrast",
             min: 0.0,
-            max: 1.0,
-            step: 0.05,
-            decimals: 2,
-            get: |p| p.terrain.tectonics.erosion.strength as f64,
-            set: |p, v| p.terrain.tectonics.erosion.strength = v.clamp(0.0, 1.0) as f32,
-          },
-        ),
-      ];
-      terrain_erosion_controls.extend(Self::noise_controls(
-        state,
-        NoiseDomain::Planet,
-        |p| &p.terrain.tectonics.erosion.noise,
-        |p| &mut p.terrain.tectonics.erosion.noise,
-      ));
-      terrain_erosion_controls.extend([
-        Self::slider(
-          state,
-          SliderSpec {
-            label: "Detail",
-            min: 0.5,
-            max: 3.0,
+            max: TectonicParams::MAX_CONTRAST as f64,
             step: 0.1,
             decimals: 1,
-            get: |p| p.terrain.tectonics.erosion.detail as f64,
-            set: |p, v| p.terrain.tectonics.erosion.detail = v.clamp(0.5, 3.0) as f32,
+            get: |p| p.terrain.tectonics.ridge_contrast as f64,
+            set: |p, v| p.terrain.tectonics.ridge_contrast = v.clamp(0.0, TectonicParams::MAX_CONTRAST as f64) as f32,
+          },
+        ),
+        // How the ridged mountains and billowed canyons look.
+        Self::slider(
+          state,
+          SliderSpec {
+            label: "Sharpness",
+            min: 0.0,
+            max: 1.0,
+            step: 0.05,
+            decimals: 2,
+            get: |p| p.terrain.tectonics.sharpness as f64,
+            set: |p, v| p.terrain.tectonics.sharpness = v.clamp(0.0, 1.0) as f32,
           },
         ),
         Self::slider(
           state,
           SliderSpec {
-            label: "Gully Weight",
+            label: "Warp",
             min: 0.0,
             max: 1.0,
             step: 0.05,
             decimals: 2,
-            get: |p| p.terrain.tectonics.erosion.gully_weight as f64,
-            set: |p, v| p.terrain.tectonics.erosion.gully_weight = v.clamp(0.0, 1.0) as f32,
+            get: |p| p.terrain.tectonics.warp as f64,
+            set: |p, v| p.terrain.tectonics.warp = v.clamp(0.0, 1.0) as f32,
           },
         ),
         Self::slider(
           state,
           SliderSpec {
-            label: "Ridge Rounding",
+            label: "Rift Terraces",
             min: 0.0,
-            max: 1.0,
-            step: 0.05,
-            decimals: 2,
-            get: |p| p.terrain.tectonics.erosion.ridge_rounding as f64,
-            set: |p, v| p.terrain.tectonics.erosion.ridge_rounding = v.clamp(0.0, 1.0) as f32,
-          },
-        ),
-        Self::slider(
-          state,
-          SliderSpec {
-            label: "Crease Rounding",
-            min: 0.0,
-            max: 1.0,
-            step: 0.05,
-            decimals: 2,
-            get: |p| p.terrain.tectonics.erosion.crease_rounding as f64,
-            set: |p, v| p.terrain.tectonics.erosion.crease_rounding = v.clamp(0.0, 1.0) as f32,
+            max: TectonicParams::MAX_TERRACES as f64,
+            step: 1.0,
+            decimals: 0,
+            get: |p| p.terrain.tectonics.terraces as f64,
+            set: |p, v| p.terrain.tectonics.terraces = v.round().clamp(0.0, TectonicParams::MAX_TERRACES as f64) as u32,
           },
         ),
       ]);
-      let terrain_erosion = section(
-        "Erosion",
-        Self::enable_toggle(
-          state,
-          "Terrain erosion",
-          |p| p.terrain.tectonics.erosion.enabled,
-          |p, on| p.terrain.tectonics.erosion.enabled = on,
-          terrain_erosion_controls,
-        ),
-      );
+      let terrain_ridges = section("Mountains & Rifts", terrain_ridge_controls);
 
       // First on the left: the overall relief, then how tall mountains and
       // deep rifts get within it.
@@ -1251,7 +1207,7 @@ impl WorldGeneratorUI {
       // Shape on the left, surface on the right; land above water.
       let left = vec![
         Self::tab_cards(app_state, BuilderTab::Planet, vec![
-          accordion("Land", vec![terrain_disp, terrain_boundaries, terrain_ridges, terrain_erosion]),
+          accordion("Land", vec![terrain_disp, terrain_boundaries, terrain_ridges]),
           accordion("Water", vec![water_disp]),
         ]),
         Self::tab_cards(app_state, BuilderTab::Atmosphere, vec![sun_and_moon, clouds]),
