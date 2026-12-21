@@ -6,3 +6,9 @@ tailwindcss = "4.3.3"
 stage = "post_build"
 command = "nu"
 command_arguments = ["scripts/build-docs.nu"]
+
+# Give the leaf worker's files hashed names, so browsers never mix old and new copies.
+[[hooks]]
+stage = "post_build"
+command = "nu"
+command_arguments = ["scripts/hash-worker.nu"]

@@ -121,8 +121,13 @@ hundred patches in one frame would stutter, so the work is spread out:
   already interleaved in the GPU layout, plus bounds, as transferred typed
   arrays. The main thread copies those straight into a GPU buffer without
   passing them through wasm memory. Jobs carry the layer's sampler tag, so
-  results for settings that have since changed are dropped. If a worker fails
-  to start, its jobs are rebuilt inline; native tests build inline too, and so
+  results for settings that have since changed are dropped. Trunk doesn't
+  hash a worker's file names, so after each build `scripts/hash-worker.nu`
+  renames them after their contents and names the loader in index.html's
+  `<meta name="leaf-worker">`. Otherwise a browser could pair a cached old
+  `leaf-worker.js` with a new `leaf-worker_bg.wasm`, and the worker would fail
+  to link. If a worker fails to start or to load its wasm, its jobs are
+  rebuilt inline (the color and cloud maps are only made by workers); native tests build inline too, and so
   do the loading screens' synchronous preloads.
 - **Nearest first, and cancelled when no longer wanted.** Each frame the
   quadtree walk lists the patches it wants. The nearest are sent first, up to

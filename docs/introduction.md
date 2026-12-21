@@ -54,4 +54,6 @@ In the World Builder, and while choosing the spawn point:
 
 `trunk serve` builds and serves the app. Each Trunk build also runs
 `scripts/build-docs.nu`, which builds this book into `docs/` and the rustdoc API
-reference into `docs/api/`. To work on the book alone, run `mdbook serve docs`.
+reference into `docs/api/`, and `scripts/hash-worker.nu`, which gives the
+leaf worker's files hashed names so browsers never mix cached old copies with
+new ones. To work on the book alone, run `mdbook serve docs`.

@@ -90,7 +90,8 @@ mod wasm {
   use super::PER_WORKER;
   use crate::renderer::{Floats, Indices};
 
-  /// Script Trunk generates to start the `leaf-worker` binary in a worker.
+  /// Script Trunk generates to start the `leaf-worker` binary in a worker,
+  /// unless index.html names a hashed copy (see [`worker_url`]).
   const WORKER_URL: &str = "./leaf-worker_loader.js";
   /// Most workers started, whatever the core count.
   const MAX_WORKERS: usize = 10;
@@ -137,6 +138,18 @@ mod wasm {
     static SHARED: RefCell<Option<Option<Rc<LeafWorkers>>>> = const { RefCell::new(None) };
   }
 
+  /// The worker's loader: the hashed one `scripts/hash-worker.nu` names in
+  /// `<meta name="leaf-worker">`, or else Trunk's. Trunk doesn't hash a
+  /// worker's files, so a browser could pair a stale cached glue script with a
+  /// new wasm, and the worker would fail to link.
+  fn worker_url() -> String {
+    web_sys::window()
+      .and_then(|w| w.document())
+      .and_then(|d| d.query_selector("meta[name=leaf-worker]").ok().flatten())
+      .and_then(|meta| meta.get_attribute("content"))
+      .unwrap_or_else(|| WORKER_URL.to_owned())
+  }
+
   impl LeafWorkers {
     /// The pool, started on first use; `None` if no worker could be created.
     pub(in super::super) fn shared() -> Option<Rc<Self>> {
@@ -160,8 +173,9 @@ mod wasm {
       let albedo: Rc<RefCell<HashMap<u32, Vec<u8>>>> = Rc::default();
       let colors: Strips = Rc::default();
       let (mut slots, mut handlers, mut error_handlers) = (Vec::new(), Vec::new(), Vec::new());
+      let url = worker_url();
       for _ in 0..count {
-        let Ok(worker) = Worker::new(WORKER_URL) else {
+        let Ok(worker) = Worker::new(&url) else {
           continue;
         };
         let slot = Rc::new(Slot {

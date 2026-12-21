@@ -23,18 +23,21 @@ TODO
 - Poles have clouds
 
 ### UI
-- Move sub menu like in biome, temp, rain, clouds below top tabs
-- Move label/legend on the bottom right above the center buttons
+- Reorganize biome, temp, rain, clouds at the bottom add plates to the same toggle button group.
+- Hide Cloud, Hide Water should be a toggle button.
+- LOD page also show these. Hide cloud, and switch to biome view by default
 - Make these legend / visualization visible on all top tab view
 
 ### LOD
 
 ### Moon
 
+### Vegetaion
+
 ---
 
-Guides for Agents
------------------
+Guide for Agents
+----------------
 
 - Skills are under .agents/skills
 - Docs are under /docs built with mdBooks
