@@ -32,7 +32,9 @@ mod viewport;
 pub use atmosphere::Atmosphere;
 pub use clouds::{CloudLayer, USUAL_CLOUDS_SIZE};
 pub use geometry::Geometry;
-pub use grass::{GRASS_FLOATS, GRASS_TILE_CAPACITY};
+pub use grass::{pack_clump, GRASS_FLOATS, GRASS_RINGS, GRASS_TILE_CAPACITY};
+#[cfg(test)]
+pub use grass::unpack_clump;
 pub use material::{Material, MaterialType, ProceduralBump, TextureSource};
 #[allow(unused_imports)]
 pub use mesh::{bounding_sphere, interleave_pbr, Floats, Indices, Mesh, CUBEMAP_UNIFORM_SIZE, PBR_UNIFORM_SIZE, PBR_VERTEX_FLOATS};
@@ -672,9 +674,9 @@ impl Renderer {
 
   /// Puts grass tile `key` in: [`GRASS_FLOATS`] floats a clump, positioned from
   /// `origin`, which is from the planet's centre in its frame (see
-  /// [`Self::set_grass_frame`]).
-  pub fn put_grass(&self, key: u64, origin: [f64; 3], clumps: &Floats) {
-    self.grass.borrow_mut().put(&self.device.queue(), key, origin, clumps);
+  /// [`Self::set_grass_frame`]), scattered with `share` of the grass's thickest.
+  pub fn put_grass(&self, key: u64, origin: [f64; 3], share: f32, clumps: &Floats) {
+    self.grass.borrow_mut().put(&self.device.queue(), key, origin, share, clumps);
   }
 
   /// Takes grass tile `key` out.
@@ -694,7 +696,7 @@ impl Renderer {
 
   /// Where the rings of the land's detail around the eye end (m), finest
   /// first: grass thins over them (see [`grass::Grass::set_rings`]).
-  pub fn set_grass_rings(&self, rings: [f32; 4]) {
+  pub fn set_grass_rings(&self, rings: [f32; GRASS_RINGS]) {
     self.grass.borrow_mut().set_rings(rings);
   }
 
@@ -862,8 +864,14 @@ impl Renderer {
     // Everything from here on is relative to the eye, in 32 bits.
     let view = viewport.eye_view();
     let mut meshes: Vec<(&Mesh, Similarity3<f32>)> = scene.meshes().into_iter().map(|(m, t)| (m, view.pose(&t))).collect();
-    // Opaque meshes grouped by pipeline, so it changes as rarely as possible.
-    meshes.sort_by_key(|(m, _)| (m.material_type != MaterialType::CubeMap, m.double_sided));
+    // Opaque meshes grouped by pipeline, so it changes as rarely as possible,
+    // and nearest first within each group: what they hide then fails the depth
+    // test before it's shaded. In the mountains, slope behind slope fills the
+    // view, and drawn in any order each was shaded in full.
+    let group = |m: &Mesh| (m.material_type != MaterialType::CubeMap, m.double_sided);
+    meshes.sort_by(|(a, at), (b, bt)| {
+      group(a).cmp(&group(b)).then(at.isometry.translation.vector.norm_squared().total_cmp(&bt.isometry.translation.vector.norm_squared()))
+    });
     if let Some(stars) = meshes.iter().find_map(|(m, _)| m.environment.as_ref()) {
       if *stars != self.stars {
         self.set_stars(stars.clone());

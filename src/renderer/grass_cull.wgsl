@@ -1,12 +1,12 @@
 // Grass culling: every clump of every tile around the eye, each frame. Thins
-// them over the rings of the land's detail, leaves out those outside the view,
-// sorts the rest into the three ways grass is drawn, and counts them into the
-// indirect draws. See
+// them with distance past the land's finest ring, leaves out those outside the
+// view, sorts the rest into the three ways grass is drawn, and counts them into
+// the indirect draws. See
 // src/renderer/grass.rs and the book's *Grass* chapter. Follows `noise.wgsl`.
 
 // Must match GRASS_TILE_CAPACITY in src/renderer/grass.rs.
-const TILE_CAPACITY: u32 = 768u;
-// How far (m) the distance a clump changes ring at is moved, either way, at
+const TILE_CAPACITY: u32 = 1280u;
+// How far (m) the distance a clump changes its look at is moved, either way, at
 // random: so the changes don't draw lines on the ground.
 const LOD_DITHER: f32 = 2.5;
 // Tallest a clump stands at height 1 (m), bent over and leaning out included.
@@ -21,25 +21,29 @@ struct Cull {
   view_proj: mat4x4<f32>,    // eye-relative world → clip
   turn: array<vec4<f32>, 3>, // the planet's rotation, by column
   center: vec4<f32>,         // xyz: planet's centre, eye-relative; w: time (s)
-  rings: vec4<f32>,          // where the rings of the land's detail end (m), finest first
-  shares: vec4<f32>,         // xyz: share of clumps drawn in rings 2–4, w: fade length (m)
+  ranges: vec4<f32>,         // where full clumps, simple clumps and cards end (m), fade length (m)
+  thin: vec4<f32>,           // x: where thinning starts (m), y: most a clump is widened
   wind: vec4<f32>,           // xyz: the planet's axis (world), w: wind strength
   capacity: vec4<u32>,       // room for each look, and in each tile
 };
 
 // A tile: xyz its origin (eye-relative), w its clump count; and its origin in
-// the planet's frame, less whole 1024 m, for what moves with the land.
+// the planet's frame, less whole 1024 m, for what moves with the land, w the
+// share of the thickest grass it was scattered with.
 struct Tile {
   origin: vec4<f32>,
   place: vec4<f32>,
 };
 
-// As scattered: position from the tile's origin (planet frame), height; linear
-// color, turn.
+// As scattered: position from the tile's origin (planet frame), and the bits
+// of its look (`pack_clump` in grass.rs): the square root of its color in 8
+// bits a channel, its height in 5, how open to the sky the ground is in 3.
 struct Clump {
   a: vec4<f32>,
-  b: vec4<f32>,
 };
+
+// Range of clump heights (m) the 5 bits hold; must match grass.rs.
+const HEIGHTS = vec2(0.2, 2.0);
 
 // As drawn: position (eye-relative), height; color (sqrt, packed), turn,
 // width, sway in the wind.
@@ -96,35 +100,34 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
   }
   let index = slot * TILE_CAPACITY + i;
   let clump = pool[index];
+  let bits = bitcast<u32>(clump.a.w);
+  let tall = HEIGHTS.x + f32((bits >> 24u) & 31u) / 31.0 * (HEIGHTS.y - HEIGHTS.x);
   let turn = mat3x3(cull.turn[0].xyz, cull.turn[1].xyz, cull.turn[2].xyz);
   let p = tile.origin.xyz + turn * clump.a.xyz;
   let d = length(p);
-  if d > cull.rings.w {
+  if d > cull.ranges.z {
     return;
   }
-  // The ring it's in (its edges moved at random a little, clump by clump), and
-  // so how it's drawn: all the clumps in the finest ring, fewer in each after,
-  // wider to make up for it. They're in a random order, so the first so many
-  // are spread evenly; the last of them shrinks away rather than popping.
+  // Its distance, moved at random a little clump by clump, says how it's
+  // drawn. Past the land's finest ring, fewer are drawn the further off (as
+  // the square, so it looks as thick on screen), wider to make up for it; a
+  // tile scattered thinner has fewer to start with. They're in a random order,
+  // so the first so many are spread evenly; the last of them shrinks away
+  // rather than popping.
   let at = d + (hash(index) - 0.5) * 2.0 * LOD_DITHER;
-  var keep = 1.0;
-  var look = 0u;
-  if at >= cull.rings.z {
-    keep = cull.shares.z;
-    look = 2u;
-  } else if at >= cull.rings.y {
-    keep = cull.shares.y;
-    look = 1u;
-  } else if at >= cull.rings.x {
-    keep = cull.shares.x;
+  var look = 2u;
+  if at < cull.ranges.x {
+    look = 0u;
+  } else if at < cull.ranges.y {
     look = 1u;
   }
-  let kept = keep * f32(count) - f32(i);
+  let keep = min(1.0, pow(cull.thin.x / max(at, 1.0), 2.0));
+  let kept = min(keep / max(tile.place.w, 1e-6), 1.0) * f32(count) - f32(i);
   if kept <= 0.0 {
     return;
   }
   // The furthest shrink into the ground, which carries the grass on from there.
-  let height = clump.a.w * min(kept, 1.0) * saturate((cull.rings.w - d) / cull.shares.w);
+  let height = tall * min(kept, 1.0) * saturate((cull.ranges.z - d) / cull.ranges.w);
   if height < 0.03 {
     return;
   }
@@ -151,9 +154,10 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
   let sway = cull.wind.w * (0.45 + 0.9 * max(gust + 0.3, 0.0));
   var out: Shown;
   out.a = vec4(p, height);
-  out.color = pack4x8unorm(vec4(sqrt(saturate(clump.b.rgb)), 0.0));
-  out.turn = clump.b.w;
-  out.width = mix(1.0, inverseSqrt(keep), 0.6);
+  // Its color as is; how open the ground is, from 3 bits to 8.
+  out.color = (bits & 0xffffffu) | (u32(round(f32(bits >> 29u) / 7.0 * 255.0)) << 24u);
+  out.turn = hash(index ^ 0x9e3779b9u) * 6.2831853;
+  out.width = min(mix(1.0, inverseSqrt(keep), 0.6), cull.thin.y);
   out.sway = sway;
   shown[base + k] = out;
 }

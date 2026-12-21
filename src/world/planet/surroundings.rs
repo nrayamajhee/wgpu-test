@@ -329,6 +329,9 @@ mod tests {
     };
     let [fine, coarse] = [1e-3, 4e-3].map(mean);
     println!("hidden on average: {fine} near, {coarse} from afar");
-    assert!((0.4..1.3).contains(&(coarse / fine)), "{fine} {coarse}");
+    // Or both too little to see: ridges a few hundred metres apart hide a
+    // fraction of a percent of the sky on average, and patches as coarse as
+    // they are wide can't see them at all.
+    assert!((0.4..1.3).contains(&(coarse / fine)) || (coarse - fine).abs() < 0.005, "{fine} {coarse}");
   }
 }

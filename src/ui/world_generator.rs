@@ -931,6 +931,18 @@ impl WorldGeneratorUI {
         Self::slider(
           state,
           SliderSpec {
+            label: "Roughness",
+            min: 0.0,
+            max: 1.0,
+            step: 0.05,
+            decimals: 2,
+            get: |p| p.terrain.tectonics.roughness as f64,
+            set: |p, v| p.terrain.tectonics.roughness = v.clamp(0.0, 1.0) as f32,
+          },
+        ),
+        Self::slider(
+          state,
+          SliderSpec {
             label: "Warp",
             min: 0.0,
             max: 1.0,

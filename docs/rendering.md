@@ -138,6 +138,11 @@ doesn't need:
 - **State set only when it changes.** Opaque meshes are sorted by pipeline,
   and the pipeline and frame bind group are set only when they differ from
   the last draw's.
+- **Nearest first.** Within each pipeline, opaque meshes are drawn nearest
+  first, so what they hide fails the depth test before it's shaded. Among
+  mountains, slope behind slope fills the view: drawn in any order, a landing
+  in a valley ran at 44 fps (15–20 ms of GPU time a frame); nearest first, 60
+  fps (12 ms).
 - **Culling.** A mesh is drawn only if its bounding sphere is inside the
   view's side and near planes, and not wholly hidden behind the planet. The
   planet counts as an opaque ball under its lowest possible ground. Seen from

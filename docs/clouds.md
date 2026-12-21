@@ -119,8 +119,7 @@ them all.
 The heights are set for how the sky looks from the ground, where the player
 spends their time. From 1.8 m up the horizon is only about 480 m away (1.6 km
 from 20 m up); on Earth it's 4.8 km, and the cloud base is about 0.3 of that.
-So the clouds start at 600 m, below the tallest peaks (1 to 1.3 km), which
-rise into them as real high mountains do. From orbit the layer looks thin. The
+So the clouds start at 600 m, above the tallest peaks (about 300 m). From orbit the layer looks thin. The
 air goes on to 8 km.
 
 Everything about them is ten times the size it was when the planet was 1:1000,

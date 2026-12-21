@@ -418,6 +418,9 @@ pub struct TectonicParams {
   /// How sharp mountain crests and canyon floors are (`0.0` rounded ..
   /// `1.0` knife-edged).
   pub sharpness: f32,
+  /// Plain noise over the mountains, breaking up their smooth slopes and
+  /// clean crests (`0.0` none .. `1.0` rugged).
+  pub roughness: f32,
   /// How far ridges and canyons are bent, so they curve and fork (`0.0`
   /// straight noise .. `1.0` about a ridge spacing).
   pub warp: f32,
@@ -433,8 +436,10 @@ impl TectonicParams {
   pub const MAX_TERRACES: u32 = 8;
   /// Ridges about 4 km apart (cells of 6 / 96 radians), branching down to
   /// about 30 m in 8 details.
-  const RIDGES: NoiseParams = NoiseParams { seed: 1, size: 6.0, details: 8, persistence: 0.4, lacunarity: 2.0 };
-  const CONTRAST: f32 = 1.5;
+  /// Ridges about 300 m apart: small enough to stay steep under peaks only
+  /// 300 m tall.
+  const RIDGES: NoiseParams = NoiseParams { seed: 1, size: 1.3, details: 8, persistence: 0.5, lacunarity: 2.0 };
+  const CONTRAST: f32 = 1.7;
   /// The mountain noise and contrast before the erosion filter gave way to
   /// ridged noise: smooth hills for it to carve.
   const ERODED_RIDGES: NoiseParams = NoiseParams { seed: 1, size: 4.5, details: 3, persistence: 0.2, lacunarity: 2.0 };
@@ -458,8 +463,8 @@ impl TectonicParams {
 
 impl Default for TectonicParams {
   /// 32 plates, half of them continental, with moderately twisted edges,
-  /// wide boundary belts, half tilt, and tall, sharply ridged mountains over
-  /// deep rifts. (The Earth-fitted alternative is
+  /// wide boundary belts, half tilt, and closely, sharply ridged, rough
+  /// mountains over deep rifts. (The Earth-fitted alternative is
   /// checked by the `earth_fitted_terrain_matches_earth_hypsometry` test.)
   fn default() -> Self {
     Self {
@@ -476,6 +481,7 @@ impl Default for TectonicParams {
       mountain_height: 0.5,
       rift_depth: 0.4,
       sharpness: 0.8,
+      roughness: 0.8,
       warp: 0.5,
       terraces: 4,
     }
@@ -711,7 +717,9 @@ impl Default for TerrainParams {
     Self {
       tectonics: TectonicParams::default(),
 
-      displacement_amp: 0.02,
+      // Peaks up to about 300 m: 3.4 times Everest's share of Earth's radius,
+      // dramatic without towering over a planet this size.
+      displacement_amp: 0.005,
       flat_shading: false,
 
       normal_enabled: true,
@@ -802,7 +810,7 @@ impl WaterParams {
 impl Default for WaterParams {
   fn default() -> Self {
     Self {
-      // A long 7.3 km swell over 4 octaves, 48 m tall, faded out toward the
+      // A long 7.3 km swell over 4 octaves, 13 m tall, faded out toward the
       // coast by the shore mask (see
       // [`WaterSampler`]) so it never rises through the land.
       displacement: NoiseParams {
@@ -812,7 +820,8 @@ impl Default for WaterParams {
         persistence: 0.5,
         lacunarity: 2.75,
       },
-      displacement_amp: 48.0 / Planet::RADIUS as f64,
+      // A short decimal, so it comes back the same from JSON.
+      displacement_amp: 0.0002,
       flat_shading: false,
 
       normal_enabled: true,
@@ -1269,6 +1278,9 @@ fn hash_cell(x: i32, y: i32, z: i32, seed: u32) -> u32 {
 ///   by the octave above it: crests and peaks get fine detail, valleys stay
 ///   smooth, much as erosion leaves them. `|n|` is a soft `|·|` (`√(n² + k²) − k`),
 ///   which rounds the crests by [`TectonicParams::sharpness`].
+/// - **Roughness.** Plain fBm over the mountains, from a third of the ridges'
+///   size down, so their slopes and crests aren't all smooth and clean
+///   ([`TectonicParams::roughness`]).
 /// - **Canyons: billow.** Each octave is the soft `|n|`, which is lowest along
 ///   the zero lines: rifts and trenches are cut deepest there, and their walls
 ///   step down in [`TectonicParams::terraces`].
@@ -1278,6 +1290,9 @@ fn hash_cell(x: i32, y: i32, z: i32, seed: u32) -> u32 {
 struct Ridges {
   mountains: Vec<ContinuousOpenSimplex>,
   canyons: Vec<ContinuousOpenSimplex>,
+  /// Plain fBm over the mountains, and how much of it.
+  rough: Vec<ContinuousOpenSimplex>,
+  roughness: f64,
   /// Cells per radian of the first octave.
   freq: f64,
   persistence: f64,
@@ -1315,6 +1330,11 @@ impl Ridges {
   const FADE: (f64, f64) = (1.5, 4.0);
   /// Share of a terrace step taken by the wall between treads.
   const TERRACE_WALL: f32 = 0.35;
+  /// Octaves of the roughness, and its first's cells against the ridges'.
+  const ROUGH_OCTAVES: usize = 6;
+  const ROUGH_SCALE: f64 = 3.0;
+  /// Most the roughness moves the mountains (in their `0..1` range).
+  const ROUGH_HEIGHT: f64 = 0.3;
 
   fn new(t: &TectonicParams) -> Self {
     let p = &t.ridge;
@@ -1325,6 +1345,8 @@ impl Ridges {
     Self {
       mountains: seeds(p.seed),
       canyons: seeds(p.seed.wrapping_add(50_021)),
+      rough: (0..Self::ROUGH_OCTAVES).map(|i| ContinuousOpenSimplex::new(p.seed.wrapping_add(90_001 + i as u32 * 1013))).collect(),
+      roughness: t.roughness.clamp(0.0, 1.0) as f64,
       freq: SPHERE_NOISE_SPAN / size,
       persistence: p.persistence.clamp(0.0, 1.0),
       lacunarity: p.clamped_lacunarity(),
@@ -1412,6 +1434,28 @@ impl Ridges {
     (sum / norm, first)
   }
 
+  /// The roughness at `p`, about `-1..1` (mean 0): plain fBm from a third of
+  /// the ridges' size down, its octaves too fine for the mesh left out.
+  fn roughness(&self, p: [f64; 3], spacing: f32) -> f64 {
+    let (mut freq, mut amp, mut sum, mut norm) = (self.freq * Self::ROUGH_SCALE, 1.0, 0.0, 0.0);
+    for noise in &self.rough {
+      let cell = 1.0 / freq;
+      let share = if spacing > 0.0 {
+        smooth_step(((cell / spacing as f64 - Self::FADE.0) / (Self::FADE.1 - Self::FADE.0)) as f32) as f64
+      } else {
+        1.0
+      };
+      if share > 0.0 {
+        sum += noise.get(p.map(|c| c * freq)) * amp * share;
+      }
+      norm += amp;
+      freq *= 2.0;
+      amp *= 0.5;
+    }
+    // OpenSimplex mostly stays within ±0.6.
+    (sum / norm / 0.6).clamp(-1.5, 1.5)
+  }
+
   /// The ridged sum at `p` (see [`Self::sum`]).
   fn mountain_sum(&self, p: [f64; 3], spacing: f32) -> (f64, f64) {
     let ridged = |n: f64| (1.0 - self.soft_abs(n)).powi(2);
@@ -1428,7 +1472,11 @@ impl Ridges {
   fn mountains(&self, p: [f64; 3], spacing: f32) -> (f32, f32) {
     let (m, first) = self.mountain_sum(p, spacing);
     let (low, high) = self.spans[0];
-    (((m - low) / (high - low)) as f32, smooth_step(((first - 0.8) / 0.15) as f32))
+    let mut m = (m - low) / (high - low);
+    if self.roughness > 0.0 {
+      m += self.roughness * Self::ROUGH_HEIGHT * self.roughness(p, spacing);
+    }
+    (m as f32, smooth_step(((first - 0.8) / 0.15) as f32))
   }
 
   /// The canyons at `p`: how deep (`0..1` across their usual range, deepest
@@ -2166,7 +2214,7 @@ impl TerrainSampler {
     /// Share of its steepness that ground loses each time the triangles double.
     const COARSER: f32 = 0.07;
     /// Triangles (radians, about 6 m) up to which the ground's shape is whole.
-    const FINE: f32 = 1e-3;
+    const FINE: f32 = 1e-4;
     /// How much higher (% of Strength) a ridge counts as than it is, and a canyon floor as
     /// lower.
     const RIDGE_LIFT: f32 = 14.0;
@@ -5284,7 +5332,9 @@ mod tests {
       let ratio = next.len() as f32 / last.len() as f32;
       // The even area below changes level as one: four patches for one.
       assert!((0.5..2.0).contains(&ratio), "{} to {} patches at {height} m", last.len(), next.len());
-      assert!(next.len() < 1_400, "{} patches at {height} m", next.len());
+      // At most about 2,800 (from 20 m to 1 km up), about twice the old,
+      // coarser default's: a frame encodes them in about 3 ms.
+      assert!(next.len() < 3_000, "{} patches at {height} m", next.len());
       last = next;
     }
   }
@@ -6566,7 +6616,7 @@ mod realistic_defaults {
     assert!(water.roughness < unresolved, "{} vs physical {unresolved}", water.roughness);
     assert!((0.04..=0.2).contains(&water.roughness), "water roughness {}", water.roughness);
     let swell = water.displacement_amp * Planet::RADIUS as f64;
-    assert!((swell - 48.0).abs() < 1e-6, "a 48 m swell: {swell}");
+    assert!((10.0..15.0).contains(&swell), "a 13 m swell, a quarter of the land's old: {swell}");
   }
 
   #[test]

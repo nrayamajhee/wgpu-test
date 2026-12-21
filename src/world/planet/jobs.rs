@@ -233,6 +233,8 @@ mod wasm {
               let tile = GrassTile {
                 instances: Floats::Js(get(&msg, "g").unchecked_into::<Float32Array>()),
                 origin: [origin[0], origin[1], origin[2]],
+                // The key's depth says how thin it was scattered.
+                share: GrassJob::share(((key >> 5) & 15) as u8),
               };
               g.borrow_mut().push((tag, key, Some(tile)));
             }

@@ -3,8 +3,8 @@
 Covering a 63.7 km-radius planet in 3 m triangles everywhere would take about
 13 billion triangles, plus colliders for all of them. The planet instead keeps
 full detail only near the player, the shuttle and the camera, and it coarsens
-smoothly with distance. A few hundred patches cover the whole globe at any
-moment.
+smoothly with distance. One to three thousand patches cover the whole globe at
+any moment.
 
 Terrain and water are two copies of the same structure, with the same settings.
 
@@ -78,13 +78,31 @@ the game uses it too.
 | Setting | Default | What it does |
 |---|---:|---|
 | Detail | 3.0 | Triangle size everywhere: higher is finer. |
-| Sharp Area | 1.5 × height | How far the finest detail in view reaches before triangles start to grow. |
-| Falloff | 2.5 | How fast they grow past that: 1 keeps them about the same size on screen, 4 drops fastest. |
+| Sharp Area | 2.0 × height | How far the finest detail in view reaches before triangles start to grow. |
+| Falloff | 1.3 | How fast they grow past that: 1 keeps them about the same size on screen, 4 drops fastest. |
 | Subdivisions | 16 (10 cm) | The smallest triangles, however close you are. Matters near the ground. |
 
-The steep falloff is what pays for the fine triangles underfoot. However steep
-it is, each level keeps a ring at least half a patch wide, so neighbours are at
-most two levels apart.
+However steep the falloff, each level keeps a ring at least half a patch wide,
+so neighbours are at most two levels apart.
+
+The defaults keep triangles about the same size on screen out to the horizon.
+Standing, the levels end about 32, 56, 99, 174, 308 and 547 m away, and
+triangles there are 7 to 16 pixels across (1080 lines, 60° view). The old
+defaults (sharp area 1.5, falloff 2.5) were made for a planet ten times smaller.
+On this one they ended the finest level 13 m away and left triangles about 25
+pixels across everywhere, for about a quarter of the patches (estimated by
+`LodParams::outlook`, land and water):
+
+| | Old defaults | Defaults |
+|---|---|---|
+| Finest level ends, standing | 13 m | 32 m |
+| Patches standing / 20 m up | 351 / 683 | 1,244 / 2,609 |
+
+With the defaults, a frame on the ground in the World Builder's default world
+takes about 3 ms of CPU and 11.5 ms of GPU (Apple GPU). The grass follows these
+rings too (see [Grass](grass.md)).
+Settings saved before the change stay as they were: **Reset** on the tab picks
+up the defaults.
 
 Below the sliders, a table shows what the settings come to on foot and 100 m,
 1 km and 10 km up: triangle size straight below and at the horizon, and roughly
@@ -166,7 +184,8 @@ points, so the ground fills in around them during the camera's move down.
 Colliders cost more to build than meshes, so only patches within 300 m of a
 focus point have one. A patch without one is rebuilt with it, within the
 budget, once a focus point comes that close. The raycast tree over all
-colliders is refreshed once per frame, after all of that frame's swaps.
+colliders is rebuilt once per frame, after all of that frame's swaps, and again
+after each physics step (see [Performance](performance.md)).
 
 ## Seams between levels
 

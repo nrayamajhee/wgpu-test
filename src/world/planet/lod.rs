@@ -38,7 +38,7 @@ pub struct LodParams {
 
 impl Default for LodParams {
   fn default() -> Self {
-    Self { detail: 3.0, sharp_area: 1.5, falloff: 2.5, finest: 14 }
+    Self { detail: 3.0, sharp_area: 2.0, falloff: 1.3, finest: 14 }
   }
 }
 

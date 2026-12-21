@@ -10,8 +10,8 @@ struct GrassCull {
   view_proj: mat4x4<f32>,
   turn: array<vec4<f32>, 3>,
   center: vec4<f32>,
-  rings: vec4<f32>,
-  shares: vec4<f32>,
+  ranges: vec4<f32>,
+  thin: vec4<f32>,
   wind: vec4<f32>,
   capacity: vec4<u32>,
 };
@@ -61,6 +61,8 @@ struct GrassOut {
   @location(4) @interpolate(flat) color: vec3<f32>,
   @location(5) up: vec3<f32>,
   @location(6) rise: f32,
+  // How open to the sky the ground under the clump is.
+  @location(7) @interpolate(flat) ground_open: f32,
 };
 
 @vertex
@@ -108,8 +110,9 @@ fn vs_grass(in: GrassVertex, @builtin(instance_index) instance: u32) -> GrassOut
   out.normal = normalize(n + bend * in.extra.y * 0.5);
   out.across = x;
   out.uv = in.uv;
-  out.color = unpack4x8unorm(g.color).rgb;
-  out.color *= out.color;
+  let color = unpack4x8unorm(g.color);
+  out.color = color.rgb * color.rgb;
+  out.ground_open = color.a;
   out.up = up;
   out.rise = in.extra.y;
   return out;
@@ -183,9 +186,11 @@ fn grass_shade(in: GrassOut, front_facing: bool, albedo_sample: vec3<f32>, norma
   let full_sun = atmosphere.sun_light.rgb;
   let sky = uneclipsed * sky_irradiance(center_distance - ground_radius(), dot(up, atmosphere.sun.xyz)) / PI * full_sun;
   let ground = in.color * ground_light(up, 1.0) * full_sun;
-  let facing_up = 0.5 + 0.5 * dot(n, up);
+  // The land around (valley sides, canyon walls) hides some of the sky, as it
+  // does from the ground under the clump, and shines back in its place.
+  let sky_share = (0.5 + 0.5 * dot(n, up)) * in.ground_open;
   let starlight = atmosphere.shape.w * STARLIGHT + frame.ambient.rgb;
-  color += (sky * facing_up + ground * (1.0 - facing_up) + starlight) * albedo * open;
+  color += (sky * sky_share + ground * (1.0 - sky_share) + starlight * in.ground_open) * albedo * open;
 
   if atmosphere.camera.w < 0.5 {
     let haze = haze_to(aerial_light_lut, aerial_clear_lut, length(frame.camera_position.xyz - in.world_position), in.clip_position.xy);

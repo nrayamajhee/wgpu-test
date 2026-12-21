@@ -266,17 +266,13 @@ impl Scene {
     }
   }
 
-  /// Brings the raycast tree up to date after a physics step. Only colliders on
-  /// bodies can have moved; the hundreds of terrain ones haven't, so unless
-  /// some came or went it's enough to move those few within the tree.
+  /// Brings the raycast tree up to date after a physics step: rebuilt whole.
+  /// Moving just the few colliders on bodies within it (rapier's incremental
+  /// update) leaves it a little worse balanced each step, until a ray costs
+  /// a hundred times what it should and the shuttle's feelers take tens of
+  /// milliseconds a frame. Rebuilding it costs well under a millisecond.
   fn update_queries(&mut self) {
-    if self.queries_stale {
-      self.rebuild_queries();
-      return;
-    }
-    let moved: Vec<ColliderHandle> =
-      self.rigid_body_set.iter().flat_map(|(_, body)| body.colliders().iter().copied()).collect();
-    self.query_pipeline.update_incremental(&self.collider_set, &moved, &[], true);
+    self.rebuild_queries();
   }
 
   fn rebuild_queries(&mut self) {

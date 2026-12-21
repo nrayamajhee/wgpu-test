@@ -50,9 +50,15 @@ foot 12.7 ms, with frames up to 34 ms whenever a new patch arrived, which
 showed as hiccups while walking. So `[profile.dev]` in `Cargo.toml`, which
 `trunk serve` builds, optimizes lightly (and dependencies fully).
 
-Two things keep a physics step from searching every terrain collider: the
-raycast tree only moves the bodies within it (`Scene::update_queries`), and
-swept collision is only on for bodies going fast enough to need it.
+Swept collision is only on for bodies going fast enough to need it, so a
+physics step doesn't search every terrain collider.
+
+The raycast tree is rebuilt whole after every physics step
+(`Scene::update_queries`): under 0.1 ms with 900 terrain colliders. It used to
+move only the few colliders on bodies, with rapier's incremental update. That
+left the tree a little worse balanced each step, until the shuttle's 91 ground
+rays a frame took 10 to 80 ms instead of under 1 ms, and frames stalled for
+seconds after landing.
 
 ## Who does what
 

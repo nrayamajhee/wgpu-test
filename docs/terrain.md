@@ -109,6 +109,10 @@ simulation.
   zero lines: rifts and trenches are cut deepest there. A canyon's depth comes
   down in **Rift Terraces** steps, each a flat tread and a steep wall (0 turns
   them off).
+- **Roughness.** Plain OpenSimplex fBm, from a third of the ridge spacing
+  down, is added over the mountains (**Roughness**, 0.4 by default). Ridged
+  noise alone makes slopes too smooth and crests too clean; this breaks both
+  up, as rockfall and weathering would.
 - **Sharpness.** `|n|` is a soft `√(n² + k²) − k`: the larger `k`, the rounder
   the crests and canyon floors. Sharpness 1 makes knife edges, 0 rounded hills.
 - **Warp.** Both noises are looked up through one domain warp, a low-frequency
@@ -124,8 +128,8 @@ simulation.
   noises over 1,500 points when it's made, and maps them to 0 and 1. Contrast
   means the same whatever the other settings.
 
-**Size** is the spacing of the largest ridges (4 km by default), **Details** the
-number of octaves (8, down to about 30 m) and **Persistence** how strongly each
+**Size** is the spacing of the largest ridges (870 m by default), **Details** the
+number of octaves (8, down to about 7 m) and **Persistence** how strongly each
 finer octave shows.
 
 The noise also gives a **ridge map**: 1 on mountain crests, −1 on canyon floors,
@@ -165,21 +169,24 @@ effect; at 0, plates are flat.
 
 ### Mountain defaults
 
-Long ridges about 1.4 km apart stand across the belts, with smaller ones
-branching off their crests down to about 30 m. A lower persistence keeps the
-slopes between them clean: at 0.5 the finer octaves crumple the whole
-mountainside. Measured on the default planet (`relief` tests in `planet.rs`;
-slopes on a 60 m baseline inside belts):
+Ridges about 300 m apart stand across the belts, with smaller ones branching
+off their crests down to about 7 m. Peaks only 300 m tall (see
+[Height to metres](#7-height-to-metres)) would make wide ridges gentle, so the ridges are
+small instead: their slopes are as steep as when the mountains stood four times
+taller, at four times the spacing. Roughness and a persistence of 0.5 crumple
+their faces a little, as rockfall and weathering would. Measured on the default
+planet (`relief` tests in `planet.rs`; slopes on a 60 m baseline inside belts):
 
 | | Default |
 |---|---|
-| Mountain noise | ridged, 4 km, 8 octaves, persistence 0.4, contrast 1.5 |
-| Sharpness, Warp, Rift Terraces | 0.8, 0.5, 4 |
+| Mountain noise | ridged, 870 m, 8 octaves, persistence 0.5, contrast 1.7 |
+| Sharpness, Roughness, Warp, Rift Terraces | 0.8, 0.8, 0.5, 4 |
 | Boundary Size, Mountain Height | 0.16, 0.5 |
-| Ridge slope, median / 90th percentile | 11° / 34° |
-| Ridges per km across a belt | 0.7 |
-| Highest 1 % of land | above 83 % of Strength |
-| Lowland ground steeper than 35° | 0.3 % |
+| Ridge slope, median / 90th percentile | 13° / 35° |
+| Mountain slope, median / 90th percentile | 25° / 49° |
+| Ridges per km across a belt | 3.2 |
+| Highest 1 % of land | above 85 % of Strength (270 m) |
+| Lowland ground steeper than 35° | none |
 
 Mountain Height is well below 1 because the height limit of the next step
 flattens what comes close to it, and peaks turned into plateaus. The lowlands
@@ -227,23 +234,21 @@ Only the *shape* is Earth's, not the scale. The planet is Earth at 1:100,
 would be 110 m deep. One unit of height is about 1.1 km of Earth relief, so true
 scale is a Strength of about 110 m, too flat to explore.
 
-The default Strength of **1.27 km** (0.02 of the radius) exaggerates relief
-about 12×. Exaggeration steepens every slope by the same factor, which is what
-makes terrain look wrong. Measured land slopes with the default terrain, on a
-30 m baseline (these were measured on the planet at 1:1000, on a 3 m baseline;
-the land has grown with the planet since, the same in every direction, so
-they hold ten times wider):
+The default Strength of **318 m** (0.005 of the radius) exaggerates relief
+about 3×: the highest peaks stand about 300 m, where Everest would be 88 m.
+That's dramatic from the ground without mountains towering over a planet this
+small, as they did at the old default of 1.27 km (12×). Exaggeration steepens
+every slope by the same factor, which is what makes terrain look wrong; here
+the mountains get their steepness from smaller ridges instead (see
+[Mountain defaults](#mountain-defaults)). Measured with the default terrain, on
+a 30 m baseline:
 
-| Strength | Exaggeration | Median | 90th percentile | 99th percentile | Steeper than 35° |
+| Strength | Exaggeration | Lowland slope, median | 90th percentile | 99th percentile | Mountain slope, median |
 |---|---|---|---|---|---|
-| 320 m | 3× | 1.1° | 9° | 23° | 0.2% |
-| 640 m | 6× | 2.1° | 18° | 40° | 2% |
-| 960 m | 9× | 3.2° | 26° | 51° | 5% |
-| **1.27 km** | **12×** | **4.2°** | **33°** | **59°** | **9%** |
-| 1.6 km | 15× | 5.3° | 39° | 64° | 13% |
+| **318 m** | **3×** | **0.4°** | **4°** | **17°** | **25°** |
 
-At 1.27 km, plains stay walkable (90 % of lowland ground is flatter than 8°), and
-the steep ground is the sides of the mountains.
+The plains are gentle and walkable, and the steep ground is the sides of the
+mountains.
 
 ## 8. Surface: biomes and finish
 
@@ -328,7 +333,7 @@ and flat, with an edge that wanders like the biomes' borders.
 ## Realistic defaults
 
 The defaults are derived from the planet's real scale rather than tuned by eye:
-a 63.7 km radius, 1.27 km of relief, and triangles from 25 cm underfoot to 520 m
+a 63.7 km radius, 318 m of relief, and triangles from 25 cm underfoot to 520 m
 from orbit. Everything is metric and 1:1 locally, so real-world
 measurements apply directly. The tests in `realistic_defaults` check each
 target below.
@@ -419,8 +424,9 @@ reflected sky. This sky is dark, so the default is a little brighter than
 measured: sRGB **[24, 52, 72]**, linear about (0.006, 0.030, 0.062), a dark
 blue. The old color had a 48 % blue albedo, like a lit swimming pool.
 
-**The swell is 48 m by default**: 730 m cells over 4 octaves (lacunarity
-2.75), big enough to read from orbit. Wind waves (8–20 m) are far finer than
+**The swell is 13 m by default**: 730 m cells over 4 octaves (lacunarity
+2.75). It was 48 m, sized to read from orbit, which stood out next to 300 m
+mountains; now it's a quarter, as the land is. Wind waves (8–20 m) are far finer than
 the water triangles anywhere but nearby, so the normal map carries those instead. The water
 roughness is 0.06, for a bright sun glint.
 
@@ -428,7 +434,7 @@ roughness is 0.06, for a bright sun glint.
 
 When the planet was 1:1000 the default sea was shallow, a median of about
 51 m under ±128 m of relief, so a 48 m swell was nearly as tall as the sea was
-deep. (The sea has grown with the planet since; the swell hasn't.) Unmasked, its crests rose
+deep. (The sea has grown with the planet since, and the swell is smaller.) Unmasked, its crests rose
 through low land as patches of water, and its troughs bared the seabed. The
 water sampler reads the land height under every water vertex and masks the
 waves by ocean depth:
