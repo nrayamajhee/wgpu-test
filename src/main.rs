@@ -927,6 +927,12 @@ fn run_loop(
 
       r.fit(size);
       rt.viewport.fit(size);
+      // In the game the camera looks through the chosen lens; the World
+      // Builder and the menu's backdrop through the wide one that frames the
+      // whole planet.
+      let in_game = app_state.mode() == AppMode::Game && app_state.world_ready();
+      let aspect = size.0.max(1) as f64 / size.1.max(1) as f64;
+      rt.viewport.set_fov(if in_game { Viewport::lens_fov(app_state.lens(), aspect) } else { Viewport::WIDE_FOV });
 
       let mut trigger_launch = false;
       // The eye, or where it was before it left for the moon.
@@ -972,8 +978,9 @@ fn run_loop(
       // Paused, or behind the main menu, nothing on screen changes once the
       // detail has settled and the clouds are in: the frame stops here, and
       // the canvas keeps showing the last one. A resize or a debug view
-      // switched on or off draws again.
-      let halted = match &*phase {
+      // switched on or off draws again; with the Settings page open it keeps
+      // drawing, to show what they change.
+      let halted = !app_state.settings_open() && match &*phase {
         WorldPhase::Playing { launch: None, .. } => app_state.paused() || app_state.mode() != AppMode::Game,
         // A launch asked for from the menu (Load) is taken further down.
         WorldPhase::Builder { preview: Some(_), launching: false, visit: None } => {
@@ -1066,6 +1073,7 @@ fn run_loop(
             let params = world_gen.params();
             preview.sync(&params, view);
             preview.set_lod(world_gen.lod());
+            preview.set_grass_shown(app_state.grass());
             // Land detail follows the orbit camera.
             let started = fluid::now();
             preview.update(scene, &r, &[planet_eye.coords]);
@@ -1162,6 +1170,7 @@ fn run_loop(
             focus = focus_points(scene, viewport);
           }
           let started = fluid::now();
+          planet.set_grass_shown(app_state.grass());
           planet.update(scene, &r, &focus);
           sample.lod_ms = fluid::now() - started;
           occluder = Some(planet.occluder());
@@ -1197,6 +1206,7 @@ fn run_loop(
           // landing freezes the spawn view's wide patch of fine triangles.
           let focus = focus_points(scene, viewport);
           let started = fluid::now();
+          planet.set_grass_shown(app_state.grass());
           planet.update(scene, &r, &focus);
           sample.lod_ms = fluid::now() - started;
           if paused {
@@ -1321,7 +1331,11 @@ fn run_loop(
       };
       r.set_nearby_ground(nearby);
       // Only worth it with something near: the player, or the ground itself.
-      r.set_contact_shading(matches!(&*phase, WorldPhase::Playing { .. }) || altitude < 300.);
+      r.set_contact_shading(
+        app_state.occlusion() && (matches!(&*phase, WorldPhase::Playing { .. }) || altitude < 300.),
+      );
+      r.set_grass_drawn(app_state.grass());
+      r.set_shadows_cast(app_state.shadows());
       apply_sky(&sky, turn, viewport, scene, &mut r);
       // Looking down on the planet from among the clouds, as when choosing where
       // to land or zoomed in on it, those between the camera and the ground are

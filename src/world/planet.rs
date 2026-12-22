@@ -2760,6 +2760,11 @@ impl PlanetPreview {
     self.planet.set_lod(lod);
   }
 
+  /// See [`Planet::set_grass_shown`].
+  pub fn set_grass_shown(&mut self, on: bool) {
+    self.planet.set_grass_shown(on);
+  }
+
   /// Applies updated [`PlanetParams`] and what colors the land. Nothing is
   /// rebuilt here: changed layers are marked for in-place resampling by
   /// [`Self::update`].
@@ -4093,6 +4098,8 @@ pub struct Planet {
   colors: ColorMap,
   /// The grass around the eye.
   grass: GrassField,
+  /// See [`Planet::set_grass_shown`].
+  grass_shown: bool,
 }
 
 #[cfg(test)]
@@ -4221,6 +4228,7 @@ impl Planet {
       lod,
       colors: ColorMap::default(),
       grass: GrassField::new(),
+      grass_shown: true,
     }
   }
 
@@ -4364,6 +4372,12 @@ impl Planet {
     ((t.pending.len() + w.pending.len()) as u32, (t.ready.len() + w.ready.len()) as u32, workers as u32)
   }
 
+  /// Grows grass around the eye, or none (the **Settings** menu's
+  /// **Grass**): off, what's grown goes and no more is scattered.
+  pub fn set_grass_shown(&mut self, on: bool) {
+    self.grass_shown = on;
+  }
+
   /// Changes how detail is spread, in place: patches split and merge into the
   /// new shape within the frame budget (see [`QuadtreeLayer::retune`]).
   pub fn set_lod(&mut self, lod: LodParams) {
@@ -4449,12 +4463,12 @@ impl Planet {
     // Grass needs the land's patches no more than they need it: it's sampled
     // apart, and goes to the workers once the patches have had their turn.
     // None while the land is hidden (World Builder's Hide Land).
-    if let Some(eye) = eye.filter(|_| self.terrain.visible) {
+    if let Some(eye) = eye.filter(|_| self.terrain.visible && self.grass_shown) {
       renderer.set_grass_frame(Self::center(), self.rotation);
       let workers = self.terrain.builds.workers.clone().filter(|w| w.alive());
       let land = &self.terrain;
       self.grass.update(eye, &land.roots, &land.sampler, land.tag, workers.as_deref(), grass, renderer);
-    } else if !self.terrain.visible {
+    } else if !self.terrain.visible || !self.grass_shown {
       self.grass.clear(renderer);
     }
     scene.refresh_queries();

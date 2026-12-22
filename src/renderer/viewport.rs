@@ -23,6 +23,8 @@ pub struct Viewport {
   target: Isometry3<f64>,
   /// Reversed-Z infinite perspective projection (`[0, 1]` WebGPU NDC).
   proj: Matrix4<f64>,
+  /// Vertical field of view (radians); see [`Viewport::set_fov`].
+  fov: f64,
   /// User's chosen orbit distance before terrain-collision zoom-in.
   desired_distance: f64,
   /// Closest allowed manual zoom distance.
@@ -41,8 +43,9 @@ pub struct Viewport {
 }
 
 impl Viewport {
-  /// Vertical field of view: 72°.
-  const FOV: f64 = PI * 0.4;
+  /// Vertical field of view (72°) of the wide view that frames the whole
+  /// planet, the World Builder's: a 16.5 mm lens on a full-frame camera.
+  pub const WIDE_FOV: f64 = PI * 0.4;
   /// Most the view turns (radians) for each pixel dragged.
   const ORBIT_RATE: f64 = 0.002;
   /// Near clip plane distance in metres (far plane is at infinity via Reversed-Z).
@@ -65,9 +68,9 @@ impl Viewport {
 
   /// Right-handed infinite-far Reversed-Z perspective projection for WebGPU
   /// `[0, 1]` NDC (`z_ndc = NEAR / (-z_view)`): maps `NEAR → 1.0` and `∞ → 0.0`.
-  fn projection((width, height): (u32, u32)) -> Matrix4<f64> {
+  fn projection((width, height): (u32, u32), fov: f64) -> Matrix4<f64> {
     let aspect = width.max(1) as f64 / height.max(1) as f64;
-    let f = 1.0 / (Self::FOV * 0.5).tan();
+    let f = 1.0 / (fov * 0.5).tan();
     Matrix4::new(
       f / aspect, 0., 0., 0.,
       0.,         f,  0., 0.,
@@ -80,7 +83,7 @@ impl Viewport {
   pub fn new(canvas: &HtmlCanvasElement) -> Self {
     let target = Isometry3::identity();
     let size = (canvas.width(), canvas.height());
-    let proj = Self::projection(size);
+    let proj = Self::projection(size, Self::WIDE_FOV);
     let eye: Point3<f64> = [0., 1.8, 5.].into();
     let view = Isometry3::look_at_rh(&eye, &target.translation.vector.into(), &Vector3::y());
     let desired_distance = eye.coords.norm();
@@ -88,6 +91,7 @@ impl Viewport {
       view,
       target,
       proj,
+      fov: Self::WIDE_FOV,
       desired_distance,
       min_distance: 0.,
       max_distance: f64::INFINITY,
@@ -182,7 +186,43 @@ impl Viewport {
   pub fn fit(&mut self, size: (u32, u32)) {
     if size != self.size {
       self.size = size;
-      self.proj = Self::projection(size);
+      self.proj = Self::projection(size, self.fov);
+    }
+  }
+
+  /// Half the width and height (mm) of what a window `aspect` (width over
+  /// height) wide shows of a full-frame camera's 36 × 24 mm frame: cropped
+  /// from it, keeping its whole width when wider than its 3:2, else its
+  /// whole height.
+  fn crop(aspect: f64) -> (f64, f64) {
+    let aspect = aspect.max(0.01);
+    if aspect >= 1.5 { (18., 18. / aspect) } else { (12. * aspect, 12.) }
+  }
+
+  /// Vertical field of view (radians) of a window `aspect` wide seeing
+  /// through a lens of `mm` focal length on a full-frame camera, cropped from
+  /// its frame (see [`Self::crop`]): 32.3° at 35 mm on a 16:9 window, the
+  /// frame's 37.8° on one 3:2 or narrower.
+  pub fn lens_fov(mm: f64, aspect: f64) -> f64 {
+    2. * (Self::crop(aspect).1 / mm.max(1.)).atan()
+  }
+
+  /// The same across: the frame's 54.4° at 35 mm on any window 3:2 or wider.
+  pub fn lens_fov_across(mm: f64, aspect: f64) -> f64 {
+    2. * (Self::crop(aspect).0 / mm.max(1.)).atan()
+  }
+
+  /// The lens (mm on a full-frame camera) that shows a window `aspect` wide
+  /// `across` (radians) from side to side.
+  pub fn lens_for_fov_across(across: f64, aspect: f64) -> f64 {
+    Self::crop(aspect).0 / (across.clamp(0.01, 3.1) * 0.5).tan()
+  }
+
+  /// Sees `fov` (radians) top to bottom from now on.
+  pub fn set_fov(&mut self, fov: f64) {
+    if fov != self.fov {
+      self.fov = fov;
+      self.proj = Self::projection(self.size, fov);
     }
   }
 
@@ -368,7 +408,7 @@ impl Viewport {
 
   /// World-space length covered by one screen pixel at `distance` from the eye.
   pub fn metres_per_pixel(&self, distance: f64) -> f64 {
-    distance * 2.0 * (Self::FOV * 0.5).tan() / self.size.1.max(1) as f64
+    distance * 2.0 * (self.fov * 0.5).tan() / self.size.1.max(1) as f64
   }
 
   /// Camera up direction in world space (unit vector).
@@ -402,7 +442,7 @@ impl Viewport {
         eye: Point3::origin(),
         forward: self.forward().cast(),
         right: self.right().cast(),
-        tan_half_fov: (Self::FOV * 0.5).tan() as f32,
+        tan_half_fov: (self.fov * 0.5).tan() as f32,
         aspect: self.size.0.max(1) as f32 / self.size.1.max(1) as f32,
       },
     }
@@ -548,13 +588,14 @@ impl Viewport {
   pub(crate) fn for_tests() -> Self {
     let target = Isometry3::identity();
     let size = (800, 600);
-    let proj = Viewport::projection(size);
+    let proj = Viewport::projection(size, Viewport::WIDE_FOV);
     let eye = [0., 0., 10.].into();
     let view = Isometry3::look_at_rh(&eye, &target.translation.vector.into(), &Vector3::y());
     Viewport {
       view,
       target,
       proj,
+      fov: Viewport::WIDE_FOV,
       desired_distance: 10.,
       min_distance: 0.,
       max_distance: f64::INFINITY,
@@ -568,6 +609,28 @@ impl Viewport {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn a_35mm_lens_sees_as_a_full_frame_camera_does_and_the_view_follows() {
+    use super::Viewport;
+    let deg = |f: f64| f.to_degrees();
+    let wide = 16. / 9.;
+    // A window wider than 3:2 keeps the frame's width, one narrower its height.
+    assert!((deg(Viewport::lens_fov_across(35., wide)) - 54.43).abs() < 0.05);
+    assert!((deg(Viewport::lens_fov(35., wide)) - 32.28).abs() < 0.05, "{}", deg(Viewport::lens_fov(35., wide)));
+    assert!((deg(Viewport::lens_fov(35., 1.5)) - 37.85).abs() < 0.05 && (deg(Viewport::lens_fov(35., 1.)) - 37.85).abs() < 0.05);
+    assert!((deg(Viewport::lens_fov_across(35., 1.)) - 37.85).abs() < 0.05, "square: as wide as tall");
+    // Degrees across back to the lens, on any window.
+    for aspect in [0.6, 1., 1.5, wide, 2.4] {
+      let across = Viewport::lens_fov_across(50., aspect);
+      assert!((Viewport::lens_for_fov_across(across, aspect) - 50.).abs() < 1e-9, "{aspect}");
+    }
+    let mut view = Viewport::for_tests();
+    let before = view.metres_per_pixel(100.);
+    view.set_fov(Viewport::lens_fov(35., 800. / 600.));
+    let ratio = before / view.metres_per_pixel(100.);
+    assert!((ratio - 2.12).abs() < 0.02, "35 mm shows things {ratio:.2}× as big as the wide view");
+  }
+
   use super::*;
 
   fn test_viewport() -> Viewport {
@@ -592,7 +655,7 @@ mod tests {
   fn reversed_z_projection_maps_near_to_one_and_far_toward_zero() {
     use nalgebra::Vector4;
 
-    let proj = Viewport::projection((800, 600));
+    let proj = Viewport::projection((800, 600), Viewport::WIDE_FOV);
     let ndc_z = |dist: f64| {
       let clip = proj * Vector4::new(0., 0., -dist, 1.);
       clip.z / clip.w

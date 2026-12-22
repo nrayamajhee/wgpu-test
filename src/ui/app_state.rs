@@ -20,6 +20,14 @@ pub enum SpawnPlace {
 
 /// Local storage key for where the shuttle spawns ("orbit" or "ground").
 const SPAWN_PLACE_KEY: &str = "moksha.spawn.place";
+/// Local storage key for the game camera's lens (mm).
+const LENS_KEY: &str = "moksha.camera.lens";
+/// Local storage keys for the **Grass** and **Ambient Occlusion** settings
+/// ("on" or "off").
+const GRASS_KEY: &str = "moksha.settings.grass";
+const OCCLUSION_KEY: &str = "moksha.settings.occlusion";
+/// Local storage key for the **Shadows** setting ("on" or "off").
+const SHADOWS_KEY: &str = "moksha.settings.shadows";
 
 /// Active application flow stage (`Menu -> Create -> Game`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -117,6 +125,19 @@ pub struct AppState {
   /// Where the shuttle spawns: on the ground or in orbit (the spawn prompt's
   /// switch), remembered between visits.
   spawn_place: Rc<Signal<SpawnPlace>>,
+  /// The game camera's lens (mm, full-frame equivalent; see [`Self::LENS`]),
+  /// remembered between visits.
+  lens: Rc<Signal<f64>>,
+  /// Grass grows on the land: the **Settings** menu's **Grass**.
+  grass: Rc<Signal<bool>>,
+  /// The menu's **Settings** page is open: the world behind it keeps being
+  /// drawn, though paused, so changes show as they're made.
+  settings_open: Rc<Signal<bool>>,
+  /// Contact shading (ambient occlusion) is on: the **Settings** menu's
+  /// **Ambient Occlusion**.
+  occlusion: Rc<Signal<bool>>,
+  /// The sun casts shadows: the **Settings** menu's **Shadows**.
+  shadows: Rc<Signal<bool>>,
   /// **Main Menu** from a paused game, until the frame loop discards it.
   leave_requested: Cell<bool>,
   /// Target canvas size in pixels (the window's inner size).
@@ -142,6 +163,11 @@ impl AppState {
     let choosing_spawn = context.create_signal(false);
     let spawn_confirmed = Rc::new(Cell::new(false));
     let spawn_place = context.create_signal(Self::stored_spawn_place());
+    let lens = context.create_signal(Self::stored_lens());
+    let grass = context.create_signal(Self::stored_switch(GRASS_KEY));
+    let settings_open = context.create_signal(false);
+    let occlusion = context.create_signal(Self::stored_switch(OCCLUSION_KEY));
+    let shadows = context.create_signal(Self::stored_switch(SHADOWS_KEY));
     let size = context.create_signal(get_window_dimension());
 
     context.run(|| {
@@ -228,6 +254,11 @@ impl AppState {
       choosing_spawn,
       spawn_confirmed,
       spawn_place,
+      lens,
+      grass,
+      settings_open,
+      occlusion,
+      shadows,
       leave_requested: Cell::new(false),
       size,
       canvas,
@@ -379,6 +410,97 @@ impl AppState {
   }
 
   /// The spawn place last chosen, or the ground.
+  /// Range of the game camera's lens (mm, on a full-frame camera): from
+  /// ultra-wide to short telephoto.
+  pub const LENS: (f64, f64) = (10., 100.);
+  /// The game camera's lens unless changed: 20 mm, a wide view with room
+  /// around the player and the shuttle (84° across on a window 3:2 or
+  /// wider, 54° top to bottom on 16:9).
+  pub const DEFAULT_LENS: f64 = 20.;
+
+  /// The game camera's lens (mm, full-frame equivalent): the **Settings**
+  /// menu's **Field of View**, which shows it in degrees across. The World
+  /// Builder keeps its own wide view.
+  pub fn lens(&self) -> f64 {
+    self.lens.value()
+  }
+
+  /// Uses a `mm` lens (kept in [`Self::LENS`]) from now on, remembered in
+  /// local storage.
+  pub fn set_lens(&self, mm: f64) {
+    let mm = mm.clamp(Self::LENS.0, Self::LENS.1);
+    self.lens.set_if_changed(mm);
+    if let Some(storage) = window().local_storage().ok().flatten() {
+      let _ = storage.set_item(LENS_KEY, &mm.to_string());
+    }
+  }
+
+  /// The menu's **Settings** page is open (see [`Self::settings_open`]'s field).
+  pub fn settings_open(&self) -> bool {
+    self.settings_open.value()
+  }
+
+  /// Marks the **Settings** page open or closed.
+  pub fn set_settings_open(&self, open: bool) {
+    self.settings_open.set_if_changed(open);
+  }
+
+  /// Grass grows on the land (on unless switched off).
+  pub fn grass(&self) -> bool {
+    self.grass.value()
+  }
+
+  /// Grows grass or not from now on, remembered in local storage.
+  pub fn set_grass(&self, on: bool) {
+    self.grass.set_if_changed(on);
+    Self::store_switch(GRASS_KEY, on);
+  }
+
+  /// Contact shading, ambient occlusion, is on (unless switched off).
+  pub fn occlusion(&self) -> bool {
+    self.occlusion.value()
+  }
+
+  /// Turns contact shading on or off from now on, remembered in local storage.
+  pub fn set_occlusion(&self, on: bool) {
+    self.occlusion.set_if_changed(on);
+    Self::store_switch(OCCLUSION_KEY, on);
+  }
+
+  /// The sun (or the moon) casts shadows (unless switched off).
+  pub fn shadows(&self) -> bool {
+    self.shadows.value()
+  }
+
+  /// Casts shadows or not from now on, remembered in local storage.
+  pub fn set_shadows(&self, on: bool) {
+    self.shadows.set_if_changed(on);
+    Self::store_switch(SHADOWS_KEY, on);
+  }
+
+  fn store_switch(key: &str, on: bool) {
+    if let Some(storage) = window().local_storage().ok().flatten() {
+      let _ = storage.set_item(key, if on { "on" } else { "off" });
+    }
+  }
+
+  /// A stored switch: on unless stored as off.
+  fn stored_switch(key: &str) -> bool {
+    let stored = window().local_storage().ok().flatten().and_then(|s| s.get_item(key).ok().flatten());
+    stored.as_deref() != Some("off")
+  }
+
+  fn stored_lens() -> f64 {
+    window()
+      .local_storage()
+      .ok()
+      .flatten()
+      .and_then(|s| s.get_item(LENS_KEY).ok().flatten())
+      .and_then(|v| v.parse::<f64>().ok())
+      .filter(|v| v.is_finite())
+      .map_or(Self::DEFAULT_LENS, |v| v.clamp(Self::LENS.0, Self::LENS.1))
+  }
+
   fn stored_spawn_place() -> SpawnPlace {
     let stored = window().local_storage().ok().flatten().and_then(|s| s.get_item(SPAWN_PLACE_KEY).ok().flatten());
     if stored.as_deref() == Some("orbit") { SpawnPlace::Orbit } else { SpawnPlace::Ground }

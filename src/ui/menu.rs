@@ -8,8 +8,9 @@ use fluid_macro::html;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, HtmlInputElement, KeyboardEvent};
 
+use crate::renderer::Viewport;
 use crate::ui::{
-  button, confirm, icon_button, icons, labeled_icon_button, link_button, more_menu, yield_frame, AppState, Confirm,
+  button, confirm, toggle, icon_button, icons, labeled_icon_button, link_button, more_menu, yield_frame, AppState, Confirm,
   GameSaves, LoadingState, MenuItem, WorldGeneratorState, HINT_CARD,
 };
 
@@ -19,6 +20,7 @@ enum View {
   Main,
   Save,
   Load,
+  Settings,
 }
 
 /// Main menu, styled like the World Builder: the planet stays visible behind a
@@ -38,12 +40,16 @@ enum View {
 ///   puts it back as it was, and a **⋮** menu with **Delete** (which asks
 ///   first). Saved worlds are the World Builder's.
 /// - **Create** — when no world is running: opens the World Builder.
+/// - **Settings** — always: the game camera's **Field of View** (degrees
+///   across, with the lens that sees it on a full-frame camera: 20 mm unless
+///   changed), and **Shadows**, **Grass** and **Ambient Occlusion** on or
+///   off. With it open the world behind is drawn live, clear, though paused. Kept in local storage.
 ///
 /// - **Main Menu** — once a world is running: leaves it for the main menu as
 ///   at start (asking first, as unsaved progress is lost).
 /// - **Book** (the mdBook) and **Docs** (the API docs).
 ///
-/// **Save** and **Load** open in place of the stack, with **Back**. Every menu
+/// **Save**, **Load** and **Settings** open in place of the stack, with **Back**. Every menu
 /// button has the same fixed width; the fullscreen toggle lives in the top bar
 /// next to the FPS counter. A divider separates the play actions from the docs
 /// links. The same overlay doubles as the pause screen, with a **Paused** title
@@ -145,16 +151,35 @@ impl MainMenu {
       });
     }
     let (show_app, hide_app, blur_app) = (app_state.clone(), app_state.clone(), app_state.clone());
+    let (blur_view, dim_app, dim_view) = (view.clone(), app_state.clone(), view.clone());
+    // On the Settings page the world behind is drawn live (see
+    // `AppState::settings_open`), clear, to show what the settings change.
+    {
+      let (app, view) = (app_state.clone(), view.clone());
+      ctx.run(|| {
+        fluid::create_effect(move || {
+          let open = view.value() == View::Settings && app.show_menu();
+          app.set_settings_open(open);
+        })
+      });
+    }
     let (show_busy, hide_busy) = (busy.clone(), busy.clone());
     let (paused_show, paused_hide) = (app_state.clone(), app_state.clone());
-    // Which stack shows: the main one, or Save or Load with a world running.
+    // Which stack shows: the main one, Settings, or Save or Load with a world
+    // running.
     let shows = |want: View| {
       let (app, view) = (app_state.clone(), view.clone());
-      move || if app.world_ready() { view.value() == want } else { want == View::Main }
+      move || {
+        let at = view.value();
+        let at = if app.world_ready() || at == View::Settings { at } else { View::Main };
+        at == want
+      }
     };
     let (main_show, main_hide) = (shows(View::Main), shows(View::Main));
     let (save_show, save_hide) = (shows(View::Save), shows(View::Save));
     let (load_show, load_hide) = (shows(View::Load), shows(View::Load));
+    let (settings_show, settings_hide) = (shows(View::Settings), shows(View::Settings));
+    let open_settings = view.clone();
     let (ready_show, ready_hide) = (app_state.clone(), app_state.clone());
 
     let (on_resume, resume_games, resume_view) = (app_state.clone(), games.clone(), view.clone());
@@ -170,14 +195,17 @@ impl MainMenu {
     let row_games = loader.clone();
     let save_view = Self::save_view(games, &view, ctx.create_signal(false));
     let load_view = Self::load_view(&loader);
+    let settings_view = Self::settings_view(app_state, &view);
 
     ctx.run(|| {
       html! {
         div
-          class="fixed inset-0 z-[25] place-items-center bg-black/25"
+          class="fixed inset-0 z-[25] place-items-center"
           // Paused, the game behind blurs, as behind a dialog: the flight
-          // panel and the notes (z-20) too, not the top bar (z-30).
-          class:"backdrop-blur-[3px]"={ move || blur_app.paused() }
+          // panel and the notes (z-20) too, not the top bar (z-30). Not on
+          // the Settings page, which shows what it changes.
+          class:"bg-black/25"={ move || dim_view.value() != View::Settings || !dim_app.world_ready() }
+          class:"backdrop-blur-[3px]"={ move || blur_app.paused() && blur_view.value() != View::Settings }
           class:grid={ move || show_app.show_menu() && !show_busy.value() }
           class:hidden={ move || !hide_app.show_menu() || hide_busy.value() }
         {
@@ -229,6 +257,7 @@ impl MainMenu {
                 on_create.create();
               }) }
             }
+            { button("Settings", move |_| open_settings.set(View::Settings)) }
             div class="my-6 h-px w-40 bg-white/20" {}
             span
               class:contents={ move || leave_show.world_ready() }
@@ -264,6 +293,12 @@ impl MainMenu {
           {
             { load_view }
           }
+          div
+            class:contents={ move || settings_show() }
+            class:hidden={ move || !settings_hide() }
+          {
+            { settings_view }
+          }
         }
       }
     })
@@ -295,7 +330,11 @@ impl MainMenu {
           button type="button" class={ link } @click={ move |_| back.set(View::Main) } { "Pause" }
           span class={ separator } { "/" }
           span class={ current } aria-current="page" {
-            { move || if page.value() == View::Save { "Save Game" } else { "Load Game" } }
+            { move || match page.value() {
+              View::Save => "Save Game",
+              View::Load => "Load Game",
+              _ => "Settings",
+            } }
           }
         }
       }
@@ -499,6 +538,81 @@ impl MainMenu {
         }
       }
       { button("Back", move |_| back.set(View::Main)) }
+      }
+    }
+  }
+
+  /// The **Settings** view: the game camera's **Field of View**, **Shadows**,
+  /// **Grass** and **Ambient Occlusion**, then **Back**.
+  fn settings_view(app: &Rc<AppState>, view: &Rc<fluid::Signal<View>>) -> Element {
+    let row = "flex flex-col gap-1.5 py-3";
+    let caption = "flex items-baseline justify-between text-sm text-white/90";
+    let (lens_label, lens_get, lens_set) = (app.clone(), app.clone(), app.clone());
+    let (range_min, range_max) = (app.clone(), app.clone());
+    let aspect = |app: &AppState| {
+      let (w, h) = app.size();
+      w.max(1) as f64 / h.max(1) as f64
+    };
+    let (grass_get, grass_set) = (app.clone(), app.clone());
+    let (ao_get, ao_set) = (app.clone(), app.clone());
+    let (shadows_get, shadows_set) = (app.clone(), app.clone());
+    let back = view.clone();
+    let (min, max) = AppState::LENS;
+    html! {
+      div class="flex flex-col items-center gap-2.5" {
+        div class={ Self::CARD } {
+          label class={ row } {
+            span class={ caption } {
+              span { "Field of View" }
+              span class="tabular-nums text-white/60" { { move || {
+                let (mm, aspect) = (lens_label.lens(), aspect(&lens_label));
+                format!("{:.0}° · {mm:.0} mm", Viewport::lens_fov_across(mm, aspect).to_degrees())
+              } } }
+            }
+            input
+              type="range"
+              aria-label="Field of view across (degrees)"
+              // The ends exactly the range's lenses (not whole degrees, which
+              // would stop short of them), moved through smoothly.
+              min={ move || format!("{}", Viewport::lens_fov_across(max, aspect(&range_min)).to_degrees()) }
+              max={ move || format!("{}", Viewport::lens_fov_across(min, aspect(&range_max)).to_degrees()) }
+              step="any"
+              prop:value={ move || format!("{}", Viewport::lens_fov_across(lens_get.lens(), aspect(&lens_get)).to_degrees()) }
+              @input={ move |e: web_sys::Event| {
+                let Some(input) = e.target().and_then(|t| t.dyn_into::<HtmlInputElement>().ok()) else { return };
+                if let Ok(across) = input.value().parse::<f64>() {
+                  lens_set.set_lens(Viewport::lens_for_fov_across(across.to_radians(), aspect(&lens_set)));
+                }
+              } }
+            {}
+            span class="text-xs text-white/45" {
+              "Across the screen, and the lens on a 35 mm (full-frame, 3:2) camera that sees it, the screen cropped from its frame."
+            }
+          }
+          div class={ row } {
+            span class={ caption } { span { "Shadows" } }
+            { toggle(
+              "Shadows",
+              &[("On", true), ("Off", false)],
+              move || shadows_get.shadows(),
+              move |on| shadows_set.set_shadows(on),
+            ) }
+          }
+          div class={ row } {
+            span class={ caption } { span { "Grass" } }
+            { toggle("Grass", &[("On", true), ("Off", false)], move || grass_get.grass(), move |on| grass_set.set_grass(on)) }
+          }
+          div class={ row } {
+            span class={ caption } { span { "Ambient Occlusion" } }
+            { toggle(
+              "Ambient occlusion",
+              &[("On", true), ("Off", false)],
+              move || ao_get.occlusion(),
+              move |on| ao_set.set_occlusion(on),
+            ) }
+          }
+        }
+        { button("Back", move |_| back.set(View::Main)) }
       }
     }
   }

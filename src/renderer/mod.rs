@@ -138,6 +138,10 @@ pub struct Renderer {
   /// See [`ContactShading`] and [`Renderer::set_contact_shading`].
   contact: ContactShading,
   contact_shading: bool,
+  /// See [`Renderer::set_grass_drawn`].
+  grass_drawn: bool,
+  /// See [`Renderer::set_shadows_cast`].
+  shadows_cast: bool,
   /// Whether pass 2 draws the back faces of double-sided transparent meshes;
   /// see [`Renderer::set_transparent_back_faces`].
   transparent_back_faces: bool,
@@ -591,6 +595,8 @@ impl Renderer {
       frame_bind_group_near_depth,
       contact,
       contact_shading: false,
+      grass_drawn: true,
+      shadows_cast: true,
       transparent_back_faces: false,
       pipeline_wireframe,
       frame_bind_group_wireframe,
@@ -726,6 +732,18 @@ impl Renderer {
   /// is near the camera.
   pub fn set_contact_shading(&mut self, on: bool) {
     self.contact_shading = on;
+  }
+
+  /// Has the sun (or the moon) cast shadows, or not (the **Settings** menu's
+  /// **Shadows**): off, no shadow maps are drawn and everything it lights is
+  /// lit. Mountains still shade the land, and clouds the ground.
+  pub fn set_shadows_cast(&mut self, on: bool) {
+    self.shadows_cast = on;
+  }
+
+  /// Draws the grass or leaves it out (the **Settings** menu's **Grass**).
+  pub fn set_grass_drawn(&mut self, on: bool) {
+    self.grass_drawn = on;
   }
 
   /// Surrounds the planet with `air`, lit by the scene's first sun.
@@ -927,6 +945,7 @@ impl Renderer {
     let (near, far) = self.shadows.range();
     let cascades = suns
       .get(caster)
+      .filter(|_| self.shadows_cast)
       .map(|(direction, _)| {
         self.shadows.advance(shadows::fit_cascades(&view.frustum, *direction, near, far, view.origin), view.origin)
       });
@@ -1000,7 +1019,9 @@ impl Renderer {
       moon,
     };
     self.clouds.prepare(&queue, &command_encoder, &cloud_view);
-    self.grass.get_mut().prepare(&queue, &command_encoder, &view, now_ms() / 1000., 1.);
+    if self.grass_drawn {
+      self.grass.get_mut().prepare(&queue, &command_encoder, &view, now_ms() / 1000., 1.);
+    }
     self.trajectory.prepare(&queue, &view, size);
     // Pose animated meshes before anything draws them.
     if meshes.iter().any(|(m, _)| m.skin.as_ref().is_some_and(Skin::is_stale)) {
@@ -1045,7 +1066,9 @@ impl Renderer {
         pass.draw_indexed(mesh.index_count);
       }
       // The nearest grass too, so it shades the ground as the player does.
-      self.grass.borrow().draw_depth(&pass);
+      if self.grass_drawn {
+        self.grass.borrow().draw_depth(&pass);
+      }
       pass.end();
       self.contact.update(&queue, &command_encoder, &view.frustum, Viewport::NEAR as f32);
       self.depth_attachment.depth_load_op(GpuLoadOp::Load);
@@ -1114,7 +1137,9 @@ impl Renderer {
       stats.drawn += 1;
     }
     // Grass, opaque too, its draws counted on the GPU.
-    self.grass.borrow().draw(&pass);
+    if self.grass_drawn {
+      self.grass.borrow().draw(&pass);
+    }
     bound.set(None);
 
     // Pass 2a: Depth of the back faces of double-sided transparent meshes, so
