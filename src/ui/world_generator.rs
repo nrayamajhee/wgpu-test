@@ -22,12 +22,12 @@ use web_sys::{
 };
 
 use crate::ui::{
-  accordion, breadcrumb, button, card_stack, confirm, icon_button, icons, more_menu, noise_group, section, toggle,
+  accordion, breadcrumb, button, card_stack, keyed_button, confirm, icon_button, icons, more_menu, noise_group, section, toggle,
   Confirm, MenuItem, HINT_CARD,
   toggle_buttons, toggle_icon_button, ToggleButton,
   AppState, BuilderTab,
 };
-use crate::world::{Biomes, ClimateBiome, Finish, TectonicParams, LodOutlook, LodParams, BumpParams, NoiseParams, Planet, PlanetParams, SkyParams, WaterParams};
+use crate::world::{Biomes, ClimateBiome, Finish, TectonicParams, TerrainParams, LodOutlook, LodParams, BumpParams, NoiseParams, Planet, PlanetParams, SkyParams, WaterParams};
 use crate::world::{CloudParams, GroundView};
 
 /// `localStorage` key storing the map of saved worlds (`name -> PlanetParams`).
@@ -911,11 +911,11 @@ impl WorldGeneratorUI {
             SliderSpec {
               label: "Plate Count",
               min: 4.,
-              max: 48.,
+              max: 64.,
               step: 1.,
               decimals: 0,
               get: |p| p.terrain.tectonics.plate_count as f64,
-              set: |p, v| p.terrain.tectonics.plate_count = v.round().clamp(4., 48.) as usize,
+              set: |p, v| p.terrain.tectonics.plate_count = v.round().clamp(4., 64.) as usize,
             },
           ),
           Self::slider(
@@ -1056,7 +1056,7 @@ impl WorldGeneratorUI {
           Self::size_slider(
             state,
             "Strength",
-            (100.0, 50_000.0),
+            TerrainParams::STRENGTH,
             |p| p.terrain.displacement_amp * Planet::RADIUS as f64,
             |p, v| p.terrain.displacement_amp = v / Planet::RADIUS as f64,
             |_, m| format_distance(m),
@@ -1253,6 +1253,26 @@ impl WorldGeneratorUI {
       let (reset_state, reset_tab) = (state.clone(), app_state.clone());
       let (view_get, view_set) = ((state.clone(), app_state.clone()), (state.clone(), app_state.clone()));
       let primary_click_state = state.clone();
+      // Return launches, as the Launch button does: not while typing a name
+      // (the save card takes it), nor with a dialog open (it takes it first).
+      {
+        let (launch_state, launch_app) = (state.clone(), app_state.clone());
+        listen::<KeyboardEvent>(&window(), "keydown", ListenerOptions::new(), move |e| {
+          if !matches!(e.code().as_str(), "Enter" | "NumpadEnter") || e.repeat() || e.default_prevented() {
+            return;
+          }
+          let typing = e.target().is_some_and(|t| {
+            t.dyn_ref::<HtmlInputElement>().is_some_and(|i| !matches!(i.type_().as_str(), "range" | "checkbox"))
+          });
+          if typing || !launch_app.generating() || launch_app.launching() || launch_state.launch_pending() {
+            return;
+          }
+          // A focused button would take Return as a click of its own.
+          e.prevent_default();
+          launch_state.request_launch();
+        })
+        .owned();
+      }
 
       let [sun_and_moon, air] = Self::sky_cards(state);
       let [clouds, cloud_look] = Self::cloud_cards(state);
@@ -1328,7 +1348,7 @@ impl WorldGeneratorUI {
               ) }
             }
             div class="flex justify-end gap-2.5" {
-              { button("Launch", move |_| primary_click_state.request_launch()) }
+              { keyed_button("Launch", "↵", move |_| primary_click_state.request_launch()) }
             }
           }
         }
@@ -1546,6 +1566,7 @@ impl WorldGeneratorUI {
           "Enter" => {
             key_state.save_named(&input.value());
           }
+          "Escape" => key_state.cancel_save(),
           _ => {}
         }
       })

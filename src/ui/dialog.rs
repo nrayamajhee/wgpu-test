@@ -157,6 +157,7 @@ impl ConfirmDialog {
           return;
         }
         match e.key().as_str() {
+          "Escape" => d.close(false),
           "Enter" => d.close(true),
           "Tab" => return,
           _ => {}

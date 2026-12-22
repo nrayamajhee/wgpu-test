@@ -15,23 +15,32 @@ use serde::{Deserialize, Serialize};
 use crate::game::motion::{self, Environment, Gravity};
 use crate::input::InputState;
 
-/// Mass (kg) with empty tanks, and the most fuel it carries.
+/// Mass (kg) with empty tanks, about a space shuttle orbiter's (78 t), and
+/// the most fuel it carries.
 pub const DRY_MASS: f64 = 80_000.;
-pub const FUEL_MASS: f64 = 65_000.;
+pub const FUEL_MASS: f64 = 100_000.;
+/// Mass (kg) with full tanks: the engines and wings are sized for it (see
+/// [`THRUST`] and [`WING`]), so a bigger tank flies the same, only further.
+const FULL_MASS: f64 = DRY_MASS + FUEL_MASS;
 /// Speed (m/s) the engines throw their exhaust at: with the tanks full, about
-/// 2.4 km/s of change in speed. Orbit low over this small planet needs about
+/// 3.2 km/s of change in speed. Orbit low over this small planet needs about
 /// 1.2 km/s, and escaping it 1.8 km/s, but the thick low air and gravity take
-/// their share on the way up: a climb that turns toward the horizon gets there
-/// with some left to come back down; straight up wastes most of it.
+/// their share on the way up: a climb that turns toward the horizon uses about
+/// 1.8 km/s from the runway and leaves enough to come back down, or to try
+/// again; straight up wastes much of it.
 const EXHAUST_SPEED: f64 = 4_000.;
 /// The engines' full push (N): 1.15 times the full shuttle's weight at sea level
 /// (gravity 25 m/s²), so a vertical climb is slow until the tanks lighten.
-const THRUST: f64 = 1.15 * 25. * (DRY_MASS + FUEL_MASS);
+const THRUST: f64 = 1.15 * 25. * FULL_MASS;
 /// Share of [`THRUST`] the reverse thrusters push back with: backing up on
 /// the ground, slowing down in the air and in space.
 const REVERSE_SHARE: f64 = 0.15;
-/// Wing area (m²), as the real shuttle's, and sea-level air (kg/m³).
-const WING: f64 = 250.;
+/// Full mass (kg) on each square metre of wing, as the real shuttle's
+/// (250 m² for 145 t): sets the takeoff and stall speeds with full tanks.
+const WING_LOADING: f64 = 580.;
+/// Wing area (m²): 310 m², sized for the full shuttle, and sea-level air
+/// (kg/m³).
+const WING: f64 = FULL_MASS / WING_LOADING;
 const SEA_AIR: f64 = 1.225;
 /// Lift per radian of angle of attack, and the angle it stalls at (rad, 18°).
 const LIFT_SLOPE: f64 = 3.5;
@@ -157,10 +166,10 @@ pub enum AttitudeMode {
 }
 
 impl AttitudeMode {
-  /// Every mode, in the order T cycles through them.
+  /// Every mode, in the order H cycles through them.
   pub const ALL: [Self; 5] = [Self::Off, Self::Hold, Self::Prograde, Self::Retrograde, Self::Inertial];
 
-  /// The mode T switches to from this one: the next of [`Self::ALL`], round
+  /// The mode H switches to from this one: the next of [`Self::ALL`], round
   /// to the first after the last.
   pub fn next(self) -> Self {
     let i = Self::ALL.iter().position(|&m| m == self).unwrap_or(0);
@@ -430,17 +439,17 @@ impl Flight {
     THRUST * (self.throttle - REVERSE_SHARE * self.reverse)
   }
 
-  /// Switches (T, G) and the throttle mode (M), on their key presses. T
+  /// Switches (H, G) and the throttle mode (T), on their key presses. H
   /// cycles the [`AttitudeMode`]s (see [`AttitudeMode::next`]).
   pub fn switch(&mut self, input: &InputState, grounded: bool) {
-    if input.just_pressed("KeyT") {
+    if input.just_pressed("KeyH") {
       self.set_attitude(self.attitude.next());
     }
     // The gear can't be raised with the shuttle standing on it.
     if input.just_pressed("KeyG") && (!self.gear || !grounded) {
       self.gear = !self.gear;
     }
-    if input.just_pressed("KeyM") {
+    if input.just_pressed("KeyT") {
       self.toggle_mode();
     }
   }
@@ -1222,7 +1231,8 @@ mod tests {
       pose = Pose { velocity: v, position: pose.position + v * dt, ..pose };
       t += dt;
     }
-    assert!(flight.fuel_share() > 0.1, "in orbit after {t:.0} s with {:.0}% fuel left", 100. * flight.fuel_share());
+    // The same climb used to leave 27% with 65 t of fuel; 100 t leaves 41%.
+    assert!(flight.fuel_share() > 0.35, "in orbit after {t:.0} s with {:.0}% fuel left", 100. * flight.fuel_share());
     flight.throttle = 0.;
     let path = flight.predict(&pose, 0., &gravity, &env, 500., |_| R);
     assert!(path.orbits(), "the path goes round: lowest {:.0} m, highest {:.0} m", path.lowest.0, path.highest.0);
@@ -1442,15 +1452,15 @@ mod tests {
   }
 
   #[test]
-  fn t_cycles_the_attitude_modes_in_order() {
+  fn h_cycles_the_attitude_modes_in_order() {
     use crate::input::Event;
     let mut flight = Flight::default();
     let mut seen = vec![flight.attitude];
     let mut input = InputState::default();
     for _ in 0..5 {
-      input.apply([Event::KeyDown("KeyT".into())]);
+      input.apply([Event::KeyDown("KeyH".into())]);
       flight.switch(&input, false);
-      input.apply([Event::KeyUp("KeyT".into())]);
+      input.apply([Event::KeyUp("KeyH".into())]);
       flight.switch(&input, false);
       seen.push(flight.attitude);
     }

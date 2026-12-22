@@ -385,7 +385,7 @@ pub struct TectonicParams {
   // --- Tier 1: Plate Boundaries (Voronoi mask) ---
   /// Deterministic seed controlling plate centers, land/ocean shuffle, and Euler spin axes.
   pub seed: u32,
-  /// Number of spherical Voronoi tectonic plates (`4..=48`).
+  /// Number of spherical Voronoi tectonic plates (`4..=64`).
   pub plate_count: usize,
   /// Target fraction of continental plates (`0.0..=1.0`).
   pub land_ratio: f32,
@@ -463,7 +463,8 @@ impl TectonicParams {
 impl Default for TectonicParams {
   /// 32 plates, half of them continental, with moderately twisted edges,
   /// wide boundary belts, half tilt, and closely, sharply ridged, rough
-  /// mountains over deep rifts. (The Earth-fitted alternative is
+  /// mountains, with trenches deeper than the peaks are high, as on Earth
+  /// (peaks reach about 0.92 of the Strength, trenches 0.93). (The Earth-fitted alternative is
   /// checked by the `earth_fitted_terrain_matches_earth_hypsometry` test.)
   fn default() -> Self {
     Self {
@@ -476,9 +477,12 @@ impl Default for TectonicParams {
 
       ridge: Self::RIDGES,
       ridge_contrast: Self::CONTRAST,
-      // Low enough that peaks stay clear of the height limit, which flattens them.
-      mountain_height: 0.5,
-      rift_depth: 0.4,
+      // Low enough that peaks stay clear of the height limit, which flattens
+      // them, and high ground stays rare.
+      mountain_height: 0.25,
+      // Earth's trenches go deeper than its peaks go high. Not 1: this also
+      // carves the rifts on land, which on Earth are shallow.
+      rift_depth: 0.6,
       sharpness: 0.8,
       roughness: 0.8,
       warp: 0.5,
@@ -638,6 +642,8 @@ impl TerrainParams {
   ///   elevation stops): see [`Biomes::migrate`].
   /// - **Eroded mountains** (with `erosion` settings): the mountain noise and
   ///   contrast, if they were the defaults then, become the defaults now.
+  ///
+  /// Strength is then kept within [`Self::STRENGTH`].
   pub fn migrate(&mut self, raw: &serde_json::Value) {
     self.biomes.migrate(raw);
     let tectonics = raw.get("tectonics");
@@ -680,7 +686,18 @@ impl TerrainParams {
     if let (None, Some(warp)) = (tectonics.and_then(|t| t.get("edge_twist")), number("warp_strength")) {
       self.tectonics.edge_twist = (warp as f32 / TectonicParams::MAX_WARP).clamp(0.0, 1.0);
     }
+    let (lo, hi) = Self::STRENGTH;
+    if self.displacement_amp.is_finite() {
+      self.displacement_amp = self.displacement_amp.clamp(lo / Planet::RADIUS as f64, hi / Planet::RADIUS as f64);
+    } else {
+      self.displacement_amp = Self::default().displacement_amp;
+    }
   }
+
+  /// Range of the Strength (metres): from 100 m to 2 km, above the cloud tops
+  /// (1 km) but under the top of the air (4 km), which taller peaks would
+  /// push the orbit up past.
+  pub const STRENGTH: (f64, f64) = (100.0, 2_000.0);
 
   /// [`Self::band_transition`] wide enough that every band blends across its
   /// whole gap: plain linear interpolation between stops.
@@ -755,8 +772,8 @@ pub struct WaterParams {
   pub displacement: NoiseParams,
   /// Ocean wave displacement amplitude (fraction of [`Planet::RADIUS`]).
   pub displacement_amp: f64,
-  /// Ocean depth (m) over which waves fade in from the coast: wider is
-  /// smoother along steep coasts, but leaves shallow seas calmer.
+  /// Distance (m) from the coast over which waves fade in: wider is smoother
+  /// along the coast, but leaves more of the water by it calm.
   pub shore_fade: f32,
   /// Uses faceted per-triangle normals when `true`, smooth analytic normals when `false`.
   pub flat_shading: bool,
@@ -994,7 +1011,7 @@ trait SurfaceSampler {
 pub(super) const SPHERE_NOISE_SPAN: f64 = 96.0;
 
 /// Maximum supported number of spherical Voronoi tectonic plates.
-const MAX_PLATES: usize = 48;
+const MAX_PLATES: usize = 64;
 
 /// Deterministic SplitMix64 PRNG for repeatable spherical plate generation across
 /// native and `wasm32` targets without external RNG dependencies.
@@ -2398,13 +2415,16 @@ impl Land for TerrainSampler {
 /// Ocean wave sampler on the unit sphere driven by [`Fbm<OpenSimplex>`] with
 /// a uniform [`WaterParams::color`] albedo.
 ///
-/// **Shore mask:** waves fade with ocean depth, from none at the coastline
-/// to full strength [`WaterParams::shore_fade`] down, so the water never rises
+/// **Shore mask:** waves fade in from the coast, from none at the coastline
+/// to full strength [`WaterParams::shore_fade`] out, so the water never rises
 /// through the land and the coastline stays where the land meets sea level.
-/// Crests and troughs both bend over softly before a share of the depth
-/// ([`Self::DEPTH_SHARE`]): the water then slopes no more than that share of
-/// the seabed, so it doesn't stand up in a wall along steep coasts, and
-/// troughs never bare the seabed as fake islands.
+/// How far out a point is comes from the depth and the seabed's slope there.
+/// Fading by distance rather than depth keeps the fade as narrow on gentle
+/// shores as on steep ones: shallow seas keep their swell, and steep coasts
+/// get no wall of water. Crests and troughs bend over softly before a share
+/// of the depth ([`Self::CREST_SHARE`], [`Self::TROUGH_SHARE`]): troughs never
+/// bare the seabed as fake islands, and by a cliff the distance misses the
+/// water slopes no more than that share of the cliff.
 ///
 /// **Ice** covers the sea where it's cold enough, and lies flat.
 ///
@@ -2435,9 +2455,20 @@ thread_local! {
 impl WaterSampler {
   /// Steepest average slope down to the sea that [`Self::buried`] allows for.
   const STEEPEST_SHORE: f32 = 0.5;
-  /// Share of the depth a crest may rise or a trough sink, keeping the seabed
-  /// covered and the water no steeper than this share of the seabed.
-  const DEPTH_SHARE: f32 = 0.3;
+  /// Share of the depth a crest may rise, near the coast: right by it, where
+  /// [`Self::coast_distance`] can miss a cliff, water then slopes no more
+  /// than this share of the seabed.
+  const CREST_SHARE: f32 = 0.6;
+  /// Share of the depth a trough may sink, keeping the seabed covered.
+  const TROUGH_SHARE: f32 = 0.45;
+  /// Distance (m) over which [`Self::coast_distance`] measures the seabed's
+  /// slope.
+  const COAST_STEP: f32 = 50.0;
+  /// Depth, in wave strengths, past which the swell is full whatever the
+  /// seabed's slope: a steep slope far under the waves isn't a coast.
+  const DEEP_WAVES: f32 = 5.0;
+  /// Gentlest seabed slope [`Self::coast_distance`] reckons with.
+  const FLATTEST_SEABED: f32 = 1e-4;
   /// Share of the fine ripples (the normal map) that lakes keep.
   const LAKE_RIPPLES: f32 = 0.1;
   /// Old sea ice with snow on it (linear RGB), and its roughness.
@@ -2500,24 +2531,43 @@ impl WaterSampler {
     if wave <= 0. {
       return 0.;
     }
+    let depth = -self.land.elevation_for(dir, spacing).0;
+    if depth <= 0. {
+      return 0.;
+    }
+    let deep = Self::DEEP_WAVES * wave;
+    let distance = if depth < deep { self.coast_distance(dir) } else { f32::INFINITY };
     let n = self.noise.get([dir.x as f64, dir.y as f64, dir.z as f64]) / self.amp_norm;
-    Self::shore_mask(wave * n as f32, -self.land.elevation_for(dir, spacing).0, self.shore_fade)
+    Self::shore_mask(wave * n as f32, depth, distance, self.shore_fade, deep)
+  }
+
+  /// Roughly how far (m) the coast is from `dir`: the depth over the
+  /// seabed's slope, both of the land without its detail under
+  /// [`TerrainSampler::COARSE`]. Bumps of the seabed would make a slope from
+  /// the detailed land jump about, and the fade with it, into walls of water.
+  fn coast_distance(&self, dir: Vector3<f32>) -> f32 {
+    let (t1, t2) = tangent_frame(dir);
+    let depth_at = |d: Vector3<f32>| -TerrainSampler::soft_clamp(self.land.coarse_height(d.normalize())) * self.land.highest();
+    let depth = depth_at(dir);
+    let reach = Self::COAST_STEP / Planet::RADIUS;
+    let slope = (depth_at(dir + t1 * reach) - depth).hypot(depth_at(dir + t2 * reach) - depth) / Self::COAST_STEP;
+    depth.max(0.) / slope.max(Self::FLATTEST_SEABED)
   }
 
   /// Wave displacement `disp` (m) masked at ocean `depth` (m, negative on
-  /// land): faded toward the coast, troughs kept above the seabed.
-  fn shore_mask(disp: f32, depth: f32, fade: f32) -> f32 {
-    let depth = depth.max(0.);
-    let x = (depth / fade.max(0.1)).min(1.);
-    let faded = disp * x * x * (3. - 2. * x);
-    // Crests and troughs both stay under a share of the depth, so the water
-    // slopes no more than that share of the seabed. Softly: well under the
-    // cap a wave is left as it is, and nearer it bends over smoothly, so the
-    // surface has no kinks.
-    let cap = Self::DEPTH_SHARE * depth;
-    if cap <= 0. {
+  /// land), `distance` (m) from the coast: faded in over the first `fade`
+  /// metres from the coast (or by `deep` metres of depth, if sooner), and
+  /// kept under a share of the depth, troughs above the seabed.
+  fn shore_mask(disp: f32, depth: f32, distance: f32, fade: f32, deep: f32) -> f32 {
+    if depth <= 0. {
       return 0.;
     }
+    let x = (distance / fade.max(0.1)).max(depth / deep.max(0.1)).min(1.);
+    let faded = disp * x * x * (3. - 2. * x);
+    // Troughs stay over the seabed, and crests under a share of the depth too
+    // (more, as they bare nothing). Softly: well under the cap a wave is left
+    // as it is, and nearer it bends over smoothly, with no kinks.
+    let cap = if faded >= 0. { Self::CREST_SHARE } else { Self::TROUGH_SHARE } * depth;
     faded / (1. + (faded / cap).powi(4)).powf(0.25)
   }
 }
@@ -4869,24 +4919,66 @@ mod tests {
     assert!(on_lakes > 200 && on_lakes < open_sea / 10, "lakes {on_lakes}, open sea {open_sea}");
     assert!(on_land > 1000 && open_sea > 1000, "land {on_land}, open sea {open_sea}");
     assert!(tallest > 0.5 * wave, "full waves in the open sea: {tallest} of {wave}");
-    let fade = params.water.shore_fade;
-    assert_eq!(WaterSampler::shore_mask(wave, 0., fade), 0., "none at the coast");
-    assert_eq!(WaterSampler::shore_mask(wave, -50., fade), 0., "none on land");
-    let deep = WaterSampler::shore_mask(wave, 4. * fade, fade);
-    assert!((deep - wave).abs() < 0.01 * wave, "full strength offshore: {deep} of {wave}");
-    // Smooth in depth, crests and troughs alike: no kinks where the fade or
-    // the cap set in (once a hard cut-off for troughs).
-    for disp in [wave, -wave, 0.3 * wave] {
-      let at = |depth: f32| WaterSampler::shore_mask(disp, depth, fade);
-      let mut last = 0.;
-      for k in 1..(fade * 30.) as usize {
-        let depth = k as f32 * 0.05;
-        let slope = (at(depth) - at(depth - 0.05)) / 0.05;
-        assert!((slope - last).abs() < 0.01, "kink at {depth} m deep for {disp}: {last} to {slope}");
-        assert!(at(depth).abs() < depth, "{} at {depth} m bares the seabed", at(depth));
-        last = slope;
+    let (fade, deep) = (params.water.shore_fade, WaterSampler::DEEP_WAVES * wave);
+    let mask = |disp: f32, depth: f32, distance: f32| WaterSampler::shore_mask(disp, depth, distance, fade, deep);
+    assert_eq!(mask(wave, 0., 0.), 0., "none at the coast");
+    assert_eq!(mask(wave, -50., 10.), 0., "none on land");
+    // Far from the coast, crests are full once the water is a little deeper
+    // than they are high (well short of where the depth fade would get them).
+    let shallow = 2. * wave / WaterSampler::CREST_SHARE;
+    assert!(shallow < 0.7 * deep);
+    let far = mask(wave, shallow, 4. * fade);
+    assert!((far - wave).abs() < 0.02 * wave, "full crests far out in {shallow} m of water: {far} of {wave}");
+    let deep_sea = mask(wave, 2. * deep, 10.);
+    assert!((deep_sea - wave).abs() < 0.01 * wave, "full strength in deep water: {deep_sea} of {wave}");
+    // Smooth walking out from the coast over gentle and steep seabeds, crests
+    // and troughs alike: no kinks where the fade or the cap set in (once a
+    // hard cut-off for troughs).
+    for seabed in [0.01, 0.1, 1.0] {
+      for disp in [wave, -wave, 0.3 * wave] {
+        let at = |distance: f32| mask(disp, seabed * distance, distance);
+        let mut last = 0.;
+        for k in 1..(fade * 30.) as usize {
+          let distance = k as f32 * 0.05;
+          let slope = (at(distance) - at(distance - 0.05)) / 0.05;
+          assert!((slope - last).abs() < 0.01, "kink {distance} m out over a {seabed} seabed for {disp}: {last} to {slope}");
+          assert!(at(distance) > -seabed * distance, "{} at {distance} m out bares the seabed", at(distance));
+          last = slope;
+        }
       }
     }
+  }
+
+  /// The coast calms only the water by it: shallow seas keep their swell.
+  #[test]
+  fn shallow_seas_keep_their_waves() {
+    let params = PlanetParams::default();
+    let land = TerrainSampler::from_params(&params.terrain);
+    let water = WaterSampler::from_params(&params.water, &params.terrain);
+    let wave = (params.water.displacement_amp * Planet::RADIUS as f64) as f32;
+    let deep = WaterSampler::DEEP_WAVES * wave;
+    let (mut sea, mut shallow, mut calm, mut calm_shallow) = (0, 0, 0, 0);
+    for i in 0..20_000 {
+      let y = 1. - 2. * (i as f32 + 0.5) / 20_000.;
+      let a = i as f32 * 2.399_963;
+      let dir = Vector3::new((1. - y * y).sqrt() * a.cos(), y, (1. - y * y).sqrt() * a.sin());
+      let depth = Planet::RADIUS - land.radius(dir);
+      if depth <= 0. || water.open_sea().at(dir) < 1. || land.sea_ice(dir) > 0. {
+        continue;
+      }
+      let distance = if depth < deep { water.coast_distance(dir) } else { f32::INFINITY };
+      let damped = WaterSampler::shore_mask(wave, depth, distance, params.water.shore_fade, deep) < 0.9 * wave;
+      sea += 1;
+      calm += usize::from(damped);
+      if depth < 50. {
+        shallow += 1;
+        calm_shallow += usize::from(damped);
+      }
+    }
+    let share = |n: usize, of: usize| n as f32 / of.max(1) as f32;
+    println!("calmed: {:.1}% of the open sea, {:.1}% of it under 50 m", 100. * share(calm, sea), 100. * share(calm_shallow, shallow));
+    assert!(sea > 5000 && shallow > 300, "{sea} sea, {shallow} shallow");
+    assert!(share(calm, sea) < 0.08, "{:.3} of the open sea calmed", share(calm, sea));
   }
 
   /// Water surface slopes (rise per metre) walking across coasts, 2 m apart:
@@ -4930,11 +5022,12 @@ mod tests {
     (q(&mut coast), q(&mut open), highest, crossings)
   }
 
-  /// No wall of water along the coasts: the swell fades in smoothly, and
-  /// stands no taller by the shore than a wave out at sea is steep. (With
+  /// No wall of water along the coasts: the swell fades in smoothly. (With
   /// waves faded over the first 13 m of depth, and troughs cut off hard, the
-  /// water rose as steep as 0.99 by the shore, and 3.2 m high within 30 m of
-  /// it.)
+  /// water rose as steep as 0.99 by the shore. Faded over 100 m of depth, as
+  /// steep as 0.23, but a fifth of the sea was calm.) By the odd sea cliff
+  /// the distance misses, the water slopes up to [`WaterSampler::CREST_SHARE`]
+  /// of the cliff (0.75 at most), and may stand 4 m high within 30 m of it.
   #[test]
   fn water_slopes_gently_against_the_coast() {
     let params = PlanetParams::default();
@@ -4943,8 +5036,8 @@ mod tests {
     let ([_, p99, most], _, highest, crossings) = coast_profile(&water, &land, 200.);
     println!("coast: slope p99 {p99}, most {most}; highest within 30 m {highest} m; {crossings} coasts crossed");
     assert!(crossings > 100, "{crossings} coasts crossed");
-    assert!(p99 < 0.05 && most < 0.3, "slopes by the coast: p99 {p99}, most {most}");
-    assert!(highest < 1.5, "{highest} m high within 30 m of the coast");
+    assert!(p99 < 0.065 && most < 0.85, "slopes by the coast: p99 {p99}, most {most}");
+    assert!(highest < 4.5, "{highest} m high within 30 m of the coast");
   }
 
   #[test]
@@ -6215,9 +6308,9 @@ mod tests {
 
   #[test]
   fn legacy_terrain_json_without_tectonics_deserializes_with_defaults() {
-    let legacy_json = r#"{"displacement_amp": 0.15, "flat_shading": true}"#;
+    let legacy_json = r#"{"displacement_amp": 0.015, "flat_shading": true}"#;
     let decoded: TerrainParams = serde_json::from_str(legacy_json).unwrap();
-    assert_eq!(decoded.displacement_amp, 0.15);
+    assert_eq!(decoded.displacement_amp, 0.015);
     assert_eq!(decoded.biomes, Biomes::default());
     assert!(decoded.flat_shading);
     assert_eq!(decoded.tectonics, TectonicParams::default());
@@ -6289,6 +6382,35 @@ mod earth_fit {
     t.mountain_height = 0.5;
     t.rift_depth = 0.2;
     p
+  }
+
+  #[test]
+  fn default_trenches_go_deeper_than_the_peaks_go_high_as_on_earth() {
+    let t = TerrainParams::default();
+    assert_eq!((t.tectonics.mountain_height, t.tectonics.rift_depth), (0.25, 0.6));
+    let s = TerrainSampler::from_params(&t);
+    let n = 20_000;
+    let golden = std::f32::consts::PI * (3.0 - 5f32.sqrt());
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for i in 0..n {
+      let y = 1.0 - 2.0 * (i as f32 + 0.5) / n as f32;
+      let r = (1.0 - y * y).sqrt();
+      let th = golden * i as f32;
+      let h = s.evaluate_height(Vector3::new(r * th.cos(), y, r * th.sin()));
+      (lo, hi) = (lo.min(h), hi.max(h));
+    }
+    assert!(-lo > hi, "deepest {lo} should outdo highest {hi}");
+    // Peaks stay clear of the height limit (1), which would flatten them.
+    assert!(hi < 0.96, "highest {hi}");
+  }
+
+  #[test]
+  fn strength_loads_within_its_range() {
+    let r = Planet::RADIUS as f64;
+    let load = |m: f64| serde_json::from_value::<TerrainParams>(serde_json::json!({ "displacement_amp": m / r })).unwrap().highest();
+    assert!((load(49_400.) - 2_000.).abs() < 0.5);
+    assert!((load(20.) - 100.).abs() < 0.5);
+    assert!((load(319.) - 319.).abs() < 0.5);
   }
 
   #[test]
@@ -6980,8 +7102,9 @@ mod relief {
     // Long ridges 250 m to 2 km apart, as the ridged noise's coarsest octaves
     // make them, with finer ones branching off along their crests.
     assert!((0.5..4.0).contains(&new.major_per_km), "mountain ridges per km {}", new.major_per_km);
-    // Peaks use the relief, but stay clear of the limit that flattens them.
-    assert!((75.0..92.0).contains(&new.pct[5]), "p99 land altitude {}%", new.pct[5]);
+    // Peaks use the relief, but high ground stays rare, as on Earth, and
+    // clear of the limit that flattens it.
+    assert!((55.0..75.0).contains(&new.pct[5]), "p99 land altitude {}%", new.pct[5]);
     // Lowlands stay walkable.
     assert!(new.low_steep < 0.01, "lowland steeper than 35°: {}", new.low_steep);
     assert!(new.low_slope[1] < 8.0, "lowland slope p90 {}°", new.low_slope[1]);

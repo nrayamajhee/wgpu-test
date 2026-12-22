@@ -372,15 +372,15 @@ impl FlightPanel {
       let named = |name: &'static str| move || name.to_owned();
       let ask = asked_mode.clone();
       let mode_now = watch(t, |t| t.mode);
-      // Blue in either mode: it names the mode rather than switching
-      // something on or off.
+      let mode_tone = watch(t, |t| t.mode);
+      // Blue while it holds the throttle, gray on Auto.
       let mode = compact_button(
         watch(t, |t| match t.mode {
           ThrottleMode::Auto => "Auto Thr".to_owned(),
           ThrottleMode::Hold => "Hold Thr".to_owned(),
         }),
-        "M",
-        || Tone::On,
+        "T",
+        move || if mode_tone() == ThrottleMode::Hold { Tone::On } else { Tone::Off },
         || true,
         Some(Box::new(move |_| {
           ask.set(Some(match mode_now() {
@@ -397,7 +397,7 @@ impl FlightPanel {
         compact_toggle(
           "Attitude hold",
           &attitude_modes,
-          "T",
+          "H",
           watch(t, |t| t.attitude),
           |m| if m.holds() { Tone::On } else { Tone::Off },
           move |m| ask.set(Some(m)),
@@ -405,7 +405,7 @@ impl FlightPanel {
       };
       let _ = attitude_hold.set_attribute(
         "title",
-        "Attitude hold (T cycles): Off holds nothing; Hold keeps the attitude to the horizon and levels small banks; \
+        "Attitude hold (H cycles): Off holds nothing; Hold keeps the attitude to the horizon and levels small banks; \
          Pro(grade) points the nose along the velocity, Retro(grade) against it, wings level; Inert(ial) stays fixed among the stars",
       );
       let switches = vec![
@@ -457,14 +457,14 @@ impl FlightPanel {
             // picks Retro (T), which brings it back.
             p
               role="status"
-              aria-label="Near escape speed: pick Retro with T and burn to stay in orbit"
+              aria-label="Near escape speed: pick Retro with H and burn to stay in orbit"
               class={ format!("{HINT_LOOK} select-none items-center whitespace-nowrap px-4 py-2 text-sm font-semibold text-white") }
               class:flex={ move || escape_show.value() != Escape::None }
               class:hidden={ move || escape_hide.value() == Escape::None }
             {
               span class="mr-1 uppercase tracking-wide text-amber-400" class:hidden={ move || escape_near.value() != Escape::Near } { "Near escape" }
               span class="mr-1 uppercase tracking-wide text-red-500" class:hidden={ move || escape_far.value() != Escape::Escaping } { "Escaping" }
-              { key_chip("T") }
+              { key_chip("H") }
             }
           }
           // Left: flying it. Throttle, speed and altitude, attitude, and

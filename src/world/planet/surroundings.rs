@@ -317,7 +317,8 @@ mod tests {
       }
     }
     println!("most of the sky hidden: {deepest}");
-    assert!(deepest > 0.15, "{deepest}");
+    // The default mountains, a quarter of the relief, hide a tenth of the sky.
+    assert!(deepest > 0.08, "{deepest}");
     // Coarser patches see about the same.
     let mean = |spacing: f32| {
       let all = (0..4_000).map(|i| {

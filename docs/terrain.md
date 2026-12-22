@@ -45,6 +45,11 @@ Each plate gets:
 Continental plates start at a base height above sea level and oceanic plates
 well below it.
 
+**Plate Count** goes from 4 to 64, 32 by default. Detailed models of Earth
+count about 52 plates, the small ones included, so 64 covers that with some
+room. At 32, a plate on this planet is about 40 km across; at 64, about 28 km.
+Each height lookup goes through every plate, so more plates cost more time.
+
 ## 2. Twisted edges
 
 Pure Voronoi cells have perfectly straight edges. To bend them, the point used
@@ -82,7 +87,8 @@ The combination of crust types decides what forms:
 Sliding boundaries of any type get a fault scarp texture.
 
 Each feature has a smooth cross-section profile. **Boundary Size** sets how
-wide these belts are, and **Mountain Height** and **Rift Depth** scale them.
+wide these belts are, and **Mountain Height** and **Rift Depth** scale them
+(0.25 and 0.6 by default, see [Earth-like proportions](#earth-like-proportions)).
 Boundary features are then shaped by the noise of the next step (the
 **Mountains & Rifts** panel): ridged mountains on the belts that rise, canyons
 in the rifts and trenches that sink. **Contrast** (0 to 5, 1.5 by default) sets
@@ -110,7 +116,7 @@ simulation.
   down in **Rift Terraces** steps, each a flat tread and a steep wall (0 turns
   them off).
 - **Roughness.** Plain OpenSimplex fBm, from a third of the ridge spacing
-  down, is added over the mountains (**Roughness**, 0.4 by default). Ridged
+  down, is added over the mountains (**Roughness**, 0.8 by default). Ridged
   noise alone makes slopes too smooth and crests too clean; this breaks both
   up, as rockfall and weathering would.
 - **Sharpness.** `|n|` is a soft `√(n² + k²) − k`: the larger `k`, the rounder
@@ -181,15 +187,17 @@ planet (`relief` tests in `planet.rs`; slopes on a 60 m baseline inside belts):
 |---|---|
 | Mountain noise | ridged, 870 m, 8 octaves, persistence 0.5, contrast 1.7 |
 | Sharpness, Roughness, Warp, Rift Terraces | 0.8, 0.8, 0.5, 4 |
-| Boundary Size, Mountain Height | 0.16, 0.5 |
-| Ridge slope, median / 90th percentile | 13° / 35° |
-| Mountain slope, median / 90th percentile | 25° / 49° |
+| Boundary Size, Mountain Height, Rift Depth | 0.16, 0.25, 0.6 |
+| Ridge slope, median / 90th percentile | 12° / 31° |
+| Mountain slope, median / 90th percentile | 20° / 40° |
 | Ridges per km across a belt | 3.2 |
-| Highest 1 % of land | above 85 % of Strength (270 m) |
+| Highest 1 % of land | above 64 % of Strength (205 m) |
 | Lowland ground steeper than 35° | none |
 
 Mountain Height is well below 1 because the height limit of the next step
-flattens what comes close to it, and peaks turned into plateaus. The lowlands
+flattens what comes close to it, and peaks turned into plateaus. At 0.5, 1 %
+of the whole planet stood above three-quarters of the Strength; at 0.25 high
+ground is rarer, as on Earth. The lowlands
 barely change: the ridges only grow inside the boundary belts, so plains,
 coasts and plate interiors stay walkable.
 
@@ -211,6 +219,32 @@ approach the limit but never shear off at it. The clamped height is then
 multiplied by **Strength**, the planet's maximum relief in metres. Mountain
 Height and Rift Depth are fractions of that range, so one slider rescales the
 whole planet without changing its shape.
+
+Strength goes from **100 m to 2 km**. 2 km stands well above the cloud tops
+(1 km) and under the top of the air (4 km). The orbit spawn sits above
+whichever is higher, the air or the peaks, so taller peaks would push it up.
+Saves outside the range load clamped into it.
+
+### Earth-like proportions
+
+| Earth | Real | At 1:100 | Here, by default |
+|---|---|---|---|
+| Highest peak (Everest) | 8.85 km | 88 m | about 290 m |
+| Deepest trench (Challenger Deep) | 10.9 km | 109 m | about 295 m |
+| Mean ocean depth | 3.7 km | 37 m | about 120 m |
+
+The defaults keep two of Earth's proportions at about **3× its relief at
+1:100**:
+
+- **Trenches go deeper than peaks go high.** Mountain Height 0.25 takes the
+  peaks to about 0.92 of the Strength, Rift Depth 0.6 the trenches to 0.93.
+- **High ground is rare.** Only the top 1 % of land stands above 64 % of the
+  Strength.
+
+Earth's trenches, deeper than Everest is high by 1.2 to 1, would need Rift
+Depth near 1. Rift Depth also digs the rift valleys on land, though, and those
+are shallow on Earth, so 0.6 is the balance between the two. A test checks
+that the default trenches outdo the peaks.
 
 ## Earth-like settings
 
@@ -235,7 +269,7 @@ would be 110 m deep. One unit of height is about 1.1 km of Earth relief, so true
 scale is a Strength of about 110 m, too flat to explore.
 
 The default Strength of **318 m** (0.005 of the radius) exaggerates relief
-about 3×: the highest peaks stand about 300 m, where Everest would be 88 m.
+about 3×: the highest peaks stand about 290 m, where Everest would be 88 m.
 That's dramatic from the ground without mountains towering over a planet this
 small, as they did at the old default of 1.27 km (12×). Exaggeration steepens
 every slope by the same factor, which is what makes terrain look wrong; here
@@ -245,7 +279,7 @@ a 30 m baseline:
 
 | Strength | Exaggeration | Lowland slope, median | 90th percentile | 99th percentile | Mountain slope, median |
 |---|---|---|---|---|---|
-| **318 m** | **3×** | **0.4°** | **4°** | **17°** | **25°** |
+| **318 m** | **3×** | **0.5°** | **4°** | **18°** | **20°** |
 
 The plains are gentle and walkable, and the steep ground is the sides of the
 mountains.
@@ -446,35 +480,46 @@ waves by ocean depth:
 
 - **On land**, the water stays at sea level, hidden under the ground.
 - **Toward the coast** the waves fade, a smoothstep over the first
-  **Shore Fade** metres of depth (100 m by default, in the World Builder's
-  Water card), so the coastline stays where the land meets sea level.
-- **Crests and troughs** both stay under 30 % of the depth, so the seabed
-  stays covered and the water slopes no more than 30 % as steeply as the
-  seabed under it. The cap is soft, `x / (1 + (x / cap)⁴)^¼`: a wave well
-  under it is left as it is, and nearer it bends over smoothly.
+  **Shore Fade** metres of *distance* from the coast (100 m by default, in the
+  World Builder's Water card), so the coastline stays where the land meets sea
+  level. The distance is the depth over the seabed's slope, both taken from
+  the land without its detail under 600 m: bumps in the seabed would make the
+  slope, and the fade with it, jump about into walls of water. Water deeper
+  than five wave strengths (64 m by default) always gets the full swell.
+- **Crests and troughs** stay under a share of the depth: troughs 45 %, so
+  the seabed stays covered, crests 60 %, as they bare nothing. Right by a sea
+  cliff the smoothed land misses, this keeps the water sloping no more than
+  60 % as steeply as the cliff. The cap is soft, `x / (1 + (x / cap)⁴)^¼`: a
+  wave well under it is left as it is, and nearer it bends over smoothly.
 - **At the mesh's own detail.** A water vertex reads the depth of the land as
   a mesh as fine as its own would have it. A coarse water patch fades its
   waves by the seabed its vertices see, not by bumps between them that its
   triangles can't follow.
 
-Nothing in the mask is cut off hard, so the surface has no kinks. Each step
-was once harder: waves faded over just 13 m of depth, which steep coasts
-reach within a few metres, and troughs stopped at 80 % of the depth with a
-hard limit. Crests then stood against the beach as walls of water. Walking
+Nothing in the mask is cut off hard, so the surface has no kinks. Fading by
+distance rather than depth keeps the fade as narrow on gentle shores as on
+steep ones. Each earlier step was harder: waves faded over just 13 m of
+depth, which steep coasts reach within a few metres, and troughs stopped at
+80 % of the depth with a hard limit. Crests then stood against the beach as
+walls of water. Fading over 100 m of depth instead calmed them, but also a
+fifth of the open sea: every shelf and slope shallower than 100 m. Walking
 lines across the default world's coasts 2 m at a time
-(`water_slopes_gently_against_the_coast`):
+(`water_slopes_gently_against_the_coast`), and over the open sea
+(`shallow_seas_keep_their_waves`):
 
-| | Before | Now |
-|---|---:|---:|
-| Steepest water within 200 m of land | 0.99 (45°) | 0.16 |
-| 99th percentile | 0.086 | 0.027 |
-| Highest water within 30 m of land | 3.2 m | 0.6 m |
+| | 13 m of depth | 100 m of depth | 100 m of distance (now) |
+|---|---:|---:|---:|
+| Open sea with under 90 % of the swell | — | 20 % | 7 % |
+| Steepest water within 200 m of land | 0.99 (45°) | 0.23 | 0.75 |
+| 99th percentile | 0.086 | 0.027 | 0.055 |
+| Highest water within 30 m of land | 3.2 m | 0.95 m | 3.8 m |
 
-Most of the sea is deeper than 100 m (a median of 128 m) and gets the full
-swell. A narrower Shore Fade keeps shallow seas rougher, at the cost of
-steeper water by steep coasts. The mask costs a land lookup per water
-vertex: a water patch takes about 180 µs to build instead of 13 µs, on the
-workers. It's skipped when the swell strength is 0, and a land change
+The steepest water and the highest by the land are now at a few sea cliffs
+the smoothed land doesn't see: the water there slopes at 60 % of the cliff.
+Most of what's still calm is water shallower than about 20 m, where full
+troughs would bare the seabed. The mask costs a land lookup per water
+vertex, and three coarse ones in water under 64 m: a water patch takes about
+500 µs to build, on the workers. It's skipped when the swell strength is 0, and a land change
 rebuilds the water too while it's on.
 
 #### Lakes

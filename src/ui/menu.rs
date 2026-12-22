@@ -11,7 +11,7 @@ use web_sys::{Element, HtmlInputElement, KeyboardEvent};
 use crate::renderer::Viewport;
 use crate::ui::{
   button, confirm, keyed_button, toggle, icon_button, icons, labeled_icon_button, link_button, more_menu, yield_frame, AppState, Confirm,
-  GameSaves, LoadingState, MenuItem, WorldGeneratorState, HINT_CARD,
+  key_chip, GameSaves, LoadingState, MenuItem, WorldGeneratorState, HINT_CARD,
 };
 
 /// Which part of the menu shows, while a world is running.
@@ -128,15 +128,18 @@ impl MainMenu {
       });
     }
     // P pauses, letting the pointer go, and paused, from any of the menu's
-    // pages, resumes, capturing it again (a key press is a gesture that may).
-    // Not while typing a name, nor with a dialog open (it takes the keys).
-    // Escape does nothing here: the browser keeps it, to let a captured
-    // pointer go (which pauses) and to leave fullscreen.
+    // pages or "Click to play", resumes, capturing it again (a key press is a
+    // gesture that may). Not while typing a name, nor with a dialog open (it
+    // takes the keys).
     {
       let (app, view, games) = (app_state.clone(), view.clone(), games.clone());
       ctx.run(|| {
         listen::<KeyboardEvent>(&window(), "keydown", ListenerOptions::new(), move |e| {
           let typing = e.target().is_some_and(|t| t.dyn_ref::<HtmlInputElement>().is_some());
+          if e.key() == "Escape" {
+            Self::on_escape(&app, &view, &games, &e);
+            return;
+          }
           if e.code() != "KeyP" || e.repeat() || e.default_prevented() || typing {
             return;
           }
@@ -201,8 +204,29 @@ impl MainMenu {
     let load_view = Self::load_view(&loader);
     let settings_view = Self::settings_view(app_state, &view);
 
+    let (click_show, click_hide, click_wait, click_hidden) = (app_state.clone(), app_state.clone(), app_state.clone(), app_state.clone());
     ctx.run(|| {
       html! {
+      div class="contents" {
+        // Resumed by Escape, which can't capture the pointer: the game waits,
+        // still paused, for a click on the world.
+        p
+          role="status"
+          class={ format!("{HINT_CARD} pointer-events-none select-none items-center gap-2 whitespace-nowrap px-4 py-2 text-sm font-medium text-white") }
+          class:flex={ move || click_show.awaiting_click() }
+          class:hidden={ move || !click_hide.awaiting_click() }
+        {
+          span class="flex items-center gap-1 text-white/70" { { key_chip("Esc") } "menu" }
+          span class="text-white/55" { "·" }
+          // Until the browser allows the pointer again, how long to wait. Its
+          // room is kept while hidden, so the card keeps its width.
+          span {
+            "Click to play"
+            span class="tabular-nums" class:invisible={ move || click_hidden.grab_wait() == 0 } {
+              { move || format!(" in {:.1} s", click_wait.grab_wait().max(1) as f32 / 10.) }
+            }
+          }
+        }
         div
           class="fixed inset-0 z-[25] place-items-center"
           // Paused, the game behind blurs, as behind a dialog: the flight
@@ -305,7 +329,43 @@ impl MainMenu {
           }
         }
       }
+      }
     })
+  }
+
+  /// Escape, when it reaches the page (the browser keeps it while the pointer
+  /// is captured, to let it go, which pauses, and in fullscreen, to leave it,
+  /// which pauses too): playing without the pointer, it pauses; paused, back
+  /// to the pause menu from Save, Load or Settings, or from "Click to play";
+  /// on the pause menu, resume as far as Escape may ([`AppState::await_click`]:
+  /// it can't capture the pointer). Not just after pausing, when the Escape
+  /// that let the pointer go may still arrive. On the main menu, back from
+  /// Load or Settings. A dialog, a ⋮ menu or a name being typed takes it
+  /// first.
+  fn on_escape(app: &AppState, view: &fluid::Signal<View>, games: &GameSaves, e: &KeyboardEvent) {
+    if e.repeat() || e.default_prevented() {
+      return;
+    }
+    // On the main menu itself: back from Load or Settings.
+    if app.mode() == crate::ui::AppMode::Menu {
+      if view.value() != View::Main {
+        view.set(View::Main);
+      }
+      return;
+    }
+    if app.mode() != crate::ui::AppMode::Game || !app.world_ready() || app.launching() || app.choosing_spawn() {
+      return;
+    }
+    if app.awaiting_click() {
+      app.stop_awaiting_click();
+    } else if !app.paused() {
+      app.pause();
+    } else if view.value() != View::Main {
+      view.set(View::Main);
+    } else if !app.just_paused() {
+      games.clear_last_saved();
+      app.await_click();
+    }
   }
 
   /// The pause title: **Paused**, or `Pause / Save Game` and `Pause / Load
@@ -398,11 +458,15 @@ impl MainMenu {
       })
     };
     {
-      let save_new = save_new.clone();
-      listen::<KeyboardEvent>(&input_el, "keydown", ListenerOptions::new(), move |e| {
-        if e.key() == "Enter" {
-          save_new();
+      let (save_new, adding) = (save_new.clone(), adding.clone());
+      listen::<KeyboardEvent>(&input_el, "keydown", ListenerOptions::new(), move |e| match e.key().as_str() {
+        "Enter" => save_new(),
+        // Closes the row, and only that (the pause menu's Escape skips it).
+        "Escape" => {
+          adding.set(false);
+          e.prevent_default();
         }
+        _ => {}
       })
       .owned();
     }

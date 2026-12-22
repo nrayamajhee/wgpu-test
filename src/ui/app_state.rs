@@ -18,8 +18,22 @@ pub enum SpawnPlace {
   Orbit,
 }
 
-/// Local storage key for where the shuttle spawns ("orbit" or "ground").
-const SPAWN_PLACE_KEY: &str = "moksha.spawn.place";
+/// How long (ms) after the user let the pointer go capturing it again is
+/// safe: Chrome refuses for about a second after Escape lets it go.
+const GRAB_COOLDOWN_MS: f64 = 1_500.;
+/// The shortest wait (ms) after the browser refused the pointer.
+const GRAB_RETRY_MS: f64 = 500.;
+
+/// Keeps `wait` at the tenths of a second left until `ready_at`, every tenth,
+/// down to 0.
+fn count_down(wait: Rc<Signal<u32>>, ready_at: Rc<Cell<f64>>) {
+  let left = ((ready_at.get() - fluid::now()) / 100.).ceil().max(0.) as u32;
+  wait.set_if_changed(left);
+  if left > 0 {
+    gloo_timers::callback::Timeout::new(100, move || count_down(wait, ready_at)).forget();
+  }
+}
+
 /// Local storage key for the game camera's lens (mm).
 const LENS_KEY: &str = "moksha.camera.lens";
 /// Local storage keys for the **Grass** and **Ambient Occlusion** settings
@@ -89,13 +103,16 @@ impl BuilderTab {
 /// [`WorldGeneratorUI`](crate::ui::WorldGeneratorUI) markup via fluid effects.
 ///
 /// # Events handled
-/// - `pointerlockchange`: paused = pointer not locked (Esc, which the browser
-///   keeps, lets the pointer go, so pauses). `P` pauses and resumes, from the
-///   [`MainMenu`](crate::ui::MainMenu); resuming captures the pointer again.
-///   Nothing in the game uses Escape.
-/// - `pointerdown` on the canvas: captures the pointer, playing without it.
-/// - `keydown`: Return while choosing the spawn point.
-/// - `fullscreenchange`: syncs the fullscreen signal.
+/// - `pointerlockchange`: paused = pointer not locked. Esc with the pointer
+///   captured never reaches the page: the browser lets the pointer go, which
+///   pauses. Captured again, it plays (and leaves "Click to play").
+/// - `fullscreenchange`: syncs the fullscreen signal; leaving fullscreen
+///   while playing pauses (Esc in fullscreen is the browser's too).
+/// - `pointerdown` on the canvas: captures the pointer, playing without it or
+///   at "Click to play" ([`Self::await_click`]).
+/// - `keydown`: Return confirms the spawn point, Escape goes back from it to
+///   the World Builder. `P`, and Escape that reaches the page, are the
+///   [`MainMenu`](crate::ui::MainMenu)'s.
 /// - `resize`: records the new window size.
 pub struct AppState {
   /// Whether the document is fullscreen.
@@ -105,6 +122,21 @@ pub struct AppState {
   /// When it last paused ([`fluid::now`], ms): the Escape that let the
   /// pointer go isn't also the one that resumes.
   paused_at: Rc<Cell<f64>>,
+  /// Paused at "Click to play" (see [`Self::await_click`]): the menu is
+  /// closed, and a click on the world captures the pointer and plays.
+  awaiting_click: Rc<Signal<bool>>,
+  /// Tenths of a second until a click may capture the pointer again (the
+  /// browser refuses for a while after letting it go), 0 once it may. See
+  /// [`Self::grab_wait`].
+  grab_wait: Rc<Signal<u32>>,
+  /// When (`fluid::now`, ms) capturing the pointer is safe again, once the
+  /// browser refused it.
+  grab_ready_at: Rc<Cell<f64>>,
+  /// The game itself is letting the pointer go ([`Self::pause`]): browsers
+  /// only hold back the pointer after the user let it go.
+  releasing: Rc<Cell<bool>>,
+  /// When (`fluid::now`, ms) the user last let the pointer go.
+  released_at: Rc<Cell<f64>>,
   /// Current flow mode (`Menu -> Create -> Game`). Starts in `Menu`.
   mode: Rc<Signal<AppMode>>,
   /// The World Builder's open tab.
@@ -155,6 +187,11 @@ impl AppState {
     let fullscreen = context.create_signal(document.fullscreen());
     let paused = context.create_signal(true);
     let paused_at = Rc::new(Cell::new(f64::NEG_INFINITY));
+    let awaiting_click = context.create_signal(false);
+    let grab_wait = context.create_signal(0u32);
+    let grab_ready_at = Rc::new(Cell::new(f64::NEG_INFINITY));
+    let releasing = Rc::new(Cell::new(false));
+    let released_at = Rc::new(Cell::new(f64::NEG_INFINITY));
     let mode = context.create_signal(AppMode::Menu);
     let tab = context.create_signal(BuilderTab::Planet);
     let camera_away = context.create_signal(false);
@@ -162,7 +199,7 @@ impl AppState {
     let launching = context.create_signal(false);
     let choosing_spawn = context.create_signal(false);
     let spawn_confirmed = Rc::new(Cell::new(false));
-    let spawn_place = context.create_signal(Self::stored_spawn_place());
+    let spawn_place = context.create_signal(SpawnPlace::Ground);
     let lens = context.create_signal(Self::stored_lens());
     let grass = context.create_signal(Self::stored_switch(GRASS_KEY));
     let settings_open = context.create_signal(false);
@@ -172,22 +209,61 @@ impl AppState {
 
     context.run(|| {
       {
-        let (paused, paused_at) = (paused.clone(), paused_at.clone());
+        let (paused, paused_at, awaiting) = (paused.clone(), paused_at.clone(), awaiting_click.clone());
+        let (released_at, releasing) = (released_at.clone(), releasing.clone());
         let doc = document.clone();
         listen::<Event>(&document, "pointerlockchange", ListenerOptions::new(), move |_| {
           let now = doc.pointer_lock_element().is_none();
           if now && !paused.value() {
             paused_at.set(fluid::now());
           }
+          // Let go by the user (Escape, as a rule), Chrome refuses the
+          // pointer again for about a second.
+          if now && !releasing.replace(false) {
+            released_at.set(fluid::now());
+          }
+          if !now {
+            awaiting.set_if_changed(false);
+          }
           paused.set_if_changed(now);
+        })
+        .owned();
+      }
+      {
+        // Refused the pointer (Chrome, too soon after the user let it go):
+        // wait, paused, at "Click to play", counting down to when a click
+        // may. Browsers that don't refuse (Firefox) never get here.
+        let (paused, paused_at, awaiting, mode, ready) =
+          (paused.clone(), paused_at.clone(), awaiting_click.clone(), mode.clone(), world_ready.clone());
+        let (wait, ready_at, released_at) = (grab_wait.clone(), grab_ready_at.clone(), released_at.clone());
+        listen::<Event>(&document, "pointerlockerror", ListenerOptions::new(), move |_| {
+          if mode.value() != AppMode::Game || !ready.value() {
+            return;
+          }
+          if !paused.value() {
+            paused_at.set(fluid::now());
+            paused.set(true);
+          }
+          ready_at.set((released_at.get() + GRAB_COOLDOWN_MS).max(fluid::now() + GRAB_RETRY_MS));
+          awaiting.set_if_changed(true);
+          count_down(wait.clone(), ready_at.clone());
         })
         .owned();
       }
       {
         let fullscreen = fullscreen.clone();
         let document = document.clone();
+        let (paused, paused_at, mode, ready, launching) =
+          (paused.clone(), paused_at.clone(), mode.clone(), world_ready.clone(), launching.clone());
         listen::<Event>(&window, "fullscreenchange", ListenerOptions::new(), move |_| {
           fullscreen.set_if_changed(document.fullscreen());
+          // Leaving fullscreen while playing pauses: it's Esc, which the
+          // browser kept, or the window going.
+          let playing = mode.value() == AppMode::Game && ready.value() && !launching.value() && !paused.value();
+          if !document.fullscreen() && playing {
+            paused_at.set(fluid::now());
+            paused.set(true);
+          }
         })
         .owned();
       }
@@ -204,27 +280,42 @@ impl AppState {
         let choosing_spawn = choosing_spawn.clone();
         let spawn_confirmed = spawn_confirmed.clone();
         let canvas = canvas.clone();
+        let tab = tab.clone();
+        let spawn_place = spawn_place.clone();
         {
-          // Playing without the pointer (the browser refused it on resuming):
-          // a click on the world captures it.
-          let (paused, mode, launching, doc, target) =
-            (paused.clone(), mode.clone(), launching.clone(), document.clone(), canvas.clone());
+          // Playing without the pointer (the browser refused it on resuming),
+          // or at "Click to play": a click on the world captures it, which
+          // plays.
+          let (paused, mode, launching, doc, target, awaiting) =
+            (paused.clone(), mode.clone(), launching.clone(), document.clone(), canvas.clone(), awaiting_click.clone());
+          let ready_at = grab_ready_at.clone();
           listen::<Event>(&canvas, "pointerdown", ListenerOptions::new(), move |_| {
-            let playing = mode.value() == AppMode::Game && !paused.value() && !launching.value();
-            if playing && doc.pointer_lock_element().is_none() {
+            let playing = mode.value() == AppMode::Game && (!paused.value() || awaiting.value()) && !launching.value();
+            // Not while the browser would still refuse: the countdown says when.
+            if playing && doc.pointer_lock_element().is_none() && fluid::now() >= ready_at.get() {
               target.request_pointer_lock();
             }
           })
           .owned();
         }
         listen::<KeyboardEvent>(&window, "keydown", ListenerOptions::new(), move |e| {
-          // Return confirms the spawn point (and, being a user gesture, may
-          // capture the pointer for the player controls).
-          if choosing_spawn.value() && matches!(e.code().as_str(), "Enter" | "NumpadEnter") {
+          // Return spawns on the ground, Shift + Return in orbit (and, being
+          // a user gesture, may capture the pointer for the player controls).
+          if choosing_spawn.value() && matches!(e.code().as_str(), "Enter" | "NumpadEnter") && !e.repeat() {
+            spawn_place.set_if_changed(if e.shift_key() { SpawnPlace::Orbit } else { SpawnPlace::Ground });
             choosing_spawn.set(false);
             spawn_confirmed.set(true);
             canvas.request_pointer_lock();
             return;
+          }
+          // Escape goes back to the World Builder (the pointer isn't captured
+          // yet, so the browser leaves Escape to the page).
+          if choosing_spawn.value() && e.key() == "Escape" && !e.repeat() && !e.default_prevented() {
+            choosing_spawn.set(false);
+            spawn_confirmed.set(false);
+            launching.set_if_changed(false);
+            mode.set_if_changed(AppMode::Create);
+            tab.set_if_changed(BuilderTab::Planet);
           }
         })
         .owned();
@@ -235,6 +326,11 @@ impl AppState {
       fullscreen,
       paused,
       paused_at,
+      awaiting_click,
+      grab_wait,
+      grab_ready_at,
+      releasing,
+      released_at,
       mode,
       tab,
       camera_away,
@@ -319,9 +415,41 @@ impl AppState {
   }
 
   /// Whether the [`MainMenu`](crate::ui::MainMenu) overlay is visible: on the main
-  /// menu itself, or while gameplay is paused.
+  /// menu itself, or while gameplay is paused (not at "Click to play").
   pub fn show_menu(&self) -> bool {
-    self.mode() == AppMode::Menu || self.game_paused()
+    self.mode() == AppMode::Menu || (self.game_paused() && !self.awaiting_click())
+  }
+
+  /// Paused at "Click to play" ([`Self::await_click`]).
+  pub fn awaiting_click(&self) -> bool {
+    self.awaiting_click.value()
+  }
+
+  /// Resumes as far as a key that can't capture the pointer may (Escape):
+  /// the menu closes and "Click to play" shows, the game still paused, until
+  /// a click on the world captures the pointer and plays.
+  pub fn await_click(&self) {
+    if self.world_ready() && self.paused() {
+      self.set_mode(AppMode::Game);
+      self.awaiting_click.set_if_changed(true);
+    }
+  }
+
+  /// Tenths of a second until a click may capture the pointer, while "Click
+  /// to play" waits for the browser to allow it again; 0 once it may.
+  pub fn grab_wait(&self) -> u32 {
+    self.grab_wait.value()
+  }
+
+  /// Back from "Click to play" to the pause menu.
+  pub fn stop_awaiting_click(&self) {
+    self.awaiting_click.set_if_changed(false);
+  }
+
+  /// Whether it paused just now (under 0.4 s ago): the Escape that paused it
+  /// (by letting the pointer go) may still be arriving, as in some browsers.
+  pub fn just_paused(&self) -> bool {
+    fluid::now() - self.paused_at.get() < 400.
   }
 
   /// Opens the main menu (a running world stays paused behind it).
@@ -390,13 +518,6 @@ impl AppState {
     self.spawn_place.value()
   }
 
-  /// Spawns the shuttle at `place` from now on, remembered in local storage.
-  pub fn set_spawn_place(&self, place: SpawnPlace) {
-    self.spawn_place.set_if_changed(place);
-    if let Some(storage) = window().local_storage().ok().flatten() {
-      let _ = storage.set_item(SPAWN_PLACE_KEY, if place == SpawnPlace::Orbit { "orbit" } else { "ground" });
-    }
-  }
 
   /// The spawn place last chosen, or the ground.
   /// Range of the game camera's lens (mm, on a full-frame camera): from
@@ -490,11 +611,6 @@ impl AppState {
       .map_or(Self::DEFAULT_LENS, |v| v.clamp(Self::LENS.0, Self::LENS.1))
   }
 
-  fn stored_spawn_place() -> SpawnPlace {
-    let stored = window().local_storage().ok().flatten().and_then(|s| s.get_item(SPAWN_PLACE_KEY).ok().flatten());
-    if stored.as_deref() == Some("orbit") { SpawnPlace::Orbit } else { SpawnPlace::Ground }
-  }
-
   /// Whether the player is choosing the spawn point.
   pub fn choosing_spawn(&self) -> bool {
     self.choosing_spawn.value()
@@ -502,8 +618,9 @@ impl AppState {
 
   /// Confirms the spawn point and captures the pointer for the player controls
   /// (call from a click or key press: pointer lock needs a user gesture).
-  pub fn confirm_spawn(&self) {
+  pub fn confirm_spawn(&self, place: SpawnPlace) {
     if self.choosing_spawn.value() {
+      self.spawn_place.set_if_changed(place);
       self.choosing_spawn.set(false);
       self.spawn_confirmed.set(true);
       self.canvas.request_pointer_lock();
@@ -551,18 +668,23 @@ impl AppState {
       return;
     }
     self.set_mode(AppMode::Game);
+    // Refused (see `pointerlockerror`), it waits at "Click to play".
+    self.awaiting_click.set_if_changed(false);
     self.paused.set_if_changed(false);
     self.canvas.request_pointer_lock();
   }
 
-  /// Pauses the running world and lets the pointer go (`P`).
+  /// Pauses the running world and lets the pointer go (`P`, or Escape playing
+  /// without it).
   pub fn pause(&self) {
+    self.awaiting_click.set_if_changed(false);
     if !self.paused.value() {
       self.paused_at.set(fluid::now());
       self.paused.set(true);
     }
     let document = window().document().expect("should have a document");
     if document.pointer_lock_element().is_some() {
+      self.releasing.set(true);
       document.exit_pointer_lock();
     }
   }

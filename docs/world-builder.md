@@ -85,7 +85,7 @@ ones far away, and the skirts along patch seams. The button beside it shows
 [ambient occlusion](rendering.md#ambient-occlusion-view) alone, in gray, on
 the land and water only. Neither hides the clouds.
 
-The rightmost button is **Launch**. [Terrain Generation](terrain.md) explains
+The rightmost button is **Launch** (or `↵ Enter`, unless a name is being typed). [Terrain Generation](terrain.md) explains
 what each land control does.
 
 ## The moon
@@ -224,16 +224,35 @@ The menu has **Save**, **Load** and **Settings**, each opening a page with
 **Back**. The title at the top reads **Pause / Save Game**, **Pause / Load
 Game** or **Pause / Settings**; **Pause** goes back too.
 
-The game uses no `Esc`: browsers keep it, to let a captured mouse go and to
-leave fullscreen. Letting the mouse go pauses the game too, as it can't be
-steered without it. Resuming right after (within about a second) the browser
-may refuse the mouse: click the world to capture it.
+`Esc` works too, as far as the browser lets it:
+
+- **Playing,** `Esc` pauses. With the mouse captured, or in fullscreen, the
+  browser keeps that key press for itself, to let the mouse go or to leave
+  fullscreen. The game pauses whenever either happens (it can't be steered
+  without the mouse), so `Esc` pauses either way. Switching to another tab or
+  window pauses the same way.
+- **Paused,** `Esc` goes back to the pause menu from **Save**, **Load** or
+  **Settings**. On the pause menu it closes the menu and shows **Click to
+  play**, the game still paused: a key other than `P` can't capture the mouse,
+  so the click that captures it starts the game. `Esc` there opens the menu
+  again.
+- **In fullscreen,** the first `Esc` while paused leaves fullscreen and the
+  page never sees it, so going back or resuming takes one more press. `P`
+  always resumes in one press and keeps fullscreen.
+- **On the main menu,** `Esc` goes back from **Load** or **Settings**.
+- **Dialogs, ⋮ menus and name cards:** `Esc` closes them and does nothing else.
+
+Chrome refuses the mouse for about a second after you let it go with `Esc`.
+Resuming (`P` or **Resume**) that soon, the game waits at **Click to play**,
+counting down (**Click to play in 0.8 s**) to when a click can capture it;
+clicks before then do nothing. Firefox doesn't refuse, so it never counts
+down.
 
 - **Save** lists the saved games. Each row saves over that game: the running
   game's own save (marked **Current**) at once, any other after asking. The
   running game then saves there. **New**, above the list, opens a card in its place offering a
   fresh `game-…` name (type any name instead); **Save** or `Enter` saves it,
-  **Cancel** (✕) closes it. Each save shows **Saved as** and the name for 2.5 s, in a card
+  **Cancel** (✕) or `Esc` closes it. Each save shows **Saved as** and the name for 2.5 s, in a card
   at the top, as the spawn point prompt and the stall warning do.
 - **Load** lists the saved games as the main menu does, without the **⋮** menu.
   Loading asks first, as anything not saved in the running game is lost.
@@ -286,10 +305,9 @@ short status lines show over the globe:
    (Ctrl + scroll off macOS) or a pinch zooms, from 25 m above the shuttle
    (as close as the game's camera on the shuttle; the builder stops at 180 m) out to
    19 km up, well inside the builder's farthest, 96 km. The shuttle stays
-   where it hovers. Between **Back** and **Spawn**, a switch picks where to
-   spawn: **Orbit** or **Ground** (remembered for the next launch; Ground
-   at first). Press **↵ Enter** or **Spawn** to spawn
-   there, or **Back** to go back to the builder,
+   where it hovers. Past **Back** and a divider, two buttons spawn there:
+   **Spawn on Ground** (`↵ Enter`) and **Spawn in Orbit** (`⇧ Shift` +
+   `↵ Enter`). **Back** (`Esc`) goes back to the builder,
    at the same view, to change the world. The buttons are there because the
    mouse isn't captured by the player controls yet; confirming captures it.
 4. **On the ground**, the shuttle lands on the chosen spot, at rest, and the

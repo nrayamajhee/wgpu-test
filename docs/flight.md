@@ -15,16 +15,16 @@ its mass, or a turning force over its inertia: nothing is set directly.
 | `A` / `D` | Turn the nose left / right (yaw: the weakest turn) |
 | `↓` / `↑` | Nose up / down, like a flight stick |
 | `←` / `→` | Bank left / right |
-| `T`, or the panel's attitude hold control | Attitude hold mode: Off → Hold → Prograde → Retrograde → Inertial → Off |
+| `H`, or the panel's attitude hold control | Attitude hold mode: Off → Hold → Prograde → Retrograde → Inertial → Off |
 | `Q` / `E`, `R` / `V` | Thrusters off the ground: strafe left / right, up / down |
 | `G` | Gear down / up (can't be raised while standing on it) |
-| `M`, or the panel's throttle button | Auto / Hold throttle |
+| `T`, or the panel's throttle button | Auto / Hold throttle |
 | `L`, or the panel's Path button | Show / hide the predicted path |
 | `F` | Step out beside the shuttle |
 
 ### Throttle modes
 
-The panel's throttle button (**Auto Thr** or **Hold Thr**, or `M`) picks how `W` and `S` work it. It's
+The panel's throttle button (**Auto Thr** or **Hold Thr**, or `T`) picks how `W` and `S` work it. It's
 lit blue on Auto, like a switch that's on. The choice is remembered in the browser.
 
 - **Auto** (the default): holding `W` opens the throttle (fully in 2 s).
@@ -52,10 +52,21 @@ stronger.
 
 | | |
 |---|---|
-| Mass | 80 t empty, 145 t with full tanks (65 t of fuel) |
+| Mass | 80 t empty, 180 t with full tanks (100 t of fuel) |
 | Full thrust | 1.15 × the full shuttle's weight at sea level (gravity is 25 m/s²) |
-| A full tank lasts | About a minute at full throttle |
-| Change in speed from full tanks | About 2.4 km/s |
+| Wing | 310 m², 580 kg on each with full tanks, as the real shuttle |
+| A full tank lasts | About 80 s at full throttle |
+| Change in speed from full tanks | About 3.2 km/s |
+
+The empty mass is about a space shuttle orbiter's (78 t). The engines and
+the wing are sized for the shuttle with full tanks, so a bigger tank needs a
+bigger push and a bigger wing, and gets them: with full tanks it speeds up,
+climbs and takes off just as it would with a smaller one, and only goes
+further. A tidy climb from lift-off (600 km/h, 200 m up) that turns toward
+the horizon reaches orbit with about two fifths of the fuel left (about
+1.7 km/s), enough to come back down or to try again. With 65 t, it had about
+a quarter (0.8 km/s), which the run along the ground and a less tidy climb
+used up before orbit.
 
 With full tanks, flying straight up is slow: it climbs at about 4 m/s².
 The usual way up is a run along the ground, a lift-off, and a climb at an
@@ -81,7 +92,7 @@ One way up:
 Don't overdo it. From 90% of the speed that leaves the planet for good
 (escape speed; a circular orbit is about 71% of it), a card at the top
 centre, as the stall note, reads **NEAR ESCAPE** in amber, and past it
-**ESCAPING** in red, with the `T` key: pick **Retro** with it and open the
+**ESCAPING** in red, with the `H` key: pick **Retro** with it and open the
 throttle to slow back into orbit. It stays while it lasts, going again under 88%.
 
 ## Wings
@@ -94,10 +105,10 @@ air would be at 1:100, so that the wings fly. Holding level takes about
 850 km/h over the highest mountains (319 m) and about 1,700 km/h at 1 km.
 Above 2 km or so the wings barely help; it's a spacecraft there.
 
-- **Lift** = q × 250 m² × C<sub>L</sub>, across the airflow. C<sub>L</sub> grows
+- **Lift** = q × 310 m² × C<sub>L</sub>, across the airflow. C<sub>L</sub> grows
   with the angle of attack (3.5 per radian) up to the stall at 18°. Past it the flow
   breaks away, and lift falls to about half within 9°, then to a flat plate's.
-- **Drag** = q × 250 m² × (0.08 + 0.03 with the gear down + 0.17 C<sub>L</sub>² +
+- **Drag** = q × 310 m² × (0.08 + 0.03 with the gear down + 0.17 C<sub>L</sub>² +
   1.2 sin² of how far the hull is turned across the air). Lifting costs drag, and
   so does flying sideways or tail first.
 - **Side force**: the fin and hull push back against sideslip.
@@ -149,9 +160,9 @@ and with the gear up nothing steers it but the rudder, once fast enough.
 
 ### Attitude hold
 
-Attitude hold (`T`, or the panel's **Off | Hold | Pro | Retro | Inert**
+Attitude hold (`H`, or the panel's **Off | Hold | Pro | Retro | Inert**
 control) keeps the shuttle pointed somewhere once you let go of the keys. It
-has five modes; `T` steps through them in that order, round to Off again. A
+has five modes; `H` steps through them in that order, round to Off again. A
 new flight starts on **Hold**, and saved games keep the mode.
 
 Every mode but Off works the same way, and only what it points at differs.
@@ -283,10 +294,10 @@ every 30° (tens of degrees: 3 is 30°).
 
 The left card has the switches. On top of the card, above the attitude
 indicator and lined up with its right edge, attitude hold: a compact segmented control, **Off | Hold | Pro | Retro |
-Inert** with its `T` key at the end, the mode on lit blue (Off lit dim); a
+Inert** with its `H` key at the end, the mode on lit blue (Off lit dim); a
 click picks a mode, and hovering it explains them. Along the bottom,
 compact buttons, all always there, in this order: the throttle mode,
-**Auto Thr** or **Hold Thr** (`M`), blue in both; **Path** (`L`), which
+**Auto Thr** or **Hold Thr** (`T`), blue while it holds and gray on Auto; **Path** (`L`), which
 draws the predicted path's lines and their key or stops, remembered from
 flight to flight; **Gear** (`G`), lit while it's down; and **Brakes** (`C`),
 lit while they're on, which is only ever on the ground. The mouse is
