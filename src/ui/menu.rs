@@ -9,6 +9,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{Element, HtmlInputElement, KeyboardEvent};
 
 use crate::renderer::Viewport;
+use crate::ui::components::HINT_LOOK;
 use crate::ui::{
   button, confirm, keyed_button, toggle, icon_button, icons, labeled_icon_button, link_button, more_menu, yield_frame, AppState, Confirm,
   key_chip, GameSaves, LoadingState, MenuItem, WorldGeneratorState, HINT_CARD,
@@ -204,10 +205,26 @@ impl MainMenu {
     let load_view = Self::load_view(&loader);
     let settings_view = Self::settings_view(app_state, &view);
 
+    let (fov_show, fov_hide, fov_text) = (app_state.clone(), app_state.clone(), app_state.clone());
     let (click_show, click_hide, click_wait, click_hidden) = (app_state.clone(), app_state.clone(), app_state.clone(), app_state.clone());
     ctx.run(|| {
       html! {
       div class="contents" {
+        // The field of view, for a moment after Shift + scroll changed it.
+        p
+          role="status"
+          class={ format!("{HINT_LOOK} pointer-events-none fixed bottom-4 left-1/2 z-20 -translate-x-1/2 select-none items-center gap-2 whitespace-nowrap px-3 py-1.5 text-sm font-medium tabular-nums text-white") }
+          class:flex={ move || fov_show.fov_shown() && fov_show.mode() == crate::ui::AppMode::Game }
+          class:hidden={ move || !(fov_hide.fov_shown() && fov_hide.mode() == crate::ui::AppMode::Game) }
+        {
+          span class="text-white/60" { "FOV" }
+          span { { move || {
+            let (w, h) = fov_text.size();
+            let aspect = w.max(1) as f64 / h.max(1) as f64;
+            let mm = fov_text.lens();
+            format!("{:.0}° · {mm:.0} mm", Viewport::lens_fov_across(mm, aspect).to_degrees())
+          } } }
+        }
         // Resumed by Escape, which can't capture the pointer: the game waits,
         // still paused, for a click on the world.
         p
@@ -409,6 +426,8 @@ impl MainMenu {
   /// How long the **Saved as** notice stays up (ms).
   const SAVED_MS: u32 = 2500;
   const CARD: &'static str = "panel-scroll pointer-events-auto flex max-h-[min(420px,60vh)] w-80 flex-col divide-y-2 divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]";
+  /// [`Self::CARD`] without lines between its rows, for the settings.
+  const SETTINGS_CARD: &'static str = "panel-scroll pointer-events-auto flex max-h-[min(420px,60vh)] w-80 flex-col overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 py-1 backdrop-blur-[10px]";
 
   /// The **Save** view: **New**, which opens a card in its place to name a
   /// new save (offering a fresh name) with **Save**, the saved games to save
@@ -627,7 +646,7 @@ impl MainMenu {
     let (min, max) = AppState::LENS;
     html! {
       div class="flex flex-col items-center gap-2.5" {
-        div class={ Self::CARD } {
+        div class={ Self::SETTINGS_CARD } {
           label class={ row } {
             span class={ caption } {
               span { "Field of View" }
@@ -652,9 +671,6 @@ impl MainMenu {
                 }
               } }
             {}
-            span class="text-xs text-white/45" {
-              "Across the screen, and the lens on a 35 mm (full-frame, 3:2) camera that sees it, the screen cropped from its frame."
-            }
           }
           div class={ row } {
             span class={ caption } { span { "Shadows" } }

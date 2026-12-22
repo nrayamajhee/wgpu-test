@@ -1201,6 +1201,10 @@ fn run_loop(
           // The menu (main or paused) halts simulation while the world stays rendered behind it.
           let paused = app_state.paused() || app_state.mode() != AppMode::Game;
           viewport.update(&input, paused);
+          // Shift + scroll changes the lens, as the Settings' Field of View does.
+          if !paused && input.shift() && input.wheel() != 0. {
+            app_state.zoom_lens(input.wheel() as f64);
+          }
           let camera_moved = input.mouse_delta() != (0, 0);
           // Detail keeps settling while paused: otherwise pausing right after
           // landing freezes the spawn view's wide patch of fine triangles.

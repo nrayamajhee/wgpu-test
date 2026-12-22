@@ -81,8 +81,11 @@ impl EventQueue {
       let e = e.dyn_into::<MouseEvent>().ok()?;
       Some(Event::MouseMove(e.movement_x(), e.movement_y()))
     });
+    // With Shift, macOS turns a mouse wheel's scroll sideways.
     listen("wheel", |e| {
-      Some(Event::Wheel(e.dyn_into::<WheelEvent>().ok()?.delta_y() as f32))
+      let e = e.dyn_into::<WheelEvent>().ok()?;
+      let delta = if e.shift_key() && e.delta_y() == 0. { e.delta_x() } else { e.delta_y() };
+      Some(Event::Wheel(delta as f32))
     });
   }
 }

@@ -424,6 +424,7 @@ impl FlightPanel {
         compact_button(named("Gear"), "G", lit(|t| t.gear, false), || true, None),
         compact_button(named("Brakes"), "C", lit(|t| t.braking, false), || true, None),
       ];
+      let (fov_low, fov_high) = (app_state.clone(), app_state.clone());
       let key = {
         let path = draw_path.clone();
         path_key(move || path.value())
@@ -436,7 +437,12 @@ impl FlightPanel {
         {
           // The key to the path's lines while they're drawn: at the bottom
           // centre, between the cards, lined up with their bottoms.
-          div class="fixed bottom-4 left-1/2 -translate-x-1/2" { { key } }
+          // It moves up while the field of view shows there.
+          div
+            class="fixed left-1/2 -translate-x-1/2"
+            class:bottom-4={ move || !fov_low.fov_shown() }
+            class:bottom-14={ move || fov_high.fov_shown() }
+          { { key } }
           // Notes at the top, stacked so they don't overlap: the stall note
           // and the escape note.
           div class={ format!("{HINT_SPOT} flex flex-col items-center gap-2") } {

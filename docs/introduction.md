@@ -41,6 +41,7 @@ types, fields and functions, see the [API reference](api/wgpu_test/index.html).
 | `Space` | Jump | — |
 | `F` | Board the shuttle when nearby | Exit beside it |
 | Mouse / wheel | Orbit / zoom the camera, which stays upright. 5 s after you let go it returns behind you | Same; rolling the shuttle doesn't roll it |
+| `Shift` + wheel | Field of view (the Settings' lens), shown at the bottom for a moment | Same |
 | `P` | Pause (opens the menu); paused, resume | Pause (opens the menu); paused, resume |
 | `Esc` | Pause; paused, back from a menu page, or **Click to play** | Same |
 | `` ` `` | Performance overlay (anywhere) | Performance overlay |

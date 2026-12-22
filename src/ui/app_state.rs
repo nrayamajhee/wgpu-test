@@ -18,6 +18,12 @@ pub enum SpawnPlace {
   Orbit,
 }
 
+/// Share the lens lengthens by for each unit of scroll up (a mouse wheel's
+/// step is about 100): about 14 % a step.
+const LENS_PER_WHEEL: f64 = 0.0013;
+/// How long (ms) the field of view shows after Shift + scroll changed it.
+const FOV_SHOWN_MS: u32 = 1_500;
+
 /// How long (ms) after the user let the pointer go capturing it again is
 /// safe: Chrome refuses for about a second after Escape lets it go.
 const GRAB_COOLDOWN_MS: f64 = 1_500.;
@@ -125,18 +131,17 @@ pub struct AppState {
   /// Paused at "Click to play" (see [`Self::await_click`]): the menu is
   /// closed, and a click on the world captures the pointer and plays.
   awaiting_click: Rc<Signal<bool>>,
+  /// The field of view shows at the bottom ([`Self::zoom_lens`]), and how
+  /// many times it was asked to (only the last ask's timer hides it).
+  fov_shown: Rc<Signal<bool>>,
+  fov_showing: Rc<Cell<u32>>,
   /// Tenths of a second until a click may capture the pointer again (the
   /// browser refuses for a while after letting it go), 0 once it may. See
   /// [`Self::grab_wait`].
   grab_wait: Rc<Signal<u32>>,
-  /// When (`fluid::now`, ms) capturing the pointer is safe again, once the
-  /// browser refused it.
-  grab_ready_at: Rc<Cell<f64>>,
   /// The game itself is letting the pointer go ([`Self::pause`]): browsers
   /// only hold back the pointer after the user let it go.
   releasing: Rc<Cell<bool>>,
-  /// When (`fluid::now`, ms) the user last let the pointer go.
-  released_at: Rc<Cell<f64>>,
   /// Current flow mode (`Menu -> Create -> Game`). Starts in `Menu`.
   mode: Rc<Signal<AppMode>>,
   /// The World Builder's open tab.
@@ -188,6 +193,8 @@ impl AppState {
     let paused = context.create_signal(true);
     let paused_at = Rc::new(Cell::new(f64::NEG_INFINITY));
     let awaiting_click = context.create_signal(false);
+    let fov_shown = context.create_signal(false);
+    let fov_showing = Rc::new(Cell::new(0));
     let grab_wait = context.create_signal(0u32);
     let grab_ready_at = Rc::new(Cell::new(f64::NEG_INFINITY));
     let releasing = Rc::new(Cell::new(false));
@@ -327,10 +334,10 @@ impl AppState {
       paused,
       paused_at,
       awaiting_click,
+      fov_shown,
+      fov_showing,
       grab_wait,
-      grab_ready_at,
       releasing,
-      released_at,
       mode,
       tab,
       camera_away,
@@ -533,6 +540,29 @@ impl AppState {
   /// Builder keeps its own wide view.
   pub fn lens(&self) -> f64 {
     self.lens.value()
+  }
+
+  /// Lengthens the lens for a scroll up of `wheel` (negative; down shortens
+  /// it), by the same share for each step, and shows the field of view for a
+  /// moment ([`Self::fov_shown`]).
+  pub fn zoom_lens(&self, wheel: f64) {
+    self.set_lens(self.lens() * (-wheel * LENS_PER_WHEEL).exp());
+    self.fov_shown.set_if_changed(true);
+    let showing = self.fov_showing.get() + 1;
+    self.fov_showing.set(showing);
+    let (shown, now) = (self.fov_shown.clone(), self.fov_showing.clone());
+    gloo_timers::callback::Timeout::new(FOV_SHOWN_MS, move || {
+      if now.get() == showing {
+        shown.set_if_changed(false);
+      }
+    })
+    .forget();
+  }
+
+  /// Whether the field of view shows at the bottom (just changed by Shift +
+  /// scroll).
+  pub fn fov_shown(&self) -> bool {
+    self.fov_shown.value()
   }
 
   /// Uses a `mm` lens (kept in [`Self::LENS`]) from now on, remembered in
