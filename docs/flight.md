@@ -19,7 +19,7 @@ its mass, or a turning force over its inertia: nothing is set directly.
 | `Q` / `E`, `R` / `V` | Thrusters off the ground: strafe left / right, up / down |
 | `G` | Gear down / up (can't be raised while standing on it) |
 | `M`, or the panel's throttle button | Auto / Hold throttle |
-| `P`, or the panel's Path button | Show / hide the predicted path |
+| `L`, or the panel's Path button | Show / hide the predicted path |
 | `F` | Step out beside the shuttle |
 
 ### Throttle modes
@@ -286,11 +286,11 @@ indicator and lined up with its right edge, attitude hold: a compact segmented c
 Inert** with its `T` key at the end, the mode on lit blue (Off lit dim); a
 click picks a mode, and hovering it explains them. Along the bottom,
 compact buttons, all always there, in this order: the throttle mode,
-**Auto Thr** or **Hold Thr** (`M`), blue in both; **Path** (`P`), which
+**Auto Thr** or **Hold Thr** (`M`), blue in both; **Path** (`L`), which
 draws the predicted path's lines and their key or stops, remembered from
 flight to flight; **Gear** (`G`), lit while it's down; and **Brakes** (`C`),
 lit while they're on, which is only ever on the ground. The mouse is
-captured while flying: pause (`Esc`) to click them, or press `T` or `M`.
+captured while flying: pause (`P`) to click them, or press their keys.
 
 Near a pole, heading changes quickly; crossing one swings the card round by
 180°.

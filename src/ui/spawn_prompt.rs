@@ -6,7 +6,7 @@ use fluid::Context;
 use fluid_macro::html;
 use web_sys::Element;
 
-use crate::ui::{keyed_button, toggle, AppState, SpawnPlace, HINT_CARD};
+use crate::ui::{button, keyed_button, toggle, AppState, SpawnPlace, HINT_CARD};
 
 /// Prompt shown while choosing where the shuttle spawns
 /// ([`AppState::choosing_spawn`]): a hint at the top (drag to fly over the
@@ -25,7 +25,7 @@ impl SpawnPrompt {
     let on_back = app_state.clone();
     let (place_now, place_set) = (app_state.clone(), app_state.clone());
     ctx.run(|| {
-      let back = keyed_button("Back", "Esc", move |_| on_back.back_to_builder());
+      let back = button("Back", move |_| on_back.back_to_builder());
       let place = toggle(
         "Spawn place",
         &[("Orbit", SpawnPlace::Orbit), ("Ground", SpawnPlace::Ground)],

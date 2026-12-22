@@ -21,8 +21,9 @@ use crate::renderer::{
 /// matrix, base color, `[metallic, roughness, normal_scale, occlusion_strength]`,
 /// emissive and the two [`ProceduralBump`] vectors (the last lane holds flags:
 /// flat normals, and whether the debug views show the mesh), then where its
-/// textures are sampled from ([`Mesh::with_texture_origin`]).
-pub const PBR_UNIFORM_SIZE: f64 = 160.;
+/// textures are sampled from ([`Mesh::with_texture_origin`]), and
+/// `[reflectance, 0, 0, 0]`.
+pub const PBR_UNIFORM_SIZE: f64 = 176.;
 /// Size of a cube map mesh's uniform block: one `mat4x4<f32>`.
 pub const CUBEMAP_UNIFORM_SIZE: f64 = 64.;
 
@@ -126,6 +127,8 @@ pub struct Mesh {
   pub color: Color,
   /// Metallic factor, written to uniforms every frame.
   pub metallic: f32,
+  /// See [`Material::reflectance`](super::Material::reflectance).
+  pub reflectance: f32,
   /// Roughness factor, written to uniforms every frame.
   pub roughness: f32,
   /// Normal map strength, written to uniforms every frame.
@@ -260,6 +263,7 @@ impl Mesh {
       color: material.color,
       metallic: material.metallic,
       roughness: material.roughness,
+      reflectance: material.reflectance,
       normal_scale: material.normal_scale,
       occlusion_strength: material.occlusion_strength,
       emissive: material.emissive,
@@ -358,6 +362,7 @@ impl Mesh {
       color: material.color,
       metallic: material.metallic,
       roughness: material.roughness,
+      reflectance: material.reflectance,
       normal_scale: material.normal_scale,
       occlusion_strength: material.occlusion_strength,
       emissive: material.emissive,

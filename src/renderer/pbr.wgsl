@@ -65,6 +65,7 @@ struct Object {
   // keep their vertices near their own origin, 64 km from the planet's
   // centre; this is that origin less whole repeats, so it stays small too.
   texture_origin: vec4<f32>,
+  surface: vec4<f32>,     // x: share of light a non-metal reflects head-on (F0): 0.04, water 0.02
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -554,7 +555,7 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 
   let v = normalize(frame.camera_position.xyz - in.world_position);
   let n_dot_v = max(dot(n, v), 1e-4);
-  let f0 = mix(vec3(0.04), albedo, metallic);
+  let f0 = mix(vec3(object.surface.x), albedo, metallic);
   let diffuse_color = albedo * (1.0 - metallic);
 
   let from_center = in.world_position - atmosphere.planet.xyz;

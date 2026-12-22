@@ -89,12 +89,12 @@ impl BuilderTab {
 /// [`WorldGeneratorUI`](crate::ui::WorldGeneratorUI) markup via fluid effects.
 ///
 /// # Events handled
-/// - `pointerlockchange`: paused = pointer not locked (Esc pauses: the
-///   browser lets the pointer go). Escape while paused resumes, from the
-///   [`MainMenu`](crate::ui::MainMenu), without the pointer: browsers don't
-///   take Escape as a gesture that may capture it.
+/// - `pointerlockchange`: paused = pointer not locked (Esc, which the browser
+///   keeps, lets the pointer go, so pauses). `P` pauses and resumes, from the
+///   [`MainMenu`](crate::ui::MainMenu); resuming captures the pointer again.
+///   Nothing in the game uses Escape.
 /// - `pointerdown` on the canvas: captures the pointer, playing without it.
-/// - `keydown`: Return and Escape while choosing the spawn point.
+/// - `keydown`: Return while choosing the spawn point.
 /// - `fullscreenchange`: syncs the fullscreen signal.
 /// - `resize`: records the new window size.
 pub struct AppState {
@@ -203,11 +203,10 @@ impl AppState {
         let launching = launching.clone();
         let choosing_spawn = choosing_spawn.clone();
         let spawn_confirmed = spawn_confirmed.clone();
-        let tab = tab.clone();
         let canvas = canvas.clone();
         {
-          // Playing without the pointer (resumed by Escape): a click on the
-          // world captures it.
+          // Playing without the pointer (the browser refused it on resuming):
+          // a click on the world captures it.
           let (paused, mode, launching, doc, target) =
             (paused.clone(), mode.clone(), launching.clone(), document.clone(), canvas.clone());
           listen::<Event>(&canvas, "pointerdown", ListenerOptions::new(), move |_| {
@@ -225,16 +224,6 @@ impl AppState {
             choosing_spawn.set(false);
             spawn_confirmed.set(true);
             canvas.request_pointer_lock();
-            return;
-          }
-          // Escape goes back to the World Builder (the pointer isn't captured
-          // yet, so Escape has nothing else to do).
-          if choosing_spawn.value() && e.code() == "Escape" {
-            choosing_spawn.set(false);
-            spawn_confirmed.set(false);
-            launching.set_if_changed(false);
-            mode.set_if_changed(AppMode::Create);
-            tab.set_if_changed(BuilderTab::Planet);
             return;
           }
         })
@@ -552,12 +541,6 @@ impl AppState {
     self.size.value()
   }
 
-  /// Whether it paused just now (under 0.4 s ago): the Escape that paused it
-  /// may still be arriving.
-  pub fn just_paused(&self) -> bool {
-    fluid::now() - self.paused_at.get() < 400.
-  }
-
   /// Returns to the running world and asks for pointer lock on the canvas. The
   /// world runs at once; the pointer is captured if the browser grants it (a
   /// click does; Escape, which isn't a gesture to browsers, doesn't, and nor
@@ -572,12 +555,15 @@ impl AppState {
     self.canvas.request_pointer_lock();
   }
 
-  /// Pauses the running world (Escape playing without the pointer captured;
-  /// with it captured the browser lets it go, which pauses).
+  /// Pauses the running world and lets the pointer go (`P`).
   pub fn pause(&self) {
     if !self.paused.value() {
       self.paused_at.set(fluid::now());
       self.paused.set(true);
+    }
+    let document = window().document().expect("should have a document");
+    if document.pointer_lock_element().is_some() {
+      document.exit_pointer_lock();
     }
   }
 

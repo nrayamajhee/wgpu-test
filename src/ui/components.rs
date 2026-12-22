@@ -379,7 +379,7 @@ pub fn button(label: impl Into<String>, on_click: impl FnMut(Event) + 'static) -
 pub fn keyed_button(label: impl Into<String>, key: &str, on_click: impl FnMut(Event) + 'static) -> Element {
   let label = label.into();
   html! {
-    button type="button" class="items-center gap-2" style="display: inline-flex" @click={ on_click } {
+    button type="button" class="items-center justify-center gap-2" style="display: inline-flex" @click={ on_click } {
       span { { label } }
       span class="rounded-[3px] bg-white/15 px-1 py-0.5 font-sans text-[11px] leading-none text-white/70" { { key.to_owned() } }
     }
@@ -686,14 +686,6 @@ pub fn more_menu(label: &str, items: Vec<MenuItem>) -> Element {
       std::mem::forget(listen::<Event>(&window(), name, ListenerOptions::new(), |_| close_menu()));
     }
     std::mem::forget(listen::<Event>(&document(), "scroll", ListenerOptions::new().capture(), |_| close_menu()));
-    // Escape with a menu open only closes it (capturing, before the pause
-    // menu sees it).
-    std::mem::forget(listen::<web_sys::KeyboardEvent>(&window(), "keydown", ListenerOptions::new().capture(), |e| {
-      if e.key() == "Escape" && OPEN_MENU.with(|open| open.borrow().is_some()) {
-        close_menu();
-        e.prevent_default();
-      }
-    }));
   });
   anchor
 }

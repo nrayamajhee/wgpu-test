@@ -10,7 +10,7 @@ use web_sys::{Element, HtmlInputElement, KeyboardEvent};
 
 use crate::renderer::Viewport;
 use crate::ui::{
-  button, confirm, toggle, icon_button, icons, labeled_icon_button, link_button, more_menu, yield_frame, AppState, Confirm,
+  button, confirm, keyed_button, toggle, icon_button, icons, labeled_icon_button, link_button, more_menu, yield_frame, AppState, Confirm,
   GameSaves, LoadingState, MenuItem, WorldGeneratorState, HINT_CARD,
 };
 
@@ -127,23 +127,27 @@ impl MainMenu {
         })
       });
     }
-    // Escape, paused: back to the pause menu from Save or Load, else resume.
-    // Playing, it pauses: with the pointer captured the browser takes it and
-    // lets the pointer go, which pauses; without, here. A dialog, a menu or the
-    // name being typed has it first.
+    // P pauses, letting the pointer go, and paused, from any of the menu's
+    // pages, resumes, capturing it again (a key press is a gesture that may).
+    // Not while typing a name, nor with a dialog open (it takes the keys).
+    // Escape does nothing here: the browser keeps it, to let a captured
+    // pointer go (which pauses) and to leave fullscreen.
     {
       let (app, view, games) = (app_state.clone(), view.clone(), games.clone());
       ctx.run(|| {
         listen::<KeyboardEvent>(&window(), "keydown", ListenerOptions::new(), move |e| {
-          if e.key() != "Escape" || e.repeat() || e.default_prevented() || app.mode() != crate::ui::AppMode::Game || !app.world_ready() || app.launching() {
+          let typing = e.target().is_some_and(|t| t.dyn_ref::<HtmlInputElement>().is_some());
+          if e.code() != "KeyP" || e.repeat() || e.default_prevented() || typing {
+            return;
+          }
+          if app.mode() != crate::ui::AppMode::Game || !app.world_ready() || app.launching() || app.choosing_spawn() {
             return;
           }
           if !app.paused() {
             app.pause();
-          } else if view.value() != View::Main {
-            view.set(View::Main);
-          } else if !app.just_paused() {
+          } else {
             games.clear_last_saved();
+            view.set(View::Main);
             app.resume();
           }
         })
@@ -227,7 +231,7 @@ impl MainMenu {
               class:contents={ move || ready_show.world_ready() }
               class:hidden={ move || !ready_hide.world_ready() }
             {
-              { button("Resume", move |_| {
+              { keyed_button("Resume", "P", move |_| {
                 resume_games.clear_last_saved();
                 resume_view.set(View::Main);
                 on_resume.resume();
@@ -394,18 +398,16 @@ impl MainMenu {
       })
     };
     {
-      let (save_new, adding) = (save_new.clone(), adding.clone());
-      listen::<KeyboardEvent>(&input_el, "keydown", ListenerOptions::new(), move |e| match e.key().as_str() {
-        "Enter" => save_new(),
-        "Escape" => {
-          adding.set(false);
-          e.prevent_default();
+      let save_new = save_new.clone();
+      listen::<KeyboardEvent>(&input_el, "keydown", ListenerOptions::new(), move |e| {
+        if e.key() == "Enter" {
+          save_new();
         }
-        _ => {}
       })
       .owned();
     }
     let (row_show, row_hide) = (adding.clone(), adding.clone());
+    let cancel_new = adding.clone();
     let (new_show, new_hide) = (adding.clone(), adding.clone());
     let (empty_show, empty_hide) = (games.clone(), games.clone());
     let (status_show, status_hide, status_text) = (games.clone(), games.clone(), games.clone());
@@ -446,6 +448,7 @@ impl MainMenu {
       {
         { input_el }
         { labeled_icon_button(icons::SAVE, "Save", move |_| save_new()) }
+        { icon_button(icons::CANCEL, "Cancel", move |_| cancel_new.set(false)) }
       }
       div class={ Self::CARD } {
         div

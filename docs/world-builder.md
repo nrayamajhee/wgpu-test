@@ -11,7 +11,7 @@ its own cards on the left and right:
 
 | Tab | Left | Right |
 |---|---|---|
-| **Planet** | Land: Displacement (strength, mountain height, rift depth, shading), Plate Boundaries (plate seed, plate count, edge twist, boundary size, tilt, land ratio), Mountains & Rifts (ridges and rifts, roughness, warp, rift terraces). Water: Displacement (strength, waves, shore fade, smooth or flat shading) | Land: Normal, Roughness, Metallic (Single, 0 by default). Water: Normal, Material (color, roughness, transparency) |
+| **Planet** | Land: Displacement (strength, mountain height, rift depth, shading), Plate Boundaries (plate seed, plate count, edge twist, boundary size, tilt, land ratio), Mountains & Rifts (ridges and rifts, roughness, warp, rift terraces). Water: Displacement (strength, waves, shore fade, smooth or flat shading) | Land: Normal, Roughness. Water: Normal, Material (color, roughness, transparency) |
 | **LOD** | — | Level of Detail: Spread, Triangle Size (see [The settings](planet-lod.md#the-settings)) |
 | **Atmosphere** | Sun and Moon: time of day, day length, the moon's phase. Clouds: cover, density | Air: height, amount, haze, sunset color (see [The settings](atmosphere.md#the-settings)). Cloud Look: weather size, height, thickness, wind speed, swirl (see [The settings](clouds.md#the-settings)) |
 | **Biomes** | Climate: Temperature (sun strength, axial tilt, how much colder peaks are, when the sea freezes), Rain and Snow by latitude, Variation from place to place (see [Climate](climate.md)) | Biomes by Climate (the temperature and rain each is at home in, color), Biomes by Shape (where each begins, color, drainage), Biome Borders (wander, blend, noise), Albedo Texture (noise) |
@@ -218,26 +218,28 @@ local storage under `game.saves`. A game save holds:
 - whether the player is aboard, and if not, where they are and how they're
   moving.
 
-With a game running, the menu (`Esc` pauses; paused, `Esc` goes back from
-Save or Load to it, and from it resumes) has **Save** and
-**Load**, each opening a list with **Back**. The title at the top reads
-**Pause / Save Game** or **Pause / Load Game**; **Pause** goes back too. Resumed with `Esc` the
-game runs at once, but the mouse isn't captured yet (browsers don't let
-`Esc` capture it): click the world to steer the camera again. **Resume**
-captures it straight away, unless clicked within about a second of `Esc`
-letting it go.
+With a game running, `P` pauses and lets the mouse go, and paused, from any
+page of the menu, `P` (or **Resume**) resumes and captures the mouse again.
+The menu has **Save**, **Load** and **Settings**, each opening a page with
+**Back**. The title at the top reads **Pause / Save Game**, **Pause / Load
+Game** or **Pause / Settings**; **Pause** goes back too.
+
+The game uses no `Esc`: browsers keep it, to let a captured mouse go and to
+leave fullscreen. Letting the mouse go pauses the game too, as it can't be
+steered without it. Resuming right after (within about a second) the browser
+may refuse the mouse: click the world to capture it.
 
 - **Save** lists the saved games. Each row saves over that game: the running
   game's own save (marked **Current**) at once, any other after asking. The
   running game then saves there. **New**, above the list, opens a card in its place offering a
   fresh `game-…` name (type any name instead); **Save** or `Enter` saves it,
-  `Escape` closes it. Each save shows **Saved as** and the name for 2.5 s, in a card
+  **Cancel** (✕) closes it. Each save shows **Saved as** and the name for 2.5 s, in a card
   at the top, as the spawn point prompt and the stall warning do.
 - **Load** lists the saved games as the main menu does, without the **⋮** menu.
   Loading asks first, as anything not saved in the running game is lost.
 
 **Settings**, in the main menu and the pause menu alike (titled **Pause /
-Settings** there; `Esc` goes back), holds what's about how the game looks
+Settings** there), holds what's about how the game looks
 rather than the world, kept in the browser. While it's open the game behind
 is drawn live and clear, though still paused, so each change shows at once:
 
@@ -287,7 +289,7 @@ short status lines show over the globe:
    where it hovers. Between **Back** and **Spawn**, a switch picks where to
    spawn: **Orbit** or **Ground** (remembered for the next launch; Ground
    at first). Press **↵ Enter** or **Spawn** to spawn
-   there, or **Esc** or **Back** to go back to the builder,
+   there, or **Back** to go back to the builder,
    at the same view, to change the world. The buttons are there because the
    mouse isn't captured by the player controls yet; confirming captures it.
 4. **On the ground**, the shuttle lands on the chosen spot, at rest, and the
@@ -316,7 +318,7 @@ A patch's collider has no rigid body of its own: a body would pin
 the patch in world space, so patches built after the turn would
 appear where they'd be on the unturned planet.
 
-From the game, **Esc → Main Menu** (after asking) discards the running world
+From the game, **P → Main Menu** (after asking) discards the running world
 and rebuilds the builder planet from the same settings behind the main menu;
 **Create** there opens it to edit and relaunch. Loading a saved game while
 playing discards the running world the same way.

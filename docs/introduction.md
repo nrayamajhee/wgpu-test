@@ -10,7 +10,7 @@ flowchart LR
     Menu["Main menu<br/>saved games"] -- Create --> Builder["World Builder<br/>land + water"]
     Builder -- Launch --> Game["Game<br/>quadtree planet + physics"]
     Menu -- Load --> Game
-    Game -- "Esc, then Main Menu" --> Menu
+    Game -- "P, then Main Menu" --> Menu
 ```
 
 This book explains how the pieces work and why they're built this way. For
@@ -36,12 +36,12 @@ types, fields and functions, see the [API reference](api/wgpu_test/index.html).
 | `↑` `↓` | — | Nose down / up (like a flight stick) |
 | `←` `→` | — | Bank left / right |
 | `Q` `E` / `R` `V` | — | Thrusters off the ground: strafe left / right, up / down |
-| `T` / `G` / `M` / `P` | — | Attitude hold mode (Off, Hold, Prograde, Retrograde, Inertial) / gear / Auto or Hold throttle / predicted path |
+| `T` / `G` / `M` / `L` | — | Attitude hold mode (Off, Hold, Prograde, Retrograde, Inertial) / gear / Auto or Hold throttle / predicted path |
 | `Shift` | Sprint | — |
 | `Space` | Jump | — |
 | `F` | Board the shuttle when nearby | Exit beside it |
 | Mouse / wheel | Orbit / zoom the camera, which stays upright. 5 s after you let go it returns behind you | Same; rolling the shuttle doesn't roll it |
-| `Esc` | Pause (opens the menu); paused, back from Save or Load, then resume | Pause (opens the menu); paused, back from Save or Load, then resume |
+| `P` | Pause (opens the menu); paused, resume | Pause (opens the menu); paused, resume |
 | `` ` `` | Performance overlay (anywhere) | Performance overlay |
 | `[` / `]` | Turn back / advance the time of day | Same |
 

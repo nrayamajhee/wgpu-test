@@ -60,6 +60,9 @@ Surfaces use the glTF metallic-roughness model:
 
 - **Direct light:** Cook-Torrance (GGX distribution, Smith geometry, Schlick
   Fresnel). It comes from up to four suns and eight point lights.
+- **Reflectance:** a non-metal reflects 4 % of light head-on (F0), as glTF
+  assumes, unless its material says otherwise (`Material::reflectance`):
+  water reflects 2 %.
 - **Indirect light:** from the [sky and ground](atmosphere.md#what-it-lights),
   and for reflections a cube of the sky, ground and stars around the camera. Rough
   surfaces sample blurrier mip levels of it, and an analytic fit of the
@@ -295,8 +298,9 @@ take a different path through the same shader.
   on screen and their repeats form a pattern. As a tile shrinks from 64 to 16
   pixels across, it gives way to its mean color (its smallest mip); the color
   of the land then comes from the biomes alone.
-- **Per-vertex material.** Roughness and metallic arrive per vertex from the
-  biomes, so each can have its own finish within one mesh. The
+- **Per-vertex material.** Roughness arrives per vertex from the biomes, so
+  each can have its own finish within one mesh (metallic, the other value
+  there, is always 0). The
   default values come from physical measurements: see
   [Realistic defaults](terrain.md#realistic-defaults).
 - **Flat shading on demand.** For a faceted look, the shader rebuilds each

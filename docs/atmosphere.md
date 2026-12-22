@@ -129,7 +129,7 @@ detail, they cover every world and are remembered in the browser.
 |---|---:|---|
 | Time of Day | Noon at the default sun | Local time under the camera, which is where you land if you don't move on before confirming the spawn point. |
 | Moon | Two days before full | The moon's phase, from one new moon to the next. |
-| Day Length | Sun stands still | Real minutes for a whole day, up to 60. Time passes while playing. |
+| Day Length | 24 min | Real minutes for a whole day, up to 60, or 0 for a sun that stands still. At 24, a game minute passes each real second. Time passes while playing. |
 | Height | 800 m | Top of the air. Space begins there for [flight](movement.md#the-medium) too, from the next launch. |
 | Air | 1 × Earth | Amount of air overhead: more is paler by day and redder at dusk. Looks only; it doesn't change drag. |
 | Haze | 1.5 × a clear day | Size of the glow around the sun, and how far you can see. |

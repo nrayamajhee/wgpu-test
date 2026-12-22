@@ -1218,7 +1218,7 @@ fn run_loop(
               .min(FIXED_DT * MAX_STEPS_PER_FRAME as f64);
             while *accumulator >= FIXED_DT {
               // L draws the predicted path, or stops.
-              if input.just_pressed("KeyP") {
+              if input.just_pressed("KeyL") {
                 flight_panel.toggle_path();
               }
               player.update(scene, viewport, &input, FIXED_DT);

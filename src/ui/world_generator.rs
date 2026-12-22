@@ -667,8 +667,8 @@ impl WorldGeneratorState {
 }
 
 /// `planet` with the settings on the Biomes tab taken from `other`: the climate,
-/// where the biomes lie and their colors. How rough and metallic each biome is
-/// belongs to the Planet tab.
+/// where the biomes lie and their colors. How rough each biome is belongs to
+/// the Planet tab.
 fn with_biomes_of(mut planet: PlanetParams, other: &PlanetParams) -> PlanetParams {
   planet.climate = other.climate.clone();
   let (land, from) = (&mut planet.terrain, &other.terrain);
@@ -1240,50 +1240,6 @@ impl WorldGeneratorUI {
         ),
       );
 
-      let mut terrain_metallic_layered = Self::biome_pbr_sliders(
-        state,
-        0.0,
-        1.0,
-        |s| s.metallic as f64,
-        |s, v| s.metallic = v.clamp(0.0, 1.0) as f32,
-      );
-      terrain_metallic_layered.push(Self::slider(
-        state,
-        SliderSpec {
-          label: "Blend",
-          min: 0.0,
-          max: 1.0,
-          step: 0.02,
-          decimals: 2,
-          get: |p| p.terrain.metallic_blend as f64,
-          set: |p, v| p.terrain.metallic_blend = v.clamp(0.0, 1.0) as f32,
-        },
-      ));
-      let terrain_metallic = section(
-        "Metallic",
-        Self::mode_toggle(
-          state,
-          "Mode",
-          "Terrain metallic mode",
-          ("Single", "Layered"),
-          |p| p.terrain.metallic_layered,
-          |p, layered| p.terrain.metallic_layered = layered,
-          vec![Self::slider(
-            state,
-            SliderSpec {
-              label: "Metallic",
-              min: 0.0,
-              max: 1.0,
-              step: 0.02,
-              decimals: 2,
-              get: |p| p.terrain.metallic as f64,
-              set: |p, v| p.terrain.metallic = v.clamp(0.0, 1.0) as f32,
-            },
-          )],
-          terrain_metallic_layered,
-        ),
-      );
-
       // --- Reactive bindings for overlay visibility, mode groups, saves & bottom actions ---
       let overlay_show = app_state.clone();
       let overlay_hide = app_state.clone();
@@ -1311,7 +1267,7 @@ impl WorldGeneratorUI {
       ];
       let right = vec![
         Self::tab_cards(app_state, BuilderTab::Planet, vec![
-          accordion("Land", vec![terrain_normal, terrain_roughness, terrain_metallic]),
+          accordion("Land", vec![terrain_normal, terrain_roughness]),
           accordion("Water", vec![water_normal, water_material]),
         ]),
         Self::tab_cards(app_state, BuilderTab::Lod, vec![Self::lod_card(state)]),
@@ -1590,7 +1546,6 @@ impl WorldGeneratorUI {
           "Enter" => {
             key_state.save_named(&input.value());
           }
-          "Escape" => key_state.cancel_save(),
           _ => {}
         }
       })
@@ -1859,7 +1814,7 @@ impl WorldGeneratorUI {
     [temperature, rain, variation]
   }
 
-  /// One range slider per biome, editing its `roughness` or `metallic`.
+  /// One range slider per biome, editing its `roughness`.
   fn biome_pbr_sliders(
     state: &Rc<WorldGeneratorState>,
     min: f64,
@@ -2680,7 +2635,6 @@ mod tests {
       p.terrain.displacement_amp *= 2.;
       p.terrain.roughness_layered = !p.terrain.roughness_layered;
       p.terrain.biomes.desert.finish.roughness = 0.123;
-      p.terrain.biomes.highland.finish.metallic = 0.321;
       p.water.alpha = 0.5;
     };
     let biomes = |p: &mut PlanetParams| {

@@ -24,7 +24,7 @@ flowchart TD
     T --> H["Height"]
     B --> R["Ridged noise for mountains,<br/>terraced billow noise for rifts"] --> H
     H --> C["Soft clamp, then × Strength (metres)"]
-    C --> Bio["Biome color, roughness, metallic"]
+    C --> Bio["Biome color and roughness"]
 ```
 
 ## 1. Plates
@@ -252,8 +252,8 @@ mountains.
 
 ## 8. Surface: biomes and finish
 
-The ground is made of thirteen **biomes**. Each has a color, a roughness and a
-metallic value, all stored per vertex.
+The ground is made of thirteen **biomes**. Each has a color and a roughness,
+both stored per vertex.
 
 **Five go by the shape of the land:**
 
@@ -373,7 +373,7 @@ same slope, so `n` octaves give `0.35·√n / (2 − 2^(1−n))`: 0.494 for 8.
   8/10.3 of it: RMS 0.149, so strength 0.30. Equal slope per octave is
   exactly what persistence 0.5 gives.
 
-### Roughness and metallic
+### Roughness, reflectance and metallic
 
 The shader's GGX uses α = roughness². Roughness stands for the slopes too fine
 for the normal map, so for water α ≈ √(unresolved mean-square slope).
@@ -384,9 +384,14 @@ So about **0.3** is the physical value. The default is much sharper,
 spreads so wide it looks dim. The highlight's peak scales with 1/roughness⁴,
 so 0.06 makes a small, very bright glint.
 
-Natural ground is a rough dielectric: **metallic is 0 everywhere**, since
-metallic tints reflections by the albedo and removes diffuse light, which reads
-as plastic or metal. Roughness values follow calibrated scan libraries:
+Natural ground and water are dielectrics: **metallic is 0 everywhere**, with
+no setting for it, since metallic tints reflections by the albedo and removes
+diffuse light, which reads as plastic or metal. (Saves from when there was a
+setting load with it dropped.) What a dielectric reflects head-on (F0) comes
+from its refractive index: **4 %** for the ground (index about 1.5, glTF's
+default) and **2 %** for water (1.33). At glancing angles both rise toward a
+full mirror (Schlick Fresnel), which is where water's shine comes from.
+Roughness values follow calibrated scan libraries:
 
 | Band | Stop | Effective albedo | Roughness |
 |---|---|---|---|

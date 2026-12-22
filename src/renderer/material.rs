@@ -120,6 +120,9 @@ pub struct Material {
   pub metallic: f32,
   /// Roughness factor: `0` mirror, `1` fully diffuse.
   pub roughness: f32,
+  /// Share of light a non-metal reflects head-on (F0; more at glancing
+  /// angles): `0.04` for most, as glTF assumes; water `0.02`.
+  pub reflectance: f32,
   /// Strength of the normal map's XY perturbation.
   pub normal_scale: f32,
   /// Per-vertex RGB multiplied into the base color (glTF `COLOR_0`).
@@ -176,6 +179,7 @@ impl Material {
       color,
       metallic: 0.,
       roughness: 0.5,
+      reflectance: 0.04,
       normal_scale: 1.,
       vertex_colors: vec![],
       vertex_pbr: vec![],
@@ -234,6 +238,13 @@ impl Material {
   /// Sets the metallic factor.
   pub fn with_metallic(mut self, metallic: f32) -> Self {
     self.metallic = metallic;
+    self
+  }
+
+  /// Reflects `reflectance` of the light head-on, where not metal (see
+  /// [`Material::reflectance`]).
+  pub fn with_reflectance(mut self, reflectance: f32) -> Self {
+    self.reflectance = reflectance;
     self
   }
 

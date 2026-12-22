@@ -966,7 +966,7 @@ impl Renderer {
     // memory, no JS array). Queue writes land before the command buffer runs,
     // so the shadow and main passes both see this frame's.
     let queue = self.device.queue();
-    let mut data = Vec::with_capacity(36);
+    let mut data = Vec::with_capacity(44);
     for (mesh, transform) in &meshes {
       data.clear();
       match mesh.material_type {
@@ -982,6 +982,7 @@ impl Renderer {
           bump[7] = f32::from(u8::from(mesh.flat_normals));
           data.extend(bump);
           data.extend(mesh.texture_origin);
+          data.extend([mesh.reflectance, 0., 0., 0.]);
         }
       }
       let mut last = mesh.last_uniforms.borrow_mut();

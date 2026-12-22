@@ -413,7 +413,7 @@ impl FlightPanel {
           let (lit, flip) = (draw_path.clone(), draw_path.clone());
           compact_button(
             named("Path"),
-            "P",
+            "L",
             move || if lit.value() { Tone::On } else { Tone::Off },
             || true,
             Some(Box::new(move |_| Self::set_path(&flip, !flip.value()))),

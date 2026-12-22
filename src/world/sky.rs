@@ -41,7 +41,8 @@ impl Default for SkyParams {
       sunset: 1.5,
       sun_hours: 0.,
       moon_days: 12.,
-      day_minutes: 0.,
+      // A game minute each real second: a day in 24 minutes.
+      day_minutes: 24.,
       clouds: CloudParams::default(),
     }
   }
@@ -376,7 +377,11 @@ mod tests {
     let mut sky = SkyParams { day_minutes: 10., ..SkyParams::default() };
     sky.advance(300.);
     assert!((sky.sun_hours - 12.).abs() < 1e-3);
-    let still = SkyParams::default();
+    // A day of 24 real minutes unless changed: a game minute a second.
+    let mut sky = SkyParams::default();
+    sky.advance(60.);
+    assert!((sky.sun_hours - 1.).abs() < 1e-4, "{}", sky.sun_hours);
+    let still = SkyParams { day_minutes: 0., ..SkyParams::default() };
     let mut moved = still;
     moved.advance(300.);
     assert_eq!(still, moved);

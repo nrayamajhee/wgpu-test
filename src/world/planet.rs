@@ -132,15 +132,14 @@ impl NoiseParams {
 pub struct Finish {
   /// sRGB color (`[r, g, b]`, `0..=255`).
   pub color: [u8; 3],
-  /// PBR roughness (`0.04` glossy .. `1.0` diffuse).
+  /// PBR roughness (`0.04` glossy .. `1.0` diffuse). Ground is no metal:
+  /// metallic is 0 everywhere (an older save's `metallic` is ignored).
   pub roughness: f32,
-  /// PBR metallic (`0.0` dielectric .. `1.0` metal).
-  pub metallic: f32,
 }
 
 impl Default for Finish {
   fn default() -> Self {
-    Self { color: [128, 128, 128], roughness: 0.6, metallic: 0.0 }
+    Self { color: [128, 128, 128], roughness: 0.6 }
   }
 }
 
@@ -191,7 +190,7 @@ fn srgb_u8_to_linear(rgb: [u8; 3]) -> [f32; 3] {
 /// value. The seabed is pre-darkened by the water column above it: the shallow
 /// shelf is sand, slightly darkened under the water (kept sandy rather than
 /// turquoise so coasts don't glow), the deep seabed fully absorbed (= the water's
-/// own color). All are dielectric (`metallic` 0) and rough, as natural ground is;
+/// own color). All are dielectric (metallic 0, as all ground is) and rough, as natural ground is;
 /// damp shore sand and snow a little less so. See the book's *Realistic defaults*
 /// section.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -336,7 +335,7 @@ impl Biomes {
 
 impl Default for Biomes {
   fn default() -> Self {
-    let finish = |color, roughness| Finish { color, roughness, metallic: 0. };
+    let finish = |color, roughness| Finish { color, roughness };
     let shape = |start, color, roughness| Biome { start, finish: finish(color, roughness) };
     let climate = |temperature, precipitation, color, roughness| ClimateBiome {
       temperature,
@@ -601,19 +600,15 @@ pub struct TerrainParams {
   /// Land UV tiling density per unit sphere radian (`Planet::RADIUS / tile_size_m`).
   pub uv_scale: f32,
 
-  // --- Material: Per-Biome Roughness & Metallic Transition Contrast ---
+  // --- Material: Per-Biome Roughness Transition Contrast ---
+  // (No metallic: natural ground is dielectric. Older saves' `metallic`,
+  // `metallic_layered` and `metallic_blend` are ignored.)
   /// Contrast shaping for per-biome roughness transitions (`0.0` smooth linear rolloff .. `1.0` sharp step).
   pub roughness_blend: f32,
-  /// Contrast shaping for per-biome metallic transitions (`0.0` smooth linear rolloff .. `1.0` sharp step).
-  pub metallic_blend: f32,
   /// Uses per-biome layered roughness when `true`, the single [`Self::roughness`] value when `false`.
   pub roughness_layered: bool,
   /// Uniform roughness (`0.04..=1.0`) applied everywhere when `roughness_layered` is `false`.
   pub roughness: f32,
-  /// Uses per-biome layered metallic when `true`, the single [`Self::metallic`] value when `false`.
-  pub metallic_layered: bool,
-  /// Uniform metallic (`0.0..=1.0`) applied everywhere when `metallic_layered` is `false`.
-  pub metallic: f32,
 }
 
 impl Serialize for TerrainParams {
@@ -639,18 +634,12 @@ impl TerrainParams {
   ///   elevations): strength becomes the larger of the two, the relative
   ///   amplitudes reset to their defaults, and stops become percentages.
   /// - **Separate boundary warp** (`warp_strength`): becomes `edge_twist`.
-  /// - **Layered metallic that is 0 in every band** (the old default):
-  ///   becomes the Single mode at 0, the default now. It looks the same.
   /// - **Biomes by elevation alone** (with a `green`, or a `palette` of six
   ///   elevation stops): see [`Biomes::migrate`].
   /// - **Eroded mountains** (with `erosion` settings): the mountain noise and
   ///   contrast, if they were the defaults then, become the defaults now.
   pub fn migrate(&mut self, raw: &serde_json::Value) {
     self.biomes.migrate(raw);
-    if self.metallic_layered && self.biomes.finishes().all(|(_, finish)| finish.metallic == 0.0) {
-      self.metallic_layered = false;
-      self.metallic = 0.0;
-    }
     let tectonics = raw.get("tectonics");
     let number = |key: &str| tectonics.and_then(|t| t.get(key)).and_then(serde_json::Value::as_f64);
     if tectonics.is_some_and(|t| t.get("erosion").is_some()) {
@@ -750,11 +739,8 @@ impl Default for TerrainParams {
       uv_scale: 100.0,
 
       roughness_blend: 0.35,
-      metallic_blend: 0.35,
       roughness_layered: true,
       roughness: 0.85,
-      metallic_layered: false,
-      metallic: 0.0,
     }
   }
 }
@@ -1523,7 +1509,8 @@ struct TectonicField {
   trans_debug: f32,
 }
 
-/// A [`Finish`] as the shader takes it: linear RGB and `[roughness, metallic]`,
+/// A [`Finish`] as the shader takes it: linear RGB and `[roughness, metallic]`
+/// (metallic always 0: ground is no metal),
 /// and how thick the grass grows on it (`0..=1`, see [`Biomes::GRASS`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Surface {
@@ -1533,16 +1520,12 @@ struct Surface {
 }
 
 impl Surface {
-  /// The look of `finish` on terrain `t`, with roughness and/or metallic
-  /// flattened onto their single uniform value when the corresponding layered
-  /// mode is off.
+  /// The look of `finish` on terrain `t`, with roughness flattened onto its
+  /// single uniform value when layered roughness is off.
   fn new(finish: &Finish, t: &TerrainParams) -> Self {
     Self {
       color: srgb_u8_to_linear(finish.color),
-      pbr: [
-        if t.roughness_layered { finish.roughness } else { t.roughness }.clamp(0.04, 1.0),
-        if t.metallic_layered { finish.metallic } else { t.metallic }.clamp(0.0, 1.0),
-      ],
+      pbr: [if t.roughness_layered { finish.roughness } else { t.roughness }.clamp(0.04, 1.0), 0.0],
       grass: 0.0,
     }
   }
@@ -1569,9 +1552,8 @@ struct BiomeMap {
   biomes: [(Conditions, Surface); Biomes::CLIMATE_NAMES.len()],
   /// How much further (°C) than the nearest another biome may be to still show.
   blend: f32,
-  /// [`TerrainParams::roughness_blend`] and [`TerrainParams::metallic_blend`], as
-  /// powers.
-  sharpness: [f32; 2],
+  /// [`TerrainParams::roughness_blend`], as a power.
+  sharpness: f32,
 }
 
 impl BiomeMap {
@@ -1596,7 +1578,7 @@ impl BiomeMap {
       }),
       // The way to the nearest grows while that to the next one shrinks.
       blend: (2.0 * Self::BLEND * t.band_transition).clamp(0.01, Self::WIDEST),
-      sharpness: [t.roughness_blend, t.metallic_blend].map(|blend| 2.0_f32.powf(blend.clamp(0.0, 1.0) * 5.0)),
+      sharpness: 2.0_f32.powf(t.roughness_blend.clamp(0.0, 1.0) * 5.0),
     }
   }
 
@@ -1628,7 +1610,7 @@ impl BiomeMap {
       }
       mixed.grass += share * surface.grass;
       for k in 0..2 {
-        let sharp = if *share < 1.0 { share.powf(self.sharpness[k]) } else { 1.0 };
+        let sharp = if *share < 1.0 { share.powf(self.sharpness) } else { 1.0 };
         mixed.pbr[k] += sharp * surface.pbr[k];
         sharp_sum[k] += sharp;
       }
@@ -2939,8 +2921,12 @@ struct LayerConfig {
   frame_budget_ms: f64,
   /// Highest peak / deepest trench (metres) the surface can reach.
   max_relief: f32,
-  /// PBR metallic factor (`0` dielectric, `1` metal).
+  /// PBR metallic factor (`0` dielectric, `1` metal). The land's is 1, a
+  /// multiplier of its per-vertex value, which is 0: at 0 the shader would
+  /// take that value for the bump's strength instead.
   metallic: f32,
+  /// Share of light reflected head-on (F0, see [`Material::reflectance`]).
+  reflectance: f32,
   /// PBR roughness factor (`0.04` glossy .. `1.0` diffuse).
   roughness: f32,
   /// Base alpha (`< 1.0` enables alpha-blended transparent rendering).
@@ -4047,6 +4033,7 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
       .with_flat_normals(config.flat_shading)
       .with_bump(config.bump)
       .with_metallic(config.metallic)
+      .with_reflectance(config.reflectance)
       .with_roughness(config.roughness)
       .with_alpha(config.alpha)
       .with_double_sided(config.double_sided)
@@ -4285,6 +4272,7 @@ impl Planet {
       frame_budget_ms: Self::FRAME_BUDGET_MS,
       max_relief: (Self::RADIUS as f64 * t.displacement_amp) as f32,
       metallic: 1.0,
+      reflectance: 0.04,
       roughness: 1.0,
       alpha: 1.,
       double_sided: false,
@@ -4398,6 +4386,8 @@ impl Planet {
       frame_budget_ms: Self::FRAME_BUDGET_MS,
       max_relief: (Self::RADIUS as f64 * w.displacement_amp) as f32,
       metallic: 0.,
+      // Water's (refractive index 1.33), half most things'.
+      reflectance: 0.02,
       roughness: w.roughness,
       alpha: w.alpha,
       double_sided: true,
@@ -5079,15 +5069,23 @@ mod tests {
   }
 
   #[test]
-  fn saved_all_zero_layered_metallic_loads_as_single() {
+  fn water_reflects_half_as_much_head_on_as_the_land() {
+    let params = PlanetParams::default();
+    let land = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), LodParams::default(), true, GroundView::Biomes);
+    let water = Planet::water_config(&params.water, LodParams::default());
+    assert_eq!((land.reflectance, water.reflectance), (0.04, 0.02));
+    assert_eq!(water.metallic, 0.0);
+  }
+
+  #[test]
+  fn saves_with_the_old_metallic_settings_load_and_the_ground_stays_no_metal() {
     let mut raw = serde_json::to_value(TerrainParams::default()).unwrap();
-    raw["metallic_layered"] = true.into();
-    let loaded: TerrainParams = serde_json::from_value(raw.clone()).unwrap();
-    assert!(!loaded.metallic_layered && loaded.metallic == 0.0);
-    // Real per-band metal stays layered.
+    (raw["metallic_layered"], raw["metallic"], raw["metallic_blend"]) = (true.into(), 0.4.into(), 0.2.into());
     raw["biomes"]["savanna"]["metallic"] = 0.5.into();
     let loaded: TerrainParams = serde_json::from_value(raw).unwrap();
-    assert!(loaded.metallic_layered);
+    assert_eq!(loaded, TerrainParams::default(), "the old settings are dropped");
+    let s = TerrainSampler::from_params(&loaded);
+    assert!(s.biomes.biomes.iter().all(|(_, surface)| surface.pbr[1] == 0.0));
   }
 
   #[test]
@@ -5327,9 +5325,8 @@ mod tests {
 
   #[test]
   fn biome_pbr_blend_shapes_smooth_vs_sharp_transitions() {
-    let mut t = TerrainParams { metallic_layered: true, ..TerrainParams::default() };
-    (t.biomes.desert.finish.roughness, t.biomes.desert.finish.metallic) = (0.65, 0.36);
-    (t.biomes.savanna.finish.roughness, t.biomes.savanna.finish.metallic) = (0.04, 0.12);
+    let mut t = TerrainParams::default();
+    (t.biomes.desert.finish.roughness, t.biomes.savanna.finish.roughness) = (0.65, 0.04);
     // A quarter desert and three quarters savanna.
     let mut shares = [0.0; 8];
     (shares[1], shares[2]) = (0.75, 0.25);
@@ -5339,21 +5336,19 @@ mod tests {
     };
 
     // Smooth (blend = 0) follows the shares.
-    (t.roughness_blend, t.metallic_blend) = (0.0, 0.0);
+    t.roughness_blend = 0.0;
     let [r, m] = pbr(&t);
-    assert!((r - 0.1925).abs() < 1e-4 && (m - 0.18).abs() < 1e-4, "linear {r} {m}");
+    assert!((r - 0.1925).abs() < 1e-4 && m == 0.0, "linear {r} {m}");
 
     // Sharp (blend = 1) takes the larger share.
-    (t.roughness_blend, t.metallic_blend) = (1.0, 1.0);
+    t.roughness_blend = 1.0;
     let [r, m] = pbr(&t);
-    assert!((r - 0.04).abs() < 1e-3 && (m - 0.12).abs() < 1e-3, "sharp {r} {m}");
+    assert!((r - 0.04).abs() < 1e-3 && m == 0.0, "sharp {r} {m}");
   }
 
   #[test]
-  fn single_roughness_and_metallic_override_layered_biome_values() {
-    let mut t = TerrainParams { metallic_layered: true, roughness_layered: false, roughness: 0.8, ..TerrainParams::default() };
-    t.biomes.forest.finish.metallic = 0.4;
-    t.biomes.cliff_face.finish.metallic = 0.3;
+  fn single_roughness_overrides_layered_biome_values() {
+    let t = TerrainParams { roughness_layered: false, roughness: 0.8, ..TerrainParams::default() };
     let all = |t: &TerrainParams| {
       let s = TerrainSampler::from_params(t);
       let mut all = s.biomes.biomes.map(|(_, surface)| surface.pbr).to_vec();
@@ -5361,14 +5356,7 @@ mod tests {
       all.extend([s.shore.pbr, s.highland.1.pbr, s.cliff.1.pbr]);
       all
     };
-    assert!(all(&t).iter().all(|pbr| pbr[0] == 0.8), "single roughness is uniform");
-    // Metallic stays layered: it still follows the biomes.
-    assert_eq!(all(&t)[3..5], [[0.8, 0.0], [0.8, 0.4]]);
-    assert_eq!(all(&t).last(), Some(&[0.8, 0.3]));
-
-    t.metallic_layered = false;
-    t.metallic = 0.25;
-    assert!(all(&t).iter().all(|pbr| *pbr == [0.8, 0.25]));
+    assert!(all(&t).iter().all(|pbr| *pbr == [0.8, 0.0]), "single roughness is uniform, and nothing is metal");
   }
 
   #[test]
@@ -5385,12 +5373,11 @@ mod tests {
     };
     t.tectonics.edge_twist = 0.35;
     t.bump.noise.size = 16.0;
-    t.biomes.underwater = Biome { start: -10.0, finish: Finish { color: [210, 120, 80], roughness: 0.48, metallic: 0.15 } };
+    t.biomes.underwater = Biome { start: -10.0, finish: Finish { color: [210, 120, 80], roughness: 0.48 } };
     t.biomes.taiga.temperature = 3.5;
     t.biomes.taiga.finish.color = [1, 2, 3];
     t.albedo_strength = 0.5;
     t.roughness_blend = 0.75;
-    t.metallic_blend = 0.2;
     terrain_map.insert("terrain-a1b2c3d4".to_owned(), t);
 
     let mut water_map = BTreeMap::new();
@@ -6756,10 +6743,8 @@ mod realistic_defaults {
       };
       let albedo = luminance(srgb_u8_to_linear(finish.color));
       assert!((lo..=hi).contains(&albedo), "albedo {albedo} of {name}");
-      assert_eq!(finish.metallic, 0.0, "natural ground is dielectric");
       assert!(finish.roughness >= 0.5, "roughness {} of {name} reads as plastic", finish.roughness);
     }
-    assert_eq!(t.metallic, 0.0);
     assert!(t.roughness >= 0.8);
     // Fully absorbed deep seabed matches the water, so the alpha leak is invisible.
     let seabed = srgb_u8_to_linear(t.biomes.ocean_deep.finish.color).map(|c| c * mean);
