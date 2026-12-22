@@ -16,12 +16,12 @@ pub use ambient::Ambient;
 pub use point::PointLight;
 pub use sun::Sun;
 
-/// Most suns the PBR shader evaluates; extras are ignored.
-/// Must match `MAX_SUNS` in `pbr.wgsl`.
+/// Maximum directional lights evaluated per frame (brightest first; extras are
+/// ignored). Must match `MAX_SUNS` in `pbr.wgsl`.
 pub const MAX_SUNS: usize = 4;
 
-/// Most point lights the PBR shader evaluates; extras are ignored.
-/// Must match `MAX_POINT_LIGHTS` in `pbr.wgsl`.
+/// Maximum point lights evaluated per frame (extras are ignored). Must match
+/// `MAX_POINT_LIGHTS` in `pbr.wgsl`.
 pub const MAX_POINT_LIGHTS: usize = 8;
 
 /// Any light a scene node can carry.

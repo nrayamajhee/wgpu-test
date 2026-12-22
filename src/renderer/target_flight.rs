@@ -18,18 +18,19 @@ use super::Viewport;
 /// one, wherever they are. It speeds up as it gets away and slows down as it
 /// gets near. All turns are quaternion rotations, eased in and out.
 pub struct TargetFlight {
+  /// Starting viewport.
   from: Viewport,
+  /// Destination viewport.
   to: Viewport,
-  /// The bodies it flies between, and keeps its distance from: by default
-  /// what `from` and `to` look at.
+  /// World centres (m) of the start and destination bodies to keep clear of.
   bodies: (Point3<f64>, Point3<f64>),
-  /// Time the eye takes to cross, and the camera to turn (s).
+  /// Durations (s): `(crossing, turn)`.
   seconds: (f64, f64),
-  /// Where the eye is: 0 at `from`, 1 at `to`.
+  /// Eye position along the path: `0.0` at `from`, `1.0` at `to`.
   progress: f64,
-  /// What the camera looks at: 0 for the first body, 1 for the second.
+  /// Camera aim blend: `0.0` toward the first body, `1.0` toward the second.
   facing: f64,
-  /// Which way round the camera turns between the bodies: 1 or −1.
+  /// Sign (`1.0` or `-1.0`) locking the shorter turn direction between bodies.
   way: f64,
 }
 
@@ -214,18 +215,19 @@ impl TargetFlight {
       .unwrap_or_else(|| UnitQuaternion::from_axis_angle(&Unit::new_normalize(up), PI))
   }
 
+  /// Orientation of `view` with `+Z` looking at its target and `+Y` toward its up vector.
   fn orientation(view: &Viewport) -> UnitQuaternion<f64> {
     UnitQuaternion::face_towards(&(view.target_position() - view.eye_position()), &view.up())
   }
 }
 
-/// Eases `x` from 0 to 1 in and out.
+/// Quintic smoothstep (`6x⁵ − 15x⁴ + 10x³`), clamped to `0..=1`.
 fn smooth(x: f64) -> f64 {
   let x = x.clamp(0., 1.);
   x * x * x * (x * (x * 6. - 15.) + 10.)
 }
 
-/// The `x` that [`smooth`] eases to `y`.
+/// Binary-search inverse of [`smooth`] for `y` in `0..=1`.
 fn unsmooth(y: f64) -> f64 {
   let (mut low, mut high) = (0., 1.);
   for _ in 0..40 {

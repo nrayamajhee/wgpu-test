@@ -1,5 +1,5 @@
-//! The sky's settings, shared by every world: how much air there is and where
-//! the sun stands. See [`SkyParams`].
+//! Sky, sun, moon, and cloud settings shared by every world. See [`SkyParams`],
+//! [`CloudParams`], and the book's *Atmosphere* and *Clouds* chapters.
 
 use nalgebra::{Point3, Similarity3, Translation3, Unit, UnitQuaternion, Vector3};
 use serde::{Deserialize, Serialize};
@@ -7,34 +7,34 @@ use serde::{Deserialize, Serialize};
 use super::{Moon, Planet};
 use crate::renderer::{Atmosphere, CloudLayer};
 
-/// Air and sun settings for the **Atmosphere** card.
+/// Sun, moon, air, and cloud settings for the **Atmosphere** tab.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SkyParams {
-  /// Height of the top of the air (m).
+  /// Height of the top of the air (m); range [`Self::HEIGHT`].
   pub height: f32,
-  /// Amount of air overhead, relative to Earth's.
+  /// Amount of air overhead, relative to Earth's; range [`Self::DENSITY`].
   pub density: f32,
-  /// Amount of haze, relative to a clear day on Earth.
+  /// Amount of haze, relative to a clear day on Earth; range [`Self::HAZE`].
   pub haze: f32,
-  /// How red the sun sets, relative to Earth's sunsets.
+  /// How red the sun sets, relative to Earth's sunsets (`0` = unboosted
+  /// small-planet scattering, `1` = Earth-like); range [`Self::SUNSET`].
   pub sunset: f32,
   /// How far the sun has moved around the planet from [`SkyParams::NOON`], in
-  /// hours of a 24 hour day.
+  /// hours of a 24 hour day (`0..24`).
   pub sun_hours: f32,
-  /// Days since new moon, of [`SkyParams::MONTH`].
+  /// Days since new moon, of [`SkyParams::MONTH`] (`0..MONTH`).
   pub moon_days: f32,
-  /// Real minutes a whole day takes; 0 = the sun stands still.
+  /// Real minutes a whole day takes (`0` pauses the sun and moon); range
+  /// [`Self::DAY_MINUTES`].
   pub day_minutes: f32,
+  /// Cloud layer settings.
   pub clouds: CloudParams,
 }
 
 impl Default for SkyParams {
   fn default() -> Self {
     Self {
-      // Half again Earth's at 1:100 (1 km would leave the 1:1 shuttle's wings
-      // flying only a few hundred metres up): thinning every 500 m, it keeps
-      // orbits 4 km up, and wings working up to a kilometre or two.
       height: 4_000.,
       density: 1.,
       haze: 1.5,
@@ -48,27 +48,32 @@ impl Default for SkyParams {
   }
 }
 
-/// Settings of the **Clouds** card. Where clouds form is up to the climate;
-/// these say how much and what they're like.
+/// Cloud settings for the **Clouds** and **Cloud Look** cards on the
+/// **Atmosphere** tab. Where clouds form is up to the climate; these control
+/// their amount, height, shape, and wind.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CloudParams {
-  /// How cloudy, relative to what the climate makes usual.
+  /// How cloudy, relative to what the climate makes usual (`0` disables clouds);
+  /// range [`Self::COVER`].
   pub cover: f32,
-  /// Height of the cloud base above the sea (m).
+  /// Height of the cloud base above sea level (m); range [`Self::HEIGHT`].
   pub height: f32,
-  /// From the base to the top of the tallest towers (m).
+  /// Height from the cloud base to the top of the tallest towers (m); range
+  /// [`Self::THICKNESS`].
   pub thickness: f32,
-  /// How much light they stop, relative to real clouds'.
+  /// Optical density relative to real clouds' scaled extinction; range
+  /// [`Self::DENSITY`].
   pub density: f32,
-  /// Speed of the strongest winds (m/s).
+  /// Speed of the strongest winds (m/s); range [`Self::WIND`].
   pub wind: f32,
-  /// How much the weather curls into eddies and polar vortices: 0 follows the
-  /// climate's map of usual clouds, 1 is Earth-like, 2 stormy.
+  /// How much the weather curls into eddies and polar vortices (`0` follows the
+  /// climate's map of usual clouds, `1` is Earth-like, `2` stormy); range
+  /// [`Self::SWIRL`].
   pub swirl: f32,
-  /// Size (m) of the weather's largest features, so of the biggest clouds:
-  /// about weather systems' on Earth at the planet's 1:100 scale. Larger,
-  /// they follow the climate's map more closely.
+  /// Size (m) of the weather's largest features, and thus the biggest clouds:
+  /// about weather systems' on Earth at the planet's 1:100 scale. Larger values
+  /// follow the climate's map more closely; range [`Self::SIZE`].
   pub size: f32,
 }
 
@@ -85,23 +90,31 @@ impl Default for CloudParams {
 }
 
 impl CloudParams {
-  /// Range of each setting.
+  /// Valid range for [`Self::cover`] (multiplier of usual cloud cover).
   pub const COVER: (f32, f32) = (0., 2.);
+  /// Valid range for [`Self::height`] (m).
   pub const HEIGHT: (f32, f32) = (200., 4_000.);
+  /// Valid range for [`Self::thickness`] (m).
   pub const THICKNESS: (f32, f32) = (300., 4_000.);
+  /// Valid range for [`Self::density`] (multiplier of [`Self::EXTINCTION`]).
   pub const DENSITY: (f32, f32) = (0.1, 4.);
+  /// Valid range for [`Self::wind`] (m/s).
   pub const WIND: (f32, f32) = (0., 40.);
+  /// Valid range for [`Self::swirl`].
   pub const SWIRL: (f32, f32) = (0., 2.);
+  /// Valid range for [`Self::size`] (m).
   pub const SIZE: (f32, f32) = (3_000., 60_000.);
-  /// Light that clouds stop per metre, at the densest (about 200 m to see
-  /// into them): a tenth of what real ones do, as they're ten times as big.
+  /// Base extinction coefficient (m⁻¹) at `density = 1` (~200 m optical depth):
+  /// a tenth of real clouds', matching clouds ten times thicker than 1:100 scale.
   const EXTINCTION: f32 = 0.005;
 
-  /// The same clouds over a planet `grow` times as wide.
+  /// Scales spatial dimensions for a planet `grow` times as wide (wind speed
+  /// and dimensionless ratios are unchanged).
   fn grown(self, grow: f32) -> Self {
     Self { height: self.height * grow, thickness: self.thickness * grow, size: self.size * grow, ..self }
   }
 
+  /// Clamps every field to its valid range, replacing non-finite values with defaults.
   fn clamped(self) -> Self {
     let default = Self::default();
     let clamp = |v: f32, (min, max): (f32, f32), default: f32| if v.is_finite() { v.clamp(min, max) } else { default };
@@ -118,28 +131,32 @@ impl CloudParams {
 }
 
 impl SkyParams {
-  /// Range of each setting.
+  /// Valid range for [`Self::height`] (m).
   pub const HEIGHT: (f32, f32) = (3_000., 30_000.);
+  /// Valid range for [`Self::density`] (relative to Earth).
   pub const DENSITY: (f32, f32) = (0., 5.);
+  /// Valid range for [`Self::haze`] (relative to a clear day on Earth).
   pub const HAZE: (f32, f32) = (0., 20.);
+  /// Valid range for [`Self::sunset`] (relative to Earth's sunsets).
   pub const SUNSET: (f32, f32) = (0., 3.);
+  /// Valid range for [`Self::day_minutes`] (real minutes per day; `0` = paused).
   pub const DAY_MINUTES: (f32, f32) = (0., 60.);
 
-  /// Days from one new moon to the next.
+  /// Synodic month: days from one new moon to the next.
   pub const MONTH: f32 = 29.53;
-  /// Highest the moon gets above the sun's path (radians), as on Earth.
+  /// Maximum lunar inclination above the sun's path (rad), matching Earth's 5.14°.
   const MOON_TILT: f32 = 5.14 * std::f32::consts::PI / 180.;
 
-  /// Where the sun stands at `sun_hours` 0.
+  /// Unnormalized direction toward the sun at [`Self::sun_hours`] `0`.
   pub const NOON: [f32; 3] = [0.4, 1., 0.6];
 
-  /// The same sky over a planet `grow` times as wide: the air and the clouds
-  /// grow with it.
+  /// Scales atmosphere and cloud heights/sizes for a planet `grow` times as wide.
   pub fn grown(self, grow: f32) -> Self {
     Self { height: self.height * grow, clouds: self.clouds.grown(grow), ..self }
   }
 
-  /// The settings with each one inside its range (a stored one may not be).
+  /// Clamps every setting to its valid range (wrapping `sun_hours` to `0..24` and
+  /// `moon_days` to `0..MONTH`, and replacing non-finite values with defaults).
   pub fn clamped(self) -> Self {
     let default = Self::default();
     let clamp = |v: f32, (min, max): (f32, f32), default: f32| if v.is_finite() { v.clamp(min, max) } else { default };
@@ -155,7 +172,11 @@ impl SkyParams {
     }
   }
 
-  /// The layer of clouds, if there are any: inside the air, a little below its top.
+  /// Cloud layer inside the atmosphere, or `None` when `cover <= 0` or the
+  /// clamped base sits at or below sea level.
+  ///
+  /// The top is capped at 95 % of [`Self::height`] and the base stays at least
+  /// 200 m below the top.
   pub fn cloud_layer(&self) -> Option<CloudLayer> {
     let c = &self.clouds;
     let top = (c.height + c.thickness).min(self.height * 0.95);
@@ -172,7 +193,8 @@ impl SkyParams {
     })
   }
 
-  /// The air around the planet.
+  /// Atmosphere parameters in the unrotated planet frame (`turn` is identity,
+  /// `clouds` is `None`; callers apply planet rotation and cloud bounds).
   pub fn atmosphere(&self) -> Atmosphere {
     Atmosphere {
       center: Point3::from(Planet::CENTER),
@@ -196,6 +218,7 @@ impl SkyParams {
     Unit::new_normalize(Vector3::y() - noon * noon.y)
   }
 
+  /// Rotation of the sun around [`Self::axis`] for [`Self::sun_hours`].
   fn turn(&self) -> UnitQuaternion<f32> {
     UnitQuaternion::from_axis_angle(&Self::axis(), self.sun_hours * std::f32::consts::TAU / 24.)
   }
@@ -273,7 +296,8 @@ impl SkyParams {
     self.sun_hours = (self.sun_hours + time - self.local_time(place)).rem_euclid(24.);
   }
 
-  /// Moves the sun on by `dt` seconds of play.
+  /// Advances the sun and moon by `dt` real seconds (no-op when
+  /// [`Self::day_minutes`] is `<= 0`).
   pub fn advance(&mut self, dt: f32) {
     if self.day_minutes > 0. {
       self.pass(dt * 24. / (self.day_minutes * 60.));

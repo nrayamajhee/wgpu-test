@@ -4,53 +4,61 @@ use nalgebra::Matrix4;
 
 use crate::renderer::{Layer, Rig};
 
-/// Plays a character's `Idle`, `Walk` and `Run` clips together, weighted by
-/// how fast it moves, like three.js's *skinning blending* example. Walk and
-/// run share one stride, so the same foot leads in both while they blend.
+/// Blends a character's `Idle`, `Walk`, and `Run` clips by movement speed.
+///
+/// `Walk` and `Run` share one normalized stride phase so the same foot leads
+/// across transitions without snapping.
 pub struct Gait {
+  /// Character skeleton and smoothed animation clips.
   rig: Rig,
-  /// Clip index of idle, walk and run.
+  /// Clip indices into `rig.clips` for `[Idle, Walk, Run]`.
   clips: [usize; 3],
-  /// Current share of idle, walk and run; they add up to 1.
+  /// Current blend weights for `[Idle, Walk, Run]`, summing to `1.0`.
   weights: [f32; 3],
-  /// Playing position (s) of the idle clip.
+  /// Playback time (s) within the `Idle` clip.
   idle_time: f32,
-  /// How far through the stride the legs are, `0..1`.
+  /// Normalized phase (`0.0..1.0`) shared by the `Walk` and `Run` clips.
   stride: f32,
-  /// Model size relative to the one the clips were made for.
+  /// Model scale relative to the unscaled glTF rig, used to match stride
+  /// cadence to ground speed.
   scale: f32,
-  /// Speed (m/s) and share of the time on the ground lately: the physics steps
-  /// jump around more than legs could.
+  /// Exponentially smoothed movement speed (m/s), damping per-step jitter.
   speed: f32,
+  /// Exponentially smoothed grounded factor (`0.0` airborne .. `1.0` grounded),
+  /// damping brief terrain-contact blips.
   grounded: f32,
 }
 
 impl Gait {
+  /// Required clip names in `[Idle, Walk, Run]` order.
   const CLIPS: [&'static str; 3] = ["Idle", "Walk", "Run"];
-  /// Bones that hold the foot in place between them, and so stay as recorded:
-  /// smoothed one by one, their small corrections no longer add up.
+  /// Bone name substrings excluded from track smoothing: thigh and calf
+  /// rotations coordinate to keep the planted foot still, and smoothing them
+  /// independently breaks that cancellation.
   const LEGS: [&'static str; 2] = ["Thigh", "Calf"];
-  /// Speed (m/s) at which the feet don't slip in the walk and run clips,
-  /// measured from the planted foot in `Character.glb`.
+  /// Speeds (m/s) at which the planted foot does not slip in the unscaled
+  /// `Walk` and `Run` clips of `gltf/Character.glb`.
   const CLIP_SPEEDS: [f32; 2] = [1.66, 4.31];
-  /// Where in the run clip's stride the walk clip's begins (the left foot
-  /// comes to the front at 0.19 of the walk and 0.29 of the run).
+  /// Stride phase offset added to `Run` so its footfalls align with `Walk`
+  /// (left foot leads around `0.19` in `Walk` and `0.29` in `Run`).
   const RUN_OFFSET: f32 = 0.09;
-  /// Speeds (m/s) between which standing turns into walking.
+  /// Speed range (m/s) over which `Idle` blends linearly into `Walk`.
   const START_WALKING: (f32, f32) = (0.2, 2.0);
-  /// Speeds (m/s) between which walking turns into running: between the
-  /// player's top speeds without and with Shift.
+  /// Speed range (m/s) over which `Walk` blends linearly into `Run`, sitting
+  /// between the player's normal (~7.5 m/s) and Shift (~11.2 m/s) top speeds.
   const START_RUNNING: (f32, f32) = (8.0, 10.5);
-  /// How fast (1 / s) the weights follow the speed.
+  /// Exponential smoothing rate (1/s) applied to `weights`, `speed`, and
+  /// `grounded`.
   const FADE_RATE: f32 = 10.;
-  /// Fastest the legs go, relative to the clips. Past this the feet slip:
-  /// the player moves much faster than a person walks.
+  /// Maximum stride playback rate relative to the clips' natural cadence;
+  /// above this the feet slip rather than cycling unrealistically fast.
   const MAX_RATE: f32 = 1.8;
-  /// Leg speed in the air, relative to the ground.
+  /// Stride playback rate multiplier while airborne, relative to grounded.
   const AIR_RATE: f32 = 0.2;
 
-  /// Animates `rig`, drawn at `scale` times its own size. `None` if it lacks
-  /// one of the clips.
+  /// Creates a gait controller for `rig` rendered at `scale` times its native
+  /// size, smoothing non-leg tracks on the `Idle`, `Walk`, and `Run` clips.
+  /// Returns `None` if any clip in [`Self::CLIPS`] is missing.
   pub fn new(mut rig: Rig, scale: f32) -> Option<Self> {
     let [idle, walk, run] = Self::CLIPS.map(|name| rig.clip(name));
     let Rig { bones, clips, .. } = &mut rig;
@@ -69,15 +77,16 @@ impl Gait {
     })
   }
 
-  /// Share of idle, walk and run that suits `speed` (m/s).
+  /// Target `[Idle, Walk, Run]` blend weights (summing to `1.0`) for `speed`
+  /// (m/s).
   fn weights_at(speed: f32) -> [f32; 3] {
     let ramp = |(from, to): (f32, f32)| ((speed - from) / (to - from)).clamp(0., 1.);
     let (moving, running) = (ramp(Self::START_WALKING), ramp(Self::START_RUNNING));
     [1. - moving, moving * (1. - running), moving * running]
   }
 
-  /// Plays on for `dt` seconds while moving at `speed` (m/s), on the ground or
-  /// in the air.
+  /// Advances blend weights, `idle_time`, and shared walk/run `stride` by `dt`
+  /// (s) for movement at `speed` (m/s) on the ground or in the air.
   pub fn advance(&mut self, speed: f32, grounded: bool, dt: f32) {
     let target = Self::weights_at(speed);
     let follow = 1. - (-Self::FADE_RATE * dt).exp();
@@ -98,14 +107,14 @@ impl Gait {
     self.stride = (self.stride + strides * rate * dt).fract();
   }
 
-  /// The clips playing now.
+  /// Builds the three active animation [`Layer`]s (`Idle`, `Walk`, `Run`).
   fn layers(&self) -> [Layer; 3] {
     let at = |i: usize, offset: f32| (self.stride + offset).fract() * self.rig.clips[self.clips[i]].duration;
     let times = [self.idle_time, at(1, 0.), at(2, Self::RUN_OFFSET)];
     [0, 1, 2].map(|i| Layer { clip: self.clips[i], time: times[i], weight: self.weights[i] })
   }
 
-  /// Every bone's transform in model space now.
+  /// Evaluates each bone's current transform in model space.
   pub fn pose(&self) -> Vec<Matrix4<f32>> {
     self.rig.pose(&self.layers())
   }

@@ -17,6 +17,7 @@ pub struct BonePose {
 }
 
 impl BonePose {
+  /// Local transform matrix (`T * R * S`) from this bone's space to its parent's.
   pub fn matrix(&self) -> Matrix4<f32> {
     (Translation3::from(self.translation) * self.rotation).to_homogeneous() * Matrix4::new_nonuniform_scaling(&self.scale)
   }
@@ -28,9 +29,9 @@ pub struct Bone {
   /// Name in the file, e.g. `CC_Base_L_Foot_06`.
   #[allow(dead_code)]
   pub name: String,
-  /// Index of the parent bone.
+  /// Index of the parent bone, or `None` for a root node.
   pub parent: Option<usize>,
-  /// Pose without any animation.
+  /// Local pose relative to the parent without any animation.
   pub rest: BonePose,
 }
 
@@ -43,10 +44,11 @@ pub enum Keys {
 
 /// One property of one bone over time.
 pub struct Track {
-  /// Index of the bone.
+  /// Index of the bone in [`Rig::bones`].
   pub bone: usize,
   /// Key times (s), ascending.
   pub times: Vec<f32>,
+  /// Key values, one per entry in `times`.
   pub keys: Keys,
 }
 
@@ -57,8 +59,9 @@ impl Track {
   /// Most times [`Self::smooth`] goes over a track.
   const PASSES: usize = 8;
 
-  /// The four keys around `time` and their shares: a Catmull-Rom curve, which
-  /// passes through the keys without changing speed at them as straight lines do.
+  /// Returns the four key indices and Catmull-Rom weights around `time`,
+  /// clamping to the first or last key outside `times` and wrapping looping
+  /// tracks across the seam.
   fn around(&self, time: f32) -> [(usize, f32); 4] {
     let last = self.times.len() - 1;
     let next = self.times.partition_point(|t| *t <= time);
@@ -79,7 +82,8 @@ impl Track {
     ]
   }
 
-  /// Whether it ends as it began.
+  /// Whether this track has at least 3 keys and ends within tolerance of its
+  /// starting value.
   fn is_loop(&self) -> bool {
     let last = self.times.len() - 1;
     last > 1
@@ -89,7 +93,9 @@ impl Track {
       }
   }
 
-  /// Evens out a looping rotation until it has no twitches left.
+  /// Smooths a looping rotation track with neighbor averaging (up to
+  /// [`Self::PASSES`] passes) until per-key angular-velocity jumps fall below
+  /// [`Self::ROUGH`]; no-op for non-looping or non-rotation tracks.
   fn smooth(&mut self) {
     if !self.is_loop() {
       return;
@@ -135,7 +141,9 @@ pub struct Layer {
   pub clip: usize,
   /// Playing position (s).
   pub time: f32,
-  /// Share of the blend. A blend's weights should add up to 1.
+  /// Relative weight in the blend. Layers with `weight <= 0` are ignored;
+  /// active layers animating the same bone channel are normalized by their
+  /// total weight on that channel.
   pub weight: f32,
 }
 
@@ -146,9 +154,9 @@ pub struct Binding {
   /// For each joint, mesh space → the bone's space in the pose the mesh was
   /// attached in.
   pub inverse_bind: Vec<Matrix4<f32>>,
-  /// The joints moving each vertex, as indices into `joints`.
+  /// Up to four joints moving each vertex, as indices into `joints`.
   pub vertex_joints: Vec<[u16; 4]>,
-  /// How much each of them moves it.
+  /// Blend weight for each joint in `vertex_joints` (normally summing to 1).
   pub vertex_weights: Vec<[f32; 4]>,
 }
 
@@ -177,6 +185,8 @@ pub struct Rig {
 }
 
 impl Rig {
+  /// Builds a rig from `bones` and `clips`, precomputing a parent-before-child
+  /// traversal order. `bones` must form an acyclic forest.
   pub fn new(bones: Vec<Bone>, clips: Vec<Clip>) -> Self {
     let depth = |mut i: usize| {
       let mut depth = 0;
@@ -195,7 +205,10 @@ impl Rig {
     self.clips.iter().position(|c| c.name == name)
   }
 
-  /// Each bone's transform in model space while `layers` play together.
+  /// Computes each bone's model-space transform while `layers` play together.
+  ///
+  /// Channels untouched by any active layer (`weight > 0`) keep their rest
+  /// pose; active layers on a channel are averaged by relative weight.
   pub fn pose(&self, layers: &[Layer]) -> Vec<Matrix4<f32>> {
     let mut local: Vec<BonePose> = self.bones.iter().map(|b| b.rest).collect();
     // Weight blended into each bone's translation, rotation and scale so far.
@@ -234,7 +247,8 @@ impl Rig {
   }
 }
 
-/// `t` of the way from `a` to `b`, the short way round.
+/// Normalized linear interpolation (nlerp) `t` of the way from `a` to `b` along
+/// the shorter arc, falling back to `*a` if degenerate.
 pub fn blend_rotations<T: nalgebra::RealField + Copy>(a: &UnitQuaternion<T>, b: &UnitQuaternion<T>, t: T) -> UnitQuaternion<T> {
   let b = if a.coords.dot(&b.coords) < T::zero() { -b.coords } else { b.coords };
   Unit::try_new(Quaternion::from(a.coords.lerp(&b, t)), nalgebra::convert(1e-6)).unwrap_or(*a)

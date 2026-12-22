@@ -24,44 +24,43 @@ pub const VIEW_HEIGHT: f64 = Player::SHUTTLE_ZOOM.1;
 pub const CLOSEST_VIEW: f64 = Player::SHUTTLE_ZOOM.0;
 /// Farthest the spawn view zooms out, from the planet's centre (m).
 const VIEW_MAX_DISTANCE: f64 = Planet::RADIUS as f64 * 1.3;
-/// Gap (m) between the hovering shuttle and the highest possible terrain.
+/// Gap (m) between the lowest point of the hovering shuttle's hull and the
+/// highest possible terrain (`Planet::RADIUS + max_relief`).
 const CLEARANCE: f64 = 5.0;
-/// How far (m) above the lowest orbit (the top of the air or the highest
-/// mountains) a shuttle spawned in orbit goes round: just clear, as low as
-/// an orbit goes.
+/// Margin (m) above the lowest safe orbit (the higher of atmosphere top and
+/// max terrain relief) used when spawning in orbit.
 const ORBIT_MARGIN: f64 = 250.0;
 
-/// Height (m above sea level) a shuttle spawned in orbit goes round at:
-/// [`ORBIT_MARGIN`] over the lowest orbit, which clears the air (`air_top`,
-/// 4 km by default) and the highest mountains the planet
-/// can have: as low as orbits go (lower, the air's drag brings it down).
+/// Altitude (m above sea level) for a shuttle spawned in orbit:
+/// [`ORBIT_MARGIN`] above the higher of `air_top` (4 km by default) and
+/// [`Planet::max_relief`], just clear of both drag and mountains.
 pub fn orbit_altitude(planet: &Planet, air_top: f64) -> f64 {
   air_top.max(planet.max_relief() as f64) + ORBIT_MARGIN
 }
 
-/// Distance (m) from the planet's centre the shuttle hovers at: clear of the
-/// highest terrain possible (the planet's Strength).
+/// Radius (m from the planet's centre) at which the shuttle hovers during
+/// spawn selection, clearing [`Planet::max_relief`] (set by terrain Strength)
+/// by [`Shuttle::RIDE_HEIGHT`] + [`CLEARANCE`].
 fn hover_radius(planet: &Planet) -> f64 {
   (Planet::RADIUS + planet.max_relief()) as f64 + Shuttle::RIDE_HEIGHT + CLEARANCE
 }
 
-/// Closest (m from the planet's centre) the spawn view's camera comes:
-/// [`CLOSEST_VIEW`] over the hovering shuttle, which is over the highest
-/// mountains the planet's Strength allows, so higher for a stronger Strength.
+/// Minimum camera radius (m from the planet's centre) in the spawn view:
+/// [`CLOSEST_VIEW`] above [`hover_radius`].
 pub fn closest_view(planet: &Planet) -> f64 {
   hover_radius(planet) + CLOSEST_VIEW
 }
 
-/// Closest (m from the planet's centre) the World Builder's camera comes:
-/// the spawn view's height ([`VIEW_HEIGHT`]) over the hovering shuttle. Every
-/// flight from there, to the spawn view on launch or down to the shuttle or
-/// the player, only comes closer: none zooms out first.
+/// Minimum camera radius (m from the planet's centre) in the World Builder:
+/// [`VIEW_HEIGHT`] above [`hover_radius`], so transitioning to the spawn view
+/// or down to the shuttle/player never has to zoom out first.
 pub fn builder_closest(planet: &Planet) -> f64 {
   hover_radius(planet) + VIEW_HEIGHT
 }
 
-/// Holds the shuttle upright and still on the line from the camera to the
-/// planet's centre: the middle of the screen, its nose toward the top.
+/// Places the shuttle upright and at rest on the line from `viewport`'s eye to
+/// the planet's centre (screen centre, nose pointing to the top of the screen)
+/// and syncs scene transforms.
 pub fn hover_below_camera(scene: &mut Scene, viewport: &Viewport, planet: &Planet) {
   let (at, turn) = hover_point(viewport, planet);
   if let Some(body) = scene.get_body_mut(Shuttle::NODE) {
@@ -73,19 +72,19 @@ pub fn hover_below_camera(scene: &mut Scene, viewport: &Viewport, planet: &Plane
   scene.sync_transforms();
 }
 
-/// Where the shuttle hovers on launch, below `viewport`'s eye over the
-/// highest mountains, and its turn (nose down the screen): the default spawn
-/// point, before another is chosen.
+/// Returns the shuttle's hover position (m) and orientation below `viewport`'s
+/// eye at [`hover_radius`], upright with its nose (`-Z`) toward the top of the
+/// screen (`+viewport.up()`).
 pub fn hover_point(viewport: &Viewport, planet: &Planet) -> (Vector3<f64>, UnitQuaternion<f64>) {
   let center = Planet::center();
   let up = (viewport.eye_position().coords - center).normalize();
   (center + up * hover_radius(planet), UnitQuaternion::face_towards(&-viewport.up(), &up))
 }
 
-/// The view to choose a place from: what `viewport` looks at, from
-/// [`VIEW_HEIGHT`] above the shuttle. It orbits the planet's centre freely, over the
-/// poles and upside down too, and zooms from [`closest_view`] out to
-/// [`VIEW_MAX_DISTANCE`].
+/// Builds the spawn-selection [`Viewport`] from `viewport`, positioned
+/// [`VIEW_HEIGHT`] above [`hover_radius`] looking at the planet's centre.
+/// Orbits freely (axis unlocked) with zoom clamped to
+/// [`closest_view`]..=[`VIEW_MAX_DISTANCE`].
 pub fn spawn_view(viewport: &Viewport, planet: &Planet) -> Viewport {
   let center = Point3::from(Planet::center());
   let dir = (viewport.eye_position() - center).normalize();
@@ -102,12 +101,16 @@ pub fn spawn_view(viewport: &Viewport, planet: &Planet) -> Viewport {
   view
 }
 
-/// Sets the shuttle down on the place below it, with the player on foot beside
-/// it, or, for [`SpawnPlace::Orbit`], in orbit over it with the player
-/// aboard ([`orbit_altitude`]), and returns the gameplay camera there.
+/// Rotates the world so the shuttle's chosen spot sits at `+Y`, spawns the
+/// shuttle and `player` according to `place`, and returns the destination
+/// gameplay [`Viewport`].
 ///
-/// The world is turned first, all at once, so nothing on screen changes: the
-/// place is at the top of the planet from now on ([`Planet::rotation`]).
+/// For [`SpawnPlace::Ground`], the shuttle rests on the terrain with the player
+/// on foot beside it; for [`SpawnPlace::Orbit`], the shuttle is placed in a
+/// circular orbit at [`orbit_altitude`] with the player aboard. `planet`, its
+/// static colliders, the shuttle, and `viewport` are rotated together about
+/// the planet's centre so the current view does not jump before the arrival
+/// camera flight.
 pub fn set_down(scene: &mut Scene, viewport: &mut Viewport, planet: &mut Planet, player: &mut Player, place: SpawnPlace) -> Viewport {
   let center = Planet::center();
   if let Some(pose) = scene.get_body(Shuttle::NODE).map(|b| *b.position()) {
@@ -132,9 +135,10 @@ pub fn set_down(scene: &mut Scene, viewport: &mut Viewport, planet: &mut Planet,
   game_camera(viewport, scene, player)
 }
 
-/// Puts the saved game `save` back: turns the world as it was then (the camera
-/// with it, so nothing on screen jumps), puts the shuttle and the player where
-/// they were, and returns the gameplay camera there.
+/// Restores `save`: rotates `planet`, static colliders, and `viewport` to the
+/// saved orientation (keeping the screen seamless before the arrival flight),
+/// restores shuttle and `player` state, and returns the destination gameplay
+/// [`Viewport`].
 pub fn restore(scene: &mut Scene, viewport: &mut Viewport, planet: &mut Planet, player: &mut Player, save: &GameSave) -> Viewport {
   let center = Planet::center();
   let turn = save.planet_turn() * planet.rotation().inverse();
@@ -145,7 +149,8 @@ pub fn restore(scene: &mut Scene, viewport: &mut Viewport, planet: &mut Planet, 
   game_camera(viewport, scene, player)
 }
 
-/// The gameplay camera, from `viewport`: right behind whoever `player` plays.
+/// Clones `viewport` into a gameplay chase camera locked to [`Chase::LIMIT`],
+/// fitted and rested behind `player`'s active target.
 fn game_camera(viewport: &Viewport, scene: &Scene, player: &Player) -> Viewport {
   let mut camera = viewport.clone();
   camera.lock_axis(Some(Chase::LIMIT));
@@ -156,8 +161,9 @@ fn game_camera(viewport: &Viewport, scene: &Scene, player: &Player) -> Viewport 
   camera
 }
 
-/// Keeps the gameplay camera on whoever is being played, upright wherever they
-/// are on the planet, and however they're turned.
+/// Moves `camera`'s orbit target to `player`'s active camera target node and
+/// sets its up axis radially outward from the planet's centre, keeping the
+/// horizon level regardless of the shuttle's roll or pitch.
 pub fn follow(camera: &mut Viewport, scene: &Scene, player: &Player) {
   if let Some(target) = scene.world_transform(player.camera_target_node()) {
     let place = target.isometry.translation.vector;

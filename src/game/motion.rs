@@ -1,33 +1,37 @@
-//! Movement physics shared by everything the player controls.
+//! Planetary gravity, medium density, and velocity integration. See the book's
+//! *Movement* chapter.
 //!
-//! The player capsule and the shuttle move the same way: controls push with a
-//! thrust, [`Gravity`] pulls toward the planet's centre, and **resistance**
-//! slows them: drag from the medium they're in (scaled by its density) plus
-//! friction while touching the ground. Nothing else stops a body, so in a
-//! vacuum it keeps its speed, and a shuttle given the right sideways speed
-//! orbits on gravity alone. They differ only in their [`Handling`] numbers
-//! and in how their keys map to thrust and attitude (see `player.rs`).
+//! [`Gravity`] and [`Environment`] describe the planet's inverse-square pull
+//! and medium density (thinning atmosphere above sea level, water below it,
+//! vacuum above [`Environment::top`]); both are shared by on-foot movement and
+//! shuttle [`Flight`](super::flight::Flight) (which also uses [`turn`]).
 //!
-//! The medium is a realtime parameter: [`Environment`] gives the density at a
-//! point (a thinning atmosphere above sea level, water below it), and its
-//! fields can be changed while the game runs.
+//! [`step`], [`Body`], and [`Handling`] implement a thrust-gravity-resistance
+//! velocity integrator used by the on-foot [`Player`](super::Player). Drag
+//! scales with medium density and ground friction acts only while grounded, so
+//! a body coasts freely in vacuum. The shuttle uses its own aerodynamic and
+//! rocket model in [`super::flight`].
 
 use nalgebra::{Unit, UnitQuaternion, Vector3};
 
 /// Inverse-square gravity toward a planet's centre.
 #[derive(Clone, Copy, Debug)]
 pub struct Gravity {
+  /// World-space coordinates of the planet's centre (m).
   pub center: Vector3<f64>,
-  /// Sea-level radius (m), where the pull is [`Self::surface_g`].
+  /// Sea-level radius (m), where gravitational pull equals [`Self::surface_g`].
   pub surface_radius: f64,
-  /// Pull at [`Self::surface_radius`] (m/s²).
+  /// Gravitational acceleration magnitude at [`Self::surface_radius`] (m/s²).
   pub surface_g: f64,
 }
 
 impl Gravity {
-  /// Pull at sea level (m/s²): strong enough for snappy jumps.
+  /// Default sea-level gravitational acceleration (m/s²), tuned above Earth's
+  /// 9.81 m/s² for snappy jumps.
   pub const SURFACE_G: f64 = 25.0;
 
+  /// Creates a gravity field about `center` with [`Self::SURFACE_G`] at
+  /// `surface_radius` (m).
   pub fn new(center: Vector3<f64>, surface_radius: f64) -> Self {
     Self {
       center,
@@ -36,51 +40,57 @@ impl Gravity {
     }
   }
 
-  /// Unit vector pointing away from the centre at `pos` ("up").
+  /// Unit vector pointing radially outward from [`Self::center`] at `pos`
+  /// ("up"), falling back to `+Y` within `1e-6` m of the centre.
   pub fn up(&self, pos: Vector3<f64>) -> Vector3<f64> {
     (pos - self.center).try_normalize(1e-6).unwrap_or_else(Vector3::y)
   }
 
-  /// Gravitational acceleration at `pos`.
+  /// Gravitational acceleration vector (m/s²) toward [`Self::center`] at
+  /// `pos`, with radial distance clamped to at least 1 m.
   pub fn accel(&self, pos: Vector3<f64>) -> Vector3<f64> {
     let r = (pos - self.center).norm().max(1.0);
     let g = self.surface_g * (self.surface_radius / r).powi(2);
     -self.up(pos) * g
   }
 
-  /// Speed (m/s) of a circular orbit at distance `r` from the centre:
-  /// gravity there exactly bends the path around the planet.
+  /// Speed (m/s) of a circular orbit at radius `r` (m, clamped to at least
+  /// 1 m) from [`Self::center`], where centripetal acceleration matches
+  /// inverse-square gravity.
   #[cfg_attr(not(test), allow(dead_code))]
   pub fn circular_speed(&self, r: f64) -> f64 {
     (self.surface_g * self.surface_radius * self.surface_radius / r.max(1.0)).sqrt()
   }
 }
 
-/// Atmosphere and ocean around the planet: the density of the medium at a
-/// point, relative to sea-level air. Change the fields at any time.
+/// Atmosphere and ocean medium density around a planet, relative to sea-level
+/// air. Fields may be modified at runtime.
 #[derive(Clone, Copy, Debug)]
 pub struct Environment {
-  /// Air density at sea level (`1` = normal air, `0` = no atmosphere).
+  /// Air density at sea level relative to standard sea-level air (`1.0` =
+  /// normal air, `0.0` = vacuum).
   pub air_density: f64,
-  /// Height (m) over which the air thins by a factor of `e`.
+  /// Height (m) over which air density falls by a factor of *e* (clamped to at
+  /// least 1 m in [`Self::density`]).
   pub scale_height: f64,
-  /// Height (m) above which there is no air at all (space).
+  /// Altitude above sea level (m) above which density is `0.0` (space).
   pub top: f64,
-  /// Density of the ocean below sea level.
+  /// Ocean density below sea level, relative to standard sea-level air.
   pub water_density: f64,
 }
 
 impl Default for Environment {
-  /// The default sky's air: up to 4 km, thinning by `e` every 500 m (see
-  /// `SkyParams` and [`Environment::with_air`]).
+  /// Default sky air: sea-level density up to 4 km with a 500 m scale height
+  /// (matching [`SkyParams`](crate::world::SkyParams) defaults) and
+  /// `water_density = 25.0`.
   fn default() -> Self {
     Self::with_air(4_000.0, 500.0)
   }
 }
 
 impl Environment {
-  /// Sea-level air thinning by `e` every `top / 2` metres and ending at `top`,
-  /// above which is space; water 25× as thick as air.
+  /// Standard sea-level air (`1.0`) thinning with `scale_height = top / 2` and
+  /// ending at `top` (m), with `water_density = 25.0` below sea level.
   pub fn with_top(top: f64) -> Self {
     Self {
       air_density: 1.0,
@@ -90,14 +100,14 @@ impl Environment {
     }
   }
 
-  /// Sea-level air thinning by `e` every `scale_height` metres and ending at
-  /// `top`, above which is space.
+  /// Like [`Self::with_top`], with an explicit `scale_height` (m).
   pub fn with_air(top: f64, scale_height: f64) -> Self {
     Self { scale_height, ..Self::with_top(top) }
   }
 
-  /// Density of the medium at `pos`: water below sea level, otherwise air
-  /// thinning with height, and nothing above [`Self::top`].
+  /// Medium density at `pos` relative to sea-level air: [`Self::water_density`]
+  /// below sea level, `0.0` above [`Self::top`], and exponentially thinning
+  /// air in between.
   pub fn density(&self, gravity: &Gravity, pos: Vector3<f64>) -> f64 {
     let height = (pos - gravity.center).norm() - gravity.surface_radius;
     if height < 0.0 {
@@ -110,37 +120,45 @@ impl Environment {
   }
 }
 
-/// How a body answers its controls and resistance.
+/// Control authority and resistance parameters for [`step`].
 #[derive(Clone, Copy, Debug)]
 pub struct Handling {
-  /// Acceleration (m/s²) at full control input.
+  /// Acceleration (m/s²) at unit control input (`|push| = 1`) on the ground.
   pub thrust: f64,
-  /// Share of [`Self::thrust`] available off the ground (`1` for engines,
+  /// Fraction of [`Self::thrust`] available off the ground (`1.0` for engines,
   /// small for legs).
   pub air_control: f64,
-  /// Drag rate (1/s) in a medium of density `1`: speed decays by
-  /// `exp(-drag × density × t)`. With thrust it sets a top speed of
-  /// `thrust / (drag × density)`.
+  /// Linear drag decay rate (1/s) at unit medium density: free-coasting speed
+  /// decays as `exp(-drag * density * t)`, and steady-state speed against drag
+  /// alone is `thrust / (drag * density)`.
   pub drag: f64,
-  /// Extra decay rate (1/s) of the along-ground velocity while touching it.
+  /// Extra tangential decay rate (1/s) applied along the ground while grounded.
   pub ground_friction: f64,
-  /// Rate (rad/s at density `1`) at which the medium turns the velocity
-  /// toward the nose, like wings do; `0` for bodies without one.
+  /// Rate (rad/s at unit medium density) at which forward velocity turns
+  /// toward [`Body::nose`] without changing speed; `0.0` disables lift.
   pub lift: f64,
 }
 
-/// One body's state for a [`step`].
+/// Instantaneous rigid-body inputs for [`step`].
 pub struct Body {
+  /// World-space position (m).
   pub position: Vector3<f64>,
+  /// World-space linear velocity (m/s).
   pub velocity: Vector3<f64>,
+  /// Whether the body is supported by the ground (enables full thrust and
+  /// [`Handling::ground_friction`]).
   pub grounded: bool,
-  /// Nose direction, for [`Handling::lift`].
+  /// Optional unit forward direction used for [`Handling::lift`].
   pub nose: Option<Vector3<f64>>,
 }
 
-/// Advances `body`'s velocity by `dt`: control `push` (a direction scaled by
-/// input, `|push| ≤ 1` per axis), gravity, lift, then resistance. Returns the
-/// new velocity.
+/// Advances `body`'s velocity over `dt` (s) and returns the new velocity (m/s).
+///
+/// Applies gravity, optional speed-preserving lift toward [`Body::nose`], and
+/// control `push` (direction scaled by input; magnitude `1.0` = full
+/// [`Handling::thrust`]) against medium drag and (when grounded) tangential
+/// ground friction. Thrust and resistance are integrated analytically so
+/// terminal speeds are independent of `dt`.
 pub fn step(
   body: &Body,
   push: Vector3<f64>,
@@ -188,7 +206,8 @@ pub fn step(
   resist(v_up, a_up, drag) + resist(v - v_up, thrust - a_up, drag + friction)
 }
 
-/// Rotates `attitude` by `rate` (rad/s) about `axis` for `dt`.
+/// Left-multiplies `attitude` by a rotation of `rate * dt` rad about `axis`
+/// (world frame). No-op if `rate == 0.0` or `|axis| < 1e-6`.
 pub fn turn(attitude: UnitQuaternion<f64>, axis: Vector3<f64>, rate: f64, dt: f64) -> UnitQuaternion<f64> {
   match Unit::try_new(axis, 1e-6) {
     Some(axis) if rate != 0.0 => UnitQuaternion::from_axis_angle(&axis, rate * dt) * attitude,

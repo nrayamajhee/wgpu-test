@@ -9,10 +9,10 @@
 //! |---|---|---|
 //! | Transmittance | light left after crossing the air to space | when the air changes |
 //! | Multiscatter | light scattered twice or more | when the air changes |
-//! | Irradiance | light of the whole sky on the ground | when the air changes |
-//! | Sky view | the sky around the camera | when the view changes |
-//! | Aerial | air between the camera and everything in view | when the view changes |
-//! | Environment | what shiny surfaces reflect | when the view changes |
+//! | Irradiance | light of the whole sky on an upward surface (by height and sun) | when the air changes |
+//! | Sky view | the sky around the camera | when the view or sun changes (inside the air) |
+//! | Aerial | air between the camera and everything in view | when the view or sun changes (inside the air) |
+//! | Environment | what shiny surfaces reflect | when the view, sun, or ground color map changes |
 
 use std::cell::Cell;
 
@@ -43,22 +43,29 @@ pub(super) use with_atmosphere;
 
 /// Floats in the `Atmosphere` uniform block of `atmosphere.wgsl`.
 const UNIFORM_FLOATS: usize = 4 * 14;
-/// How many of them, from the start, describe the air alone.
+/// Leading floats of the uniform block compared to decide whether the air tables
+/// (`transmittance`, `multiscatter`, `irradiance`) need refilling (first 6 `vec4`s).
 const AIR_FLOATS: usize = 4 * 6;
 
+/// Dimensions `[width, height, 1]` of the transmittance LUT.
 const TRANSMITTANCE_SIZE: [u32; 3] = [256, 64, 1];
+/// Dimensions `[width, height, 1]` of the multiscatter LUT.
 const MULTISCATTER_SIZE: [u32; 3] = [32, 32, 1];
+/// Dimensions `[width, height, 1]` of the sky-irradiance LUT.
 const IRRADIANCE_SIZE: [u32; 3] = [128, 16, 1];
+/// Dimensions `[width, height, 1]` of the sky-view LUT.
 const SKY_VIEW_SIZE: [u32; 3] = [192, 144, 1];
-/// Across and down the view, then slices into it.
+/// Dimensions `[width, height, depth]` of the 3D aerial-perspective LUTs (across, down, slices into view).
 const AERIAL_SIZE: [u32; 3] = [48, 32, 64];
-/// Width of each face of the reflected environment (a power of two).
+/// Width (texels) of each face of the reflected environment cube (a power of two).
 const ENVIRONMENT_SIZE: u32 = 128;
+/// Mip levels of the environment cube map, down to 1×1.
 const ENVIRONMENT_MIPS: u32 = ENVIRONMENT_SIZE.ilog2() + 1;
 /// Invocations per workgroup side in `atmosphere_luts.wgsl`.
 const WORKGROUP: u32 = 8;
 
-/// Light of the night sky on every surface.
+/// Base night-sky fill irradiance added to indirect diffuse light (tinted in
+/// `pbr.wgsl` and `grass.wgsl`, and added to cloud ambient in `clouds.wgsl`).
 const STARLIGHT: f32 = 0.01;
 
 /// A layer of air around a planet, made of the same things as Earth's.
@@ -68,26 +75,29 @@ const STARLIGHT: f32 = 0.01;
 /// height) however thin the layer is.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Atmosphere {
-  /// Planet centre (world).
+  /// Planet centre (world, or eye-relative inside `AtmosphereTables`).
   pub center: Point3<f32>,
   /// Radius of the ground at sea level (m).
   pub radius: f32,
-  /// Height of the top of the air (m); space begins there.
+  /// Height of the top of the air above sea level (m); space begins there.
   pub height: f32,
   /// Amount of air and ozone overhead, relative to Earth's.
   pub density: f32,
   /// Amount of dust and droplets, relative to a clear day on Earth.
   pub haze: f32,
-  /// How red a setting sun gets: how much more air its light crosses than it
-  /// really would. A planet this small curves away too soon for a red sunset;
-  /// [`Atmosphere::earthlike_sunset`] makes up for that.
+  /// How red a setting sun gets: optical-depth multiplier at the horizon (`1.0`
+  /// = physically accurate for this planet's radius). A planet this small curves
+  /// away too soon for a red sunset; [`Atmosphere::earthlike_sunset`] makes up
+  /// for that.
   pub sunset: f32,
-  /// Centre (world) and radius (m) of the moon, for eclipses.
+  /// Centre (world, or eye-relative inside `AtmosphereTables`) and radius (m)
+  /// of the moon, for solar eclipses (`radius = 0` disables eclipses).
   pub moon: (Point3<f32>, f32),
-  /// The planet's orientation, for the map of its colors and the stars.
+  /// Planet rotation (planet frame → world), inverted in uniforms for ground
+  /// colors and stars.
   pub turn: UnitQuaternion<f32>,
-  /// Heights (m) of the bottom and top of the clouds, if there are any: what
-  /// surfaces under them are shaded by, and how far the haze tables reach.
+  /// Heights (m above sea level) of the bottom and top of the cloud layer, if
+  /// active: shades surfaces beneath them and extends the aerial LUT's reach.
   pub clouds: Option<(f32, f32)>,
 }
 
@@ -98,15 +108,16 @@ impl Default for Atmosphere {
 }
 
 impl Atmosphere {
-  /// Apparent radius of the sun's disc (radians).
+  /// Apparent angular radius of the sun's disc (rad); must match `SUN_RADIUS` in `atmosphere.wgsl`.
   pub const SUN_RADIUS: f32 = 0.01;
-  /// Rayleigh scattering of Earth's whole atmosphere, straight up, for red,
-  /// green and blue light (5.802, 13.558 and 33.1 × 10⁻⁶ /m over 8 km).
+  /// Rayleigh optical depth of Earth's whole atmosphere straight up for RGB
+  /// (5.802, 13.558 and 33.1 × 10⁻⁶ /m over 8 km).
   const RAYLEIGH: [f32; 3] = [0.0464, 0.1085, 0.2648];
-  /// The same for haze (3.996 × 10⁻⁶ /m over 1.2 km), and with what it absorbs.
+  /// Mie scattering optical depth straight up (3.996 × 10⁻⁶ /m over 1.2 km).
   const MIE_SCATTERING: f32 = 0.0048;
+  /// Mie extinction optical depth straight up (scattering + absorption: 4.436 × 10⁻⁶ /m over 1.2 km).
   const MIE_EXTINCTION: f32 = 0.0053;
-  /// Absorption by the ozone layer (0.650, 1.881 and 0.085 × 10⁻⁶ /m over 15 km).
+  /// Ozone absorption optical depth straight up for RGB (0.650, 1.881 and 0.085 × 10⁻⁶ /m over 15 km).
   const OZONE: [f32; 3] = [0.00975, 0.0282, 0.0013];
   /// How far haze scatters light forward rather than around (−1 to 1).
   const MIE_LEAN: f32 = 0.8;
@@ -160,9 +171,10 @@ impl Atmosphere {
     let in_air = 1. - smooth(altitude / self.height);
     Self::DAY_EXPOSURE + (Self::NIGHT_EXPOSURE - Self::DAY_EXPOSURE) * dark * in_air
   }
-  /// What the tone curve (`tone_map`) is made for: with more light, it turns
-  /// every color pale.
+  /// Exposure in daylight (and in space): tuned for `tone_map` so bright colors
+  /// keep their saturation.
   const DAY_EXPOSURE: f32 = 0.6;
+  /// Exposure at night inside the air once the sun is well below the horizon.
   const NIGHT_EXPOSURE: f32 = 3.5;
 
   /// Whether the sun, toward `to_sun`, is up for someone at `eye` (world).
@@ -474,7 +486,8 @@ impl AtmosphereTables {
     }
   }
 
-  /// Group 2 of `shader_cube.wgsl`, for its `pipeline`.
+  /// Group 2 of `shader_cube.wgsl` (bindings 0–3 and 5; 4 and 6 are unused), for
+  /// its `pipeline`.
   pub fn sky_bind_group(&self, device: &GpuDevice, pipeline: &GpuRenderPipeline) -> GpuBindGroup {
     Self::bind_group(
       device,

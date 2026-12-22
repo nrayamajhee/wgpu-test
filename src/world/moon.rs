@@ -31,19 +31,21 @@ impl Moon {
   /// Light of a full moon. The real one is 400 000 times dimmer than the sun;
   /// this is what it looks like to eyes that have adjusted to it.
   const LIGHT: f32 = 0.15;
-  /// Moonlight only looks blue because eyes see color poorly in it.
+  /// Moonlight tint; moonlight only looks blue because eyes see color poorly in dim light.
   const COLOR: Color = Color::rgb(0.75, 0.88, 1.);
-  /// Darkens the model's map, which is stretched to full brightness.
+  /// Albedo multiplier that darkens the model's texture, which is stretched to full brightness.
   const ALBEDO: f32 = 0.45;
 
-  /// Strength of the moonlight with a share `lit` of the disc lit. It falls off
-  /// faster than that share, since a slanted sun fills the craters with shadow.
+  /// Moonlight intensity (`0..=Self::LIGHT`) when a fraction `lit` (`0..=1`, clamped) of
+  /// the disc is illuminated. Falls off faster than `lit` because slanted sunlight fills
+  /// craters with shadow.
   pub fn light(lit: f32) -> f32 {
     Self::LIGHT * lit.clamp(0., 1.).powf(1.5)
   }
 
-  /// Returns a [`Moon::NODE`] group with the moonlight and one `moon_{i}` child
-  /// per part of the model, at the planet's centre.
+  /// Returns a [`Moon::NODE`] group at the origin with its directional light (initially
+  /// intensity 0) and one `moon_{i}` child per glTF part, scaled to [`Self::RADIUS`].
+  /// Position the node with [`SkyParams::moon_transform`](super::SkyParams::moon_transform).
   ///
   /// # Errors
   /// If the file fails to fetch/parse or a mesh fails to upload.

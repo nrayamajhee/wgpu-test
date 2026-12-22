@@ -5,9 +5,10 @@
 //! [`Group`]s; see [`Scene::add_group`].
 //!
 //! # Precision
-//! Positions here, and in the physics, are 64-bit: the planet is 64 km across,
-//! where 32-bit floats only keep about 4 mm. The renderer turns them into
-//! 32-bit positions relative to the camera, which stay small and exact.
+//! Positions here, and in the physics, are 64-bit: the planet is ~127 km
+//! across (63.7 km radius), where 32-bit floats degrade to ~4–8 mm. The
+//! renderer turns them into 32-bit positions relative to the camera, which
+//! stay small and exact.
 
 mod group;
 
@@ -61,7 +62,8 @@ pub struct SceneNode {
 
 /// The scene graph plus the Rapier physics world driving its bodies.
 ///
-/// Per-node data is stored in id-keyed tables; only `transforms` is required.
+/// Per-node data is stored in id-keyed tables; every node has an entry in
+/// `nodes` and `transforms`.
 pub struct Scene {
   /// Hierarchy of all nodes.
   nodes: HashMap<String, SceneNode>,
@@ -275,6 +277,8 @@ impl Scene {
     self.rebuild_queries();
   }
 
+  /// Rebuilds the Rapier query pipeline from all current colliders and clears
+  /// [`Self::queries_stale`].
   fn rebuild_queries(&mut self) {
     self.query_pipeline.update(&self.collider_set);
     self.queries_stale = false;
@@ -379,8 +383,8 @@ impl Scene {
     depth
   }
 
-  /// Copies rigid body positions back into node transforms, e.g. after
-  /// placing a body by hand.
+  /// Copies rigid body positions back into node transforms and clears step
+  /// interpolation history, e.g. after placing a body by hand.
   pub fn sync_transforms(&mut self) {
     self.step_poses.clear();
     self.sync_transforms_between(1.);
@@ -558,8 +562,8 @@ impl Scene {
       .collect()
   }
 
-  /// Casts a ray from `origin` along `direction` up to `max_distance`,
-  /// ignoring `exclude_node`'s collider. Returns the hit distance along
+  /// Casts a ray from `origin` along unit `direction` up to `max_distance` (m),
+  /// ignoring `exclude_node`'s collider. Returns the hit distance (m) along
   /// `direction`, if any.
   pub fn cast_ray(
     &self,
@@ -587,8 +591,8 @@ impl Scene {
   }
 
   /// The surface hit by a ray from `origin` along unit `direction` within
-  /// `max_distance`, ignoring `exclude_node`'s collider: its distance and its
-  /// unit normal, turned to face the ray.
+  /// `max_distance` (m), ignoring `exclude_node`'s collider: its distance (m)
+  /// and its unit normal, turned to face the ray.
   pub fn cast_ray_to_surface(
     &self,
     origin: Point3<f64>,
@@ -635,9 +639,9 @@ impl Scene {
     Some((hit.time_of_impact, facing))
   }
 
-  /// Sweeps a sphere of `radius` from `origin` along unit `direction` up to
-  /// `max_distance`, ignoring `exclude_node`'s collider. Returns the hit
-  /// distance along `direction`, if any.
+  /// Sweeps a sphere of `radius` (m) from `origin` along unit `direction` up
+  /// to `max_distance` (m), ignoring `exclude_node`'s collider. Returns the hit
+  /// distance (m) along `direction`, if any.
   pub fn cast_sphere(
     &self,
     origin: Point3<f64>,

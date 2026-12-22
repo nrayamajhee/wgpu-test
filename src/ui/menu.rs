@@ -15,7 +15,8 @@ use crate::ui::{
   key_chip, GameSaves, LoadingState, MenuItem, WorldGeneratorState, HINT_CARD,
 };
 
-/// Which part of the menu shows, while a world is running.
+/// Active page inside [`MainMenu`] (`Save` and `Load` only show while a world
+/// is running).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum View {
   Main,
@@ -27,39 +28,40 @@ enum View {
 /// Main menu, styled like the World Builder: the planet stays visible behind a
 /// light dim and one centered vertical stack holds every action:
 ///
-/// - **Resume** — once a world is running.
-/// - **Save** — once a world is running: a list of the saved games ([`GameSaves`]),
+/// - **Resume** (`P`) — once a world is running.
+/// - **Save** — once a world is running: a list of saved games ([`GameSaves`]),
 ///   and **New**, which opens a row atop it to save as a new one (offering a
-///   fresh `game-…` name).
-///   Each row saves over that game: at once for the running game's own save
-///   (marked), after asking for any other. Says under what name it saved.
-/// - **Load** — once a world is running: the saved games, as in the menu
-///   without one but without **Delete**; loading asks first, as the running
-///   game's unsaved progress is lost.
-/// - **Saved games** — when no world is running, the saved games, latest
-///   first, each with its world and when it was saved, a **Load** button that
-///   puts it back as it was, and a **⋮** menu with **Delete** (which asks
-///   first). Saved worlds are the World Builder's.
+///   fresh `game-…` name). Each row saves over that game: at once for the
+///   running game's own save (marked **Current**), after asking for any other.
+///   Shows a brief **Saved as …** notice.
+/// - **Load** — once a world is running: the saved games without the **⋮**
+///   (**Edit** / **Delete**) menu; loading asks first, as the running game's
+///   unsaved progress is lost.
+/// - **Saved games** — when no world is running: the saved games, latest first,
+///   each with its world and save timestamp, a **Load** button, and a **⋮**
+///   menu with **Edit** (opens its world in the World Builder) and **Delete**
+///   (asks first). Saved worlds belong to the World Builder.
 /// - **Create** — when no world is running: opens the World Builder.
 /// - **Settings** — always: the game camera's **Field of View** (degrees
-///   across, with the lens that sees it on a full-frame camera: 20 mm unless
-///   changed), and **Shadows**, **Grass** and **Ambient Occlusion** on or
-///   off. With it open the world behind is drawn live, clear, though paused. Kept in local storage.
+///   across, with the full-frame lens equivalent: 20 mm by default), and
+///   **Shadows**, **Grass**, and **Ambient Occlusion** toggles. With it open
+///   while paused, the world behind is drawn live and unblurred. Persisted in
+///   `localStorage`.
+/// - **Main Menu** — once a world is running: leaves it for the main menu
+///   (asking first, as unsaved progress is lost).
+/// - **Book** (`docs/`, the mdBook) and **Docs** (`docs/api/`, rustdoc), built
+///   by `scripts/build-docs.nu`.
 ///
-/// - **Main Menu** — once a world is running: leaves it for the main menu as
-///   at start (asking first, as unsaved progress is lost).
-/// - **Book** (the mdBook) and **Docs** (the API docs).
+/// **Save**, **Load**, and **Settings** open in place of the main stack, with
+/// **Back**. The same overlay doubles as the pause screen with a centered top
+/// breadcrumb (**Paused** or `Pause / …`). Its root also renders the brief
+/// bottom-center **FOV** toast after `Shift` + scroll and the **"Click to
+/// play"** prompt ([`AppState::await_click`]), and registers the global `P`
+/// and `Escape` pause-menu shortcuts.
 ///
-/// **Save**, **Load** and **Settings** open in place of the stack, with **Back**. Every menu
-/// button has the same fixed width; the fullscreen toggle lives in the top bar
-/// next to the FPS counter. A divider separates the play actions from the docs
-/// links. The same overlay doubles as the pause screen, with a **Paused** title
-/// at the top center. Both docs links are relative (`docs/` for the mdBook and
-/// `docs/api/` for rustdoc), built by `scripts/build-docs.nu`.
-///
-/// Shown while [`AppState::show_menu`] is true. Buttons only act on [`AppState`],
-/// [`WorldGeneratorState`] and [`GameSaves`]; the frame loop applies the
-/// resulting state.
+/// Shown while [`AppState::show_menu`] is true. Buttons only act on
+/// [`AppState`], [`WorldGeneratorState`], and [`GameSaves`]; the frame loop
+/// applies the resulting state.
 pub struct MainMenu;
 
 /// What a saved game row needs to load its game.
@@ -255,7 +257,7 @@ impl MainMenu {
           class:hidden={ move || !hide_app.show_menu() || hide_busy.value() }
         {
           // Pause title, top center on the top bar's row: a breadcrumb back
-          // from Save or Load.
+          // from Save, Load, or Settings.
           div
             class="pointer-events-none fixed inset-x-0 top-0 h-16 items-center justify-center"
             class:flex={ move || paused_show.game_paused() }
@@ -350,20 +352,18 @@ impl MainMenu {
     })
   }
 
-  /// Escape, when it reaches the page (the browser keeps it while the pointer
-  /// is captured, to let it go, which pauses, and in fullscreen, to leave it,
-  /// which pauses too): playing without the pointer, it pauses; paused, back
-  /// to the pause menu from Save, Load or Settings, or from "Click to play";
-  /// on the pause menu, resume as far as Escape may ([`AppState::await_click`]:
-  /// it can't capture the pointer). Not just after pausing, when the Escape
-  /// that let the pointer go may still arrive. On the main menu, back from
-  /// Load or Settings. A dialog, a ⋮ menu or a name being typed takes it
-  /// first.
+  /// Handles `Escape` when it reaches the page (the browser consumes it while
+  /// pointer lock or fullscreen is active, which pauses instead): playing
+  /// without pointer lock, pauses; paused, returns to the main pause page from
+  /// Save, Load, Settings, or "Click to play"; on the main pause page, enters
+  /// "Click to play" ([`AppState::await_click`]) unless just paused. On the
+  /// main menu, returns to the main page (e.g. from Settings). A dialog, a
+  /// **⋮** menu, or an active text input consumes `Escape` first.
   fn on_escape(app: &AppState, view: &fluid::Signal<View>, games: &GameSaves, e: &KeyboardEvent) {
     if e.repeat() || e.default_prevented() {
       return;
     }
-    // On the main menu itself: back from Load or Settings.
+    // On the main menu itself: back to the main page (e.g. from Settings).
     if app.mode() == crate::ui::AppMode::Menu {
       if view.value() != View::Main {
         view.set(View::Main);
@@ -385,9 +385,9 @@ impl MainMenu {
     }
   }
 
-  /// The pause title: **Paused**, or `Pause / Save Game` and `Pause / Load
-  /// Game` in those views, **Pause** a link back (styled as the World
-  /// Builder's breadcrumb).
+  /// Pause header breadcrumb: **Paused**, or `Pause / Save Game`,
+  /// `Pause / Load Game`, or `Pause / Settings`, with **Pause** linking back
+  /// (styled like the World Builder breadcrumb).
   fn crumbs(view: &Rc<fluid::Signal<View>>) -> Element {
     let link = "pointer-events-auto border-0 bg-transparent p-0 text-[24px] font-bold tracking-tight text-white/55 backdrop-blur-none hover:bg-transparent hover:text-white focus:bg-transparent focus:text-white active:translate-y-0";
     let separator = "text-[24px] font-light text-white/35";
@@ -422,11 +422,12 @@ impl MainMenu {
     }
   }
 
-  /// A titled card of rows for the **Save** and **Load** views.
   /// How long the **Saved as** notice stays up (ms).
   const SAVED_MS: u32 = 2500;
+  /// Shared Tailwind classes for a divided card of rows in the **Save** and
+  /// **Load** views.
   const CARD: &'static str = "panel-scroll pointer-events-auto flex max-h-[min(420px,60vh)] w-80 flex-col divide-y-2 divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]";
-  /// [`Self::CARD`] without lines between its rows, for the settings.
+  /// Like [`Self::CARD`], without dividers between rows, for the **Settings** view.
   const SETTINGS_CARD: &'static str = "panel-scroll pointer-events-auto flex max-h-[min(420px,60vh)] w-80 flex-col overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 py-1 backdrop-blur-[10px]";
 
   /// The **Save** view: **New**, which opens a card in its place to name a
@@ -602,8 +603,8 @@ impl MainMenu {
     }
   }
 
-  /// The **Load** view: the saved games, as in the menu without a world (but
-  /// with no **Delete**: only that menu deletes), and **Back**.
+  /// The **Load** view: saved games without the **⋮** (**Edit** / **Delete**)
+  /// menu, and **Back**.
   fn load_view(loader: &Rc<Loader>) -> Element {
     let (empty_show, empty_hide) = (loader.games.clone(), loader.games.clone());
     let list_games = loader.games.clone();

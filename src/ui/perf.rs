@@ -13,26 +13,34 @@ use web_sys::{Element, KeyboardEvent};
 /// One frame's measurements (milliseconds and counts).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameSample {
-  /// Since the previous frame started (the frame interval).
+  /// Time since the previous frame started (ms).
   pub interval_ms: f64,
-  /// Main-thread time inside this frame's callback.
+  /// Main-thread time spent inside this frame's callback (ms).
   pub main_ms: f64,
-  /// Planet detail: applying worker results, uploading patches, refining.
+  /// Planet detail update time: applying worker results, uploading patches,
+  /// and refining (ms).
   pub lod_ms: f64,
-  /// Patches uploaded (meshes + colliders built) this frame, and their time.
+  /// Patches uploaded (meshes and colliders built) this frame.
   pub uploads: u32,
+  /// Time spent uploading patches this frame (ms).
   pub upload_ms: f64,
-  /// Player, shuttle and physics steps.
+  /// Player, shuttle, flight watch, and physics simulation time (ms).
   pub sim_ms: f64,
-  /// Recording and submitting GPU work.
+  /// Time spent recording and submitting GPU work (ms).
   pub render_ms: f64,
+  /// Total meshes in the scene.
   pub meshes: u32,
+  /// Meshes drawn in the main pass.
   pub drawn: u32,
+  /// Meshes skipped by frustum or planet occlusion culling.
   pub culled: u32,
+  /// Draw calls submitted to the shadow cascades.
   pub shadow_draws: u32,
+  /// Per-mesh uniform buffers rewritten this frame.
   pub uniform_writes: u32,
-  /// Patch builds sent to workers and not yet back, and built ones waiting.
+  /// Patch builds currently in flight on leaf workers.
   pub in_flight: u32,
+  /// Completed worker patch builds waiting in the cache.
   pub ready: u32,
   /// Leaf workers running.
   pub workers: u32,
@@ -40,12 +48,17 @@ pub struct FrameSample {
 
 /// The overlay: a text panel, hidden until the backtick key toggles it.
 pub struct PerfOverlay {
+  /// Mounted `<pre>` element, kept alive for the overlay's lifetime.
   _root: Element,
+  /// Formatted metrics text rendered inside the `<pre>`.
   text: Rc<Signal<String>>,
+  /// Whether the overlay is currently visible.
   shown: Rc<Cell<bool>>,
-  /// Samples since the text last refreshed.
+  /// Samples collected since the text last refreshed.
   window: Vec<FrameSample>,
+  /// Timestamp (ms) of the last text refresh.
   last_refresh_ms: f64,
+  /// Window `keydown` listener for toggling visibility with `` ` ``.
   _on_key: Closure<dyn FnMut(KeyboardEvent)>,
 }
 

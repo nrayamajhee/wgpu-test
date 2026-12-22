@@ -1,21 +1,30 @@
-//! Leaf patch geometry (and the World Builder's albedo map) built on Web Workers.
+//! Off-thread planet generation on Web Workers: leaf patch geometry, grass tile
+//! scatter, planet color and usual-clouds maps, and the World Builder's albedo
+//! noise texture.
 //!
-//! Sampling the terrain for a patch is the expensive part of refining the
-//! quadtree, so it runs off the main thread: the `leaf-worker` binary (a Trunk
-//! worker target) is started once per spare core. Each worker keeps the
-//! samplers the layers last sent it ([`SamplerSpec`]), builds [`LeafJob`]s and
-//! posts each patch back packed for upload ([`PackedLeaf`]: GPU-layout
-//! vertices as transferred typed arrays). The main thread only copies those
-//! into GPU buffers and builds colliders.
+//! Sampling the terrain is the expensive part of refining the quadtree, so it
+//! runs off the main thread: the `leaf-worker` binary (a Trunk worker target)
+//! is started once per spare core. Each worker holds the latest samplers per
+//! layer slot (`0` = land, `1` = water) sent via [`super::SamplerSpec`], runs:
 //!
-//! **Scheduling.** The main thread sends the nearest wanted builds first,
-//! keeping at most [`PER_WORKER`] in flight per worker. Each worker queues
-//! them and always builds its nearest queued patch next, one per task, so a
-//! `cancel` (the camera moved on) or a new `spec` is seen between builds.
+//! - [`super::LeafJob`] builds, posting back GPU-ready [`super::PackedLeaf`]
+//!   typed arrays,
+//! - [`super::grass::GrassJob`] scatters, posting back [`super::grass::GrassTile`]
+//!   buffers,
+//! - [`super::color_map`] strips and usual-clouds maps, and
+//! - [`super::albedo_pixels`] textures for the World Builder.
 //!
-//! Messages are tagged with the layer's sampler tag, so results for a sampler
-//! that has since been replaced are dropped. Off wasm (tests) there are no
-//! workers and layers build inline.
+//! **Scheduling.** The main thread sends the nearest wanted leaf and grass
+//! builds first, keeping at most [`PER_WORKER`] combined leaf/grass builds in
+//! flight per worker. Each worker queues all tasks and runs the lowest-priority
+//! value next, one per JS task via a `MessageChannel`, so a `cancel` (leaf
+//! builds only) or a new `spec` is seen between tasks: albedo and usual-clouds
+//! jobs run first (`-∞`), then leaf/grass jobs by distance, then color-map
+//! strips (`+∞`).
+//!
+//! Messages are tagged with the layer's sampler tag, so results for a replaced
+//! sampler are dropped. Off wasm (tests) there are no workers and layers build
+//! inline.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::rc::Rc;
@@ -31,54 +40,69 @@ pub use wasm::run_leaf_worker;
 #[cfg(target_arch = "wasm32")]
 pub(super) use wasm::LeafWorkers;
 
-/// Most builds in flight per worker: deep enough that a worker never idles
-/// between frames (a frame is ~16 ms, a build under 1 ms), short enough that
-/// newly wanted nearer patches don't wait long behind old ones.
+/// Most leaf and grass builds in flight per worker: deep enough that a worker
+/// never idles between frames (a frame is ~16 ms, a build under 1 ms), short
+/// enough that newly wanted nearer patches don't wait long behind old ones.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 const PER_WORKER: usize = 8;
 
-/// Without wasm there are no workers: layers build their patches inline.
+/// Stub worker pool off wasm32; layers build their patches inline.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct LeafWorkers;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl LeafWorkers {
+  /// Always returns `None` off wasm32 (no Web Workers).
   pub(super) fn shared() -> Option<Rc<Self>> {
     None
   }
+  /// Always returns `false` off wasm32.
   pub(super) fn alive(&self) -> bool {
     false
   }
+  /// Always returns `0` off wasm32.
   pub(super) fn count(&self) -> usize {
     0
   }
+  /// Always returns `0` off wasm32.
   pub(super) fn free_capacity(&self) -> usize {
     0
   }
+  /// No-op off wasm32.
   pub(super) fn send_spec(&self, _slot: u8, _tag: u32, _spec: &SamplerSpec) {}
+  /// No-op off wasm32.
   pub(super) fn send_job(&self, _slot: u8, _tag: u32, _key: u64, _priority: f32, _job: &LeafJob) {}
+  /// No-op off wasm32.
   pub(super) fn cancel(&self, _slot: u8, _tag: u32, _key: u64) {}
+  /// No-op off wasm32.
   pub(super) fn send_albedo(&self, _id: u32, _size: u32, _noise: &NoiseParams, _strength: f32) {}
+  /// Always returns `None` off wasm32.
   pub(super) fn take_albedo(&self, _id: u32) -> Option<Vec<u8>> {
     None
   }
+  /// No-op off wasm32.
   pub(super) fn send_colors(&self, _tag: u32, _strip: u32) {}
+  /// Always returns an empty list off wasm32.
   pub(super) fn take_colors(&self) -> Vec<(u32, u32, Vec<u8>)> {
     Vec::new()
   }
+  /// Always returns an empty list off wasm32.
   pub(super) fn drain(&self) -> Vec<(u32, u64, Option<PackedLeaf>)> {
     Vec::new()
   }
+  /// No-op off wasm32.
   pub(super) fn send_grass(&self, _tag: u32, _key: u64, _priority: f32, _job: &GrassJob) {}
+  /// Always returns an empty list off wasm32.
   pub(super) fn drain_grass(&self) -> Vec<(u32, u64, Option<GrassTile>)> {
     Vec::new()
   }
 }
 
-/// Entry point of the `leaf-worker` binary (nothing to do off wasm).
+/// Entry point of the `leaf-worker` binary (no-op off wasm32).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_leaf_worker() {}
 
+/// Web Worker pool and worker-side runtime (wasm32 only).
 #[cfg(target_arch = "wasm32")]
 mod wasm {
   use std::cell::{Cell, RefCell};
@@ -104,25 +128,31 @@ mod wasm {
   /// Most workers started, whatever the core count.
   const MAX_WORKERS: usize = 10;
 
+  /// Completed or dropped leaf patch builds: `(tag, key, Some(patch) | None)`.
   type Results = Rc<RefCell<Vec<(u32, u64, Option<PackedLeaf>)>>>;
 
+  /// Painted color-map strips or usual-clouds maps: `(tag, strip, rgba_pixels)`.
   type Strips = Rc<RefCell<Vec<(u32, u32, Vec<u8>)>>>;
 
+  /// Completed or dropped grass tile scatters: `(tag, key_with_bit, Some(tile) | None)`.
   type GrassResults = Rc<RefCell<Vec<(u32, u64, Option<GrassTile>)>>>;
 
   /// One worker and its bookkeeping.
   struct Slot {
+    /// Underlying Web Worker handle.
     worker: Worker,
-    /// Set once the worker's wasm is running; messages wait in `backlog` until then.
+    /// Set once the worker's wasm is running; messages wait in [`Self::backlog`] until then.
     ready: Cell<bool>,
     /// Set if the worker failed to start or crashed; it gets no more jobs.
     dead: Cell<bool>,
+    /// Messages queued before the worker signals `"ready"`.
     backlog: RefCell<Vec<JsValue>>,
-    /// `(tag, key)` of jobs sent and not yet answered or cancelled.
+    /// `(tag, key)` of leaf and grass jobs sent and not yet answered or cancelled.
     in_flight: RefCell<HashSet<(u32, u64)>>,
   }
 
   impl Slot {
+    /// Posts `msg` immediately if the worker is ready, or buffers it in [`Self::backlog`].
     fn post(&self, msg: JsValue) {
       if self.ready.get() {
         let _ = self.worker.post_message(&msg);
@@ -134,19 +164,24 @@ mod wasm {
 
   /// The pool of leaf workers shared by every planet layer.
   pub(in super::super) struct LeafWorkers {
+    /// All spawned workers, including any later marked dead.
     slots: Vec<Rc<Slot>>,
+    /// Completed or dropped leaf patch builds awaiting [`Self::drain`].
     results: Results,
     /// Finished albedo maps by request id.
     albedo: Rc<RefCell<HashMap<u32, Vec<u8>>>>,
-    /// Painted strips of the color map: `(tag, strip, pixels)`.
+    /// Painted strips of the color map and usual-clouds maps: `(tag, strip, pixels)`.
     colors: Strips,
     /// Scattered grass tiles: `(tag, key, tile)`, the tile `None` if dropped.
     grass: GrassResults,
+    /// Retained JS message closures keeping worker callbacks alive.
     _handlers: Vec<Closure<dyn FnMut(MessageEvent)>>,
+    /// Retained JS error closures keeping worker callbacks alive.
     _error_handlers: Vec<Closure<dyn FnMut(Event)>>,
   }
 
   thread_local! {
+    /// Process-wide worker pool, initialized lazily on first [`LeafWorkers::shared`] call.
     static SHARED: RefCell<Option<Option<Rc<LeafWorkers>>>> = const { RefCell::new(None) };
   }
 
@@ -173,6 +208,8 @@ mod wasm {
       })
     }
 
+    /// Spawns up to [`MAX_WORKERS`] workers based on `hardwareConcurrency`,
+    /// reserving 1–2 cores for the main thread and browser.
     fn start() -> Option<Self> {
       // Leave a core for the main thread, and on smaller machines one for the
       // browser (compositor, GPU process) too.
@@ -277,6 +314,7 @@ mod wasm {
       })
     }
 
+    /// Iterates over workers that have not failed.
     fn live(&self) -> impl Iterator<Item = &Rc<Slot>> {
       self.slots.iter().filter(|s| !s.dead.get())
     }
@@ -296,12 +334,14 @@ mod wasm {
       self.live().count()
     }
 
-    /// Builds the workers can take now ([`PER_WORKER`] each, less those in flight).
+    /// Combined leaf/grass builds the workers can take now ([`PER_WORKER`]
+    /// each, less those in flight).
     pub(in super::super) fn free_capacity(&self) -> usize {
       self.live().map(|s| PER_WORKER.saturating_sub(s.in_flight.borrow().len())).sum()
     }
 
-    /// Gives every worker the sampler for layer `slot`'s current `tag`.
+    /// Gives every worker the sampler for layer `slot` (`0` = land, `1` = water)
+    /// and its current `tag`.
     pub(in super::super) fn send_spec(&self, slot: u8, tag: u32, spec: &SamplerSpec) {
       let Ok(json) = serde_json::to_string(spec) else {
         return;
@@ -316,7 +356,9 @@ mod wasm {
       }
     }
 
-    /// Sends a build to the least busy live worker; lower `priority` builds first.
+    /// Sends a leaf patch build for layer `slot` (`0` = land, `1` = water) to
+    /// the least busy live worker; lower `priority` builds first. Queues a
+    /// dropped (`None`) result immediately if no worker is alive.
     pub(in super::super) fn send_job(&self, slot: u8, tag: u32, key: u64, priority: f32, job: &LeafJob) {
       let Some(s) = self.least_busy() else {
         self.results.borrow_mut().push((tag, key, None));
@@ -398,7 +440,8 @@ mod wasm {
     }
 
     /// Sends a grass tile to scatter on the land of `tag` to the least busy
-    /// live worker; `key` has [`grass::KEY_BIT`] set.
+    /// live worker; `key` has [`grass::KEY_BIT`] set and lower `priority` builds
+    /// first. Queues a dropped (`None`) result immediately if no worker is alive.
     pub(in super::super) fn send_grass(&self, tag: u32, key: u64, priority: f32, job: &GrassJob) {
       let Some(s) = self.least_busy() else {
         self.grass.borrow_mut().push((tag, key, None));
@@ -424,26 +467,33 @@ mod wasm {
     }
   }
 
-  /// A layer's sampler, as a worker holds it.
+  /// A layer's sampler, as a worker holds it (`0` = land, `1` = water).
   // Used by the worker binary only.
   #[allow(dead_code)]
   enum Sampler {
+    /// Terrain sampler for slot 0.
     Land(TerrainSampler),
+    /// Water (and embedded land) sampler for slot 1.
     Water(WaterSampler),
   }
 
   /// Work queued in a worker.
   #[allow(dead_code)]
   enum Task {
+    /// Quadtree leaf patch geometry build.
     Leaf { slot: usize, tag: u32, key: f64, priority: f32, job: LeafJob },
+    /// Grass tile scatter on the land sampler (slot 0).
     Grass { tag: u32, key: f64, priority: f32, job: GrassJob },
+    /// Tileable `size × size` RGBA albedo noise map for the World Builder.
     Albedo { id: f64, size: u32, noise: NoiseParams, strength: f32 },
+    /// Strip of the ground color map, or usual-clouds map when `strip == color_map::CLOUDS`.
     Colors { tag: u32, strip: u32 },
   }
 
   impl Task {
-    /// Lower runs first: albedo maps (the builder waits on them), then the
-    /// nearest patches, then the color map.
+    /// Scheduling priority (lower runs first): albedo maps and the usual-clouds
+    /// map (`-∞`), then leaf patches and grass tiles by distance, then
+    /// color-map strips (`+∞`).
     #[allow(dead_code)]
     fn priority(&self) -> f32 {
       match self {
@@ -459,11 +509,15 @@ mod wasm {
   /// A worker's state: samplers, queue, and the port it wakes itself with.
   #[allow(dead_code)]
   struct WorkerState {
+    /// Worker global scope used to post replies back to the main thread.
     out: DedicatedWorkerGlobalScope,
+    /// Active `(tag, sampler)` per layer slot (`0` = land, `1` = water).
     samplers: RefCell<[Option<(u32, Sampler)>; 2]>,
+    /// Pending tasks, drained in [`Task::priority`] order.
     queue: RefCell<Vec<Task>>,
     /// Posting here runs [`WorkerState::run_next`] as a new task.
     wake: MessagePort,
+    /// Whether a [`Self::run_next`] wakeup is already queued on [`Self::wake`].
     scheduled: Cell<bool>,
   }
 
@@ -553,6 +607,8 @@ mod wasm {
       }
     }
 
+    /// Handles an incoming main-thread message (`spec`, `job`, `grass`,
+    /// `cancel`, `colors`, or `albedo`).
     fn on_message(&self, msg: &JsValue) {
       let slot = (get(msg, "slot").as_f64().unwrap_or(0.) as usize).min(1);
       let tag = get(msg, "tag").as_f64().unwrap_or(0.) as u32;
@@ -645,8 +701,9 @@ mod wasm {
     }
   }
 
-  /// Entry point of the `leaf-worker` binary: answers spec, job, cancel and
-  /// albedo messages until the page closes.
+  /// Entry point of the `leaf-worker` binary: signals `"ready"` and handles
+  /// `spec`, `job`, `grass`, `cancel`, `colors`, and `albedo` messages until
+  /// the page closes.
   // Used by the worker binary only.
   #[allow(dead_code)]
   pub fn run_leaf_worker() {
@@ -673,10 +730,12 @@ mod wasm {
     let _ = scope.post_message(&ready);
   }
 
+  /// Sets property `key` on JS object `o`.
   fn set(o: &Object, key: &str, value: &JsValue) {
     let _ = Reflect::set(o, &key.into(), value);
   }
 
+  /// Reads property `key` from JS value `o`, returning `undefined` on error.
   fn get(o: &JsValue, key: &str) -> JsValue {
     Reflect::get(o, &key.into()).unwrap_or(JsValue::UNDEFINED)
   }

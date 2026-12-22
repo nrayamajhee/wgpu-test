@@ -1,6 +1,8 @@
-//! World environment: skybox [`Backdrop`] and the [`Planet`].
+//! World environment: skybox [`Backdrop`], [`Moon`], [`SkyParams`]/[`CloudParams`],
+//! [`climate`], and the procedural [`Planet`].
 //!
-//! Each builder returns a [`Group`](crate::scene::Group) for
+//! Scene-node builders ([`Backdrop::new`], [`Moon::new`], [`Planet::new_environment`])
+//! return a [`Group`](crate::scene::Group) for
 //! [`Scene::add_group`](crate::scene::Scene::add_group).
 
 mod backdrop;

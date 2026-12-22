@@ -108,8 +108,9 @@ impl FpsCounter {
   }
 
   /// Records a completed frame using `performance.now()` (`fluid::now()`),
-  /// measuring true frame-to-frame latency (including update, physics, render
-  /// and vsync wait) so FPS accurately reflects the display-synced frame rate.
+  /// measuring true frame-to-frame latency (including update, physics, render,
+  /// and vsync wait), ignoring intervals `<= 0.1 ms` and clamping samples to
+  /// 240 FPS.
   pub fn tick(&mut self) {
     let now_ms = fluid::now();
     let Some(prev_ms) = self.last_frame_ms.replace(now_ms) else {

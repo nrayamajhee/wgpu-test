@@ -1,7 +1,8 @@
 //! GPU-uploaded drawables. See [`Mesh`].
 //!
-//! Flow: build a [`Geometry`] + [`Material`] → [`Mesh::new`] uploads them →
-//! add the mesh to a [`Group`](crate::scene::Group).
+//! Flow: build a [`Geometry`] + [`Material`] → [`Mesh::new`] uploads them (or
+//! [`Mesh::new_packed`] for pre-interleaved worker data) → add the mesh to a
+//! [`Group`](crate::scene::Group).
 
 use std::cell::{OnceCell, RefCell};
 
@@ -17,14 +18,13 @@ use crate::renderer::{
   Color, Geometry, Material, MaterialType, ProceduralBump, Renderer, TextureSource,
 };
 
-/// Size of a PBR mesh's uniform block (`Object` in `pbr.wgsl`): model
+/// Size in bytes of a PBR mesh's uniform block (`Object` in `pbr.wgsl`): model
 /// matrix, base color, `[metallic, roughness, normal_scale, occlusion_strength]`,
-/// emissive and the two [`ProceduralBump`] vectors (the last lane holds flags:
-/// flat normals, and whether the debug views show the mesh), then where its
-/// textures are sampled from ([`Mesh::with_texture_origin`]), and
-/// `[reflectance, 0, 0, 0]`.
+/// emissive (`.w` = `triplanar_scale`), the two [`ProceduralBump`] vectors (the
+/// last lane holds the flat-normals flag), texture sampling origin and repeat
+/// period ([`Mesh::with_texture_origin`]), and `[reflectance, 0, 0, 0]`.
 pub const PBR_UNIFORM_SIZE: f64 = 176.;
-/// Size of a cube map mesh's uniform block: one `mat4x4<f32>`.
+/// Size in bytes of a cube map mesh's uniform block: one `mat4x4<f32>`.
 pub const CUBEMAP_UNIFORM_SIZE: f64 = 64.;
 
 /// Floats per vertex in a PBR mesh's single interleaved vertex buffer:
@@ -35,13 +35,15 @@ pub const PBR_VERTEX_FLOATS: usize = 17;
 /// Floats ready for upload: built in Rust, or a JS array as a worker posted
 /// it (copied straight into the GPU buffer, never through wasm memory).
 pub enum Floats {
+  /// Owned Rust buffer.
   Rust(Vec<f32>),
-  // Built only from worker messages (wasm).
+  /// JS typed array transferred from a Web Worker (wasm only).
   #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
   Js(js_sys::Float32Array),
 }
 
 impl Floats {
+  /// Number of `f32` elements.
   pub fn len(&self) -> usize {
     match self {
       Self::Rust(v) => v.len(),
@@ -52,12 +54,15 @@ impl Floats {
 
 /// Triangle indices ready for upload; see [`Floats`].
 pub enum Indices {
+  /// Owned Rust buffer.
   Rust(Vec<u32>),
+  /// JS typed array transferred from a Web Worker (wasm only).
   #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
   Js(js_sys::Uint32Array),
 }
 
 impl Indices {
+  /// Number of `u32` indices.
   pub fn len(&self) -> usize {
     match self {
       Self::Rust(v) => v.len(),
@@ -109,7 +114,7 @@ const FLAT_NORMAL: [u8; 4] = [128, 128, 255, 255];
 /// | | PBR | Cube map |
 /// |---|---|---|
 /// | `vertex_buffers` | one interleaved buffer: position, normal, tangent, UV, color, surface PBR | position (slot 0) |
-/// | `bind_groups` | `[group 1]`: uniforms, sampler, base color, normal, metallic-roughness, occlusion, emissive | `[group 0, group 1]`: uniforms; sampler + cube |
+/// | `bind_groups` | `[group 1]` (or `[front, back, front_depth]` when double-sided & transparent): uniforms, sampler, 5 textures | `[group 0, group 1]`: uniforms; sampler + cube |
 ///
 /// PBR group 0 (camera, lights, environment) is owned by the [`Renderer`].
 /// Every vertex buffer is full-length; missing data is filled with defaults.
@@ -163,7 +168,8 @@ pub struct Mesh {
   /// For cube maps: the cube texture, used by the renderer as the PBR
   /// environment.
   pub environment: Option<GpuTexture>,
-  /// Local bounding sphere `(centre, radius)`, for culling shadow casters.
+  /// Local bounding sphere `(centre, radius)`, for camera frustum, occluder,
+  /// shadow cascade and contact-shading culling.
   pub bounds: ([f32; 3], f32),
   /// Group 1 of the shadow cascade pipeline (the object uniforms), for opaque
   /// PBR meshes: they cast sun shadows.
@@ -309,12 +315,15 @@ impl Mesh {
     Ok(mesh)
   }
 
-  /// Synchronously uploads an untextured PBR mesh (solid/vertex-color only,
-  /// default 1×1 textures) from vertices already interleaved
+  /// Synchronously uploads a PBR mesh from vertices already interleaved
   /// ([`PBR_VERTEX_FLOATS`] floats each, see [`interleave_pbr`]) and their
   /// local bounding sphere `(centre, radius)`: e.g. a terrain patch a worker
-  /// built, uploaded in one copy. `material`'s per-vertex attributes are
-  /// ignored (they're in `vertices`).
+  /// built, uploaded in one copy.
+  ///
+  /// [`TextureSource::Rgba`] maps on `base_color_texture`, `normal_texture`,
+  /// and `metallic_roughness_texture` are uploaded synchronously; missing or
+  /// non-`Rgba` textures (and occlusion/emissive) use 1×1 defaults.
+  /// `material`'s per-vertex attributes are ignored (they're in `vertices`).
   pub fn new_packed(
     renderer: &Renderer,
     vertices: &Floats,
@@ -450,9 +459,10 @@ impl Mesh {
   }
 
   /// Creates the per-mesh PBR uniform buffer and bind group(s) for group 1.
-  /// Double-sided transparent meshes allocate two bind groups: `[0]` for the
-  /// front-face pass (`CullMode::Back`) and `[1]` for the back-face pass
-  /// (`CullMode::Front`).
+  /// Double-sided transparent meshes allocate three bind groups: `[0]` for the
+  /// front-face pass (`CullMode::Back`), `[1]` for the back-face pass
+  /// (`CullMode::Front`), and `[2]` for the front-face depth pre-pass
+  /// (uniforms only).
   #[allow(clippy::too_many_arguments)]
   fn pbr_bind_groups(
     renderer: &Renderer,

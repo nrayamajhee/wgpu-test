@@ -10,19 +10,22 @@ use std::f32::consts::FRAC_PI_4;
 /// grid is the surface of a cube blown up into a sphere, whose faces share the
 /// points along their edges, so the map has no seams.
 pub(super) struct OpenSea {
-  /// 1 at points in the open sea and 0 elsewhere, over the whole cube of
-  /// `(CELLS + 1)³` points. Only those on its surface are used.
+  /// `1.0` at open-sea (and coastal sea-adjacent land) vertices and `0.0`
+  /// elsewhere, stored over a cube of `(Self::CELLS + 1)³` points (only surface
+  /// vertices are populated).
   open: Vec<f32>,
 }
 
 impl OpenSea {
-  /// Cells along each edge of the cube: about 160 m each.
+  /// Cells along each edge of the cube: about 1.6 km each.
   pub const CELLS: usize = 64;
-  /// Share of the globe a body of water has to cover to be a sea.
+  /// Minimum share of the globe's surface vertices a body of water must cover to
+  /// count as open sea.
   pub const SMALLEST_SEA: f32 = 0.01;
-
+  /// Grid vertices along each cube edge (`CELLS + 1`).
   const SIDE: usize = Self::CELLS + 1;
 
+  /// Flat index into [`Self::open`] for cube-grid coordinates.
   fn index([x, y, z]: [usize; 3]) -> usize {
     (z * Self::SIDE + y) * Self::SIDE + x
   }
@@ -40,7 +43,10 @@ impl OpenSea {
       .filter(move |p| p.iter().any(|&i| on_edge(i)))
   }
 
-  /// Maps the globe whose water is where `wet` says.
+  /// Maps the globe whose water is where `wet` returns `true`.
+  ///
+  /// Coastal land adjacent to open sea (and not adjacent to a lake) is also
+  /// marked open so waves reach the beach where depth damping takes over.
   pub fn new(wet: impl Fn(Vector3<f32>) -> bool) -> Self {
     const LAND: u8 = 0;
     const LAKE: u8 = 1;
@@ -95,8 +101,8 @@ impl OpenSea {
     }
   }
 
-  /// How open the sea is at `dir`: 1 at sea, 0 on lakes and inland, and in
-  /// between across a cell.
+  /// How open the sea is at unit direction `dir` (`0.0..=1.0`): `1.0` at sea,
+  /// `0.0` on lakes and inland, bilinearly interpolated across a cell.
   pub fn at(&self, dir: Vector3<f32>) -> f32 {
     let side = dir.iamax();
     let on_cube = dir / dir[side].abs();

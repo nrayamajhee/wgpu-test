@@ -50,8 +50,10 @@ impl EventQueue {
     std::mem::take(&mut *self.events.borrow_mut())
   }
 
-  /// Installs the window listeners that feed this queue: `keydown`, `keyup`,
-  /// `blur`, `mousemove` and `wheel`. Call once.
+  /// Installs window listeners that feed this queue: `keydown` (ignoring
+  /// auto-repeats), `keyup`, `blur`, `mousemove` (only while pointer lock is
+  /// active), and `wheel` (falling back to `deltaX` on Shift+scroll for
+  /// macOS). Call once.
   pub fn register(&self) {
     use fluid::add_event_and_forget;
     use gloo_utils::window;
@@ -120,7 +122,8 @@ impl InputState {
     self.wheel = 0.;
   }
 
-  /// Starts a new frame and folds `events` in, in order.
+  /// Starts a new frame by clearing edge events, then folds `events` in order.
+  /// [`Event::Blur`] drains all currently held keys into `released`.
   pub fn apply(&mut self, events: impl IntoIterator<Item = Event>) {
     self.clear_edge_events();
     for event in events {

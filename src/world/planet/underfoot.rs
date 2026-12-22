@@ -14,22 +14,28 @@ use crate::renderer::NearbyGround;
 /// Follows someone around, looking again only when something changed.
 #[derive(Default)]
 pub struct Underfoot {
-  /// Where it last looked, and where the sun was.
+  /// Last world-space query position and unit sun direction at which
+  /// [`Planet::ground_under`] ran.
   looked: Option<(Vector3<f64>, Vector3<f32>)>,
+  /// Most recently sampled ground state, eased toward by [`Self::shown`].
   target: Option<NearbyGround>,
+  /// Smoothed ground state returned to the renderer.
   shown: Option<NearbyGround>,
 }
 
 impl Underfoot {
-  /// How far (m) to go, or the sun to turn (radians), before looking again.
+  /// Distance (m) the query point must move before re-sampling the ground.
   const MOVED: f32 = 0.5;
+  /// Change in the unit sun direction (approx. rad) before re-sampling.
   const TURNED: f32 = 0.005;
-  /// Highest above the ground (m) that looking is worth it.
+  /// Maximum height above the surface (m) at which nearby-ground sampling runs.
   const REACH: f32 = 60.;
-  /// Time (s) for most of a change to show.
+  /// Exponential smoothing time constant (s) for color and sunlight transitions.
   const EASE: f32 = 0.15;
 
-  /// The ground under `at` (world), with the sun toward `sun`, `dt` seconds on.
+  /// Returns the smoothed ground under world-space point `at` with unit sun
+  /// direction `sun` after `dt` s, or `None` when higher than [`Self::REACH`]
+  /// above the surface.
   pub fn update(&mut self, planet: &Planet, at: Vector3<f64>, sun: Vector3<f32>, dt: f32) -> Option<NearbyGround> {
     let stale = self.looked.is_none_or(|(place, toward)| {
       (place - at).norm() > Self::MOVED as f64 || (toward - sun).norm() > Self::TURNED
@@ -83,14 +89,16 @@ impl Planet {
     Some(NearbyGround { point: Point3::from(center + up * (Self::RADIUS as f64 + height)), color, sunlit })
   }
 
-  /// Share of the sun that the land leaves in view from `from` (in the planet's
-  /// own frame, from its centre).
+  /// Share of the sun (`0..=1`) that the terrain leaves unoccluded from `from`
+  /// (planet frame, relative to the planet's centre) along unit direction `sun`.
   fn sunlight_share(&self, from: Vector3<f32>, sun: Vector3<f32>) -> f32 {
-    /// Distances (m) to look at: mountains farther off are too low to matter.
+    /// Distance (m) of the first horizon-shadow sample along `sun`.
     const FIRST: f32 = 6.;
+    /// Geometric spacing ratio between successive shadow samples (~1.7 km max).
     const GROWTH: f32 = 1.6;
+    /// Number of shadow samples along `sun`.
     const STEPS: i32 = 13;
-    /// Half the width of a shadow's edge (radians).
+    /// Half-width of the soft shadow edge (rad).
     const SOFT: f32 = 0.02;
     let highest = Self::RADIUS + self.max_relief();
     let mut share = 1.0_f32;

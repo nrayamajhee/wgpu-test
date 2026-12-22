@@ -12,7 +12,7 @@ pub struct Backdrop;
 impl Backdrop {
   /// Returns a `"skybox"` group: a large icosphere with a cube map from
   /// `img/milkyway/`. Drawn at infinite depth with camera rotation only, and
-  /// used as the environment reflected by PBR surfaces.
+  /// sampled as the night sky behind the atmosphere and in PBR reflections.
   ///
   /// # Errors
   /// If any face image fails to load.

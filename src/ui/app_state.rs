@@ -1,4 +1,4 @@
-//! UI-owned application state, applied to the renderer by the frame loop.
+//! UI-owned application state ([`AppState`]), read and applied by the frame loop.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -13,21 +13,22 @@ use crate::renderer::get_window_dimension;
 /// over it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpawnPlace {
+  /// Landed below the chosen point, with the player on foot beside the shuttle.
   #[default]
   Ground,
+  /// In orbit above the atmosphere and terrain, with the player aboard.
   Orbit,
 }
 
-/// Share the lens lengthens by for each unit of scroll up (a mouse wheel's
-/// step is about 100): about 14 % a step.
+/// Exponential focal-length factor per wheel delta unit (~14% per 100-unit step).
 const LENS_PER_WHEEL: f64 = 0.0013;
-/// How long (ms) the field of view shows after Shift + scroll changed it.
+/// How long (ms) the FOV readout stays visible after Shift + scroll adjusts the lens.
 const FOV_SHOWN_MS: u32 = 1_500;
 
-/// How long (ms) after the user let the pointer go capturing it again is
-/// safe: Chrome refuses for about a second after Escape lets it go.
+/// Cooldown (ms) after the user releases pointer lock before re-capturing is
+/// safe: Chrome rejects requests for ~1 s after Escape.
 const GRAB_COOLDOWN_MS: f64 = 1_500.;
-/// The shortest wait (ms) after the browser refused the pointer.
+/// Minimum wait (ms) after a browser `pointerlockerror` before retrying capture.
 const GRAB_RETRY_MS: f64 = 500.;
 
 /// Keeps `wait` at the tenths of a second left until `ready_at`, every tenth,
@@ -40,47 +41,47 @@ fn count_down(wait: Rc<Signal<u32>>, ready_at: Rc<Cell<f64>>) {
   }
 }
 
-/// Local storage key for the game camera's lens (mm).
+/// `localStorage` key for the gameplay camera's focal length (mm).
 const LENS_KEY: &str = "moksha.camera.lens";
-/// Local storage keys for the **Grass** and **Ambient Occlusion** settings
-/// ("on" or "off").
+/// `localStorage` key for the **Grass** setting (`"on"` or `"off"`).
 const GRASS_KEY: &str = "moksha.settings.grass";
+/// `localStorage` key for the **Ambient Occlusion** setting (`"on"` or `"off"`).
 const OCCLUSION_KEY: &str = "moksha.settings.occlusion";
-/// Local storage key for the **Shadows** setting ("on" or "off").
+/// `localStorage` key for the **Shadows** setting (`"on"` or `"off"`).
 const SHADOWS_KEY: &str = "moksha.settings.shadows";
 
 /// Active application flow stage (`Menu -> Create -> Game`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AppMode {
-  /// Main menu (Create, saved worlds, Book and Docs links, and Resume once a world exists).
+  /// Main menu (Create, saved games, Settings, Book/Docs links, and Resume/Save/Load once a world exists).
   Menu,
-  /// The World Builder: land and water settings side by side.
+  /// World Builder: planet, LOD, atmosphere, biomes, and showcase views.
   Create,
-  /// Full-resolution geodesic quadtree planet gameplay (paused shows the [`MainMenu`](crate::ui::MainMenu)).
+  /// Full-resolution geodesic quadtree planet gameplay (paused shows [`MainMenu`](crate::ui::MainMenu)).
   Game,
 }
 
-/// What the World Builder shows, and whose settings.
+/// World Builder tab selecting what is shown and which settings card stack is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuilderTab {
-  /// The planet's shape, and what its ground and water are like.
+  /// Planet shape, ground, and water settings.
   Planet,
-  /// How detail is spread, drawn as a wireframe.
+  /// Terrain level-of-detail settings (opens with wireframe on and clouds hidden).
   Lod,
-  /// The air, the sun, the moon's phase, and the clouds.
+  /// Air, sun, moon phase, and cloud settings.
   Atmosphere,
-  /// The climate, and the colors of the land it makes.
+  /// Climate and biome thresholds, colors, and albedo settings.
   Biomes,
-  /// The moon, which has no settings.
+  /// Showcase view of the moon (no settings).
   Moon,
-  /// The shuttle, still, where it hovers on launch. No settings.
+  /// Showcase view of the shuttle hovering at launch height (no settings).
   Shuttle,
-  /// The player, still, where the shuttle hovers on launch. No settings.
+  /// Showcase view of the player at launch height (no settings).
   Player,
 }
 
 impl BuilderTab {
-  /// Every tab with its name, in order.
+  /// Every tab with its display label, in tab-bar order.
   pub const ALL: [(&'static str, Self); 7] = [
     ("Planet", Self::Planet),
     ("LOD", Self::Lod),
@@ -91,95 +92,95 @@ impl BuilderTab {
     ("Player", Self::Player),
   ];
 
-  /// Whether the tab takes the camera away from the planet, to something
-  /// with no settings: the moon, the shuttle or the player.
+  /// Whether this tab moves the camera away from the planet to a showcase
+  /// subject with no settings (`Moon`, `Shuttle`, or `Player`).
   pub fn visits(self) -> bool {
     matches!(self, Self::Moon | Self::Shuttle | Self::Player)
   }
 }
 
-/// Reactive UI state: active [`AppMode`], pause, fullscreen and canvas size.
+/// Reactive UI state: active [`AppMode`], pause, fullscreen, settings, and canvas size.
 ///
 /// The UI layer and browser listeners **write** here; nothing in the UI
 /// touches the renderer. The frame loop **reads** it every frame and applies
 /// changes: the [`Renderer`](crate::renderer::Renderer) and
 /// [`Viewport`](crate::renderer::Viewport) resize when [`size`](AppState::size)
 /// changes, and simulation stops while [`paused`](AppState::paused).
-/// Signals also drive the [`MainMenu`](crate::ui::MainMenu), breadcrumb, and
+/// Signals also drive [`MainMenu`](crate::ui::MainMenu), the breadcrumb, and
 /// [`WorldGeneratorUI`](crate::ui::WorldGeneratorUI) markup via fluid effects.
 ///
 /// # Events handled
-/// - `pointerlockchange`: paused = pointer not locked. Esc with the pointer
-///   captured never reaches the page: the browser lets the pointer go, which
-///   pauses. Captured again, it plays (and leaves "Click to play").
-/// - `fullscreenchange`: syncs the fullscreen signal; leaving fullscreen
-///   while playing pauses (Esc in fullscreen is the browser's too).
-/// - `pointerdown` on the canvas: captures the pointer, playing without it or
-///   at "Click to play" ([`Self::await_click`]).
-/// - `keydown`: Return confirms the spawn point, Escape goes back from it to
-///   the World Builder. `P`, and Escape that reaches the page, are the
-///   [`MainMenu`](crate::ui::MainMenu)'s.
-/// - `resize`: records the new window size.
+/// - `pointerlockchange`: sets `paused` when pointer lock is lost (Escape with
+///   pointer captured is intercepted by the browser, unlocking the pointer and
+///   pausing); clears `awaiting_click` once captured again.
+/// - `pointerlockerror`: when Chrome refuses capture during cooldown, pauses
+///   at "Click to play" and starts the [`Self::grab_wait`] countdown.
+/// - `fullscreenchange`: syncs `fullscreen`; exiting fullscreen while playing
+///   pauses (the browser intercepts Escape in fullscreen).
+/// - `pointerdown` on the canvas: captures the pointer when playing unlocked or
+///   at "Click to play" ([`Self::await_click`]), once any cooldown has elapsed.
+/// - `keydown`: during spawn choice, `Enter` confirms on ground, `Shift + Enter`
+///   confirms in orbit, and `Escape` returns to the World Builder. `P` and
+///   in-game `Escape` are handled by [`MainMenu`](crate::ui::MainMenu).
+/// - `resize`: updates [`Self::size`] to the window's inner dimensions.
 pub struct AppState {
   /// Whether the document is fullscreen.
   fullscreen: Rc<Signal<bool>>,
   /// Whether the game is paused. Starts `true`.
   paused: Rc<Signal<bool>>,
-  /// When it last paused ([`fluid::now`], ms): the Escape that let the
-  /// pointer go isn't also the one that resumes.
+  /// Timestamp ([`fluid::now`], ms) of the last pause, used to ignore an Escape
+  /// key event that also triggered pointer unlock.
   paused_at: Rc<Cell<f64>>,
-  /// Paused at "Click to play" (see [`Self::await_click`]): the menu is
-  /// closed, and a click on the world captures the pointer and plays.
+  /// Paused at "Click to play" ([`Self::await_click`]): the menu is closed and
+  /// clicking the canvas captures the pointer and resumes.
   awaiting_click: Rc<Signal<bool>>,
-  /// The field of view shows at the bottom ([`Self::zoom_lens`]), and how
-  /// many times it was asked to (only the last ask's timer hides it).
+  /// Whether the temporary FOV readout is shown ([`Self::zoom_lens`]).
   fov_shown: Rc<Signal<bool>>,
+  /// Monotonic counter so only the latest [`Self::zoom_lens`] timer hides the FOV readout.
   fov_showing: Rc<Cell<u32>>,
-  /// Tenths of a second until a click may capture the pointer again (the
-  /// browser refuses for a while after letting it go), 0 once it may. See
-  /// [`Self::grab_wait`].
+  /// Tenths of a second until a click may capture the pointer again; `0` when ready.
   grab_wait: Rc<Signal<u32>>,
-  /// The game itself is letting the pointer go ([`Self::pause`]): browsers
-  /// only hold back the pointer after the user let it go.
+  /// Set by [`Self::pause`] before exiting pointer lock so cooldown only tracks
+  /// user-initiated unlocks (e.g. Escape).
   releasing: Rc<Cell<bool>>,
-  /// Current flow mode (`Menu -> Create -> Game`). Starts in `Menu`.
+  /// Current flow mode (`Menu -> Create -> Game`). Starts in [`AppMode::Menu`].
   mode: Rc<Signal<AppMode>>,
-  /// The World Builder's open tab.
+  /// Active World Builder tab.
   tab: Rc<Signal<BuilderTab>>,
-  /// Whether the World Builder's camera is away from the planet: at the moon, or
-  /// flying there or back. Set by the frame loop.
+  /// Whether the World Builder camera is away from the planet (visiting the
+  /// moon, shuttle, or player, or flying there/back). Set by the frame loop.
   camera_away: Rc<Signal<bool>>,
   /// Whether a launched gameplay world exists (enables **Resume**).
   world_ready: Rc<Signal<bool>>,
-  /// Whether a world is launching (loading, then the camera flight down to the
-  /// shuttle): the menu and top bar buttons stay hidden until it lands.
+  /// Whether a world is launching (loading through camera flight to the
+  /// shuttle): hides the menu and top-bar buttons until [`Self::end_launch`].
   launching: Rc<Signal<bool>>,
-  /// Whether the player is choosing where the shuttle spawns (launch stage
-  /// between loading and the camera flight).
+  /// Whether the player is choosing the spawn location (between loading and
+  /// camera descent).
   choosing_spawn: Rc<Signal<bool>>,
-  /// Set when the spawn point is confirmed; consumed by the frame loop.
+  /// Set when the spawn location is confirmed; consumed by the frame loop.
   spawn_confirmed: Rc<Cell<bool>>,
-  /// Where the shuttle spawns: on the ground or in orbit (the spawn prompt's
-  /// switch), remembered between visits.
+  /// Chosen shuttle spawn placement (`Ground` or `Orbit`) for the current launch.
   spawn_place: Rc<Signal<SpawnPlace>>,
-  /// The game camera's lens (mm, full-frame equivalent; see [`Self::LENS`]),
-  /// remembered between visits.
+  /// Gameplay camera focal length (mm, full-frame equivalent; see [`Self::LENS`]),
+  /// persisted in `localStorage`.
   lens: Rc<Signal<f64>>,
-  /// Grass grows on the land: the **Settings** menu's **Grass**.
+  /// Whether grass rendering is enabled (**Settings -> Grass**), persisted in `localStorage`.
   grass: Rc<Signal<bool>>,
-  /// The menu's **Settings** page is open: the world behind it keeps being
-  /// drawn, though paused, so changes show as they're made.
+  /// Whether the menu's **Settings** page is open (the paused world keeps
+  /// rendering behind it so changes preview live).
   settings_open: Rc<Signal<bool>>,
-  /// Contact shading (ambient occlusion) is on: the **Settings** menu's
-  /// **Ambient Occlusion**.
+  /// Whether ambient occlusion is enabled (**Settings -> Ambient Occlusion**),
+  /// persisted in `localStorage`.
   occlusion: Rc<Signal<bool>>,
-  /// The sun casts shadows: the **Settings** menu's **Shadows**.
+  /// Whether directional shadows are enabled (**Settings -> Shadows**),
+  /// persisted in `localStorage`.
   shadows: Rc<Signal<bool>>,
-  /// **Main Menu** from a paused game, until the frame loop discards it.
+  /// Pending **Main Menu** leave request from a paused game, consumed by the frame loop.
   leave_requested: Cell<bool>,
-  /// Target canvas size in pixels (the window's inner size).
+  /// Target canvas size `(width, height)` in pixels (window inner dimensions).
   size: Rc<Signal<(u32, u32)>>,
-  /// Canvas to lock the pointer to on resume (a DOM element, not the renderer).
+  /// Canvas element that pointer lock targets on resume.
   canvas: HtmlCanvasElement,
 }
 
@@ -367,12 +368,12 @@ impl AppState {
     self.paused.value()
   }
 
-  /// Active flow stage (`Menu`, `Water`, `Terrain`, or `Game`).
+  /// Active flow stage (`Menu`, `Create`, or `Game`).
   pub fn mode(&self) -> AppMode {
     self.mode.value()
   }
 
-  /// Transitions to `mode`.
+  /// Transitions to `mode` and resets the World Builder tab to [`BuilderTab::Planet`].
   pub fn set_mode(&self, mode: AppMode) {
     self.mode.set_if_changed(mode);
     // The World Builder opens on the planet, and the menu shows it.
@@ -526,13 +527,11 @@ impl AppState {
   }
 
 
-  /// The spawn place last chosen, or the ground.
-  /// Range of the game camera's lens (mm, on a full-frame camera): from
-  /// ultra-wide to short telephoto.
+  /// Valid range of the gameplay camera focal length in mm (full-frame
+  /// equivalent), from ultra-wide to short telephoto.
   pub const LENS: (f64, f64) = (10., 100.);
-  /// The game camera's lens unless changed: 20 mm, a wide view with room
-  /// around the player and the shuttle (84° across on a window 3:2 or
-  /// wider, 54° top to bottom on 16:9).
+  /// Default gameplay camera focal length (20 mm full-frame equivalent: 84°
+  /// horizontal on 3:2 or wider, 54° vertical on 16:9).
   pub const DEFAULT_LENS: f64 = 20.;
 
   /// The game camera's lens (mm, full-frame equivalent): the **Settings**
@@ -575,7 +574,8 @@ impl AppState {
     }
   }
 
-  /// The menu's **Settings** page is open (see [`Self::settings_open`]'s field).
+  /// Whether the menu's **Settings** page is open (the paused world keeps
+  /// rendering behind it so setting changes preview live).
   pub fn settings_open(&self) -> bool {
     self.settings_open.value()
   }
@@ -618,18 +618,20 @@ impl AppState {
     Self::store_switch(SHADOWS_KEY, on);
   }
 
+  /// Writes a boolean setting (`"on"` or `"off"`) to `localStorage` under `key`.
   fn store_switch(key: &str, on: bool) {
     if let Some(storage) = window().local_storage().ok().flatten() {
       let _ = storage.set_item(key, if on { "on" } else { "off" });
     }
   }
 
-  /// A stored switch: on unless stored as off.
+  /// Reads a stored boolean setting under `key`, defaulting to `true` unless `"off"`.
   fn stored_switch(key: &str) -> bool {
     let stored = window().local_storage().ok().flatten().and_then(|s| s.get_item(key).ok().flatten());
     stored.as_deref() != Some("off")
   }
 
+  /// Reads the stored camera focal length (mm), clamped to [`Self::LENS`], or [`Self::DEFAULT_LENS`].
   fn stored_lens() -> f64 {
     window()
       .local_storage()

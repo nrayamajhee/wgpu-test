@@ -21,17 +21,20 @@ const GAMES_STORAGE_KEY: &str = "game.saves";
 /// Reactive store of the saved games, and the requests between the menus and
 /// the frame loop: save the running game ([`Self::save_as`]), or load one.
 pub struct GameSaves {
+  /// All saved games keyed by save name.
   games: Rc<Signal<BTreeMap<String, GameSave>>>,
   /// The running game's save, once it's loaded or saved: saving again
   /// overwrites it.
   current: Rc<Signal<Option<String>>>,
   /// A game being loaded, until the frame loop puts it back.
   restore: RefCell<Option<GameSave>>,
+  /// Set by [`Self::save_as`] and consumed by the frame loop.
   save_requested: Cell<bool>,
   /// The name the requested save goes under ([`Self::save_as`]).
   save_name: RefCell<Option<String>>,
   /// The name last saved, for the pause menu to say so.
   last_saved: Rc<Signal<Option<String>>>,
+  /// Monotonic counter used to guarantee unique generated `game-…` names.
   id_nonce: Cell<u32>,
 }
 
@@ -161,8 +164,8 @@ impl GameSaves {
     self.last_saved.set_if_changed(None);
   }
 
-  /// Deletes the saved game `name`. The running game, if it was that one,
-  /// saves as a new one next time.
+  /// Deletes the saved game `name`, returning `false` if no such game exists.
+  /// If it was the running game's save, the next save creates a new slot.
   pub fn delete(&self, name: &str) -> bool {
     let mut games = self.games.cloned();
     if games.remove(name).is_none() {

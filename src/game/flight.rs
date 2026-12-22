@@ -1,13 +1,14 @@
 //! The shuttle's flight: its own controls, engines, fuel, wings and wheels.
 //! See [`Flight`] and the book's *Flight* chapter.
 //!
-//! Everything is a force on a mass: the engines push along the nose and burn
-//! fuel (lighter as they do), the wings lift across the airflow in proportion
-//! to the air's density, the speed squared and the angle of attack, and stall
-//! past [`STALL`]; drag grows the same way. Turning is torque over inertia:
-//! control surfaces bite as the air pressure from speed grows, small thrusters
-//! turn it a little in space, and in the air it swings into the wind. On the
-//! ground it rolls on wheels: freely along the nose, gripping sideways.
+//! Forces act on a varying mass: the engines push along the nose (and RCS
+//! thrusters nudge sideways/vertically) while burning fuel, the wings lift
+//! across the airflow in proportion to dynamic pressure and angle of attack
+//! (stalling past [`STALL`]), and drag grows with dynamic pressure, lift, and
+//! off-nose airflow. Turning combines control surfaces (which bite harder as
+//! dynamic pressure rises), attitude thrusters when airborne, and aerodynamic
+//! damping and weathervaning. On the ground it rolls on wheels (freely along
+//! the nose, gripping sideways) or slides on its belly with the gear up.
 
 use nalgebra::{UnitQuaternion, Vector2, Vector3};
 use serde::{Deserialize, Serialize};
@@ -15,115 +16,131 @@ use serde::{Deserialize, Serialize};
 use crate::game::motion::{self, Environment, Gravity};
 use crate::input::InputState;
 
-/// Mass (kg) with empty tanks, about a space shuttle orbiter's (78 t), and
-/// the most fuel it carries.
+/// Mass (kg) with empty tanks, roughly a real space shuttle orbiter's (78 t).
 pub const DRY_MASS: f64 = 80_000.;
+/// Maximum fuel mass (kg) carried in the tanks.
 pub const FUEL_MASS: f64 = 100_000.;
 /// Mass (kg) with full tanks: the engines and wings are sized for it (see
 /// [`THRUST`] and [`WING`]), so a bigger tank flies the same, only further.
 const FULL_MASS: f64 = DRY_MASS + FUEL_MASS;
-/// Speed (m/s) the engines throw their exhaust at: with the tanks full, about
-/// 3.2 km/s of change in speed. Orbit low over this small planet needs about
-/// 1.2 km/s, and escaping it 1.8 km/s, but the thick low air and gravity take
-/// their share on the way up: a climb that turns toward the horizon uses about
-/// 1.8 km/s from the runway and leaves enough to come back down, or to try
-/// again; straight up wastes much of it.
+/// Exhaust velocity (m/s): gives ~3.2 km/s of delta-v with full tanks.
+///
+/// Low orbit over this small planet needs ~1.2 km/s and escape ~1.8 km/s,
+/// while low-altitude drag and gravity losses take their share on ascent: a
+/// gravity turn from the runway uses ~1.8 km/s, leaving margin to deorbit or
+/// retry; climbing straight up wastes much of it.
 const EXHAUST_SPEED: f64 = 4_000.;
-/// The engines' full push (N): 1.15 times the full shuttle's weight at sea level
-/// (gravity 25 m/s²), so a vertical climb is slow until the tanks lighten.
+/// Full forward engine thrust (N): 1.15× full sea-level weight (at 25 m/s²),
+/// so a vertical climb is slow until the tanks lighten.
 const THRUST: f64 = 1.15 * 25. * FULL_MASS;
-/// Share of [`THRUST`] the reverse thrusters push back with: backing up on
-/// the ground, slowing down in the air and in space.
+/// Fraction of [`THRUST`] available in reverse: for backing up on the ground
+/// and braking in flight or space.
 const REVERSE_SHARE: f64 = 0.15;
-/// Full mass (kg) on each square metre of wing, as the real shuttle's
-/// (250 m² for 145 t): sets the takeoff and stall speeds with full tanks.
+/// Wing loading (kg/m²) at [`FULL_MASS`], matching the real shuttle (145 t on
+/// 250 m²): sets takeoff and stall speeds with full tanks.
 const WING_LOADING: f64 = 580.;
-/// Wing area (m²): 310 m², sized for the full shuttle, and sea-level air
-/// (kg/m³).
+/// Wing reference area (m², ~310 m²), sized from [`FULL_MASS`] and
+/// [`WING_LOADING`].
 const WING: f64 = FULL_MASS / WING_LOADING;
+/// Sea-level air density (kg/m³).
 const SEA_AIR: f64 = 1.225;
-/// Lift per radian of angle of attack, and the angle it stalls at (rad, 18°).
+/// Lift coefficient slope (1/rad) below [`STALL`].
 const LIFT_SLOPE: f64 = 3.5;
+/// Angle of attack (rad, ~18°) at which the wings stall and lift begins to
+/// drop.
 pub const STALL: f64 = 0.31;
-/// Drag: of the bare hull, the lowered gear's, from lifting (per lift²), and of
-/// a hull broadside to the air (per sin² of the angle).
+/// Parasitic drag coefficient of the bare hull (gear retracted).
 const HULL_DRAG: f64 = 0.08;
+/// Additional drag coefficient when the landing gear is down.
 const GEAR_DRAG: f64 = 0.03;
+/// Induced drag factor, multiplied by `C_L²` (capped at peak lift).
 const LIFT_DRAG: f64 = 0.17;
+/// Extra drag coefficient broadside to the airflow, scaled by `sin²` of the
+/// off-nose angle.
 const BROADSIDE_DRAG: f64 = 1.2;
-/// Sideways force per radian of sideslip: the fin and the hull.
+/// Side-force coefficient slope (1/rad) per radian of sideslip, from the fin
+/// and hull.
 const SIDE_SLOPE: f64 = 1.2;
-/// Air pressure (Pa) from speed at which control surfaces reach their
-/// [`SURFACES`] authority: 150 m/s (540 km/h) at sea level. They bite more
-/// above it, up to [`MOST_PRESSURE`] times as much.
+/// Reference dynamic pressure (Pa) at which control surfaces reach
+/// [`SURFACES`] authority: 150 m/s (540 km/h) at sea level.
 const PRESSURE: f64 = 0.5 * SEA_AIR * 150. * 150.;
+/// Upper cap on the dynamic-pressure ratio (`pressure /` [`PRESSURE`]) scaling
+/// control-surface authority, damping, and weathervaning.
 const MOST_PRESSURE: f64 = 3.;
-/// Angular acceleration (rad/s²) at full stick: from the control surfaces at
-/// [`PRESSURE`], and from the thrusters anywhere. Pitch, yaw, roll: yaw is
-/// the weakest, as on any aircraft.
+/// Control-surface angular acceleration (rad/s², pitch/yaw/roll) at full stick
+/// and [`PRESSURE`]. Yaw is weakest, as on an aircraft.
 const SURFACES: Vector3<f64> = Vector3::new(1.2, 0.35, 2.2);
+/// Attitude-thruster angular acceleration (rad/s², pitch/yaw/roll) at full
+/// stick while airborne.
 const THRUSTERS: Vector3<f64> = Vector3::new(0.25, 0.1, 0.35);
-/// The thrusters' sideways and up/down push (N), off the ground: a gentle
-/// nudge (about 0.6 m/s² full, 1.2 m/s² dry), for lining up rather than
-/// changing orbit.
+/// RCS translational thrust (N) sideways and up/down while airborne: a gentle
+/// nudge (~0.6 m/s² full, ~1.3 m/s² dry) for lining up rather than changing
+/// orbit.
 const STRAFE: f64 = 0.02 * THRUST;
-/// Share of an axis's authority the thrusters must give, turning it, for the
-/// panel to show them firing: where the air does little.
+/// Minimum share of an axis's rotational authority coming from [`THRUSTERS`]
+/// for the flight panel to report RCS firing on that axis.
 const THRUSTERS_SHOWN: f64 = 0.5;
-/// How hard the air damps turning (1/s at [`PRESSURE`]), and swings the nose
-/// into the airflow (rad/s² per rad of angle of attack and sideslip).
+/// Aerodynamic rotational damping (1/s, pitch/yaw/roll) at [`PRESSURE`].
 const DAMPING: Vector3<f64> = Vector3::new(2.0, 1.5, 3.0);
+/// Aerodynamic weathervaning acceleration (rad/s² per rad) at [`PRESSURE`]:
+/// `(pitch from attack, yaw from sideslip)`.
 const WEATHERVANE: (f64, f64) = (4.0, 3.0);
-/// Nose-wheel steering on the ground (rad/s²), and how hard the wheels stop
-/// the hull turning in roll and pitch (1/s).
+/// Nose-wheel yaw steering acceleration (rad/s²) on the ground with gear down.
 const STEERING: f64 = 1.5;
+/// Ground rotational damping (1/s) opposing roll, unsteered or nose-down
+/// pitch, and unsteered yaw while grounded.
 const WHEELS_HOLD: f64 = 8.;
-/// Tightest turn (m, radius) the nose wheel steers on the ground, as a car's:
-/// it yaws at most at the speed along the nose over this, so it can't turn
-/// standing still (about 8°/s at 20 km/h), and turns the other way rolling
-/// backwards.
+/// Tightest nose-wheel turning radius (m) on the ground: caps yaw rate to
+/// `|forward_speed| / MIN_TURN_RADIUS` (~8°/s at 20 km/h), prevents turning in
+/// place, and reverses steering direction while rolling backwards.
 const MIN_TURN_RADIUS: f64 = 40.;
-/// Attitude hold: how hard it pulls back to the held attitude (1/s², per
-/// radian off) and stops turning (1/s), within the authority there.
+/// Attitude-hold proportional gain (1/s², angular acceleration per rad of
+/// error).
 const HOLD: f64 = 4.;
+/// Attitude-hold rate-damping gain (1/s) opposing spin relative to the
+/// target's rotation rate.
 const ASSIST: f64 = 4.;
-/// Wing leveler, as a light aircraft's autopilot has: in the
-/// [`AttitudeMode::Hold`] mode with roll let go, a held bank under this (rad, 10°) eases back to wings
-/// level with the horizon, keeping the pitch and heading. Steeper banks are
-/// held as they are.
+/// Maximum bank angle (rad, 10°) eased back to wings-level by the wing leveler
+/// in [`AttitudeMode::Hold`] when roll is released; steeper banks are held.
 const LEVEL_BANK: f64 = 10f64.to_radians();
-/// How fast it rolls level (rad/s, 3°/s) at most, and how long (s) it takes
-/// to take out a bank close to level: the rate eases off to none at level,
-/// so it never snaps or overshoots.
+/// Maximum wing-leveler roll rate (rad/s, 3°/s).
 const LEVEL_RATE: f64 = 3f64.to_radians();
+/// Wing-leveler easing time constant (s): tapers roll rate as
+/// `bank / LEVEL_EASE` near level so it never snaps or overshoots.
 const LEVEL_EASE: f64 = 1.;
-/// With the nose steeper than this above or below the horizon (rad, 75°),
-/// the bank means little (none straight up), and it isn't leveled.
+/// Pitch angle limit (rad, 75°) above or below the horizon beyond which bank
+/// is ill-defined and the wing leveler disengages.
 const LEVEL_PITCH: f64 = 75f64.to_radians();
-/// Slower than this (m/s) the velocity points nowhere much: the
-/// [`AttitudeMode::Prograde`] and [`AttitudeMode::Retrograde`] modes hold
-/// as [`AttitudeMode::Hold`] does.
+/// Minimum speed (m/s) for [`AttitudeMode::Prograde`] and
+/// [`AttitudeMode::Retrograde`]; below this they fall back to
+/// [`AttitudeMode::Hold`].
 const AIM_SPEED: f64 = 1.;
-/// With the velocity steeper than this above or below the horizon (rad,
-/// 85°), "wings level" means little: aiming along it keeps the roll it has.
+/// Flight-path pitch limit (rad, 85°) beyond which velocity-aiming modes stop
+/// leveling the wings and take the shortest rotation to the velocity instead.
 const AIM_VERTICAL: f64 = 85f64.to_radians();
-/// How fast the throttle moves (per second): up while W is held, back to idle
-/// when let go and down while S is held, on auto; either way on hold.
+/// Throttle change rates (1/s) in [`ThrottleMode::Auto`]: `(up with W, decay
+/// toward idle on release, down with S)`.
 const AUTO: (f64, f64, f64) = (0.5, 0.4, 1.5);
+/// Throttle change rate (1/s) in [`ThrottleMode::Hold`] while W or S is held.
 const HOLD_RATE: f64 = 0.5;
-/// How fast the reverse thrust comes and goes (per second).
+/// Reverse-thrust ramp rate (1/s) up when S is held at idle and down on
+/// release.
 const REVERSE_RATE: f64 = 1.0;
-/// Below this speed (m/s) along the nose on the ground, it's stopped: S then
-/// reverses.
+/// Ground speed threshold (m/s) below which an idle shuttle counts as stopped:
+/// refuels below `STOPPED`, and auto-engages parking brakes below
+/// `2 * STOPPED` along the nose.
 const STOPPED: f64 = 0.5;
-/// Friction over weight on the ground: rolling along the nose, gripping
-/// sideways, braking, and sliding on the belly with the gear up.
+/// Rolling friction coefficient along the nose on wheels with brakes off.
 pub const ROLLING: f64 = 0.015;
+/// Lateral wheel friction coefficient (sideways grip) with gear down.
 pub const GRIP: f64 = 0.9;
+/// Braking friction coefficient along the nose on wheels with brakes on.
 pub const BRAKES: f64 = 0.35;
+/// Sliding friction coefficient (both along the nose and sideways) on the
+/// belly with gear up.
 pub const BELLY: f64 = 0.5;
-/// Share of the tanks refilled each second, landed and stopped with the
-/// engines off.
+/// Fraction of [`FUEL_MASS`] refilled per second while landed, stopped, and
+/// with engines off.
 const REFUEL: f64 = 0.05;
 
 /// How W and S work the throttle.
@@ -140,11 +157,12 @@ pub enum ThrottleMode {
   Hold,
 }
 
-/// What attitude hold (T) holds, once the keys are let go. Every mode but
-/// [`Off`](Self::Off) pulls to its target on each axis not steered and stops
-/// the spin, within the authority the surfaces and thrusters have there;
-/// steering an axis overrides it, and letting go resumes. On the ground the
-/// wheels hold it, in every mode alike.
+/// What attitude hold (cycled by H) holds once steering keys are released.
+///
+/// Every mode except [`Off`](Self::Off) pulls unsteered axes toward its target
+/// and damps spin within the available control authority; steering an axis
+/// overrides it and releasing resumes. On the ground, aiming and wing-leveling
+/// disengage and ground damping holds the hull.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AttitudeMode {
   /// Nothing holds it: in the air the nose weathervanes into the airflow, in
@@ -219,23 +237,23 @@ impl AttitudeMode {
   }
 }
 
-/// The pilot's controls for one step, each `-1..=1`.
+/// Pilot control inputs for one step (analog axes in `-1..=1`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Controls {
-  /// W (+1) and S (-1).
+  /// Throttle input: W (`+1`) and S (`-1`).
   pub throttle: f64,
-  /// About the shuttle's right, up and tail: ↓ (nose up) and ↑, A (left) and
-  /// D, ← (bank left) and →.
+  /// Rotational input about body right, up, and tail: ↓ (nose up) / ↑, A
+  /// (left) / D, ← (bank left) / →.
   pub turn: Vector3<f64>,
-  /// Thrusters' push along the shuttle's right (E, and Q left) and up (R,
-  /// and V down), off the ground.
+  /// Airborne RCS translation along body right (E / Q) and up (R / V).
   pub strafe: Vector2<f64>,
-  /// The wheel brakes (C), on the ground.
+  /// Wheel brakes (C), active on the ground.
   pub brake: bool,
 }
 
-/// Which thrusters are firing: turning about each axis (where they, not the
-/// air, do most of it) and pushing sideways or up and down.
+/// Which RCS thrusters fired on the last step: rotational axes where thrusters
+/// (rather than aerodynamic surfaces) supply most of the torque, plus
+/// translational strafe.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rcs {
   pub pitch: bool,
@@ -245,7 +263,8 @@ pub struct Rcs {
 }
 
 impl Rcs {
-  /// What's firing, in words ("Pitch · Roll"), or None.
+  /// Human-readable list of active channels (e.g. `"Pitch · Roll"`), or `None`
+  /// if no thrusters fired.
   pub fn label(&self) -> Option<String> {
     let names = [(self.pitch, "Pitch"), (self.yaw, "Yaw"), (self.roll, "Roll"), (self.strafe, "Strafe")];
     let on: Vec<_> = names.iter().filter(|(on, _)| *on).map(|(_, name)| *name).collect();
@@ -254,8 +273,8 @@ impl Rcs {
 }
 
 impl Controls {
-  /// W/S throttle, A/D yaw, ↑/↓ pitch, ←/→ roll, Q/E and R/V strafe, C
-  /// brakes.
+  /// Reads held flight keys: W/S throttle, ↑/↓ pitch, A/D yaw, ←/→ roll,
+  /// Q/E and R/V strafe, C brakes.
   pub fn from_input(input: &InputState) -> Self {
     let axis = |plus, minus| (input.is_held(plus) as i8 - input.is_held(minus) as i8) as f64;
     Self {
@@ -267,60 +286,69 @@ impl Controls {
   }
 }
 
-/// Where the shuttle is and how it's moving, for a [`Flight::step`].
+/// Shuttle kinematics passed into [`Flight::step`], [`Flight::air`], and
+/// [`Flight::predict`].
 #[derive(Clone, Copy, Debug)]
 pub struct Pose {
+  /// World-space position (m).
   pub position: Vector3<f64>,
+  /// World-space linear velocity (m/s).
   pub velocity: Vector3<f64>,
+  /// World-space orientation (local −Z is nose, +Y is up, +X is right).
   pub attitude: UnitQuaternion<f64>,
-  /// On its wheels (or belly).
+  /// Whether the hull is resting on the ground (wheels or belly).
   pub grounded: bool,
 }
 
-/// What the air does to the shuttle at a [`Pose`].
+/// Aerodynamic forces and flow angles acting on the shuttle at a [`Pose`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Air {
-  /// Force (N), lift, side force and drag together.
+  /// Net aerodynamic force (N) in world space (lift, side force, and drag).
   pub force: Vector3<f64>,
-  /// Pressure from speed (Pa).
+  /// Dynamic pressure `½ ρ v²` (Pa).
   pub pressure: f64,
-  /// Angle of attack and sideslip (rad).
+  /// Angle of attack (rad); positive when the nose is pitched above the
+  /// velocity vector.
   pub attack: f64,
+  /// Sideslip angle (rad); positive when the velocity vector is to the
+  /// shuttle's right.
   pub slip: f64,
 }
 
 /// The shuttle's flight state, decoupled from the player on foot: throttle,
-/// fuel, how it's turning, and its switches.
+/// fuel, angular rates, switches, and last-step telemetry inputs.
 #[derive(Clone, Debug)]
 pub struct Flight {
-  /// Engines, `0..=1` of full thrust.
+  /// Main engine throttle (`0..=1` of full thrust).
   pub throttle: f64,
-  /// Reverse thrust, `0..=1` of [`REVERSE_SHARE`]: backing up on the ground,
-  /// slowing down in flight.
+  /// Reverse thrust fraction (`0..=1` of [`REVERSE_SHARE`] × [`THRUST`]):
+  /// backing up on the ground or slowing down in flight.
   pub reverse: f64,
-  /// Fuel left (kg).
+  /// Fuel remaining (kg, `0..=`[`FUEL_MASS`]).
   pub fuel: f64,
-  /// Turn rates (rad/s) about its right, up and tail: pitch, yaw, roll.
+  /// Body-frame turn rates (rad/s) about right, up, and tail: pitch, yaw, roll.
   pub rates: Vector3<f64>,
-  /// Attitude hold (T): what it holds on any axis not steered, and stops
-  /// turning about. See [`AttitudeMode`]; change it with
-  /// [`Self::set_attitude`].
+  /// Attitude hold mode (cycled by H); change with [`Self::set_attitude`].
   pub attitude: AttitudeMode,
-  /// The attitude held, or aimed for.
+  /// Target world-space attitude currently held or aimed for.
   held: Option<UnitQuaternion<f64>>,
-  /// Whether [`Self::held`] is last step's aim along the velocity
-  /// (prograde or retrograde), whose turning the hold follows.
+  /// Whether [`Self::held`] came from last step's velocity aim (prograde or
+  /// retrograde) so the hold can track its rotation rate.
   aiming: bool,
-  /// Gear down (G): rolls on wheels; up, it slides on its belly.
+  /// Landing gear extended (G): rolls on wheels when `true`, slides on belly
+  /// when `false`.
   pub gear: bool,
-  /// Brakes on: C held on the ground, or stopped there at idle.
+  /// Wheel brakes engaged: `true` when grounded and either C is held or parked
+  /// at idle.
   pub braking: bool,
+  /// Throttle behaviour toggled by T; see [`ThrottleMode`].
   pub mode: ThrottleMode,
-  /// Acceleration felt (m/s²) last step: everything but gravity.
+  /// Non-gravitational acceleration felt (m/s²) in world space last step
+  /// (thrust and air; ground reaction is added afterward by the caller).
   pub felt: Vector3<f64>,
-  /// The air last step.
+  /// Aerodynamic state computed on the last step.
   pub air: Air,
-  /// The thrusters firing last step.
+  /// RCS thrusters that fired on the last step.
   pub rcs: Rcs,
 }
 
@@ -353,9 +381,13 @@ impl Default for Flight {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "SavedFlight")]
 pub struct FlightState {
+  /// Fuel remaining (kg).
   pub fuel: f64,
+  /// Main engine throttle (`0..=1`).
   pub throttle: f64,
+  /// Active attitude-hold mode.
   pub attitude: AttitudeMode,
+  /// Whether landing gear is extended.
   pub gear: bool,
 }
 
@@ -393,22 +425,26 @@ impl From<SavedFlight> for FlightState {
   }
 }
 
-/// Friction over weight on the ground, along the nose and sideways.
+/// Ground friction coefficients (friction over normal force) along and across
+/// the shuttle's nose.
 #[derive(Clone, Copy, Debug)]
 pub struct Grip {
+  /// Unit vector pointing along the shuttle's nose in world space.
   pub nose: Vector3<f64>,
+  /// Friction coefficient along [`Self::nose`] (rolling, braking, or belly).
   pub along: f64,
+  /// Friction coefficient perpendicular to [`Self::nose`].
   pub side: f64,
 }
 
 impl Flight {
-  /// What a saved game keeps of it.
+  /// Returns the subset of flight state persisted in a saved game.
   pub fn state(&self) -> FlightState {
     FlightState { fuel: self.fuel, throttle: self.throttle, attitude: self.attitude, gear: self.gear }
   }
 
-  /// Back as `state` says, not turning, attitude hold holding whatever attitude
-  /// it's in.
+  /// Restores tanks and switches from `state` (clamped to valid ranges),
+  /// preserving [`Self::mode`] and resetting spin and transient state.
   pub fn restore(&mut self, state: &FlightState) {
     *self = Self {
       fuel: state.fuel.clamp(0., FUEL_MASS),
@@ -420,18 +456,18 @@ impl Flight {
     };
   }
 
-  /// Mass (kg) now.
+  /// Current total mass (kg): [`DRY_MASS`] plus [`Self::fuel`].
   pub fn mass(&self) -> f64 {
     DRY_MASS + self.fuel
   }
 
-  /// Share of the tanks left.
+  /// Remaining fuel as a fraction of [`FUEL_MASS`] (`0..=1`).
   pub fn fuel_share(&self) -> f64 {
     self.fuel / FUEL_MASS
   }
 
-  /// The engines' push along the nose (N): reversed is negative. None with
-  /// the tanks dry.
+  /// Net engine force along the nose (N); negative when reversing, `0` when
+  /// out of fuel.
   fn thrust(&self) -> f64 {
     if self.fuel <= 0. {
       return 0.;
@@ -439,8 +475,9 @@ impl Flight {
     THRUST * (self.throttle - REVERSE_SHARE * self.reverse)
   }
 
-  /// Switches (H, G) and the throttle mode (T), on their key presses. H
-  /// cycles the [`AttitudeMode`]s (see [`AttitudeMode::next`]).
+  /// Applies discrete switch presses from `input`: H cycles [`AttitudeMode`],
+  /// G toggles landing gear (cannot be raised while `grounded`), and T toggles
+  /// [`ThrottleMode`].
   pub fn switch(&mut self, input: &InputState, grounded: bool) {
     if input.just_pressed("KeyH") {
       self.set_attitude(self.attitude.next());
@@ -517,10 +554,14 @@ impl Flight {
     Air { force, pressure, attack, slip }
   }
 
-  /// Advances the flight by `dt`: works the throttle, turns the shuttle by
-  /// `controls`, the air and attitude hold, burns fuel, and returns the new
-  /// velocity and attitude. The ground's push and friction come after
-  /// (see [`Grip`]).
+  /// Advances flight state by `dt` (s) and returns the new `(velocity,
+  /// attitude)`.
+  ///
+  /// Updates throttle, reverse thrust, and brakes; integrates angular rates
+  /// from `controls`, aerodynamics, ground damping, and attitude hold; applies
+  /// engine, RCS, aerodynamic, and gravitational accelerations; and burns or
+  /// refills fuel. Ground reaction and friction are applied afterward by the
+  /// caller (see [`Self::grip`]).
   pub fn step(
     &mut self,
     pose: &Pose,
@@ -655,8 +696,9 @@ impl Flight {
     (velocity, attitude)
   }
 
-  /// Friction on the ground over weight: wheels (rolling along the nose,
-  /// gripping sideways, braked by S), or the belly with the gear up.
+  /// Ground friction coefficients for the current gear and brake state at
+  /// `attitude`: rolling or braked (C / parked) along the nose with lateral
+  /// grip on wheels, or belly sliding with the gear up.
   pub fn grip(&self, attitude: UnitQuaternion<f64>) -> Grip {
     let nose = attitude * -Vector3::z();
     match (self.gear, self.braking) {
@@ -666,16 +708,21 @@ impl Flight {
     }
   }
 
-  /// Where the shuttle goes from `pose` holding its throttle for `burn`
-  /// seconds (or until the fuel runs out), then coasting, under gravity and
-  /// the air, the attitude as its [`AttitudeMode`] holds it (taken as
-  /// reached at once): to the horizon, leveling small banks (Hold); fixed
-  /// (Inertial); along or against the velocity, wings level (Prograde,
-  /// Retrograde); or, Off, fixed under power and swung into the airflow
-  /// coasting:
-  /// until it meets the ground (`ground` gives its distance from the centre
-  /// along a direction; `relief` is the highest it gets above sea level), has
-  /// gone once round the planet, or [`Path::LONGEST`] seconds pass.
+  /// Integrates a predicted trajectory from `pose`, holding current throttle
+  /// and reverse for `burn` seconds (or until fuel runs out) and then coasting.
+  ///
+  /// Models gravity, aerodynamics, fuel burn, and the active [`AttitudeMode`]
+  /// (assuming target attitudes are reached immediately): horizon-following
+  /// with wing-leveling ([`AttitudeMode::Hold`]), fixed among the stars
+  /// ([`AttitudeMode::Inertial`]), aligned with or against velocity with wings
+  /// level ([`AttitudeMode::Prograde`] / [`AttitudeMode::Retrograde`]), or
+  /// fixed while thrusting and aligned into the airflow while coasting
+  /// ([`AttitudeMode::Off`]).
+  ///
+  /// Stops on ground impact (`ground` returns terrain/sea radius (m) from the
+  /// planet's centre along a unit direction; `relief` is the highest elevation
+  /// above sea level), after sweeping one full orbit (`2π` rad), or after
+  /// [`Path::LONGEST`] s.
   pub fn predict(
     &self,
     pose: &Pose,
@@ -788,10 +835,12 @@ fn aimed(attitude: UnitQuaternion<f64>, direction: Vector3<f64>, up: Vector3<f64
   turn * attitude
 }
 
-/// The wing leveler's roll rate (rad/s, about the tail, as [`Flight::rates`])
-/// for `attitude` under the local `up`, and `attitude` rolled about its nose
-/// by it over `dt`, never past level. None (and `attitude` as it is) banked
-/// past [`LEVEL_BANK`] or pitched past [`LEVEL_PITCH`].
+/// Computes the wing-leveler roll rate (rad/s, about the tail, as in
+/// [`Flight::rates`]) and rolls `attitude` toward wings-level over `dt` (s)
+/// without overshooting.
+///
+/// Returns `(0.0, attitude)` when banked by at least [`LEVEL_BANK`] or pitched
+/// steeper than [`LEVEL_PITCH`].
 fn level(attitude: UnitQuaternion<f64>, up: Vector3<f64>, dt: f64) -> (f64, UnitQuaternion<f64>) {
   let nose = attitude * -Vector3::z();
   if nose.dot(&up).abs() > LEVEL_PITCH.sin() {
@@ -826,95 +875,119 @@ pub fn lift_coefficient(attack: f64) -> f64 {
   cl * attack.signum()
 }
 
-/// A predicted flight (see [`Flight::predict`]).
+/// Predicted flight trajectory returned by [`Flight::predict`].
 #[derive(Clone, Debug, Default)]
 pub struct Path {
-  /// Points along it (world), and whether the engines are still pushing there.
+  /// Sampled world-space positions (m) and whether engines are firing there.
   pub points: Vec<(Vector3<f64>, bool)>,
-  /// Highest and lowest it gets above sea level (m), when (s from now) and
-  /// where.
+  /// Highest point reached: `(altitude above sea level (m), time from now (s),
+  /// world position)`.
   pub highest: (f64, f64, Vector3<f64>),
+  /// Lowest point reached: `(altitude above sea level (m), time from now (s),
+  /// world position)`.
   pub lowest: (f64, f64, Vector3<f64>),
-  /// Where and when it meets the ground, if it does.
+  /// Ground impact `(world position, time from now (s))`, if the path hits
+  /// terrain.
   pub impact: Option<(Vector3<f64>, f64)>,
-  /// Whether it went once round the planet.
+  /// Whether the path swept one full revolution (`2π` rad) around the planet.
   pub round: bool,
-  /// Whether it leaves for good: it ends neither down nor round, fast enough
-  /// there that the planet's pull can't bring it back.
+  /// Whether the shuttle escapes: ends with neither impact nor full orbit and
+  /// non-negative orbital energy at the final point.
   pub escapes: bool,
 }
 
 impl Path {
-  /// Longest it's followed (s): an hour, once round all but the highest
+  /// Maximum prediction horizon (s): one hour, once round all but the highest
   /// orbits.
   pub const LONGEST: f64 = 3600.;
 
-  /// Whether it went round the planet without coming down: an orbit.
+  /// Whether the path completed a full orbit without impacting the ground.
   pub fn orbits(&self) -> bool {
     self.round && self.impact.is_none()
   }
 }
 
-/// How long (s) the engines are held at the throttle for the powered path.
+/// Duration (s) the engines are held at current throttle for the powered
+/// trajectory preview.
 pub const POWERED_BURN: f64 = 30.;
 
-/// What the flight panel shows: a reading of the shuttle and its flight.
+/// Instrument snapshot displayed by the flight panel.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Telemetry {
-  /// Speed (m/s), over the ground (along the horizon) and climbing.
+  /// Total speed (m/s) relative to the planet.
   pub speed: f64,
+  /// Ground speed (m/s): horizontal speed projected onto sea-level radius.
   pub ground_speed: f64,
+  /// Vertical climb rate (m/s); negative when descending.
   pub climb: f64,
-  /// Speed (m/s) a circular orbit needs at this height.
+  /// Circular orbit speed (m/s) at the current altitude.
   pub orbit_speed: f64,
-  /// Lowest height (m above sea level) an orbit can go round at: above the
-  /// air and the highest ground. Set by the flight watch, which knows them.
+  /// Minimum safe orbit altitude (m above sea level), clearing atmosphere and
+  /// terrain; initialized to `0.0` by [`Self::read`] and set by
+  /// [`crate::game::FlightWatch`].
   pub lowest_orbit: f64,
-  /// Height (m) above sea level and above the ground under it.
+  /// Altitude (m) above sea level.
   pub altitude: f64,
+  /// Height (m) above the ground (or sea) directly underneath.
   pub above_ground: f64,
-  /// Nose above the horizon, bank (right wing down), and heading from north
-  /// (degrees).
+  /// Nose pitch above the local horizon (deg, `-90..=90`).
   pub pitch: f64,
+  /// Roll bank angle (deg, `-180..=180`); positive is right wing down.
   pub bank: f64,
+  /// Compass heading clockwise from north (deg, `0..360`).
   pub heading: f64,
-  /// Angle of attack (degrees), and stalling past [`STALL`].
+  /// Angle of attack (deg); reported as `0.0` below 5 m/s.
   pub attack: f64,
+  /// Whether the wings are stalled (airborne, `|attack| >` [`STALL`], dynamic
+  /// pressure > 50 Pa).
   pub stalled: bool,
-  /// Felt acceleration along the shuttle's up, in the planet's surface
-  /// gravities.
+  /// Felt load factor along body up in units of the planet's surface gravity
+  /// (smoothed by [`crate::game::FlightWatch`]).
   pub g: f64,
+  /// Main engine throttle (`0..=1`).
   pub throttle: f64,
+  /// Reverse thrust fraction (`0..=1` of reverse capacity).
   pub reverse: f64,
-  /// Share of the tanks left, and mass (kg).
+  /// Remaining fuel fraction (`0..=1`).
   pub fuel: f64,
+  /// Current total mass (kg).
   pub mass: f64,
-  /// What attitude hold holds.
+  /// Active [`AttitudeMode`].
   pub attitude: AttitudeMode,
+  /// Whether landing gear is extended.
   pub gear: bool,
+  /// Whether wheel brakes are engaged.
   pub braking: bool,
-  /// On the ground.
+  /// Whether the shuttle is on the ground.
   pub grounded: bool,
+  /// Active [`ThrottleMode`].
   pub mode: ThrottleMode,
-  /// Coasting from here: highest and lowest above sea level (m) and when (s
-  /// from now); when it meets the ground, if it does; whether it's an orbit.
+  /// Coasting apoapsis `(altitude above sea level (m), time from now (s))`, if
+  /// predicted.
   pub highest: Option<(f64, f64)>,
+  /// Coasting periapsis `(altitude above sea level (m), time from now (s))`,
+  /// if predicted and not impacting.
   pub lowest: Option<(f64, f64)>,
+  /// Seconds until coasting ground impact, if the coasting path hits terrain.
   pub impact: Option<f64>,
+  /// Whether the coasting path completes an orbit without impacting.
   pub orbit: bool,
-  /// Fast enough to leave the planet for good.
+  /// Whether current speed is at least local escape speed.
   pub escaping: bool,
-  /// The thrusters firing.
+  /// RCS thrusters firing on the last step.
   pub rcs: Rcs,
-  /// Speed as a share of the escape speed here (1 and over: escaping; a
-  /// circular orbit is about 0.71).
+  /// Current speed divided by local escape speed (`>= 1` escapes; a circular
+  /// orbit is ~0.71).
   pub escape_share: f64,
 }
 
 impl Telemetry {
-  /// Reads `flight` at `pose`, with the planet's north pole toward `north`,
-  /// the ground `ground` (m) from the centre under it and the coasting `path`
-  /// from there, if predicted.
+  /// Reads a telemetry snapshot from `flight` at `pose`.
+  ///
+  /// `north` is the planet's world-space north-pole direction, `ground` is the
+  /// surface radius (m) from the planet's centre directly underneath, and
+  /// `path` is the optional coasting [`Path`] prediction. Leaves
+  /// [`Self::lowest_orbit`] at `0.0` for the caller to populate.
   pub fn read(flight: &Flight, pose: &Pose, gravity: &Gravity, north: Vector3<f64>, ground: f64, path: Option<&Path>) -> Self {
     let r = pose.position - gravity.center;
     let up = r.normalize();
@@ -1314,7 +1387,7 @@ mod tests {
     }
   }
 
-  /// Flies level at 200 m/s, 1.5 km up, banked `bank` (degrees, right wing
+  /// Flies level at 200 m/s, 750 m up, banked `bank` (degrees, right wing
   /// down), with `controls` at each time (s), for `seconds`: the bank, pitch
   /// and heading (degrees, from −Z) at each step.
   fn fly_banked(hold: bool, bank: f64, controls: impl Fn(f64) -> Controls, seconds: f64) -> Vec<(f64, f64, f64)> {

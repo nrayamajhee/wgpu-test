@@ -1,13 +1,13 @@
 //! Where grass grows, scattered into tiles for the renderer to draw (see
-//! [`crate::renderer::Grass`] and the book's *Grass* chapter).
+//! `renderer::grass::Grass`, [`Renderer::put_grass`], and the book's *Grass*
+//! chapter).
 //!
 //! **Layers.** Grass is drawn in four layers by straight-line distance from
 //! the eye alone, not the land's level of detail nor how high the eye is, one
 //! for each size of tile: 8 m tiles to [`LAYER`] (50 m), 16 m ones to 100 m,
 //! 33 m ones to 200 m and 65 m ones to [`REACH`] (500 m). Each is scattered a
-//! quarter as thick as the last, and the renderer draws each its own way (see
-//! [`crate::renderer::Grass`]). Rising a little only moves the grass a little
-//! further off.
+//! quarter as thick as the last, and the renderer draws each its own way.
+//! Rising a little only moves the grass a little further off.
 //!
 //! **Tiles.** The renderer draws every clump within 12.5 m and a share
 //! falling with the square of the distance past it, so where each layer
@@ -39,26 +39,26 @@ use crate::renderer::{pack_clump, Floats, Renderer, GRASS_FLOATS, GRASS_LAYER, G
 pub(super) const DEPTH: u8 = 13;
 /// Depth of the biggest tiles (about 65 m on a side).
 const SHALLOWEST: u8 = 10;
-/// Distance (m) from the eye that the first layer's 8 m tiles reach, each
-/// layer after twice as far with tiles twice as wide; and that any grass is
-/// drawn within: the renderer's.
+/// Distance (m) from the eye reached by the first layer's 8 m tiles; each
+/// subsequent layer doubles both reach and tile width.
 const LAYER: f64 = GRASS_LAYER as f64;
+/// Maximum distance (m) from the eye within which any grass is drawn.
 const REACH: f64 = GRASS_REACH as f64;
 /// Tiles further than the reach by this (m) are dropped, so ones at the edge
 /// don't come and go as the eye moves back and forth.
 const KEEP_MARGIN: f64 = 15.;
 /// How far (m) the eye moves before the tiles around it are worked out again.
 const RESELECT: f64 = 2.;
-/// The lattice the land is sampled on in the smallest tiles: edges cut `2³`
-/// times (about 1 m apart). Bigger tiles cut theirs finer, up to [`MOST_LATTICE`].
-/// Grass between its points sits on flat triangles.
+/// Lattice subdivision level for the smallest tiles: edges cut `2³` times
+/// (~1 m apart). Grass between lattice vertices sits on flat triangles.
 const LATTICE: usize = 3;
+/// Maximum lattice subdivision level used for larger tiles (`2⁵` segments/edge).
 const MOST_LATTICE: usize = 5;
 /// Clumps per m² where grass grows thickest.
 pub(super) const DENSITY: f32 = 44.;
-/// Size (m) of the patches that the grass grows thicker and thinner in, and
-/// of the taller and shorter stands.
+/// Feature size (m) of the density patchiness noise.
 const PATCHES: f64 = 3.;
+/// Feature size (m) of the clump height variation noise.
 const STANDS: f64 = 9.;
 /// Builds made here each frame when there are no workers.
 const INLINE_PER_FRAME: usize = 2;
@@ -69,6 +69,7 @@ pub(super) const KEY_BIT: u64 = 1 << 52;
 /// One tile to scatter: sent to a worker.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct GrassJob {
+  /// Three unit-sphere corner directions of the tile's quadtree triangle (CCW outward).
   corners: [[f32; 3]; 3],
   /// The tile's quadtree key: seeds its randomness.
   key: u64,
@@ -84,9 +85,12 @@ impl GrassJob {
   }
 }
 
-/// A scattered tile: [`GRASS_FLOATS`] floats a clump (position from `origin`,
-/// then its height, color and how open to the sky the ground is, packed).
+/// A scattered tile: [`GRASS_FLOATS`] floats per clump (local XYZ offset from
+/// [`Self::origin`], plus height, linear color, and sky openness packed via
+/// [`pack_clump`]).
 pub(super) struct GrassTile {
+  /// Packed clump instance floats in shuffled order (at most
+  /// `GRASS_TILE_CAPACITY * GRASS_FLOATS` elements).
   pub(super) instances: Floats,
   /// Where the positions are measured from, from the planet's centre.
   pub(super) origin: [f64; 3],
@@ -94,7 +98,8 @@ pub(super) struct GrassTile {
   pub(super) share: f32,
 }
 
-/// Scatters `job`'s tile on `sampler`'s land.
+/// Deterministically scatters `job`'s tile on `sampler`'s land, shuffled for
+/// uniform distance thinning and truncated to [`GRASS_TILE_CAPACITY`] clumps.
 pub(super) fn scatter<S: SurfaceSampler>(job: &GrassJob, sampler: &S) -> GrassTile {
   let corners = job.corners.map(Vector3::from);
   let axes = [Vector3::x(), Vector3::z()];
@@ -208,10 +213,13 @@ impl Rng {
 
 /// A tile wanted around the eye.
 struct Wanted {
+  /// Quadtree key without [`KEY_BIT`].
   key: u64,
+  /// Quadtree depth (`SHALLOWEST..=DEPTH`).
   depth: u8,
+  /// Unit-sphere corner directions of the tile triangle.
   corners: [[f32; 3]; 3],
-  /// Distance (m) from the eye along the ground to its nearest part.
+  /// Approximate straight-line distance (m) from the eye to the tile's nearest point.
   distance: f64,
 }
 

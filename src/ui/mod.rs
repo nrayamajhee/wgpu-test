@@ -1,6 +1,8 @@
 //! DOM user interface built with `fluid`, Tailwind CSS v4, composable
-//! [`components`], and shared reactive stores ([`AppState`], [`LoadingState`],
-//! [`WorldGeneratorState`]).
+//! [`components`], overlays ([`MainMenu`], [`WorldGeneratorUI`],
+//! [`FlightPanel`], [`PerfOverlay`], [`ConfirmDialog`], [`SpawnPrompt`],
+//! [`LoadingScreen`], [`FpsCounter`]), and shared reactive stores
+//! ([`AppState`], [`LoadingState`], [`WorldGeneratorState`], [`GameSaves`]).
 
 mod app_state;
 mod attitude_indicator;

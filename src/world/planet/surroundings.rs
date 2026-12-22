@@ -23,10 +23,11 @@ pub(super) trait Land {
 /// What a place sees of the land around it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct View {
-  /// Share of its sky that's hidden behind land: 0 on a peak or a plain, and on
-  /// an even slope, which hides nothing from itself.
+  /// Share of the sky hemisphere (`0..=1`) hidden behind surrounding land: `0`
+  /// on a peak, plain, or even slope.
   pub hidden: f32,
-  /// Mean color of the land it sees, mostly of what stands highest.
+  /// Mean linear RGB color of the surrounding land, weighted toward what stands
+  /// highest.
   pub color: [f32; 3],
 }
 
@@ -43,13 +44,18 @@ pub(super) struct View {
 /// [`OpenSea`](super::OpenSea)'s, each with half the cells of the one before.
 #[derive(Default)]
 pub(super) struct Surroundings {
+  /// Cached terrain lies, colors, and horizon views across grid levels.
   kept: RefCell<Kept>,
 }
 
+/// Cached terrain samples and views keyed by [`GridPoint::key`].
 #[derive(Default)]
 struct Kept {
+  /// Cached `(radius, ridge)` pairs clamped at sea level.
   lies: Grid<(f32, f32)>,
+  /// Cached linear RGB ground colors.
   colors: Grid<[f32; 3]>,
+  /// Cached horizon occlusion and surrounding color views.
   views: Grid<View>,
 }
 
@@ -76,11 +82,14 @@ impl Hasher for KeyHasher {
 /// A point of the grid with `2^level` cells along each edge of the cube.
 #[derive(Clone, Copy)]
 struct GridPoint {
+  /// Grid resolution exponent (`2^level` cells per cube face edge).
   level: u32,
+  /// Cube-surface grid coordinates in `0..=2^level`.
   at: [u32; 3],
 }
 
 impl GridPoint {
+  /// Packs `(level, x, y, z)` into a 64-bit lookup key (16 bits per coordinate).
   fn key(self) -> u64 {
     self.at.iter().fold(self.level as u64, |key, &i| key << 16 | i as u64)
   }
@@ -118,24 +127,24 @@ impl GridPoint {
 impl Surroundings {
   /// Directions each point looks in.
   const WAYS: usize = 8;
-  /// The finest grid, of 12 m cells, and the coarsest, of 6.3 km.
+  /// Coarsest and finest grid levels: `(4, 13)` (cells about 6.3 km down to 12 m).
   const LEVELS: (u32, u32) = (4, 13);
-  /// Cells of a patch's grid per triangle of the patch, in length.
+  /// Target grid cell width as a multiple of mesh vertex spacing.
   const CELL: f32 = 3.;
-  /// How far out to look on each grid (cells).
+  /// How far out to look on each grid level (in cells).
   const REACH: f32 = 2.;
   /// Share of the land's color that comes from all around, the rest being what
   /// hides the sky.
   const PLAIN: f32 = 0.05;
-  /// Most heights to keep.
+  /// Maximum cached `lies` entries before clearing the entire cache.
   const MOST: usize = 300_000;
 
-  /// Size (radians) of the cells of grid `level`.
+  /// Size (rad) of the cells of grid `level`.
   fn cell(level: u32) -> f32 {
     FRAC_PI_2 / (1u32 << level) as f32
   }
 
-  /// What `dir` sees of `land`, for a mesh with `spacing` (radians) between its
+  /// What `dir` sees of `land`, for a mesh with `spacing` (rad) between its
   /// vertices.
   pub fn at(&self, land: &impl Land, dir: Vector3<f32>, spacing: f32) -> View {
     let finest = (FRAC_PI_2 / (Self::CELL * spacing).max(1e-6)).log2().floor() as i64;
@@ -152,6 +161,9 @@ impl Surroundings {
     seen
   }
 
+  /// Computes and caches the horizon occlusion and surrounding color at `point`
+  /// by stepping outward across progressively coarser grids in [`Self::WAYS`]
+  /// directions. Clears the cache once `lies` exceeds [`Self::MOST`].
   fn view(&self, land: &impl Land, point: GridPoint) -> View {
     if let Some(view) = self.kept.borrow().views.get(&point.key()) {
       return *view;
@@ -212,6 +224,8 @@ impl Surroundings {
     across(t1).cross(&across(t2)).normalize()
   }
 
+  /// Cached [`Land::lie`] at `point`, clamping radii below sea level to
+  /// [`Planet::RADIUS`].
   fn lie(&self, land: &impl Land, point: GridPoint) -> (f32, f32) {
     let key = point.key();
     if let Some(lie) = self.kept.borrow().lies.get(&key) {
@@ -224,6 +238,7 @@ impl Surroundings {
     lie
   }
 
+  /// Cached [`Land::color`] at `point`, shaded with its grid-level slope.
   fn color(&self, land: &impl Land, point: GridPoint) -> [f32; 3] {
     let key = point.key();
     if let Some(color) = self.kept.borrow().colors.get(&key) {
@@ -305,7 +320,6 @@ mod tests {
       let (start, across) = (start.normalize(), Vector3::new(0.3, -0.8, 0.5));
       let mut last: Option<View> = None;
       for i in 0..20_000 {
-        // Every 25 cm.
         let dir = (start + across * (i as f32 * 4e-5)).normalize();
         let view = around.at(&land, dir, FINE);
         assert!((0. ..=1.).contains(&view.hidden) && view.color.iter().all(|c| (0. ..=1.).contains(c)), "{view:?}");

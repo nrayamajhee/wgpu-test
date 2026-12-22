@@ -14,7 +14,7 @@ use fluid_macro::html;
 use gloo_utils::{body, document, window};
 use web_sys::{Element, Event};
 
-/// Inline SVG icon markup (24×24 stroke icons drawn in `currentColor`).
+/// Inline SVG icon markup (24×24 icons drawn in `currentColor`).
 pub mod icons {
   /// Folder-open icon used for **Load**.
   pub const LOAD: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M3 7.5V6a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v1.5"/><path d="M3 9.5h18l-2 8.5a2 2 0 0 1-2 1.5H6a2 2 0 0 1-2-1.5z"/></svg>"#;
@@ -24,26 +24,27 @@ pub mod icons {
   pub const FULLSCREEN: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>"#;
   /// Inward-corners icon used to exit fullscreen.
   pub const EXIT_FULLSCREEN: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"/></svg>"#;
-  /// Cross icon used to cancel.
-  /// A die: rolls a random value.
+  /// Die icon used to roll a random seed.
   pub const DICE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="9" cy="9" r="0.6" fill="currentColor"/><circle cx="15" cy="15" r="0.6" fill="currentColor"/><circle cx="15" cy="9" r="0.6" fill="currentColor"/><circle cx="9" cy="15" r="0.6" fill="currentColor"/><circle cx="12" cy="12" r="0.6" fill="currentColor"/></svg>"#;
-  /// A triangle mesh: wireframe view off (outline only).
+  /// Triangle-mesh outline icon for wireframe view off.
   pub const WIREFRAME: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M12 3.5L21 19.5H3z"/><path d="M7.5 11.5h9M12 19.5L7.5 11.5M12 19.5l4.5-8"/></svg>"#;
-  /// A ball on the ground: ambient occlusion view off.
+  /// Ball-on-ground outline icon for ambient occlusion view off.
   pub const OCCLUSION: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" class="h-4 w-4" aria-hidden="true"><circle cx="12" cy="10.5" r="7"/><path d="M3 20.5h18"/></svg>"#;
-  /// The same ball, shaded toward the ground: ambient occlusion view on.
-  /// Grass level of detail view: three blades, off and filled.
+  /// Three grass blades (outline) for grass level-of-detail view off.
   pub const GRASS_LOD: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M6 20.5c0-6 -1.5-9 -3-12c3 2 4.5 6 5 12M12 20.5c0-7 0-11 0-16c1.5 4 1.5 10 1 16M18 20.5c0-6 1.5-9 3-12c-3 2-4.5 6-5 12"/><path d="M3 20.5h18"/></svg>"#;
+  /// Three grass blades (filled) for grass level-of-detail view on.
   pub const GRASS_LOD_ON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M6 20.5c0-6 -1.5-9 -3-12c3 2 4.5 6 5 12z" fill="currentColor" fill-opacity="0.6"/><path d="M12 20.5c0-7 0-11 0-16c1.5 4 1.5 10 1 16z" fill="currentColor" fill-opacity="0.6"/><path d="M18 20.5c0-6 1.5-9 3-12c-3 2-4.5 6-5 12z" fill="currentColor" fill-opacity="0.6"/><path d="M3 20.5h18"/></svg>"#;
+  /// Ball shaded toward the ground for ambient occlusion view on.
   pub const OCCLUSION_ON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" class="h-4 w-4" aria-hidden="true"><circle cx="12" cy="10.5" r="7"/><path d="M5 10.5a7 7 0 0 0 14 0z" fill="currentColor" fill-opacity="0.6" stroke="none"/><path d="M3 20.5h18"/></svg>"#;
-  /// The same mesh, filled: wireframe view on.
+  /// Filled triangle-mesh icon for wireframe view on.
   pub const WIREFRAME_ON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M12 3.5L21 19.5H3z" fill="currentColor" fill-opacity="0.35"/><path d="M7.5 11.5h9M12 19.5L7.5 11.5M12 19.5l4.5-8"/></svg>"#;
-  /// Downward chevron (an open accordion; turned to point right when closed).
+  /// Downward chevron (open accordion; rotated `-90°` to point right when closed).
   pub const CHEVRON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>"#;
-  /// A floppy disk: save.
+  /// Floppy-disk icon used for **Save**.
   pub const SAVE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M5 4h11l4 4v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z"/><path d="M8 4v5h7V4"/><path d="M8 20v-6h8v6"/></svg>"#;
-  /// Three dots, one above the other: more actions.
+  /// Vertical three-dot icon used for a **More** action menu.
   pub const MORE: &str = r#"<svg viewBox="0 0 24 24" fill="currentColor" stroke="none" class="h-4 w-4" aria-hidden="true"><circle cx="12" cy="5.5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="18.5" r="1.8"/></svg>"#;
+  /// Cross icon used to cancel.
   pub const CANCEL: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>"#;
 }
 
@@ -151,14 +152,14 @@ pub fn icon_button(icon: &str, label: &str, on_click: impl FnMut(Event) + 'stati
   el
 }
 
-/// How a [`compact_button`] is lit.
+/// Visual tone of a [`compact_button`] or [`compact_toggle`] segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tone {
-  /// Unlit: a switch that's off.
+  /// Unlit (or dimly lit when selected in a [`compact_toggle`]): a switch or mode that is off.
   Off,
-  /// Lit blue: a switch that's on.
+  /// Lit blue: an active switch or mode.
   On,
-  /// Lit red: a warning.
+  /// Lit red: a warning state.
   Warn,
 }
 
@@ -428,12 +429,15 @@ pub fn toggle<T: Copy + PartialEq + 'static>(
   toggle_group(aria_label, segments)
 }
 
-/// A switch for one of [`toggle_buttons`]: labelled `off_label`, or
-/// `on_label` and pressed while `is_on()`.
+/// One switch in a [`toggle_buttons`] group.
 pub struct ToggleButton {
+  /// Label displayed while `is_on` returns `false`.
   pub off_label: &'static str,
+  /// Label displayed (and pressed state applied) while `is_on` returns `true`.
   pub on_label: &'static str,
+  /// Reactive predicate controlling active state and visible label.
   pub is_on: Rc<dyn Fn() -> bool>,
+  /// Click handler invoked when the button is activated.
   pub on_click: Box<dyn FnMut(Event)>,
 }
 
@@ -582,11 +586,13 @@ mod tests {
   }
 }
 
-/// One action in a [`more_menu`].
+/// One action entry in a [`more_menu`] popover.
 pub struct MenuItem {
+  /// Display label for the menu item.
   pub label: &'static str,
-  /// Shown in red: it destroys something.
+  /// Styled in red to indicate a destructive action.
   pub danger: bool,
+  /// Callback invoked after the popover closes when this item is clicked.
   pub action: Box<dyn Fn()>,
 }
 
@@ -611,12 +617,12 @@ fn menu_place([left, top, width, height]: [f64; 4], size: (f64, f64), window: (f
 }
 
 /// A **⋮** icon button labelled `label` that opens a popover of `items` under
-/// it. Choosing an item closes the popover, then runs its action. A click or
-/// tap anywhere else, `Escape`, scrolling or resizing closes it too. One
-/// popover is open at a time.
+/// it. Choosing an item closes the popover, then runs its action. Clicking
+/// outside, pressing `Escape`, scrolling, resizing, or blurring the window
+/// closes it too. At most one popover is open at a time.
 ///
-/// The popover is built here, with the button, and goes on `document.body` only
-/// while open (fixed, so scrolling panels and frosted ancestors never clip it).
+/// The popover is built with the button and appended to `document.body` only
+/// while open (fixed positioning avoids clipping by scrolling or frosted ancestors).
 pub fn more_menu(label: &str, items: Vec<MenuItem>) -> Element {
   let entries: Vec<Element> = items
     .into_iter()

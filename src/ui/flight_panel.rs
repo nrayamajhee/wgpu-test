@@ -1,5 +1,5 @@
-//! The shuttle's instruments, bottom centre while piloting it. See
-//! [`FlightPanel`].
+//! Shuttle flight instruments HUD shown in the bottom corners while piloting.
+//! See [`FlightPanel`].
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -26,18 +26,19 @@ const CARD: &str = "flex select-none gap-3 whitespace-nowrap rounded-[10px] bg-b
 
 /// Instruments for the shuttle, shown while piloting it, in two cards in the
 /// bottom corners, the middle left clear for the shuttle. On the left, flying
-/// it: the throttle gauge; the [`attitude_indicator`] (pitch and bank);
+/// it: the throttle gauge; the [`attitude_indicator()`] (pitch and bank);
 /// speed, altitude and what an orbit takes here; on top the attitude hold
-/// mode ([`AttitudeMode`], a [`compact_toggle`] a click picks from too); and
-/// along the bottom the [`compact_button`]s (the throttle mode, Auto or
-/// Hold, which a click switches too; the predicted path's lines, P; the
-/// gear; the brakes). On the
-/// right, as tall, its path, attitude (angle of attack and the thrusters
-/// firing) and status (mass, G, and a stall, in red), the [`heading_indicator`], and the fuel
-/// gauge: the left card mirrored. While the path is drawn, a key to its lines
-/// and markers sits at the bottom centre, between the cards.
+/// mode ([`AttitudeMode`], a [`compact_toggle`] cycled with `H` or by click);
+/// and along the bottom the [`compact_button`]s (throttle mode Auto/Hold, `T`,
+/// clickable; predicted path lines, `L`, clickable; landing gear, `G`;
+/// brakes, `C`). On the right, as tall: predicted path, attitude (angle of
+/// attack and firing RCS thrusters), status (mass, G, and stall in red), the
+/// [`heading_indicator()`], and the fuel gauge. While the path is drawn, a key
+/// to its lines and markers sits at the bottom centre between the cards.
 pub struct FlightPanel {
+  /// Root container element mounted to the DOM.
   root: Element,
+  /// Latest shuttle telemetry, or `None` while not piloting.
   reading: Reading,
   /// The throttle mode button asked for this mode.
   asked_mode: Rc<Cell<Option<ThrottleMode>>>,
@@ -57,9 +58,9 @@ pub struct FlightPanel {
 /// How long (ms) the stall guide shows once a stall starts.
 const GUIDE_MS: u32 = 2000;
 
-/// Share of the escape speed from which the escape note warns (it goes again
-/// under [`NEAR_ESCAPE_OFF`], so it doesn't flicker on the edge).
+/// Share of escape speed at or above which the "Near escape" notice turns on.
 const NEAR_ESCAPE: f64 = 0.9;
+/// Hysteresis threshold below which the "Near escape" notice turns back off.
 const NEAR_ESCAPE_OFF: f64 = 0.88;
 
 /// The escape note: none, near escape speed, or past it.
@@ -123,10 +124,10 @@ fn row(name: &str, value: Element) -> Element {
   }
 }
 
-/// The predicted path's colors as the screen shows them (sRGB): the linear
-/// colors `FlightWatch` draws (`src/game/flight_watch.rs`) encoded for the
-/// sRGB canvas. The coasting line (engines cut), the powered one, and the
-/// highest, lowest, impact and escape markers.
+/// Predicted path colors encoded for the sRGB canvas, matching the linear
+/// colors drawn by [`FlightWatch`](crate::game::FlightWatch)
+/// (`src/game/flight_watch.rs`): coasting and powered lines, plus highest,
+/// lowest, impact, and escape markers.
 const PATH_COLORS: [(&str, &str, bool); 6] = [
   ("Coasting", "#a0e7ff", false),
   ("Powered", "#ffc46c", false),
@@ -460,7 +461,7 @@ impl FlightPanel {
               { key_chip("↓") }
             }
             // Near escape speed or past it, while it lasts, with the key that
-            // picks Retro (T), which brings it back.
+            // picks Retro (H), which brings it back.
             p
               role="status"
               aria-label="Near escape speed: pick Retro with H and burn to stay in orbit"
@@ -560,11 +561,13 @@ impl FlightPanel {
     self.path.value()
   }
 
-  /// Draws the predicted path's lines, or stops (P).
+  /// Toggles whether the predicted path's lines are drawn (`L`).
   pub fn toggle_path(&self) {
     Self::set_path(&self.path, !self.path.value());
   }
 
+  /// Updates the predicted-path visibility signal and persists it in
+  /// `localStorage`.
   fn set_path(path: &Signal<bool>, on: bool) {
     path.set(on);
     #[cfg(target_arch = "wasm32")]

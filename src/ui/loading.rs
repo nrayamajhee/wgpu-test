@@ -1,4 +1,5 @@
-//! Startup loading store ([`LoadingState`]) and overlay ([`LoadingScreen`]).
+//! Loading status store ([`LoadingState`]), backdrop ([`Backdrop`]), and
+//! full-viewport overlay ([`LoadingScreen`]).
 
 use std::rc::Rc;
 
@@ -10,13 +11,14 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::Element;
 
-/// Reactive loading store shared between startup code and [`LoadingScreen`].
+/// Reactive loading store shared between async loading flows (startup, world
+/// launch, saved-game load) and [`LoadingScreen`].
 ///
-/// Holds `Some(message)` while startup is in progress and `None` once loading
+/// Holds `Some(message)` while loading is in progress and `None` once loading
 /// finishes. Updating the status notifies any reactive `fluid` effects
 /// subscribed to [`LoadingState::is_loading`] or [`LoadingState::message`].
 pub struct LoadingState {
-  /// Current loading step label, or `None` once startup has completed.
+  /// Current loading step label, or `None` once loading has completed.
   status: Rc<Signal<Option<String>>>,
   /// What covers the scene behind the status text.
   backdrop: Rc<Signal<Backdrop>>,
@@ -25,10 +27,10 @@ pub struct LoadingState {
 /// What [`LoadingScreen`] shows behind its status text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backdrop {
-  /// Solid black (startup, before the skybox has loaded).
+  /// Solid black (startup, before the skybox has loaded); blocks pointer events.
   Black,
-  /// Nothing: the status text shows over the scene (as it builds, or while
-  /// launching a world).
+  /// Transparent (`pointer-events-none`): the status text shows over the live
+  /// scene while it builds or while launching a world.
   Clear,
 }
 

@@ -16,16 +16,22 @@ use crate::renderer::Renderer;
 /// Vertices per workgroup; must match `skin.wgsl`.
 const WORKGROUP: u32 = 64;
 
-/// A skinned mesh's joints on the GPU. A compute pass (`skin.wgsl`) writes the
-/// posed vertices into the mesh's vertex buffer before anything draws it.
+/// A skinned mesh's joints on the GPU.
+///
+/// A compute pass (`skin.wgsl`) transforms rest-pose positions, normals, and
+/// tangents into the mesh's vertex buffer before any render pass draws it.
 pub struct Skin {
+  /// Bone indices into the rig's pose slice, one per joint.
   joints: Vec<usize>,
+  /// Mesh-to-bone inverse bind matrix per joint (same order as `joints`).
   inverse_bind: Vec<Matrix4<f32>>,
-  /// A matrix per joint.
+  /// Storage buffer holding one `mat4x4<f32>` (`bone * inverse_bind`) per joint.
   buffer: GpuBuffer,
+  /// Bind group wiring joints, vertex influences, source vertices, and target buffer.
   bind_group: GpuBindGroup,
+  /// Compute workgroups needed to cover every vertex.
   workgroups: u32,
-  /// Joint matrices set since the last frame, not uploaded yet.
+  /// Flattened joint matrices queued by [`Self::set_pose`], not yet uploaded.
   pending: RefCell<Option<Vec<f32>>>,
 }
 
@@ -40,8 +46,9 @@ impl Skin {
     device.create_compute_pipeline(&descriptor)
   }
 
-  /// Poses the interleaved vertices `source` into `target`, a mesh's vertex
-  /// buffer of the same size.
+  /// Creates skinning state posing interleaved PBR vertices `source` into
+  /// `target`, a `STORAGE` vertex buffer of the same size already holding
+  /// `source` (attributes past tangent xyz are left untouched by `skin.wgsl`).
   pub fn new(renderer: &Renderer, binding: Binding, source: &[f32], target: &GpuBuffer) -> Self {
     let buffer = renderer.device().create_buffer(&GpuBufferDescriptor::new(
       (binding.joints.len() * 64) as f64,
@@ -92,8 +99,8 @@ impl Skin {
     self.pending.borrow().is_some()
   }
 
-  /// Uploads the new pose and computes its vertices in `pass` (with
-  /// [`Self::pipeline`] set).
+  /// Uploads the pending pose and dispatches vertex skinning into `pass` (with
+  /// [`Self::pipeline`] bound); no-op if no new pose is pending.
   pub fn dispatch(&self, queue: &GpuQueue, pass: &GpuComputePassEncoder) {
     if let Some(matrices) = self.pending.borrow_mut().take() {
       queue.write_buffer_with_u32_and_u8_array(&self.buffer, 0, as_bytes(&matrices));

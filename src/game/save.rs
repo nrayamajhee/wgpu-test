@@ -12,18 +12,20 @@ use crate::game::{Player, Shuttle};
 use crate::scene::Scene;
 use crate::world::PlanetParams;
 
-/// Where a body is (from the planet's centre, in the world's frame), how it's
-/// moving, and how it's turned.
+/// Pose and linear velocity of a rigid body relative to the planet's centre.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BodyState {
+  /// Offset from the planet's centre in the world frame (m).
   pub position: [f64; 3],
+  /// Linear velocity in the world frame (m/s).
   pub velocity: [f64; 3],
-  /// Quaternion `[i, j, k, w]`.
+  /// World-space orientation as a quaternion `[i, j, k, w]`.
   pub rotation: [f64; 4],
 }
 
 impl BodyState {
-  /// Node `node`'s body in `scene`, its position from `center`.
+  /// Captures `node`'s rigid-body state in `scene`, with position relative to
+  /// `center` (m). Returns `None` if `node` has no rigid body.
   fn of(scene: &Scene, node: &str, center: Vector3<f64>) -> Option<Self> {
     let body = scene.get_body(node)?;
     let q = body.rotation().into_inner().coords;
@@ -34,8 +36,9 @@ impl BodyState {
     })
   }
 
-  /// Puts node `node`'s body in `scene` here, at rest relative to `center`
-  /// plus this velocity.
+  /// Writes this pose and linear velocity to `node`'s rigid body in `scene`,
+  /// offsetting position from `center` (m), and wakes it. No-op if `node` has
+  /// no rigid body.
   fn apply(&self, scene: &mut Scene, node: &str, center: Vector3<f64>) {
     let Some(body) = scene.get_body_mut(node) else { return };
     body.set_translation(center + Vector3::from(self.position), true);
@@ -43,35 +46,40 @@ impl BodyState {
     body.set_rotation(self.attitude(), true);
   }
 
-  /// How it's turned.
+  /// Returns [`Self::rotation`] normalized as a [`UnitQuaternion`].
   pub fn attitude(&self) -> UnitQuaternion<f64> {
     let [i, j, k, w] = self.rotation;
     UnitQuaternion::new_normalize(Quaternion::new(w, i, j, k))
   }
 }
 
-/// A saved game.
+/// Snapshot of a game in progress.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GameSave {
-  /// The world's name when it was saved, and its settings.
+  /// Name of the world when saved.
   pub world: String,
+  /// Snapshot of the world's [`PlanetParams`] when saved.
   pub planet: PlanetParams,
-  /// When it was saved (ms since 1970).
+  /// Save timestamp in milliseconds since the Unix epoch (1970-01-01 UTC).
   pub saved_at: f64,
-  /// The planet's turn (quaternion `[i, j, k, w]`): the world is turned so the
-  /// spawn point is on top ([`crate::spawn::set_down`]).
+  /// Planet orientation as a quaternion `[i, j, k, w]`; `spawn::set_down`
+  /// rotates the world so the landing spot sits at `+Y`.
   pub planet_rotation: [f64; 4],
-  /// Aboard the shuttle; else on foot at [`Self::player`].
+  /// `true` if aboard the shuttle; `false` if on foot at [`Self::player`].
   pub in_shuttle: bool,
+  /// On-foot player body state (`None` while [`Self::in_shuttle`] is `true`).
   pub player: Option<BodyState>,
+  /// Shuttle body state.
   pub shuttle: BodyState,
+  /// Shuttle fuel, throttle, attitude mode, and landing gear state.
   pub flight: FlightState,
 }
 
 impl GameSave {
-  /// The game as it is now: `player` and the shuttle in `scene`, on the world
-  /// `world` with settings `planet`, turned by `planet_rotation` about
-  /// `center`. `None` without a shuttle.
+  /// Captures the current game state for `player` and the shuttle in `scene`
+  /// on `world` (`planet`, oriented by `planet_rotation` about `center`),
+  /// stamped with `saved_at` (ms since Unix epoch). Returns `None` if the
+  /// shuttle body is missing from `scene`.
   pub fn capture(
     scene: &Scene,
     player: &Player,
@@ -94,14 +102,15 @@ impl GameSave {
     })
   }
 
-  /// The planet's turn.
+  /// Returns [`Self::planet_rotation`] normalized as a [`UnitQuaternion`].
   pub fn planet_turn(&self) -> UnitQuaternion<f64> {
     BodyState { position: [0.; 3], velocity: [0.; 3], rotation: self.planet_rotation }.attitude()
   }
 
-  /// Puts the shuttle and `player` in `scene` back as saved, about the planet's
-  /// `center`, the planet already turned ([`Self::planet_turn`]): aboard, or on
-  /// foot where they were.
+  /// Restores the shuttle, flight state, boarding state, and (if on foot)
+  /// `player` pose and facing in `scene` relative to `center`, then syncs
+  /// scene transforms. Expects the planet to already be rotated to
+  /// [`Self::planet_turn`].
   pub fn restore(&self, scene: &mut Scene, player: &mut Player, center: Vector3<f64>) {
     self.shuttle.apply(scene, Shuttle::NODE, center);
     player.flight_mut().restore(&self.flight);

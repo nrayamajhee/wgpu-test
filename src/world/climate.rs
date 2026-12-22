@@ -40,20 +40,20 @@ pub struct ClimateParams {
   pub sea_freezes: f32,
 
   // --- Rain and snow (mm of water per year) ---
-  /// Rain at the equator.
+  /// Rain at the equator (mm/yr).
   pub equator_rain: f32,
   /// Latitude (degrees) where the desert belts are driest.
   pub desert_latitude: f32,
-  /// Rain in the middle of the desert belts.
+  /// Rain in the middle of the desert belts (mm/yr).
   pub desert_rain: f32,
-  /// Degrees past the desert belts where the rain is back.
+  /// Degrees past [`Self::desert_latitude`] where the rain is back.
   pub recovery: f32,
-  /// Rain beyond them, before the cold takes its share.
+  /// Rain beyond the desert belts, before the cold takes its share (mm/yr).
   pub temperate_rain: f32,
-  /// How much wetter or drier than usual for its latitude a place may be.
+  /// How much wetter or drier than usual for its latitude a place may be (mm/yr).
   pub rain_variation: f32,
 
-  /// Shape of the variation: how large the warm and cold, wet and dry regions are.
+  /// Shape of the variation: how large the warm/cold and wet/dry regions are.
   pub variation: NoiseParams,
 }
 
@@ -73,7 +73,6 @@ impl Default for ClimateParams {
       temperate_rain: 1_000.,
       rain_variation: 600.,
 
-      // Regions from 3 km down to 400 m: a continent has several.
       variation: NoiseParams { seed: 500, size: 48., details: 4, persistence: 0.5, lacunarity: 2. },
     }
   }
@@ -106,29 +105,40 @@ pub struct UsualClouds {
 pub struct Climate {
   /// The line from pole to pole: the one the sun turns about.
   axis: Unit<Vector3<f32>>,
-  /// Temperature at the equator, and how much colder the poles are (°C).
+  /// Usual sea-level temperature at the equator (°C).
   equator: f32,
+  /// How much colder the poles are than the equator at sea level (°C).
   pole_cooling: f32,
-  /// °C lost per metre up.
+  /// Lapse rate: °C lost per metre of altitude.
   lapse: f32,
+  /// Regional temperature variation amplitude (°C).
   temperature_variation: f32,
+  /// Yearly mean air temperature below which the sea stays frozen (°C).
   sea_freezes: f32,
+  /// Usual precipitation at the equator (mm/yr).
   equator_rain: f32,
-  /// Radians, as [`Self::recovery`].
+  /// Latitude of the driest desert belt (rad).
   desert_latitude: f32,
+  /// Usual precipitation at [`Self::desert_latitude`] (mm/yr).
   desert_rain: f32,
+  /// Angular distance past [`Self::desert_latitude`] over which rain recovers (rad).
   recovery: f32,
+  /// Usual temperate-band precipitation before cold-air reduction (mm/yr).
   temperate_rain: f32,
+  /// Regional precipitation variation amplitude (mm/yr).
   rain_variation: f32,
+  /// Regional temperature noise field.
   warmth: SimplexFbm,
+  /// Regional precipitation noise field (offset seed from [`Self::warmth`]).
   wetness: SimplexFbm,
 }
 
 impl Climate {
-  /// Earth's mean temperature at sea level (°C), and how much colder its poles
-  /// are than its equator there.
+  /// Earth's mean sea-level temperature (°C).
   const EARTH_MEAN: f32 = 15.;
+  /// Earth's equator-to-pole sea-level temperature drop (°C).
   const EARTH_POLE_COOLING: f32 = 50.;
+  /// Earth's axial tilt (degrees).
   const EARTH_TILT: f32 = 23.4;
   /// 0 °C in kelvins.
   const KELVIN: f32 = 273.15;
@@ -136,17 +146,18 @@ impl Climate {
   const COLD_RAIN: f32 = 0.2;
   /// Over which temperatures (°C) the rain gets back from that to all of it.
   const COLD: (f32, f32) = (-15., 10.);
-  /// See [`Self::sea_frost`] (°C).
+  /// Margin (°C) around freezing within which [`Self::sea_frost`] always
+  /// evaluates regional temperature noise.
   pub const NEAR_FREEZING: f32 = 7.5;
   /// Humidity (rain over rain and evaporation) at which clouds begin, and at
   /// which they're as usual as they get.
   const HUMIDITY: (f32, f32) = (0.08, 0.7);
   /// Most of the time a place is clouded over: Earth's cloudiest are near 80 %.
   const MOST_COVER: f32 = 0.8;
-  /// The polar highs: from this latitude (radians, 65°) to the pole, air sinks
-  /// and dries, as over the desert belts, until the clouds are this much less
-  /// usual. Cold air counts as humid (it can't evaporate much), so without
-  /// this the poles would be about as cloudy as anywhere.
+  /// The polar highs: from this latitude (rad, 65°) to the pole, air sinks and
+  /// dries, as over the desert belts, until the clouds are this much less usual.
+  /// Cold air counts as humid (it can't evaporate much), so without this the
+  /// poles would be about as cloudy as anywhere.
   const POLAR_HIGH: (f32, f32) = (1.134, 0.6);
   /// Temperatures (°C) over which towers take over from flat layers.
   const TOWERS: (f32, f32) = (12., 26.);
@@ -155,20 +166,20 @@ impl Climate {
   pub const MILD: f32 = 15.;
   /// Share more water air holds per °C warmer (Clausius–Clapeyron).
   const WATER_PER_DEGREE: f32 = 0.07;
-  /// Least and most water in a cloud, against one at [`Self::MILD`]: cold clouds
-  /// still show, and tropical towers don't go black.
+  /// Least water in a cloud, relative to [`Self::MILD`], so cold clouds still show.
   const LEAST_WATER: f32 = 0.1;
+  /// Most water in a cloud, relative to [`Self::MILD`], so tropical towers don't go black.
   pub const MOST_WATER: f32 = 1.25;
   /// The noise is about ±0.2 as a rule; this makes it about ±1.
   const NOISE_GAIN: f32 = 5.;
 
   /// The climate of a planet whose highest peak is `highest` metres.
   ///
-  /// Real air loses 6.5 °C per km, which the hills here would never notice, at a
-  /// hundred metres tall. So the loss is set by its result instead: the top of
-  /// this world is [`ClimateParams::peak_cooling`] colder than the sea, however
-  /// tall the peaks are. For the top of Everest that's 57 °C (8.8 km × 6.5 °C). The
-  /// default is less, as more of the land here is high up.
+  /// Real air loses 6.5 °C per km, which the hills here would barely notice at a
+  /// few hundred metres tall. So the lapse rate is set by its result instead:
+  /// the top of this world is [`ClimateParams::peak_cooling`] colder than the
+  /// sea, however tall the peaks are. For the top of Everest that's 57 °C
+  /// (8.8 km × 6.5 °C). The default is less, as more of the land here is high up.
   pub fn new(p: &ClimateParams, highest: f32) -> Self {
     // The sunlight a year brings to a latitude follows 3cos²(tilt) − 1: the poles
     // get less than the equator up to a tilt of 55°, and more beyond it.
@@ -200,7 +211,8 @@ impl Climate {
   }
 
   /// The climate in `direction` (a unit vector from the planet's center),
-  /// `altitude` metres above the sea.
+  /// `altitude` metres above the sea (clamped at `0` so seabed is not warmer
+  /// than sea level).
   pub fn at(&self, direction: Vector3<f32>, altitude: f32) -> Conditions {
     let sea_level = self.at_sea_level(direction);
     Conditions { temperature: sea_level.temperature - self.lapse * altitude.max(0.), ..sea_level }
@@ -369,7 +381,7 @@ mod tests {
     assert!(around(&slow, 40.).precipitation < 0.6 * around(&p, 40.).precipitation);
   }
 
-  /// No seams: steps of half a metre never change the climate noticeably.
+  /// No seams: steps of ~5 m never change the climate noticeably.
   #[test]
   fn climate_is_continuous_and_its_bands_are_not_straight() {
     let climate = Climate::new(&ClimateParams::default(), HIGHEST);

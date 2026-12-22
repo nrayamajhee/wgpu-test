@@ -6,51 +6,65 @@ use nalgebra::{Unit, UnitQuaternion, Vector3};
 
 use crate::renderer::Viewport;
 
-/// The player may look around freely. Once they've left the camera alone for
-/// [`Self::DELAY`] it glides back to rest, behind and above, and stays there
-/// until they move it again.
+/// Auto-centring chase behaviour for the gameplay camera.
+///
+/// The player may orbit freely; once left alone for [`Self::DELAY`] s, the
+/// camera glides smoothly behind and slightly above the active character or
+/// shuttle until moved again.
 #[derive(Default)]
 pub struct Chase {
-  /// Time (s) since the camera was last moved by hand.
+  /// Seconds elapsed since the camera was last moved or [`Self::restart`] was
+  /// called.
   still: f64,
-  /// How fast the camera is gliding (rad/s): around, and up or down.
+  /// Spring angular velocity (rad/s): `(azimuth, elevation)`.
   speed: (f64, f64),
-  /// Where behind was last frame, as an angle around.
+  /// Target azimuth (rad) from the previous frame, used to track turning rate
+  /// and hold heading when `ahead` is nearly vertical.
   goal: Option<f64>,
-  /// How far (radians) the camera has glided around since the direction keys last
+  /// Cumulative azimuth angle (rad) glided since walking direction keys last
   /// changed.
   glided: f64,
-  /// The direction keys as of the last step: right and ahead.
+  /// Last `(right, ahead)` direction keys passed to
+  /// [`Self::walking_directions`].
   keys: (f64, f64),
 }
 
 impl Chase {
-  /// How far up or down the player can look: 85°.
+  /// Maximum camera pitch (rad, 85°) up or down in locked-axis gameplay mode.
   pub const LIMIT: f64 = PI * 85. / 180.;
-  /// How long (s) the camera has to be left alone before it goes back.
+  /// Idle time (s) before the camera starts gliding back to rest.
   const DELAY: f64 = 5.;
-  /// How far it looks down at rest: from 18° above, so the horizon is in view.
+  /// Resting camera elevation (rad, -18°): looking slightly down from behind so
+  /// the horizon stays in view.
   const ELEVATION: f64 = -PI * 18. / 180.;
-  /// How quickly it goes back (1 / s): about 2 s for a half turn.
+  /// Critically damped spring frequency (1/s) pulling the camera to rest (~2 s
+  /// for a half turn).
   const PULL: f64 = 2.5;
-  /// Fastest turn (rad/s) it keeps up with without falling behind.
+  /// Maximum target azimuth turn rate (rad/s) fed forward into the spring.
   const MAX_TURN: f64 = 2.;
-  /// Pointing this close to straight up or down (the level part of a unit
-  /// vector), there's no telling what's behind.
+  /// Minimum horizontal component (`cos(climb)`) of `ahead` needed to update
+  /// the target heading; closer to vertical holds the previous heading.
   const STEEP: f64 = 0.2;
 
-  /// Puts `camera` at rest right away, looking along `ahead`.
+  /// Snaps `camera` immediately to its resting position behind `ahead` at
+  /// [`Self::ELEVATION`].
   pub fn rest(camera: &mut Viewport, ahead: Vector3<f64>) {
     camera.set_angles(camera.angles_of(ahead).0, Self::ELEVATION);
   }
 
-  /// Starts the wait over.
+  /// Resets the idle timer, spring velocity, and heading history while keeping
+  /// walking-direction tracking intact.
   pub fn restart(&mut self) {
     *self = Self { glided: self.glided, keys: self.keys, ..Self::default() };
   }
 
-  /// Glides `camera` toward its rest behind something facing `ahead`, a frame of
-  /// `dt` seconds on, unless it was `moved` by hand lately.
+  /// Glides `camera` toward its resting angle behind `ahead` over `dt` (s).
+  ///
+  /// Calls [`Self::restart`] if `moved` is `true`, and does nothing until
+  /// [`Self::DELAY`] s of stillness have elapsed (or when `dt <= 0`). Uses a
+  /// critically damped spring with heading-rate feedforward so it follows turns
+  /// smoothly without overshoot, and holds its prior heading when `ahead` is
+  /// steeper than [`Self::STEEP`].
   pub fn steer(&mut self, camera: &mut Viewport, ahead: Vector3<f64>, moved: bool, dt: f64) {
     if moved {
       self.restart();
@@ -76,10 +90,13 @@ impl Chase {
     camera.set_angles(around + turn, elevation + tilt);
   }
 
-  /// Ahead and right for walking with the direction `keys` held: as seen from
-  /// `camera` when they were pressed. If it went by the camera as it glides, walking
-  /// sideways would go round in circles, with the camera forever after the
-  /// player's back.
+  /// Returns `(forward, right)` walking basis vectors for held direction `keys`
+  /// `(right, ahead)`, frozen against camera auto-glide.
+  ///
+  /// Counter-rotates `camera`'s forward and right vectors about
+  /// [`Viewport::up_axis`] by the angle glided since `keys` last changed, so
+  /// walking sideways stays straight while the chase camera swings behind the
+  /// player. Changing `keys` resets the offset and calls [`Self::restart`].
   pub fn walking_directions(&mut self, camera: &Viewport, keys: (f64, f64)) -> (Vector3<f64>, Vector3<f64>) {
     if keys != self.keys {
       self.keys = keys;
@@ -91,7 +108,7 @@ impl Chase {
   }
 }
 
-/// `angle` as the shortest way round: from -π to π.
+/// Wraps `angle` (rad) into `[-π, π)`.
 fn wrap(angle: f64) -> f64 {
   (angle + PI).rem_euclid(2. * PI) - PI
 }
@@ -102,13 +119,15 @@ mod tests {
 
   const FRAME: f64 = 1. / 60.;
 
-  /// A gameplay camera and how far (radians) it is from rest behind `ahead`.
+  /// Builds a locked-axis gameplay camera for tests.
   fn camera() -> Viewport {
     let mut camera = Viewport::for_tests();
     camera.lock_axis(Some(Chase::LIMIT));
     camera.follow(Vector3::new(30., 0., 0.), Vector3::x());
     camera
   }
+
+  /// Maximum angular error (rad) of `camera` from rest behind `ahead`.
   fn off(camera: &Viewport, ahead: Vector3<f64>) -> f64 {
     let (around, elevation) = camera.angles();
     wrap(around - camera.angles_of(ahead).0).abs().max((elevation - Chase::ELEVATION).abs())

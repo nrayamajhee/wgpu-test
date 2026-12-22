@@ -3,13 +3,14 @@
 //! chapter (`docs/clouds.md`).
 //!
 //! **Climate stays, weather moves.** The planet's climate is fixed: it gives
-//! each place its usual clouds (how often it's clouded over, and how tall they
-//! grow), a small cube map the workers paint ([`USUAL_CLOUDS_SIZE`]). Over that
-//! the weather moves: a pattern of noise carried by the wind, west near the
-//! equator and east further out, with swirls. The usual cover decides how much
-//! of the pattern becomes cloud, so clouds grow over wet land and dissolve over
-//! the desert, and anywhere they're overhead for the usual share of the time.
-//! Nothing here changes the climate, nor the biomes that follow it.
+//! each place its usual clouds (how often it's clouded over, how tall they grow,
+//! and their water content), a small cube map the workers paint
+//! ([`USUAL_CLOUDS_SIZE`]). Over that the weather moves: a pattern of noise
+//! carried by the wind, west near the equator and east further out, with swirls.
+//! The usual cover decides how much of the pattern becomes cloud, so clouds grow
+//! over wet land and dissolve over the desert, and anywhere they're overhead for
+//! the usual share of the time. Nothing here changes the climate, nor the biomes
+//! that follow it.
 //!
 //! **Weather from the wind's run.** The weather is worked out from how far the
 //! wind has blown so far (m), not simulated, so it can be asked about anywhere,
@@ -17,14 +18,14 @@
 //! without end, so two phases of it take turns, each fading in and out
 //! ([`phases`]).
 //!
-//! Compute passes in `clouds.wgsl`, each frame:
+//! Compute passes in `clouds.wgsl`:
 //!
 //! | Pass | Does | Size |
 //! |---|---|---|
-//! | Weather | how much cloud there is everywhere, and how tall | 256² cube, a face a frame |
-//! | Shade | the light that gets through them to the ground | 512² cube, a face a frame |
+//! | Weather | cloud cover, height, and water everywhere | 256² cube (≤ 1 face/frame, all 6 on refresh) |
+//! | Shade | light reaching sea level through clouds | 512² cube (≤ 1 face/frame, all 6 on refresh) |
 //! | March | the clouds in view, one pixel of each 2 × 2 a frame | half the canvas |
-//! | Resolve | each pixel, from the last frames' and the new | the canvas |
+//! | Resolve | temporal blend of each pixel with previous frames | the canvas |
 //!
 //! Then they're blended over the scene. The 3D noise they're shaped by is baked
 //! at start (`cloud_noise.wgsl`).
@@ -49,14 +50,15 @@ use super::as_bytes;
 use super::atmosphere::{with_atmosphere, AtmosphereTables};
 use crate::utils::iter_to_array;
 
-/// Width of each face of the map of the usual clouds.
+/// Width (texels) of each face of the usual-clouds cube map (about 1.6 km/texel).
 pub const USUAL_CLOUDS_SIZE: u32 = 64;
-/// Width of each face of the weather map (about 39 m a texel).
+/// Width (texels) of each face of the weather cube map (about 390 m/texel).
 const WEATHER_SIZE: u32 = 256;
-/// Width of each face of the map of the clouds' shade (about 20 m a texel).
+/// Width (texels) of each face of the cloud-shade cube map (about 195 m/texel).
 const SHADE_SIZE: u32 = 512;
-/// Sides of the 3D noise textures.
+/// Edge length (texels) of the 3D cloud-shape noise volume (with mipmaps).
 const SHAPE_SIZE: u32 = 128;
+/// Edge length (texels) of the 3D cloud edge-detail noise volume (with mipmaps).
 const DETAIL_SIZE: u32 = 32;
 /// Floats in the `Clouds` block of `clouds.wgsl`.
 const UNIFORM_FLOATS: usize = 4 * 8 + 16;
@@ -66,13 +68,14 @@ const UNIFORM_FLOATS: usize = 4 * 8 + 16;
 const PHASE_RUN: f64 = 24_000.;
 /// Seconds over which clouds grow in once the usual clouds are known.
 const GROW_IN: f32 = 3.;
-/// Frames between updates of each face of the maps in view: the clouds move
-/// less than a metre in that time, against texels of 20 m or more.
+/// Target frames between updates of each visible map face: clouds move only a
+/// metre or so in that time, against ~200 m shade texels.
 const FACE_FRAMES: f32 = 6.;
 /// Every this many updates is of a face out of view, so it isn't old when it turns into view.
 const UNSEEN_EVERY: u32 = 8;
-/// Angle (radians) from the middle of a cube face to its corners.
+/// Angle (rad) from the centre of a cube face to its corners (`acos(1 / √3)`).
 const FACE_REACH: f32 = 0.9553;
+/// Compute workgroup side length (texels) for `clouds.wgsl` passes.
 const WORKGROUP: u32 = 8;
 
 /// The layer of clouds, as the renderer is told it.
@@ -82,12 +85,13 @@ pub struct CloudLayer {
   pub axis: Unit<Vector3<f32>>,
   /// How cloudy, relative to the usual: 0 is clear, past 1 nearly overcast.
   pub cover: f32,
-  /// Heights (m above the sea) of the bottom and top of the layer.
+  /// Height (m above sea level) of the cloud layer base.
   pub bottom: f32,
+  /// Height (m above sea level) of the cloud layer top.
   pub top: f32,
-  /// Light the thickest cloud stops per metre.
+  /// Optical extinction coefficient (1/m) at density 1.
   pub extinction: f32,
-  /// Speed of the wind (m/s), the strongest it gets.
+  /// Peak wind speed (m/s).
   pub wind: f32,
   /// How much the weather curls: 0 follows the usual clouds, 1 Earth-like.
   pub swirl: f32,
@@ -437,8 +441,8 @@ impl Clouds {
     }
   }
 
-  /// Takes the usual clouds of every place: RGBA (cover, towers, -, -), face
-  /// after face, [`USUAL_CLOUDS_SIZE`] texels wide, in the planet's own frame.
+  /// Uploads the climate's usual clouds as six [`USUAL_CLOUDS_SIZE`]² RGBA8
+  /// faces in the planet's frame: `(cover, towers, water / MOST_WATER, unused)`.
   pub fn set_usual(&self, queue: &GpuQueue, pixels: &[u8]) {
     let mut layout = GpuImageDataLayout::new();
     layout.bytes_per_row(USUAL_CLOUDS_SIZE * 4).rows_per_image(USUAL_CLOUDS_SIZE);
@@ -562,15 +566,20 @@ impl Clouds {
   }
 }
 
-/// What the clouds need to know of this frame.
+/// What the clouds need to know of this frame (positions in the eye-relative
+/// world frame).
 pub(super) struct CloudView {
+  /// Eye-relative world → clip matrix.
   pub view_proj: Matrix4<f32>,
+  /// Camera eye position (eye-relative).
   pub eye: Point3<f32>,
-  /// The planet's centre, radius and turn.
+  /// Planet centre (eye-relative).
   pub center: Point3<f32>,
+  /// Planet sea-level radius (m).
   pub radius: f32,
+  /// Planet rotation (planet frame → world).
   pub turn: UnitQuaternion<f32>,
-  /// Toward the moon, and its light.
+  /// Unit direction toward the moon (world) and its linear RGB light above the air.
   pub moon: (Vector3<f32>, [f32; 3]),
 }
 

@@ -1,8 +1,10 @@
-//! Playable character and the shuttle it pilots. See [`Player`].
+//! Playable character and the shuttle it pilots. See [`Player`] and the book's
+//! *Movement* and *Flight* chapters.
 //!
-//! On foot it moves through the shared [`motion`] physics (thrust, gravity
-//! and resistance) with camera-relative WASD. Aboard, `F` hands the keys to the
-//! shuttle's own [`Flight`]: engines, fuel, wings and wheels.
+//! On foot, the character moves via [`motion::step`] with camera-relative WASD
+//! and analytical terrain footing. Pressing `F` boards or exits the nearby
+//! [`Shuttle`]; while aboard, input drives the shuttle's [`Flight`] model
+//! (engines, fuel, aerodynamics, and landing gear).
 
 
 use nalgebra::{vector, Isometry3, Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
@@ -20,17 +22,17 @@ use crate::input::InputState;
 use crate::renderer::{Mesh, Model, Part, Renderer, Viewport};
 use crate::scene::{Group, Scene};
 
-/// Movement speed level: Shift held = fast.
+/// On-foot movement speed tier selected by Shift.
 #[derive(Clone, Copy, PartialEq)]
 pub enum MovementSpeed {
-  /// Standard walk speed (world units / second).
+  /// Standard walking speed (`1.0×` thrust, ~7.5 m/s at sea level).
   Normal,
-  /// Sprint speed (Shift held).
+  /// Sprinting speed with Shift held (`1.5×` thrust, ~11.2 m/s at sea level).
   Fast,
 }
 
 impl MovementSpeed {
-  /// Speed selected by `input` (Shift → fast).
+  /// Selects [`Self::Fast`] when Shift is held, otherwise [`Self::Normal`].
   fn from_input(input: &InputState) -> Self {
     if input.shift() {
       MovementSpeed::Fast
@@ -39,7 +41,7 @@ impl MovementSpeed {
     }
   }
 
-  /// Thrust multiplier (and so top-speed multiplier).
+  /// Thrust (and therefore top-speed) multiplier.
   fn factor(self) -> f64 {
     match self {
       MovementSpeed::Normal => 1.0,
@@ -48,101 +50,104 @@ impl MovementSpeed {
   }
 }
 
-/// The ground under a point of the shuttle's hull.
+/// Terrain sample directly beneath (or above, if buried) a shuttle hull feeler.
 struct Felt {
-  /// The ground straight below (or above, if it's buried).
+  /// World-space surface hit point (m).
   point: Vector3<f64>,
-  /// The ground's unit normal there.
+  /// Unit surface normal at [`Self::point`].
   normal: Vector3<f64>,
-  /// Distance (m) from the hull to the ground's surface; negative if buried.
+  /// Perpendicular distance (m) from the hull feeler to the surface plane;
+  /// negative when buried.
   gap: f64,
 }
 
-/// Drives the player capsule, or the [`Shuttle`] when inside it, and steps
-/// the parked shuttle. `F` boards or leaves the nearby shuttle.
+/// Drives the on-foot player capsule or the piloted [`Shuttle`], and steps the
+/// parked shuttle while on foot. Pressing `F` boards or exits within
+/// [`Self::BOARD_DISTANCE`].
 ///
-/// - **On foot:** WASD relative to the camera, Shift to run, Space to jump.
-///   Ground friction stops the capsule when the keys are released.
-/// - **Flying:** W/S thrust forward/back along the nose, A/D turn left/right,
-///   ↑/↓ tilt the nose down/up (like a stick), ←/→ bank, Shift for more
-///   thrust. Nothing stops the shuttle but the air: in space it coasts, so it stays in orbit, and the
-///   attitude is held relative to the horizon.
+/// - **On foot:** camera-relative WASD to walk, Shift to sprint, Space to jump.
+///   Ground friction stops the capsule when keys are released.
+/// - **Flying:** `W`/`S` throttle and reverse thrust, `A`/`D` yaw (or
+///   nose-wheel steering on the ground), `↑`/`↓` pitch, `←`/`→` roll,
+///   `Q`/`E` and `R`/`V` RCS strafe off the ground, `C` wheel brakes, and
+///   `H`/`G`/`T` for attitude hold, gear, and throttle mode (see
+///   [`Controls::from_input`] and [`Flight::switch`]). In space the shuttle
+///   coasts freely on gravity alone.
 ///
-/// While piloting, the player capsule is despawned from the [`Scene`] and
-/// stashed until `F` respawns it next to the ship.
-///
-/// Use [`Player::group`] to build the character's scene [`Group`], then call
-/// [`Player::update`] every frame.
+/// While piloting, the player capsule is removed from [`Scene`] and stashed
+/// until disembarking. Build the scene [`Group`] with [`Player::group`], then
+/// step each physics tick with [`Player::update`].
 pub struct Player {
-  /// Id of the player body scene node.
+  /// Scene node id of the player rigid body.
   node: String,
-  /// Id of the eye-level head node targeted by the camera on foot.
+  /// Scene node id of the eye-level head child (`"{node}_head"`) targeted by
+  /// the camera on foot.
   head_node: String,
-  /// The planet's pull.
+  /// Planet's inverse-square gravity field.
   gravity: Gravity,
-  /// Air and water around the planet; may change at any time.
+  /// Atmosphere and ocean medium densities (mutable via [`Self::environment_mut`]).
   environment: Environment,
-  /// Last world-space facing direction of the player capsule.
+  /// Last unit world-space facing direction of the player capsule along the ground.
   facing: Vector3<f64>,
-  /// The shuttle's throttle, fuel, turning and switches: its own controls,
-  /// worked only while piloting it.
+  /// Shuttle flight state (throttle, fuel, angular rates, gear, and modes).
   flight: Flight,
-  /// Points of the shuttle's hull that feel for the ground ([`Shuttle::new`]).
+  /// Shuttle-local hull sample points for terrain contact (from [`Shuttle::new`]).
   shuttle_feelers: Vec<Vector3<f64>>,
-  /// Despawned player [`Group`] held while piloting the shuttle.
+  /// Stashed player [`Group`] held while piloting (`Some` iff aboard).
   stashed_player: Option<Group>,
-  /// Animates the character, if its model can be.
+  /// Character walk/run/idle animation controller, if the model has the clips.
   gait: Option<Gait>,
-  /// Brings the camera back behind.
+  /// Auto-recentering chase camera controller.
   chase: Chase,
 }
 
 impl Player {
   /// Default scene node id for the player capsule.
   pub const NODE: &'static str = "player";
-  /// Height (m) from soles to crown; the node origin is halfway up.
+  /// Height (m) from soles to crown; the node origin sits halfway up.
   pub const HEIGHT: f64 = 2.0;
-  /// Physics capsule radius.
+  /// Physics capsule radius (m).
   const RADIUS: f64 = 0.32;
   /// Gap (m) between the soles and the bottom of the physics capsule. On
   /// walkable ground the legs carry the body ([`Self::walk_on`]), so the
-  /// capsule never drags over the terrain's triangle edges; it only meets
-  /// walls and steep slopes. Wide enough to clear a [`Self::MAX_SLOPE`] slope.
+  /// capsule never snags on terrain triangle edges and only meets walls and
+  /// steep slopes. Wide enough to clear a [`Self::MAX_SLOPE`] slope.
   const LEG_GAP: f64 = 0.25;
-  /// Half-height of the physics capsule's cylindrical midsection: from
-  /// [`Self::LEG_GAP`] above the soles up to the crown.
+  /// Half-height (m) of the physics capsule's cylindrical midsection, spanning
+  /// from [`Self::LEG_GAP`] above the soles to the crown.
   const HALF_HEIGHT: f64 = (Self::HEIGHT - Self::LEG_GAP) / 2. - Self::RADIUS;
-  /// Steepest ground that can be walked on, as rise over run (50°). Anything
-  /// steeper is a wall going up and a slide coming down.
+  /// Steepest walkable slope as rise over run (~50°); steeper terrain acts as
+  /// a wall going up and a slide going down.
   const MAX_SLOPE: f64 = 1.19;
-  /// How far (m) the soles may be off the ground and still stand on it.
+  /// Maximum sole-to-ground gap (m) still treated as standing on the ground.
   const FOOTING: f64 = 0.05;
-  /// Largest bump (m) within a step that the feet glide over.
+  /// Step-height discrepancy (m) below which [`Self::walk_on`] uses the
+  /// surface slope rather than ray-height differences (filtering ~1 mm float
+  /// jitter far from the planet's centre).
   const EVEN_GROUND: f64 = 0.01;
-  /// How fast (1 / s) the body settles onto ground that moved under it, e.g.
-  /// when a terrain patch changes detail.
+  /// Exponential rate (1/s) at which the capsule closes sole-to-ground gaps
+  /// (e.g. when a terrain patch changes LOD underneath).
   const SETTLE_RATE: f64 = 15.;
 
-  /// The character model, scaled to fill the body by [`Self::fit_model`], and
-  /// the turn about +Y that brings it round to face the player's forward (−Z).
-  /// Its `Idle`, `Walk` and `Run` clips animate it ([`Gait`]); without them it
-  /// stands as modelled.
+  /// Character glTF asset path and yaw rotation (rad) about `+Y` that aligns
+  /// it with the player's forward (`-Z`). Its `Idle`, `Walk`, and `Run` clips
+  /// drive [`Gait`]; without them it stands in its rest pose.
   const MODEL: (&'static str, f32) = ("gltf/Character.glb", std::f32::consts::PI);
-  /// Strength of its ambient occlusion maps. They were baked with the legs
-  /// together, so at full strength a stride shows black inner thighs.
+  /// Ambient occlusion map strength applied to character materials (baked with
+  /// legs together, so full strength darkens inner thighs during strides).
   const OCCLUSION: f32 = 0.4;
-  /// Height of `"{node}_head"`, the camera's target on foot, above the node
-  /// origin (the capsule's centre): about eye level.
+  /// Height (m) of `"{node}_head"` above the node origin (1.82 m above the
+  /// soles, roughly eye level).
   const HEAD_HEIGHT: f64 = 0.82;
 
-  /// Fixed timestep matching Rapier's default `IntegrationParameters` (60 Hz).
+  /// Fixed 60 Hz timestep for tests, matching Rapier's default `IntegrationParameters`.
   #[cfg(test)]
   const DT: f64 = 1. / 60.;
-  /// Upward velocity imparted on jump (units / s).
+  /// Target upward velocity (m/s) set on jump.
   const JUMP_SPEED: f64 = 12.;
-  /// Walking: strong legs on the ground (top speed 7.5 m/s in sea-level air,
-  /// friction stopping you within ~0.3 s), little control in the air; air
-  /// drag caps falls at ~60 m/s.
+  /// On-foot movement tuning: top speed ~7.5 m/s in sea-level air (~11.2 m/s
+  /// with Shift), stopping within ~0.3 s on release; minimal air control; air
+  /// drag caps terminal fall speed at ~60 m/s.
   const WALKER: Handling = Handling {
     thrust: 78.,
     air_control: 0.1,
@@ -150,21 +155,21 @@ impl Player {
     ground_friction: 10.,
     lift: 0.,
   };
-  /// How fast a landed shuttle tips over to lie flat on the ground (1 / s).
+  /// Slerp rate (1/s) at which a grounded shuttle settles flat onto terrain.
   const SHUTTLE_SETTLE_RATE: f64 = 1.5;
-  /// Maximum distance from the shuttle to board it with F.
+  /// Maximum distance (m) from the shuttle to board it with `F`.
   const BOARD_DISTANCE: f64 = 25.;
-  /// Sideways distance from the shuttle where the player respawns on exit.
+  /// Lateral distance (m) to the shuttle's right where the player exits.
   const EXIT_OFFSET: f64 = 14.;
-  /// Slerp responsiveness for player capsule rotation (1 / s).
+  /// Slerp rate (1/s) for turning the player capsule toward its facing direction.
   const PLAYER_ROT_SMOOTH: f64 = 12.;
-  /// Camera zoom on foot (m): closest, farthest, default, and the closest
-  /// terrain collision may pull it in to.
+  /// On-foot camera zoom distances (m): `(min, max, default, collision_min)`.
   const PLAYER_ZOOM: (f64, f64, f64, f64) = (1., 15., 5., 1.5);
-  /// Camera zoom in the shuttle (m), as [`Self::PLAYER_ZOOM`].
+  /// Shuttle camera zoom distances (m): `(min, max, default, collision_min)`.
   pub(crate) const SHUTTLE_ZOOM: (f64, f64, f64, f64) = (25., 180., 35., 10.);
 
-  /// Controls node `node` under `gravity`, in the default [`Environment`].
+  /// Creates a controller for body node `node` (camera head `"{node}_head"`)
+  /// under `gravity` and [`Environment::default`].
   pub fn new(node: impl Into<String>, gravity: Gravity) -> Self {
     let node = node.into();
     let head_node = format!("{node}_head");
@@ -201,9 +206,11 @@ impl Player {
     &mut self.environment
   }
 
-  /// Sets the shuttle down at rest on the ground below it, and steps the
-  /// player out beside it, facing it, on foot. `surface` gives the ground's
-  /// distance from the planet's centre along a world direction.
+  /// Sets the shuttle down at rest on the ground beneath it (fitted to the
+  /// local slope), disembarks if aboard, places the player's soles 0.3 m above
+  /// the ground facing the shuttle, and syncs scene transforms. `surface`
+  /// returns the ground radius (m from the planet's centre) along a unit
+  /// direction.
   pub fn spawn_beside_shuttle(&mut self, scene: &mut Scene, surface: impl Fn(Vector3<f64>) -> f64) {
     let gravity = self.gravity;
     let ground = |pos: Vector3<f64>, height: f64| {
@@ -255,10 +262,10 @@ impl Player {
     scene.sync_transforms();
   }
 
-  /// Puts the shuttle in a circular orbit `altitude` metres above sea level,
-  /// over where it is: flying the way its nose points (made level) at the
-  /// speed that keeps it going round without thrust, wings level, gear up,
-  /// throttle closed, and the player aboard.
+  /// Places the shuttle in a circular orbit `altitude` m above sea level over
+  /// its current radial position, wings level along its horizontal nose
+  /// heading at circular orbital speed, with gear up, engines off, and the
+  /// player aboard.
   pub fn spawn_in_orbit(&mut self, scene: &mut Scene, altitude: f64) {
     let gravity = self.gravity;
     let Some(shuttle) = scene.get_body_mut(Shuttle::NODE) else {
@@ -287,37 +294,38 @@ impl Player {
     scene.sync_transforms();
   }
 
-  /// Starts the session inside the [`Shuttle`], stashing `player_group` until
-  /// the user presses `F` to disembark next to the ship.
+  /// Starts the session aboard the [`Shuttle`], stashing `player_group` until
+  /// the player disembarks.
   pub fn with_shuttle_start(mut self, player_group: Group) -> Self {
     self.stashed_player = Some(player_group);
     self
   }
 
-  /// Keeps these points of the shuttle's hull, from [`Shuttle::new`], out of the
-  /// ground. Without any it falls through.
+  /// Sets the shuttle-local hull contact feelers (from [`Shuttle::new`]).
+  /// Without feelers the shuttle passes through terrain.
   pub fn with_shuttle_feelers(mut self, feelers: Vec<Vector3<f64>>) -> Self {
     self.shuttle_feelers = feelers;
     self
   }
 
-  /// The shuttle's flight: throttle, fuel, turning and switches.
+  /// The shuttle's [`Flight`] state.
   pub fn flight(&self) -> &Flight {
     &self.flight
   }
 
-  /// See [`Self::flight`].
+  /// Mutable access to the shuttle's [`Flight`] state.
   pub fn flight_mut(&mut self) -> &mut Flight {
     &mut self.flight
   }
 
-  /// The planet's pull, and the air and water around it.
+  /// The planet's [`Gravity`] and [`Environment`].
   pub fn surroundings(&self) -> (&Gravity, &Environment) {
     (&self.gravity, &self.environment)
   }
 
-  /// Where the shuttle is and how it's moving; `grounded` if any of its hull
-  /// is on the ground.
+  /// Returns the shuttle's current [`Pose`] (with `grounded` true if any feeler
+  /// is within [`Self::FOOTING`] of terrain), or `None` if [`Shuttle::NODE`]
+  /// has no rigid body.
   pub fn shuttle_pose(&self, scene: &Scene) -> Option<Pose> {
     let body = scene.get_body(Shuttle::NODE)?;
     let ground = Self::feel_ground(scene, &self.gravity, body.position(), &self.shuttle_feelers);
@@ -329,8 +337,8 @@ impl Player {
     })
   }
 
-  /// Puts the player aboard the shuttle (wherever they are), or out beside
-  /// it.
+  /// Forces the player aboard the shuttle (ignoring [`Self::BOARD_DISTANCE`])
+  /// or disembarks beside it. No-op if already in the requested state.
   pub fn set_aboard(&mut self, scene: &mut Scene, aboard: bool) {
     match (aboard, self.in_shuttle()) {
       (true, false) => self.stashed_player = scene.take_group(&self.node),
@@ -339,7 +347,8 @@ impl Player {
     }
   }
 
-  /// Turns the player on foot to face `direction` (along the ground).
+  /// Sets the on-foot facing direction (projected onto the local horizontal
+  /// plane on the next step).
   pub fn face(&mut self, direction: Vector3<f64>) {
     self.facing = direction;
   }
@@ -369,7 +378,9 @@ impl Player {
     }
   }
 
-  /// Builds a fresh dynamic rigid body for the player at `position`.
+  /// Builds a dynamic rigid body for the player at `position` with CCD enabled,
+  /// zero linear damping, and locked rotations (upright attitude is driven
+  /// explicitly).
   pub(crate) fn make_body(position: Vector3<f64>) -> rapier3d::dynamics::RigidBody {
     RigidBodyBuilder::dynamic()
       // A fall covers up to a metre a step: sweep it so it can't pass through
@@ -383,7 +394,8 @@ impl Player {
       .build()
   }
 
-  /// Builds a fresh, frictionless capsule collider for the player.
+  /// Builds a frictionless capsule collider spanning from [`Self::LEG_GAP`]
+  /// above the soles to the crown.
   pub(crate) fn make_collider() -> rapier3d::geometry::Collider {
     ColliderBuilder::capsule_y(Self::HALF_HEIGHT, Self::RADIUS)
       .translation(vector![0., Self::LEG_GAP / 2., 0.])
@@ -394,12 +406,13 @@ impl Player {
       .build()
   }
 
-  /// Returns the [`Player::NODE`] group and what animates it: a dynamic body
-  /// and its collider, the character model ([`Self::MODEL`]) standing 2 m
-  /// tall, and an empty `"{node}_head"` at eye level for the camera.
+  /// Loads the character glTF ([`Self::MODEL`]) and builds the [`Player::NODE`]
+  /// scene [`Group`] (dynamic body, capsule collider, 2 m scaled model, and
+  /// eye-level `"player_head"` child) alongside its [`Gait`] controller.
   ///
   /// # Errors
-  /// If the model fails to fetch or parse, or a mesh fails to upload.
+  /// Returns an error if the model fails to fetch or parse, or a mesh upload
+  /// fails.
   pub async fn group(renderer: &Renderer) -> Result<(Group, Option<Gait>), JsValue> {
     let bytes = Renderer::fetch_bytes(Self::MODEL.0).await?;
     let Model { parts, rig } = Model::from_gltf(&bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -467,8 +480,10 @@ impl Player {
     }
   }
 
-  /// Places the model's `parts` on the body: turned by `yaw` to face −Z,
-  /// scaled to [`Self::HEIGHT`], feet at the soles, centred on its axis.
+  /// Computes the [`Similarity3`] that turns `parts` by `yaw` (rad) about `+Y`,
+  /// scales total height to [`Self::HEIGHT`], centres X/Z on the node axis,
+  /// and places the lowest vertex at the soles (`-HEIGHT / 2`). Returns
+  /// identity if `parts` has no vertices.
   fn fit_model(parts: &[Part], yaw: f32) -> Similarity3<f32> {
     let turn = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), yaw);
     let (mut lo, mut hi) = (Vector3::repeat(f32::MAX), Vector3::repeat(f32::MIN));
@@ -491,10 +506,10 @@ impl Player {
     )
   }
 
-  /// Handles `F` to board/exit the nearby shuttle (adjusting
-  /// camera zoom to match), then applies planetary gravity, movement, jump and
-  /// smoothly interpolated upright orientation for a timestep of `dt` seconds.
-  /// Returns `None` if the active node has no rigid body.
+  /// Advances one physics step of `dt` (s): handles `F` to board or exit the
+  /// shuttle (resetting chase state and camera zoom on transition), then steps
+  /// either the piloted shuttle or both the parked shuttle and the on-foot
+  /// player. Returns `None` if the active node has no rigid body.
   pub fn update(
     &mut self,
     scene: &mut Scene,
@@ -516,14 +531,15 @@ impl Player {
     result
   }
 
-  /// The direction keys held: right (`D`, or `A` for left) and ahead (`W`, or
-  /// `S` for back).
+  /// Direction keys held as `(right, forward)` from `D`/`A` and `W`/`S`, each
+  /// in `{-1.0, 0.0, 1.0}`.
   fn direction_keys(input: &InputState) -> (f64, f64) {
     let axis = |plus, minus| (input.is_held(plus) as i8 - input.is_held(minus) as i8) as f64;
     (axis("KeyD", "KeyA"), axis("KeyW", "KeyS"))
   }
 
-  /// Which way whoever is being played faces: the player, or the shuttle's nose.
+  /// World-space forward direction of whoever is active: the shuttle's nose
+  /// (`-Z`) while aboard, or `self.facing` on foot.
   fn ahead(&self, scene: &Scene) -> Vector3<f64> {
     match scene.world_transform(Shuttle::NODE) {
       Some(shuttle) if self.in_shuttle() => shuttle.isometry.rotation * -Vector3::z(),
@@ -531,20 +547,21 @@ impl Player {
     }
   }
 
-  /// Puts `camera` right behind and above whoever is being played.
+  /// Snaps `camera` immediately to its resting angle behind and above the
+  /// active character or shuttle.
   pub fn rest_camera(&self, scene: &Scene, camera: &mut Viewport) {
     Chase::rest(camera, self.ahead(scene));
   }
 
-  /// Lets `camera` glide back there once it wasn't `moved` by hand for a while.
-  /// Call once a frame of `dt` seconds.
+  /// Updates the chase camera for a render frame of `dt` (s), gliding back
+  /// behind the active character or shuttle once `moved` stays `false`.
   pub fn steer_camera(&mut self, scene: &Scene, camera: &mut Viewport, moved: bool, dt: f64) {
     let ahead = self.ahead(scene);
     self.chase.steer(camera, ahead, moved, dt);
   }
 
-  /// Sets `viewport`'s zoom for what's being controlled: close behind the
-  /// player on foot, farther out (but still near) in the shuttle.
+  /// Applies [`Self::SHUTTLE_ZOOM`] or [`Self::PLAYER_ZOOM`] limits and
+  /// default distance to `viewport` according to [`Self::in_shuttle`].
   pub fn fit_camera(&self, viewport: &mut Viewport) {
     let (min, max, distance, collision) = if self.in_shuttle() {
       Self::SHUTTLE_ZOOM
@@ -558,9 +575,10 @@ impl Player {
     viewport.set_collision_min_distance(collision);
   }
 
-  /// Core per-step update using explicit camera `cam_forward` and `cam_right`
-  /// basis vectors (used only in player mode; shuttle mode steers and thrusts
-  /// along the shuttle's own heading) over timestep `dt` (seconds).
+  /// Core per-step update over `dt` (s) using explicit `cam_forward` and
+  /// `cam_right` basis vectors (used only on foot; shuttle mode steers in its
+  /// own frame). Unlike [`Self::update`], does not update camera zoom or chase
+  /// state.
   pub(crate) fn update_with_basis(
     &mut self,
     scene: &mut Scene,
@@ -593,16 +611,15 @@ impl Player {
     }
   }
 
-  /// Whether a body with a collider of `radius` moves so far in a step of `dt`
-  /// that it could pass through the thin terrain, and so has to be swept along
-  /// its path. Sweeping costs a search of every collider each step, so it's
-  /// only for falls and fast flight.
+  /// Returns `true` when `|velocity| * dt > 0.75 * radius` so Rapier sweeps
+  /// the collider (CCD) only when it could tunnel through thin terrain.
   fn needs_sweep(velocity: Vector3<f64>, radius: f64, dt: f64) -> bool {
     velocity.norm() * dt > 0.75 * radius
   }
 
-  /// Boards the shuttle if the player is within [`Self::BOARD_DISTANCE`], or
-  /// exits the shuttle and respawns the player capsule next to it.
+  /// Boards the shuttle if on foot within [`Self::BOARD_DISTANCE`], or exits
+  /// and respawns the player [`Self::EXIT_OFFSET`] m to the shuttle's right
+  /// and 2 m up, inheriting its linear velocity.
   fn toggle_vehicle(&mut self, scene: &mut Scene) {
     if let Some(mut player_group) = self.stashed_player.take() {
       // Step out beside the ship, moving with it.
@@ -633,9 +650,10 @@ impl Player {
     }
   }
 
-  /// The ground at `position` (a body centre): how far the soles are above it
-  /// (negative: below) and its slope as the height gained per metre along each
-  /// world axis. `None` if there's none within reach.
+  /// Casts downward from body centre `position` up to 1.5 m past the soles
+  /// (ignoring `node`). Returns `(gap, slope)`: distance (m) from soles to
+  /// ground (negative if buried) and the horizontal slope gradient (rise per
+  /// metre along each world axis, so `slope.norm()` is rise over run).
   fn ground_at(
     scene: &Scene,
     node: &str,
@@ -783,14 +801,14 @@ impl Player {
     Some(())
   }
 
-  /// The ground under each of the shuttle's `feelers` at `pose`. The ground never
-  /// overhangs, so straight down is enough. Empty high above it.
+  /// Samples fixed terrain vertically (`±15` m) at each feeler below 1.5 m
+  /// above the shuttle origin. Returns empty when a `±60` m check at the
+  /// origin finds no terrain.
   fn feel_ground(scene: &Scene, gravity: &Gravity, pose: &Isometry3<f64>, feelers: &[Vector3<f64>]) -> Vec<Felt> {
-    /// How far (m) above and below a point to look: more than it can move in a
-    /// step.
+    /// Ray half-length (m) above and below each feeler, wider than one step's travel.
     const REACH: f64 = 15.;
-    /// Feelers higher than this (m) over the node, like the tail fin's when
-    /// upright, can't be the first to touch the ground.
+    /// Maximum local-up height (m) above the shuttle origin for a feeler to be
+    /// queried (skips upper features like the tail fin when upright).
     const TOP: f64 = 1.5;
     let up = gravity.up(pose.translation.vector);
     let below = |p: Vector3<f64>, reach: f64| {
@@ -805,8 +823,10 @@ impl Player {
     felt.filter_map(|p| below(pose.translation.vector + p, REACH)).collect()
   }
 
-  /// The smallest turn of `attitude` that lays a hull flat along the points
-  /// `under` it: on the plane closest to them. `None` if that's steeper than 45°.
+  /// Returns the smallest rotation of `attitude` that aligns the hull's `+Y`
+  /// axis with the normal of the least-squares plane fitted to `under`.
+  /// Returns `None` with fewer than 3 non-collinear points or if the fitted
+  /// slope exceeds 45°.
   fn flat_on(attitude: UnitQuaternion<f64>, up: Vector3<f64>, under: &[Vector3<f64>]) -> Option<UnitQuaternion<f64>> {
     let middle = under.iter().sum::<Vector3<f64>>() / under.len().max(1) as f64;
     let (right, back) = (attitude * Vector3::x(), attitude * Vector3::z());
@@ -833,12 +853,11 @@ impl Player {
     Some(UnitQuaternion::rotation_between(&(attitude * Vector3::y()), &(up - slope))? * attitude)
   }
 
-  /// `velocity` changed just enough that none of the points felt over the
-  /// `ground` is in it after `dt`, with friction along it: `grip` along the
-  /// nose and sideways, over the ground's push.
+  /// Adjusts `velocity` over `dt` (s) so no feeler in `ground` penetrates the
+  /// surface (lifting buried points gently out), then applies longitudinal and
+  /// lateral surface friction from `grip` proportional to the normal impulse.
   fn keep_above(ground: &[Felt], velocity: Vector3<f64>, grip: &Grip, dt: f64) -> Vector3<f64> {
-    /// Part of the depth of a buried point to lift it by in a step, and the
-    /// fastest to do so (m/s).
+    /// Fraction of burial depth resolved per step and maximum unbury speed (m/s).
     const LIFT: (f64, f64) = (0.2, 6.);
     let mut out = velocity;
     // Each point in turn can push it into another: a few rounds settle it.
@@ -859,13 +878,15 @@ impl Player {
     out - along + slowed(ahead, grip.along) + slowed(along - ahead, grip.side)
   }
 
-  /// Advances the shuttle by `dt` with its [`Flight`]: the keys in `input`
-  /// work its throttle and turn it (see [`Controls::from_input`]); `None`
-  /// (parked) cuts the engines and sets the brakes.
+  /// Advances the shuttle rigid body by `dt` (s) using [`Flight::step`]. When
+  /// `input` is `Some`, processes switches (`H`, `G`, `T`) and
+  /// [`Controls::from_input`]; when `None` (parked), cuts throttle/reverse and
+  /// applies full parking grip ([`GRIP`]).
   ///
-  /// The hull is kept out of the ground here ([`Self::keep_above`]), not by the
-  /// physics engine. Touching the ground it tips over to lie flat on it, unless
-  /// its nose is being pulled up or it's being rolled.
+  /// Terrain contact is resolved via [`Self::keep_above`] (adding the reaction
+  /// acceleration to `flight.felt`) rather than Rapier's mesh collider. While
+  /// grounded without pitch-up or roll input, the hull settles flat onto the
+  /// slope at [`Self::SHUTTLE_SETTLE_RATE`].
   fn step_shuttle_body(
     scene: &mut Scene,
     gravity: &Gravity,

@@ -139,8 +139,9 @@ impl Geometry {
       .map(|t| [t[0] as usize, t[1] as usize, t[2] as usize])
   }
 
-  /// Recomputes smooth normals by averaging face normals, weighted by area.
-  /// Call after moving vertices (e.g. noise displacement).
+  /// Recomputes smooth normals by averaging face normals, weighted by area
+  /// (falling back to `+Y` for degenerate or unreferenced vertices). Call
+  /// after moving vertices (e.g. noise displacement).
   pub fn compute_normals(&mut self) {
     let mut sums = vec![Vector3::<f32>::zeros(); self.vertices.len()];
     for [a, b, c] in self.triangles() {
@@ -177,8 +178,9 @@ impl Geometry {
   }
 
   /// Computes per-vertex tangents from `uvs` (one per vertex), for normal
-  /// mapping. Requires `normals`. Accumulates per-triangle tangent frames,
-  /// then orthonormalizes against the normal (a simplified MikkTSpace).
+  /// mapping. No-op unless `uvs` and `normals` match `vertices.len()`.
+  /// Accumulates per-triangle tangent frames, then orthonormalizes against the
+  /// normal (a simplified MikkTSpace).
   pub fn compute_tangents(&mut self, uvs: &[[f32; 2]]) {
     let count = self.vertices.len();
     if uvs.len() != count || self.normals.len() != count {

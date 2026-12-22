@@ -20,7 +20,9 @@ const LADDER: f64 = 37.;
 /// Radius of the bank scale's arc; its ticks go out from it.
 const ARC: f64 = 40.;
 
+/// Sky-half fill color.
 const SKY: &str = "#3a6a94";
+/// Ground-half fill color.
 const GROUND: &str = "#71502f";
 /// The miniature airplane and sky pointer.
 const AMBER: &str = "#f5b23d";
@@ -76,8 +78,8 @@ fn pitch_offset(pitch: f64) -> f64 {
 
 /// How far the ball turns (degrees, SVG's sense: clockwise on screen) for
 /// `bank` (degrees, right wing down positive): against the bank, so right
-/// wing down tilts the horizon's right side up. Within −180..180; level if
-/// it isn't a number.
+/// wing down tilts the horizon's right side up. Within `(-180, 180]`; `0` if
+/// non-finite.
 fn horizon_rotation(bank: f64) -> f64 {
   if !bank.is_finite() {
     return 0.;

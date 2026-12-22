@@ -3,12 +3,13 @@
 //!
 //! - **Colors**, from which the light that the ground reflects up is taken: onto
 //!   the shuttle in flight, the water, and into what shiny surfaces reflect.
-//!   The six faces of a cube, [`SIZE`] texels wide (about 39 m each), painted in
-//!   strips once no patch waits for them.
+//!   The six faces of a cube, [`SIZE`] texels wide (about 390 m each), painted
+//!   in strips once no patch waits for them.
 //! - **Usual clouds**, from the [climate](crate::world::climate): how cloudy each
-//!   place is as a rule, and how tall its clouds grow. The weather varies around
-//!   that. [`CLOUD_SIZE`] texels a side (about 160 m), painted in one go before
-//!   anything else, as it's quick and the sky waits for it.
+//!   place is as a rule, how tall its clouds grow, and their water content. The
+//!   weather varies around that. [`CLOUD_SIZE`] texels a side (about 1.6 km
+//!   each), painted in one go before anything else, as it's quick and the sky
+//!   waits for it.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -20,13 +21,13 @@ use crate::world::climate::Climate;
 use super::{LeafWorkers, Planet, SurfaceSampler, WaterSampler};
 use crate::renderer::{GROUND_MAP_SIZE as SIZE, USUAL_CLOUDS_SIZE as CLOUD_SIZE};
 
-/// Rows painted at a time: a few hundredths of a second's work.
+/// Rows painted per color-map strip job: a few hundredths of a second's work.
 const ROWS: u32 = 16;
-/// Strips in the whole map.
+/// Number of strips covering all six faces of the ground color cube map.
 pub(super) const STRIPS: u32 = 6 * SIZE / ROWS;
-/// The job after the last strip: the usual clouds.
+/// Strip-id sentinel for the usual-clouds cube map job (queued ahead of color strips).
 pub(super) const CLOUDS: u32 = STRIPS;
-/// Angle (radians) between texels.
+/// Angular spacing (rad) between adjacent texels on a color-map face.
 const SPACING: f32 = std::f32::consts::FRAC_PI_2 / SIZE as f32;
 
 /// Direction of the point (`x`, `y`) of a face of a cube texture `SIZE` texels
@@ -56,7 +57,8 @@ fn to_srgb(x: f32) -> u8 {
   (encoded * 255.).round() as u8
 }
 
-/// Paints strip `strip` of the map (RGBA, sRGB).
+/// Paints strip `strip` of the ground color cube map (`SIZE × ROWS` RGBA sRGB
+/// pixels, faces in +X −X +Y −Y +Z −Z order).
 pub(super) fn paint(water: &WaterSampler, strip: u32) -> Vec<u8> {
   let (face, top) = (strip * ROWS / SIZE, strip * ROWS % SIZE);
   let land = &water.land;
@@ -87,8 +89,9 @@ pub(super) fn paint(water: &WaterSampler, strip: u32) -> Vec<u8> {
   pixels
 }
 
-/// Paints the usual clouds (RGBA: cover, towers, water over
-/// [`Climate::MOST_WATER`]): every face of the map, one after another.
+/// Paints the usual-clouds cube map (all six `CLOUD_SIZE²` faces in +X −X +Y
+/// −Y +Z −Z order, linear RGBA: cover, towers, water over
+/// [`Climate::MOST_WATER`], 255).
 pub(super) fn paint_clouds(water: &WaterSampler) -> Vec<u8> {
   let climate = &water.land.climate;
   let byte = |x: f32| (x.clamp(0., 1.) * 255.).round() as u8;
@@ -101,18 +104,23 @@ pub(super) fn paint_clouds(water: &WaterSampler) -> Vec<u8> {
     .collect()
 }
 
-/// A finished map, RGBA as [`paint`] and [`paint_clouds`] make them.
+/// A finished planet-wide cube map, RGBA as produced by [`paint`] and
+/// [`paint_clouds`].
 pub(super) enum Painted<'a> {
+  /// All six faces of the ground color map (`6 × SIZE²` RGBA sRGB bytes).
   Colors(&'a [u8]),
+  /// All six faces of the usual-clouds map (`6 × CLOUD_SIZE²` linear RGBA bytes).
   Clouds(Vec<u8>),
 }
 
-/// The maps as they come in from the workers.
+/// Coordinates painting of the planet's color and usual-clouds cube maps on workers.
 #[derive(Default)]
 pub(super) struct ColorMap {
   /// The water layer's tag that the maps are for (its sampler knows the land too).
   tag: u32,
+  /// Assembled RGBA sRGB pixels for all six faces of the ground color map.
   pixels: Vec<u8>,
+  /// Color-map strip indices still awaiting worker results for [`Self::tag`].
   missing: HashSet<u32>,
 }
 

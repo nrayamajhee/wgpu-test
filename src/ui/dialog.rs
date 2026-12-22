@@ -52,21 +52,22 @@ pub fn confirm(request: Confirm) {
   }
 }
 
-/// A modal dialog over a darkened, slightly blurred backdrop (the
-/// menus behind recede), styled as the menus' panels
-/// (the saved games card): a small uppercase heading, the subject and what
-/// happens (as a save row's name and detail), and **Cancel** and confirm
-/// buttons, the confirm one in red text when it destroys something. `Enter` confirms; `Escape` or a click on the backdrop
-/// cancels. While it's open no other key reaches the page.
+/// A modal dialog over a darkened, slightly blurred backdrop (the menus behind
+/// recede), styled as the menus' panels: a small uppercase heading, the
+/// subject and message, and **Cancel** and confirm buttons (the confirm button
+/// in red text when `danger` is set). `Enter` confirms; `Escape` or a click on
+/// the backdrop cancels. While open, it intercepts all keys except `Tab`.
 ///
 /// One per page: build it once with [`Self::new`], append [`Self::element`],
 /// and ask through [`confirm`].
 pub struct ConfirmDialog {
+  /// Backdrop and modal container mounted to the DOM.
   root: Element,
-  /// What it asks, while open.
+  /// Active prompt copy while open (`None` when closed).
   shown: Rc<Signal<Option<Shown>>>,
+  /// Pending confirmation callback, cleared on close.
   on_confirm: RefCell<Option<Box<dyn FnOnce()>>>,
-  /// The confirm button, focused on opening.
+  /// Confirm button element, focused when the dialog opens.
   confirm_button: Element,
 }
 

@@ -2,14 +2,25 @@
 //! glTF loading and the orbit camera ([`Viewport`]).
 //!
 //! Pipelines (see the book's *Rendering* chapter, `docs/rendering.md`):
-//! - **PBR** (`pbr.wgsl`): every regular mesh; lit by scene [lights](crate::lights)
-//!   and the sky, seen through the air.
+//! - **PBR** (`pbr.wgsl`): every regular mesh (opaque, cutout, transparent,
+//!   depth pre-passes); lit by scene [lights](crate::lights) and the sky, seen
+//!   through the air.
 //! - **Cube map** (`shader_cube.wgsl`): stars, sun and sky at infinite depth.
-//! - **Atmosphere** (`atmosphere_luts.wgsl`): compute, the sky's lookup tables.
-//! - **Mipmap** (`mipmap.wgsl`): internal, downsamples texture mip levels.
-//! - **Skinning** (`skin.wgsl`): compute, poses animated meshes' vertices.
+//! - **Atmosphere** (`atmosphere_luts.wgsl`): compute, the sky's lookup tables
+//!   and reflected environment cube.
+//! - **Shadows** (`shadow.wgsl`): cascaded depth maps for sun/moon shadows; see
+//!   [`shadows`].
+//! - **Contact shading** (`contact.wgsl`): compute, half-resolution screen-space
+//!   contact occlusion; see [`contact`].
+//! - **Clouds** (`clouds.wgsl`, `cloud_noise.wgsl`): compute weather, shade,
+//!   ray-march and temporal resolve, then fullscreen composite; see [`clouds`].
 //! - **Grass** (`grass_cull.wgsl`, `grass.wgsl`, `grass_bake.wgsl`): compute
 //!   culls instanced clumps into indirect draws; see [`grass`].
+//! - **Skinning** (`skin.wgsl`): compute, poses animated meshes' vertices; see
+//!   [`skin`].
+//! - **Overlays** (`wireframe.wgsl`, `trajectory.wgsl`): triangle wireframe and
+//!   predicted flight path.
+//! - **Mipmap** (`mipmap.wgsl`): internal, downsamples texture mip levels.
 //!
 //! The canvas is rendered through an `-srgb` view, so shaders output linear
 //! color and the GPU encodes it.
@@ -79,8 +90,8 @@ use web_sys::{
   GpuVertexState, HtmlCanvasElement, Response,
 };
 
-/// Size of the per-frame uniform block (`Frame` in `pbr.wgsl`): view-projection,
-/// camera position, ambient, counts, [`MAX_SUNS`] suns and
+/// Size in bytes of the per-frame uniform block (`Frame` in `pbr.wgsl`):
+/// view-projection, camera position, ambient, counts, [`MAX_SUNS`] suns and
 /// [`MAX_POINT_LIGHTS`] point lights (two `vec4`s each), camera forward, then
 /// the shadow cascades (a matrix each, four `vec4`s of cascade data) and the
 /// [`NearbyGround`].
@@ -90,17 +101,18 @@ const FRAME_UNIFORM_SIZE: usize =
 /// The ground under the player: a patch small enough to have one color.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NearbyGround {
+  /// World-space position of the ground patch (m).
   pub point: Point3<f64>,
-  /// Linear RGB.
+  /// Linear RGB albedo of the ground patch.
   pub color: [f32; 3],
-  /// Share of the sun that shines on it.
+  /// Share of direct sunlight reaching the patch (`0.0..=1.0`).
   pub sunlit: f32,
 }
 
-/// Depth buffer format shared by all pipelines (32-bit float for Reversed-Z precision).
+/// Depth buffer format shared by all depth-tested pipelines and shadow maps
+/// (32-bit float for Reversed-Z precision on the main pass).
 const DEPTH_FORMAT: GpuTextureFormat = GpuTextureFormat::Depth32float;
 
-/// Vertex buffer layout: `(stride in bytes, [(format, shader location)])`.
 /// A vertex buffer's stride (bytes) and its attributes: `(format, byte offset, location)`.
 type BufferLayout<'a> = (f64, &'a [(GpuVertexFormat, f64, u32)]);
 
@@ -127,29 +139,31 @@ pub struct Renderer {
   pipeline_pbr_transparent_depth: GpuRenderPipeline,
   /// Depth-only pipeline for the back faces of double-sided transparent meshes.
   pipeline_pbr_transparent_back_depth: GpuRenderPipeline,
-  /// Group 0 for `pipeline_pbr_transparent_back_depth`.
+  /// Group 0 for `pipeline_pbr_transparent_back_depth` (frame uniforms only).
   frame_bind_group_transparent_back_depth: GpuBindGroup,
   /// Group 0 for `pipeline_pbr_transparent_depth` (frame uniforms only).
   frame_bind_group_transparent_depth: GpuBindGroup,
-  /// Depth of the opaque meshes near the camera, for contact shading.
+  /// Depth-only pipeline for opaque meshes near the camera, feeding [`ContactShading`].
   pipeline_near_depth: GpuRenderPipeline,
   /// Group 0 for `pipeline_near_depth` (frame uniforms only).
   frame_bind_group_near_depth: GpuBindGroup,
-  /// See [`ContactShading`] and [`Renderer::set_contact_shading`].
+  /// Screen-space contact shading pass; see [`ContactShading`] and [`Renderer::set_contact_shading`].
   contact: ContactShading,
+  /// Whether contact shading runs; see [`Renderer::set_contact_shading`].
   contact_shading: bool,
   /// See [`Renderer::set_grass_drawn`].
   grass_drawn: bool,
   /// See [`Renderer::set_shadows_cast`].
   shadows_cast: bool,
-  /// Whether pass 2 draws the back faces of double-sided transparent meshes;
-  /// see [`Renderer::set_transparent_back_faces`].
+  /// Whether pass 2 draws the back faces (and underside seam skirts) of
+  /// double-sided transparent meshes; see [`Renderer::set_transparent_back_faces`].
   transparent_back_faces: bool,
   /// Line pipeline for the wireframe overlay (`wireframe.wgsl`).
   pipeline_wireframe: GpuRenderPipeline,
   /// Group 0 for `pipeline_wireframe` (frame uniforms only).
   frame_bind_group_wireframe: GpuBindGroup,
-  /// Whether opaque meshes get a wireframe overlay; see [`Renderer::set_wireframe`].
+  /// Whether PBR meshes with `Mesh::wireframe` set get a wireframe overlay;
+  /// see [`Renderer::set_wireframe`].
   wireframe: bool,
   /// The shuttle's predicted path; see [`Renderer::set_trajectory`].
   trajectory: trajectory::Trajectory,
@@ -176,9 +190,10 @@ pub struct Renderer {
   render_pass_descriptor: GpuRenderPassDescriptor,
   /// Shared trilinear, anisotropic, repeating sampler.
   sampler: GpuSampler,
-  /// PBR group 0 uniforms: camera and lights.
+  /// PBR group 0 uniforms: camera, lights, shadow cascades and nearby ground.
   frame_buffer: GpuBuffer,
-  /// PBR group 0: `frame_buffer`, sampler, environment cube.
+  /// PBR group 0 for `pipeline_pbr` (frame uniforms, sampler, environment,
+  /// shadows, atmosphere, contact map, cloud shade).
   frame_bind_group: GpuBindGroup,
   /// PBR group 0 for `pipeline_pbr_double_sided`.
   frame_bind_group_double_sided: GpuBindGroup,
@@ -191,12 +206,13 @@ pub struct Renderer {
   stars: GpuTexture,
   /// The map of the ground's colors, filled by [`Self::set_ground_colors`].
   ground_colors: GpuTexture,
+  /// Ground patch under the player for bounce light; see [`Renderer::set_nearby_ground`].
   nearby_ground: Option<NearbyGround>,
-  /// The planet's air, and what PBR surfaces reflect.
+  /// The planet's air lookup tables and reflected environment cube.
   atmosphere: AtmosphereTables,
   /// Group 2 of the skybox pipeline: the air in front of the stars.
   sky_bind_group: GpuBindGroup,
-  /// Cascaded shadow maps for the first sun.
+  /// Cascaded shadow maps for the active shadow caster (sun, or moon after sunset).
   shadows: Shadows,
   /// See [`Renderer::set_clouds`].
   clouds: Clouds,
@@ -762,14 +778,15 @@ impl Renderer {
     self.clouds.pass(seconds);
   }
 
-  /// Where each place usually has clouds, and how tall: see [`CloudLayer`].
-  /// [`USUAL_CLOUDS_SIZE`] texels a face, RGBA (cover, towers), in the planet's
-  /// own frame.
-  /// Whether there are clouds to draw: on, and the climate's usual clouds in.
+  /// Whether there are clouds to draw: a layer is set and the climate's usual
+  /// clouds have been uploaded.
   pub fn clouds_ready(&self) -> bool {
     self.clouds.showing().is_some()
   }
 
+  /// Uploads the climate's usual cloud cover and height map: 6 faces of
+  /// [`USUAL_CLOUDS_SIZE`]² RGBA texels `(cover, towers, _, _)` in the
+  /// planet's own frame; see [`CloudLayer`].
   pub fn set_usual_clouds(&self, pixels: &[u8]) {
     self.clouds.set_usual(&self.device.queue(), pixels);
   }
@@ -833,10 +850,6 @@ impl Renderer {
     &self.mipmapper
   }
 
-  /// Draws `scene` from `viewport` in one render pass.
-  ///
-  /// Adopts the scene's cube map (if any) as the night sky, uploads
-  /// camera and light uniforms, then each mesh's uniforms, then draws.
   /// The shadow cascade pipeline (for casters' bind group layouts).
   pub fn shadow_pipeline(&self) -> &GpuRenderPipeline {
     self.shadows.pipeline()
@@ -880,9 +893,10 @@ impl Renderer {
     self.wireframe = on;
   }
 
-  /// Shows the ambient occlusion of the land and water alone, as gray: white
-  /// sees all of its surroundings, black none. Everything else, the clouds
-  /// included, is drawn as usual.
+  /// Shows ambient occlusion (terrain openness, contact shading and material
+  /// AO) on every PBR mesh as grayscale: white is fully open, black is fully
+  /// occluded. Grass renders plain white so ground occlusion shows through;
+  /// the skybox and clouds are drawn as usual.
   pub fn set_occlusion_view(&mut self, on: bool) {
     self.occlusion_view = on;
   }
@@ -896,6 +910,14 @@ impl Renderer {
     self.transparent_back_faces = draw;
   }
 
+  /// Renders one frame of `scene` from `viewport` and updates [`Self::stats`].
+  ///
+  /// Adopts the scene's cube map (if any) as the night sky, sorts and culls
+  /// meshes in eye-relative 32-bit coordinates, uploads frame and changed
+  /// per-mesh uniforms, then runs compute passes (atmosphere LUTs, clouds,
+  /// grass culling, skinning), shadow cascades, optional near-depth and contact
+  /// shading, the main pass (opaque, skybox, grass, transparent back/front with
+  /// depth pre-passes, trajectory, wireframe) and the cloud composite.
   pub fn render(&mut self, scene: &Scene, viewport: &Viewport) {
     let started = now_ms();
     let mut stats = RenderStats::default();
@@ -1209,8 +1231,7 @@ impl Renderer {
     }
 
     pass.end();
-    // Debug views show the surfaces alone.
-    // The debug views are of the land and water alone: the clouds stay.
+    // Clouds stay drawn in debug views.
     self.clouds.draw(&command_encoder, &canvas_view);
     queue.submit(&iter_to_array([command_encoder.finish()]));
     stats.meshes = meshes.len() as u32;
@@ -1220,9 +1241,10 @@ impl Renderer {
   }
 
 
-  /// Packs camera, lights and environment info into `frame_buffer`
-  /// (layout of `Frame` in `pbr.wgsl`). Lights beyond the shader's limits
-  /// are dropped; ambients are summed.
+  /// Packs camera, lights, shadow cascades, debug/contact flags and nearby
+  /// ground into `frame_buffer` (layout of `Frame` in `pbr.wgsl`). Lights
+  /// beyond [`MAX_SUNS`] / [`MAX_POINT_LIGHTS`] are dropped; ambients are
+  /// summed.
   fn write_frame_uniforms(
     &self,
     lights: &[(&Light, Similarity3<f32>)],
@@ -1323,7 +1345,8 @@ impl Renderer {
     ))
   }
 
-  /// Creates a vertex buffer initialised with `data` (size padded to 4 bytes).
+  /// Creates a `VERTEX | STORAGE` buffer initialised with `data` (size padded
+  /// to 4 bytes; storage usage lets wireframe and skinning shaders read/write it).
   pub fn create_buffer(&self, data: &[f32]) -> GpuBuffer {
     let byte_len = data.len() * 4;
     let size = (byte_len + 3) & !3;
@@ -1416,7 +1439,7 @@ pub fn get_window_dimension() -> (u32, u32) {
   )
 }
 
-/// Linear RGBA color, components in `0.0..=1.0`.
+/// Linear RGBA color (typically in `0.0..=1.0`).
 /// Serializes to a WebGPU `GPUColor` dictionary.
 #[derive(Serialize, Clone, Copy, Debug)]
 pub struct Color {
@@ -1457,7 +1480,7 @@ pub struct Rect {
 pub struct RenderStats {
   /// Meshes in the scene.
   pub meshes: u32,
-  /// Meshes drawn in the main pass (opaque and transparent fronts).
+  /// Meshes drawn in the main pass (opaque, skybox, and transparent fronts).
   pub drawn: u32,
   /// Meshes skipped: outside the view or behind the occluder.
   pub culled: u32,
@@ -1474,12 +1497,15 @@ pub struct RenderStats {
 struct Culling {
   /// Inward planes `(normal, d)`: inside where `normal · p + d ≥ 0`.
   planes: [(Vector3<f32>, f32); 5],
+  /// Camera position in the same eye-relative frame (origin).
   eye: Point3<f32>,
   /// Occluder centre, radius, and the eye's tangent distance to it.
   occluder: Option<(Point3<f32>, f32, f32)>,
 }
 
 impl Culling {
+  /// Extracts the 5 Reversed-Z frustum planes (4 sides + near; no far plane)
+  /// from `view` and precomputes the horizon distance of `occluder`, if any.
   fn new(view: &EyeView, occluder: Option<(Point3<f32>, f32)>) -> Self {
     let m = view.view_proj;
     let row = |i: usize| Vector4::new(m[(i, 0)], m[(i, 1)], m[(i, 2)], m[(i, 3)]);
@@ -1500,6 +1526,8 @@ impl Culling {
     Self { planes, eye, occluder }
   }
 
+  /// Whether the bounding sphere at `center` with `radius` intersects the view
+  /// frustum and is not wholly hidden behind the occluder.
   fn sees(&self, center: Point3<f32>, radius: f32) -> bool {
     if self.planes.iter().any(|(n, d)| n.dot(&center.coords) + d < -radius) {
       return false;

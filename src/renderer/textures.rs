@@ -84,7 +84,8 @@ pub(super) fn ground_colors(device: &GpuDevice, mipmapper: &Mipmapper) -> GpuTex
   texture
 }
 
-/// Fills the cube `texture` with RGBA `pixels`, face after face.
+/// Uploads 6 faces of RGBA `pixels` into the cube `texture` and generates its
+/// mip chain.
 fn write_cube(device: &GpuDevice, mipmapper: &Mipmapper, texture: &GpuTexture, pixels: &[u8]) {
   let (width, height) = (texture.width(), texture.height());
   let mut layout = GpuImageDataLayout::new();
@@ -162,6 +163,7 @@ impl Mipmapper {
   }
 
   /// Fills mip levels `1..` of every layer of `texture` from level 0.
+  /// Handles `Rgba8unorm` and `Rgba8unormSrgb`; other formats are ignored.
   fn generate(&self, device: &GpuDevice, texture: &GpuTexture) {
     let texture_format = texture.format();
     let Some((_, pipeline)) = self.pipelines.iter().find(|(f, _)| *f == texture_format) else {
@@ -203,15 +205,17 @@ impl Mipmapper {
 }
 
 impl Renderer {
-  /// Shows the planet's colors in the light its ground reflects: a cube of
-  /// [`GROUND_MAP_SIZE`] texels, RGBA in sRGB, in the planet's own frame.
+  /// Uploads the planet's ground-color cube map (6 faces of [`GROUND_MAP_SIZE`]²
+  /// RGBA8 sRGB texels in the planet's own frame) for bounced ground light and
+  /// marks environment reflections stale.
   pub fn set_ground_colors(&self, pixels: &[u8]) {
     write_cube(self.device(), self.mipmapper(), self.ground_colors(), pixels);
     self.refresh_reflections();
   }
 
   /// Uploads (or reuses from cache) the texture for `source`, with mipmaps.
-  /// `srgb` for color data (base color), linear for everything else.
+  /// Use `srgb = true` for color data (base color, emissive) and `false` for
+  /// linear data maps (normal, metallic-roughness, occlusion).
   ///
   /// # Errors
   /// If the image fails to fetch or decode.
@@ -295,8 +299,8 @@ impl Renderer {
       .clone()
   }
 
-  /// Fetches six face images (+x −x +y −y +z −z) into one mipmapped, sRGB,
-  /// 6-layer texture, to be viewed as a cube.
+  /// Fetches six face images (+x −x +y −y +z −z) of matching dimensions into
+  /// one mipmapped, sRGB, 6-layer texture, to be viewed as a cube.
   ///
   /// # Errors
   /// If any face fails to fetch or decode.

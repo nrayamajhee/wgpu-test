@@ -1,12 +1,14 @@
-//! Sun shadows: **cascaded shadow maps**, filtered with **PCSS** in `pbr.wgsl`.
-//! See [`Shadows`] and the book's *Rendering* chapter.
+//! Directional shadows: **cascaded shadow maps**, filtered with **PCSS** in
+//! `pbr.wgsl` (and shared by `grass.wgsl`). See [`Shadows`] and the book's
+//! *Rendering* chapter.
 //!
 //! The view out to the shadow distance is cut into [`CASCADES`] slices, each
-//! with its own [`MAP_SIZE`]² depth map rendered from the sun, so near
-//! shadows get fine texels and far ones still get covered. Each slice is
-//! wrapped in a bounding sphere (its size depends only on the slice, not on
-//! where the camera looks) and the map is snapped to whole texels, so shadow
-//! edges don't shimmer as the camera moves or turns.
+//! with its own [`MAP_SIZE`]² depth map rendered from the active shadow caster
+//! (the sun, or the moon once the sun has set), so near shadows get fine texels
+//! and far ones still get covered. Each slice is wrapped in a bounding sphere
+//! (its size depends only on the slice, not on where the camera looks) and the
+//! map is snapped to whole world texels, so shadow edges don't shimmer as the
+//! camera moves or turns.
 
 use nalgebra::{Matrix4, Point3, Similarity3, UnitQuaternion, Vector3, Vector4};
 
@@ -30,8 +32,9 @@ use web_sys::{
 pub const CASCADES: usize = 4;
 /// Width and height of each cascade's depth map, in texels.
 pub const MAP_SIZE: u32 = 2048;
-/// Share of the cascades, from the near end, filtered with full PCSS (blocker
-/// search + variable penumbra); the rest use a fixed small blur.
+/// Number of near cascades filtered with full PCSS (blocker search + variable
+/// penumbra); the remaining cascades use a fixed 1.5-texel PCF blur. Must match
+/// `PCSS_CASCADES` in `pbr.wgsl`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub const PCSS_CASCADES: usize = 2;
 /// Tangent of the sun's apparent angular radius, doubled from the real 0.27°
@@ -50,9 +53,10 @@ const FAR_FROM: usize = 2;
 /// minimum uniform offset alignment).
 const CASCADE_STRIDE: u32 = 256;
 
-/// The camera, as the cascades need it.
+/// The camera, as the cascades (and atmosphere/contact passes) need it.
 #[derive(Clone, Copy, Debug)]
 pub struct CameraFrustum {
+  /// Camera eye position (eye-relative during rendering).
   pub eye: Point3<f32>,
   /// Unit view direction.
   pub forward: Vector3<f32>,
@@ -67,16 +71,16 @@ pub struct CameraFrustum {
 /// One cascade, fitted to a slice of the view.
 #[derive(Clone, Copy, Debug)]
 pub struct Cascade {
-  /// World → shadow-map clip space: x, y in `[-1, 1]`, depth in `[0, 1]`
-  /// (0 nearest the sun).
+  /// Camera-frame → shadow-map clip space: x, y in `[-1, 1]`, depth in `[0, 1]`
+  /// (0 nearest the light).
   pub view_proj: Matrix4<f32>,
-  /// Camera depth (along the view direction) where this cascade's slice starts and ends.
+  /// Camera depth (m, along the view direction) where this slice starts and ends.
   pub split: (f32, f32),
   /// World width covered by the map (m).
   pub size: f32,
-  /// World depth covered by the map, from its sun-side end (m).
+  /// World depth covered by the map, from its light-side end (m).
   pub depth: f32,
-  /// Centre of the view slice's bounding sphere (world).
+  /// Centre of the view slice's bounding sphere (in `camera`'s coordinate frame).
   pub center: Vector3<f32>,
 }
 
@@ -137,11 +141,12 @@ fn overlaps(cascade: &Cascade, center: Point3<f32>, radius: f32) -> bool {
   p.x.abs() <= 1. + rx && p.y.abs() <= 1. + rx && p.z <= 1. + rz && p.z >= -rz
 }
 
-/// Cascaded shadow maps for the first sun: GPU resources and per-frame state.
+/// Cascaded shadow maps for the active directional caster (sun, or moon at
+/// night): GPU resources and per-frame state.
 pub struct Shadows {
   /// [`CASCADES`]-layer depth array, one layer per cascade.
   _texture: GpuTexture,
-  /// Whole array, bound to the PBR shader.
+  /// Whole array, bound to the PBR and grass shaders.
   pub array_view: GpuTextureView,
   /// Each layer as a cleared depth attachment.
   attachments: Vec<GpuRenderPassDepthStencilAttachment>,
@@ -149,11 +154,13 @@ pub struct Shadows {
   pub sampler: GpuSampler,
   /// Depth-only pipeline: positions through `cascade × model`.
   pipeline: GpuRenderPipeline,
+  /// Device queue for uploading cascade matrices.
   queue: GpuQueue,
   /// Cascade matrices, one per [`CASCADE_STRIDE`].
   cascade_buffer: GpuBuffer,
+  /// Per-cascade group 0 bind groups referencing each slice of `cascade_buffer`.
   cascade_bind_groups: Vec<GpuBindGroup>,
-  /// Camera depth range covered, set by [`Shadows::set_range`].
+  /// Camera depth range (m) covered, set by [`Shadows::set_range`] (default `(0.1, 1500.0)`).
   range: (f32, f32),
   /// Bodies moving this frame (world centre, radius), set by
   /// [`Shadows::set_moving`]: the far cascades they're in can't be kept.
@@ -217,6 +224,8 @@ impl CascadeCache {
 }
 
 impl Shadows {
+  /// Allocates the [`CASCADES`]-layer [`MAP_SIZE`]² depth array, comparison
+  /// sampler, depth-only pipeline, and cascade uniform buffers.
   pub fn new(device: &GpuDevice) -> Self {
     let texture = device.create_texture(&GpuTextureDescriptor::new(
       DEPTH_FORMAT,
@@ -326,12 +335,13 @@ impl Shadows {
     &self.pipeline
   }
 
-  /// Covers camera depths `near..far` with shadows (e.g. farther out the
+  /// Covers camera depths `near..far` (m) with shadows (e.g. farther out the
   /// higher the camera).
   pub fn set_range(&mut self, near: f32, far: f32) {
     self.range = (near, far);
   }
 
+  /// Current `(near, far)` shadow depth range (m).
   pub fn range(&self) -> (f32, f32) {
     self.range
   }

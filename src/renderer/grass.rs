@@ -1,5 +1,6 @@
 //! Grass, drawn as GPU instances: one per clump of blades that the planet's
-//! workers scattered (see `world::planet::grass`).
+//! workers scattered (see `world::planet::grass` and the book's *Grass*
+//! chapter).
 //!
 //! - **Tiles.** Each scattered tile's clumps go into one slot of a big pool
 //!   ([`GRASS_TILE_CAPACITY`] clumps a slot), positioned from the tile's own
@@ -26,12 +27,14 @@
 //!   Whole tiles out of view or past the reach, and the clumps of a tile past
 //!   the most any of it draws, are passed over before being read.
 //!
-//!   Where one way gives way to the next moves at random by a few metres a
-//!   clump, so there's no line; the last clumps shrink into the ground.
+//!   As thinning cuts a tile's count, the last kept clump shrinks away smoothly
+//!   rather than popping; over the final [`FADE`] m before [`GRASS_REACH`], the
+//!   furthest clumps shrink into the ground.
 //! - **Look** (`grass.wgsl`). Blades bend in the wind (gusts rolling over the
 //!   land, each blade fluttering on its own) and away from the player. They take
-//!   the color of the ground they grow on, are lit like it (sun, sky, cloud
-//!   and cascaded shadows, the air in front) and let some sunlight through.
+//!   the color of the ground they grow on, are lit like it (sun, sky, cloud,
+//!   contact, and cascaded shadows, the air in front) and let some sunlight
+//!   through.
 //! - **Textures** (`grass_bake.wgsl`). A blade's color and normal map, and a
 //!   card of many blades for far off, baked once on the GPU at startup.
 
@@ -109,9 +112,10 @@ const LOOKS: usize = 4;
 /// about 80,000 full clumps, then about 30,000 for each doubling of the
 /// distance.
 const CAPACITY: [u32; LOOKS] = [131_072, 65_536, 65_536, 65_536];
-/// How far (m) a blade's top leans over in a steady wind of 1.
+/// Base horizontal lean per metre of blade height at `wind = 1` (before gusts).
 const WIND: f32 = 0.22;
-/// The places of clumps repeat over this (m), for what moves with the land.
+/// Repeat period (m) for tile coordinates in planet space; must match
+/// `GUST_CELL * GUST_CELLS` (`16 * 64`) in `grass_cull.wgsl`.
 const PLACE_PERIOD: f64 = 1024.;
 /// Side of the baked textures (texels); must match `grass_bake.wgsl`.
 const TEXTURE_SIZE: u32 = 256;
@@ -175,6 +179,8 @@ pub struct Grass {
 }
 
 impl Grass {
+  /// Allocates GPU buffers, compiles culling and draw pipelines, bakes blade and
+  /// card textures, and uploads the four clump meshes for a canvas in `format`.
   pub fn new(device: &GpuDevice, format: GpuTextureFormat) -> Self {
     let buffer = |size: u64, usage: u32| device.create_buffer(&GpuBufferDescriptor::new(size as f64, usage));
     let storage = gpu_buffer_usage::STORAGE | gpu_buffer_usage::COPY_DST;
@@ -393,10 +399,11 @@ impl Grass {
     self.lod_view = on;
   }
 
-  /// Puts tile `key`'s clumps ([`GRASS_FLOATS`] floats each, from `origin`, which
-  /// is from the planet's centre), scattered with `share` of the grass's
-  /// thickest, in a slot, replacing any it had. Past [`MAX_TILES`] tiles it's
-  /// left out.
+  /// Uploads tile `key`'s clumps ([`GRASS_FLOATS`] floats each, from `origin`
+  /// relative to the planet's centre), scattered with `share` of the thickest
+  /// grass, replacing any existing slot. Empty `clumps` drops the tile, clumps
+  /// past [`GRASS_TILE_CAPACITY`] are truncated, and tiles past [`MAX_TILES`]
+  /// are ignored.
   pub fn put(&mut self, queue: &GpuQueue, key: u64, origin: [f64; 3], share: f32, clumps: &Floats) {
     let count = (clumps.len() / GRASS_FLOATS).min(GRASS_TILE_CAPACITY) as u32;
     if count == 0 {

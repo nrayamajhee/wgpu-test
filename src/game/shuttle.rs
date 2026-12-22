@@ -1,4 +1,5 @@
-//! The space shuttle, loaded from glTF. See [`Shuttle`].
+//! Space shuttle asset loader, convex collider builder, and ground-feeler
+//! sampling. See [`Shuttle`].
 
 use std::collections::BTreeMap;
 
@@ -24,21 +25,29 @@ impl Shuttle {
   const VISUALS_NODE: &'static str = "shuttle_visuals";
   /// Height (m) of the node's origin above the lowest point of the hull.
   pub const RIDE_HEIGHT: f64 = 5.;
-  /// Mass (kg, as far as anything here has one): enough that a player leaning on it
-  /// doesn't move it.
+  /// Rapier collider mass (kg): heavy enough that the player leaning on the
+  /// parked shuttle doesn't move it (flight physics uses
+  /// [`crate::game::flight::Flight::mass`] instead).
   const MASS: f64 = 500.;
 
-  /// The model, nose along −Z (forward). Credited in `gltf/README.md`.
+  /// Path to the glTF model, nose along −Z (forward); credited in
+  /// `gltf/README.md`.
   const MODEL: &'static str = "gltf/Space Shuttle Discovery.glb";
-  /// Length (m) from nose to tail, as the real one; the model is scaled to it.
+  /// Target nose-to-tail length (m), matching the real Space Shuttle orbiter;
+  /// the model is scaled to fit.
   pub const LENGTH: f64 = 37.2;
 
-  /// Returns a [`Shuttle::NODE`] group with a dynamic rigid body and collider,
-  /// spawned next to the player, with `"shuttle_visuals"` and one `shuttle_{i}`
-  /// child per part of the model; and its [`Self::feelers`].
+  /// Loads the glTF shuttle model and returns its root [`Group`] and
+  /// local-space [`Self::feelers`].
+  ///
+  /// The returned [`Self::NODE`] group carries a rotation-locked dynamic rigid
+  /// body (initially at `(0, 30, 0)` with zero linear damping), its VHACD
+  /// [`Self::collider`], and a [`Self::VISUALS_NODE`] child with one
+  /// `shuttle_{i}` mesh node per model part.
   ///
   /// # Errors
-  /// If the file fails to fetch/parse or a mesh fails to upload.
+  /// Returns an error if the glTF file fails to fetch or parse, or if a mesh
+  /// fails to upload.
   pub async fn new(renderer: &Renderer) -> Result<(Group, Vec<Vector3<f64>>), JsValue> {
     let bytes = Renderer::fetch_bytes(Self::MODEL).await?;
     let Model { parts, .. } = Model::from_gltf(&bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -66,16 +75,14 @@ impl Shuttle {
     Ok((group, feelers))
   }
 
-  /// The shape of the model's `parts`, placed by `fit`, as a collider: the mesh
-  /// cut into some 20 convex pieces, within a few centimetres of it nearly
-  /// everywhere. Unlike its triangles the pieces are solid, so nothing ends up
-  /// inside.
+  /// Builds a compound convex collider (VHACD, `concavity = 0.003`) from
+  /// `parts` transformed by `fit`.
   ///
-  /// It meets everything but the terrain: the hull lies over tens of thousands
-  /// of its triangles, which take the physics engine some 30 ms a step. The
-  /// [`Self::feelers`] do that instead.
-  ///
-  /// Takes about 0.1 s.
+  /// Solid convex pieces closely follow the hull (including thin wing edges) so
+  /// nothing can become trapped inside. Collides with everything except
+  /// [`Planet::COLLISION_GROUP`]: testing a compound hull against dense terrain
+  /// triangles is expensive (~30 ms/step), so terrain contact is handled via
+  /// [`Self::feelers`] instead. Takes ~0.1 s.
   pub(crate) fn collider(parts: &[Part], fit: &Similarity3<f64>) -> Collider {
     let (mut base, mut triangles) = (0, Vec::new());
     for part in parts {
@@ -90,7 +97,8 @@ impl Shuttle {
       .build()
   }
 
-  /// The model's points relative to the node.
+  /// Transforms all vertices of `parts` into the shuttle's local body frame via
+  /// `fit`.
   fn points(parts: &[Part], fit: &Similarity3<f64>) -> Vec<Point3<f64>> {
     parts
       .iter()
@@ -98,9 +106,12 @@ impl Shuttle {
       .collect()
   }
 
-  /// The points of the hull to keep out of the ground, out of all its `points`:
-  /// the lowest in each square of a grid under it, and the ones that stick out
-  /// farthest every way, for when it isn't upright.
+  /// Selects local-space hull sample points for terrain contact from all mesh
+  /// `points`.
+  ///
+  /// Keeps the lowest vertex in each 3 m × 3 m XZ grid cell (for upright
+  /// landing) plus the extremal vertex along 40 Fibonacci-sphere directions (so
+  /// nose, tail, wingtips, and fin catch the ground when pitched or rolled).
   fn feelers(points: &[Point3<f64>]) -> Vec<Vector3<f64>> {
     /// Size of a square (m).
     const SQUARE: f64 = 3.;
@@ -126,8 +137,10 @@ impl Shuttle {
     feelers
   }
 
-  /// Scales the model to [`Self::LENGTH`] and centres it on the body, with its
-  /// lowest point [`Self::RIDE_HEIGHT`] below the origin.
+  /// Computes the similarity transform scaling `parts` to [`Self::LENGTH`]
+  /// along Z, centring X and Z on the origin, and placing the lowest Y vertex
+  /// [`Self::RIDE_HEIGHT`] below the origin (or `Similarity3::identity()` if
+  /// `parts` is empty).
   fn fit_model(parts: &[Part]) -> Similarity3<f64> {
     let (mut lo, mut hi) = (Vector3::repeat(f64::MAX), Vector3::repeat(f64::MIN));
     for part in parts {

@@ -1,21 +1,26 @@
-//! # wgpu-test
+//! # Untethered
 //!
-//! A WebGPU + Rapier 3D sandbox compiled to WebAssembly.
+//! A WebGPU + Rapier 3D space-time simulator compiled to WebAssembly. See the
+//! book's *Architecture* chapter for an overview.
 //!
 //! ## Modules
 //!
 //! - [`renderer`] — WebGPU rendering: [`Renderer`], [`Mesh`](renderer::Mesh),
 //!   [`Geometry`](renderer::Geometry), [`Material`](renderer::Material),
 //!   textures, glTF loading and the orbit camera ([`Viewport`]).
-//! - [`scene`] — [`Scene`] node graph, [`Group`](scene::Group) builders and
+//! - [`scene`] — [`Scene`] node graph, [`Group`] builders and
 //!   Rapier physics.
 //! - [`input`] — [`EventQueue`] and [`InputState`] carrying scene input.
 //! - [`lights`] — sun, point and ambient lights, attached to scene nodes.
 //! - [`world`] — world environment builders ([`Planet`], [`PlanetPreview`],
-//!   [`PlanetParams`](world::PlanetParams), [`Backdrop`](world::Backdrop)).
-//! - [`game`] — [`Player`] capsule and [`Shuttle`].
-//! - [`ui`] — DOM overlays ([`WorldGeneratorUI`], [`MainMenu`], [`LoadingScreen`],
-//!   [`FpsCounter`]) and shared reactive stores.
+//!   [`PlanetParams`](world::PlanetParams), [`Moon`], [`SkyParams`],
+//!   [`Backdrop`](world::Backdrop)).
+//! - [`game`] — [`Player`], [`Shuttle`], flight simulation and saved games.
+//! - [`spawn`] — spawn-point selection, planet-top placement and saved-game
+//!   restoration.
+//! - [`ui`] — DOM overlays ([`WorldGeneratorUI`], [`MainMenu`],
+//!   [`FlightPanel`], [`LoadingScreen`], [`FpsCounter`], [`PerfOverlay`],
+//!   [`ConfirmDialog`], [`SpawnPrompt`]) and shared reactive stores.
 //! - [`utils`] — small helpers.
 
 // Content constructors like `Planet::new_environment` intentionally return a `Group`.
@@ -55,45 +60,51 @@ use std::rc::Rc;
 
 /// Active runtime phase owned by [`run_loop`].
 enum WorldPhase {
-  /// Main menu and World Builder (`Water` -> `Terrain`), showing the planet's
-  /// land and water quadtrees in builder mode ([`PlanetPreview`]).
+  /// Main menu and World Builder ([`AppMode::Menu`] / [`AppMode::Create`]),
+  /// showing the planet's land and water quadtrees in builder mode
+  /// ([`PlanetPreview`]).
   Builder {
+    /// Active planet preview (`None` while handing off to [`launch_world`]).
     preview: Option<PlanetPreview>,
+    /// Whether [`launch_world`] is currently loading gameplay assets.
     launching: bool,
-    /// The look at the moon, the shuttle or the player, until the camera is
-    /// back at the planet.
+    /// Camera visit to the moon, shuttle or player, until it returns to the
+    /// planet view.
     visit: Option<Visit>,
   },
   /// Full gameplay simulation with quadtree [`Planet`], shuttle, and player.
   Playing {
+    /// Live gameplay planet.
     planet: Planet,
+    /// Active player controller (on foot or piloting the shuttle).
     player: Player,
+    /// Unconsumed simulation time (s) accumulated for the fixed 60 Hz step.
     accumulator: f64,
-    /// Launch stage before the simulation starts (`None` once playing).
+    /// Launch stage before simulation starts (`None` once playing).
     launch: Option<LaunchStage>,
   },
 }
 
-/// Launch stages between loading the player and shuttle and gameplay.
+/// Launch stages between loading the player and shuttle and live gameplay.
 enum LaunchStage {
-  /// The camera moves straight in from the builder view to the spawn view: a
-  /// little above the shuttle (placed straight into the screen), looking down
-  /// through it.
+  /// Camera moves straight in from the builder view to the spawn view: just
+  /// above the shuttle (placed straight into the screen), looking down through
+  /// it.
   ToSpawnView(ViewportFlight),
-  /// The player orbits the planet, with the shuttle hovering at the centre of
-  /// the screen, until confirming the spawn point.
+  /// Player orbits the planet with the shuttle hovering at screen centre until
+  /// confirming a ground or orbit spawn point.
   ChoosingSpawn,
-  /// The shuttle is set down on the chosen spot with the player beside it,
-  /// and the camera flies down to the gameplay camera behind the player; the
-  /// game runs when it lands.
+  /// Shuttle and player are placed (on the ground, in orbit, or restored from
+  /// a saved game), and the camera flies to the gameplay camera behind
+  /// whichever is active; simulation starts once it arrives.
   Landing(ViewportFlight),
 }
 
 /// Farthest the World Builder zooms out, from the planet's centre (m).
 const BUILDER_MAX_DISTANCE: f64 = (Planet::RADIUS as f64) * 2.5;
-/// Length (s) of the camera move in to the spawn view.
+/// Duration (s) of the camera flight into the spawn view.
 const SPAWN_VIEW_SECONDS: f64 = 1.5;
-/// Length (s) of the camera move from the spawn view down to the shuttle.
+/// Duration (s) of the camera flight into the gameplay camera ([`LaunchStage::Landing`]).
 const ARRIVAL_SECONDS: f64 = 1.5;
 /// Mutable scene, camera, and phase state shared between [`run_loop`] and the
 /// async World Builder → Play transition task.
@@ -103,8 +114,9 @@ struct WorldRuntime {
   phase: WorldPhase,
 }
 
-/// Puts the planet's air, the sun and the moon where `sky` says, all turned
-/// by `turn` with the planet ([`Planet::rotation`]).
+/// Puts the planet's air, sun, and moon where `sky` says, all rotated by
+/// `turn` with the planet ([`Planet::rotation`]), and fades moonlight out as
+/// the camera approaches the moon.
 fn apply_sky(sky: &SkyParams, turn: UnitQuaternion<f64>, viewport: &Viewport, scene: &mut Scene, renderer: &mut Renderer) {
   let frame = Planet::frame(turn);
   let (air, moon) = (sky.atmosphere(), frame * sky.moon_transform().cast());
@@ -128,9 +140,11 @@ fn main() {
   })
 }
 
-/// Starts up in view: from a black screen, loads and shows the skybox, then the
-/// builder [`PlanetPreview`]'s water, then its land, then mounts the
-/// breadcrumb, World Builder UI, and menu and starts [`run_loop`].
+/// Initializes the app incrementally in view: from a black screen, sets up
+/// WebGPU, loads the skybox, preloads the builder [`PlanetPreview`]'s water
+/// and terrain, waits for the climate clouds (up to [`CLOUDS_WAIT_MS`]), loads
+/// the [`Moon`], mounts the DOM overlays, plays the [`OpeningShot`] sweep as
+/// the top bar and menu fade in, and starts [`run_loop`].
 ///
 /// # Errors
 /// Fails if WebGPU is unavailable, an asset fails to load, or DOM insertion fails.
@@ -281,9 +295,11 @@ const CLOUDS_WAIT_MS: f64 = 8000.;
 /// the sun, round to where the World Builder starts, at the same distance. The
 /// menu fades in over its second half.
 struct OpeningShot {
-  /// Angles around and above the equator at the start and end.
+  /// Starting `(azimuth, elevation)` orbit angles (rad) behind the planet.
   from: (f64, f64),
+  /// Target `(azimuth, elevation)` orbit angles (rad) at the World Builder view.
   to: (f64, f64),
+  /// Elapsed time along the sweep (s).
   seconds: f64,
 }
 
@@ -322,17 +338,17 @@ impl OpeningShot {
 /// Orbits the camera around the planet at World Builder distances, with the north
 /// pole at the top and the south pole at the bottom.
 fn configure_builder_camera(viewport: &mut Viewport) {
-  /// How far north of the equator, and around from the noon sun, it starts.
+  /// Starting `(latitude, longitude_from_noon)` offset (degrees).
   const START: (f64, f64) = (10., -35.);
-  /// As far as a drag goes up or down: all the way to the poles. (Right above one
-  /// there's no telling which way is up.)
+  /// Maximum drag elevation toward either pole (degrees): stops just short of
+  /// 90° where azimuth becomes undefined.
   const POLES: f64 = 89.5;
   viewport.reset_orbit(Point3::from(Planet::center()));
   viewport.follow(Planet::center().into(), SkyParams::axis().into_inner().cast());
   let noon = viewport.angles_of(-nalgebra::Vector3::from(SkyParams::NOON).cast()).0;
   viewport.set_angles(noon + START.1.to_radians(), -START.0.to_radians());
   viewport.lock_axis(Some(POLES.to_radians()));
-  // Raise the limit first: gameplay leaves `max_distance` at `RADIUS`, below the builder minimum.
+  // Raise the limit first: gameplay leaves `max_distance` at 15–180 m, well below the builder minimum.
   viewport.set_max_distance(BUILDER_MAX_DISTANCE);
   // As close as the spawn view's height; the run loop sets it from the
   // Strength (`spawn::builder_closest`).
@@ -367,15 +383,18 @@ struct Visit {
   /// legs of a trip by the planet view go faster, to take about as long as
   /// one flight to the moon.
   pace: f64,
-  /// The view at the moon, and its centre.
+  /// Saved camera view at the moon.
   moon_view: Viewport,
+  /// World-space centre of the moon.
   moon: Point3<f64>,
 }
 
 impl Visit {
-  /// Distance (m) from the moon's centre on arrival, and its limits.
+  /// Arrival orbit distance from the moon's centre (m).
   const DISTANCE: f64 = (Moon::RADIUS as f64) * 2.2;
+  /// Closest manual zoom distance from the moon's centre (m).
   const MIN_DISTANCE: f64 = (Moon::RADIUS as f64) * 1.1;
+  /// Farthest manual zoom distance from the moon's centre (m).
   const MAX_DISTANCE: f64 = (Moon::RADIUS as f64) * 8.;
 
   /// Leaves `viewport`'s view of `planet` (if there is one).
@@ -594,10 +613,15 @@ impl Leg {
 /// about it, and its distance changes evenly on a log scale, all eased over
 /// the same time. What it turns about stays in the middle of the screen.
 struct OrbitFlight {
-  /// Pivot, the camera's turn (+Z toward the pivot) and distance, at each end.
+  /// Start `(pivot, rotation, distance)` with `+Z` facing the pivot and
+  /// distance in metres.
   from: (Point3<f64>, UnitQuaternion<f64>, f64),
+  /// Target `(pivot, rotation, distance)` with `+Z` facing the pivot and
+  /// distance in metres.
   to: (Point3<f64>, UnitQuaternion<f64>, f64),
+  /// Total flight duration (s).
   duration: f64,
+  /// Elapsed time along the flight (s).
   elapsed: f64,
 }
 
@@ -702,8 +726,11 @@ impl Showcase {
 }
 
 /// Tears down the gameplay world (quadtree planet, shuttle, and player) and
-/// rebuilds the builder [`PlanetPreview`] from `params`, so **Create** from a paused
-/// game reopens the World Builder on the current world for editing and relaunch.
+/// rebuilds the builder [`PlanetPreview`] from `params` and `lod`.
+///
+/// Called when returning from gameplay or spawn choice via **Create**,
+/// **Back**, **Load**, or **Main Menu**. When `keep_view` is `true` (backing
+/// out of spawn choice), the current orbit angles and distance are preserved.
 fn return_to_builder(
   scene: &mut Scene,
   viewport: &mut Viewport,
@@ -854,8 +881,7 @@ fn frame_time_ms() -> f64 {
 }
 
 /// Starts the per-frame animation loop driving either the quadtree World
-/// Builder preview (`Water` -> `Terrain`) or the 60 Hz fixed-timestep gameplay
-/// simulation.
+/// Builder / main-menu preview or the 60 Hz fixed-timestep gameplay simulation.
 fn run_loop(
   runtime: Rc<RefCell<WorldRuntime>>,
   events: EventQueue,
@@ -1249,7 +1275,7 @@ fn run_loop(
             player.steer_camera(scene, viewport, camera_moved, frame_dt.clamp(0., MAX_FRAME_DT));
             viewport.resolve_collision(scene, Some(player.active_node()));
           }
-          // The throttle mode, from the panel's toggle or M, is remembered.
+          // The throttle mode, from the panel's toggle or T, is remembered.
           let mode = player.flight().mode;
           if let Some(asked) = flight_panel.take_asked_mode() {
             player.flight_mut().mode = asked;
@@ -1257,7 +1283,7 @@ fn run_loop(
           if player.flight().mode != mode {
             FlightPanel::store_mode(player.flight().mode);
           }
-          // The attitude hold mode, from the panel's control (T cycles it).
+          // The attitude hold mode, from the panel's control (H cycles it).
           if let Some(asked) = flight_panel.take_asked_attitude() {
             player.flight_mut().set_attitude(asked);
           }

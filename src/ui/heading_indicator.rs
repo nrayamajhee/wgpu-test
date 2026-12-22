@@ -46,8 +46,8 @@ fn ticks() -> Vec<Tick> {
 
 /// How far the card turns (degrees, SVG's sense: clockwise on screen) for
 /// `heading` (degrees from north): against it, so the heading flown comes
-/// round to the index at the top. Within −180..180; north up if it isn't a
-/// number.
+/// round to the index at the top. Within `(-180, 180]`; `0` (north up) if
+/// non-finite.
 fn card_rotation(heading: f64) -> f64 {
   if !heading.is_finite() {
     return 0.;

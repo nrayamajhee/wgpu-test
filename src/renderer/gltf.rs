@@ -1,4 +1,5 @@
-//! Binary glTF (`.glb`) import. See [`Geometry::from_gltf`].
+//! Binary glTF (`.glb`) import. See [`Geometry::from_gltf`] and
+//! [`Model::from_gltf`].
 
 use std::rc::Rc;
 
@@ -33,9 +34,12 @@ impl Geometry {
   /// - One UV set per primitive (the base color texture's, else the normal
   ///   map's, else `TEXCOORD_0`).
   /// - Sampler settings are ignored (textures repeat).
-  /// - `alphaMode` `BLEND` is drawn like `MASK`, with one cutoff for both:
-  ///   see-through texels are left out, the rest is opaque
-  ///   ([`Material::double_sided`]).
+  /// - `alphaMode` `MASK` and `BLEND` both set [`Material::double_sided`], so
+  ///   with `baseColorFactor` alpha `1.0` both render as alpha-cutout at a fixed
+  ///   `0.4` cutoff (ignoring glTF `alphaCutoff` and `doubleSided`). Alpha
+  ///   blending only triggers when `baseColorFactor` alpha `< 1.0`.
+  /// - Non-uniform node scales are approximated as uniform (average of the
+  ///   three axis scales).
   ///
   /// # Errors
   /// If the data isn't valid glTF.
@@ -47,9 +51,11 @@ impl Geometry {
 
 impl Model {
   /// Loads a binary glTF (`.glb`) with its skeleton and animations: its parts
-  /// as [`Geometry::from_gltf`] does (and with the same limitations), what
-  /// attaches them to bones, and every animation's node tracks. Morph targets
-  /// are ignored, and cubic keys are read as linear ones.
+  /// as [`Geometry::from_gltf`] does (with the same limitations), skin bindings
+  /// (`JOINTS_0`/`WEIGHTS_0`), and every animation's node tracks. Morph targets
+  /// are ignored, and sampler interpolation modes are dropped (cubic spline
+  /// tangents are discarded, keeping only the key values, and [`Rig`] evaluates
+  /// all tracks with its own interpolation).
   ///
   /// # Errors
   /// If the data isn't valid glTF.

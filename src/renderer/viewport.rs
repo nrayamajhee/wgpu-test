@@ -1,4 +1,5 @@
-//! Orbit camera. See [`Viewport`].
+//! Orbit camera ([`Viewport`]), eye-relative GPU view ([`EyeView`]) and
+//! camera flights ([`ViewportFlight`]).
 
 use nalgebra::{Isometry3, Matrix4, Point3, Unit, UnitQuaternion, Vector2, Vector3};
 use std::f64::consts::PI;
@@ -25,18 +26,22 @@ pub struct Viewport {
   proj: Matrix4<f64>,
   /// Vertical field of view (radians); see [`Viewport::set_fov`].
   fov: f64,
-  /// User's chosen orbit distance before terrain-collision zoom-in.
+  /// User's chosen orbit distance (m) before terrain-collision zoom-in.
   desired_distance: f64,
-  /// Closest allowed manual zoom distance.
+  /// Closest allowed manual zoom distance (m).
   min_distance: f64,
-  /// Farthest allowed orbit distance.
+  /// Farthest allowed orbit distance (m).
   max_distance: f64,
-  /// Minimum distance terrain-collision zoom-in will pull to; if the surface is
-  /// closer than this, the camera stops zooming in and may dip below the surface.
+  /// Minimum distance (m) terrain-collision zoom-in will pull to; if the
+  /// surface is closer than this, the sweep stops here and
+  /// [`Viewport::keep_off_ground`] lifts the eye to
+  /// [`Viewport::GROUND_CLEARANCE`] above the ground instead.
   collision_min_distance: f64,
-  /// See [`Viewport::lock_axis`].
+  /// Max elevation above/below the horizon (radians) when axis-locked; see
+  /// [`Viewport::lock_axis`].
   axis_limit: Option<f64>,
-  /// See [`Viewport::set_surface`].
+  /// Planet radius (m) for surface-proportional orbiting/zooming (`0` when
+  /// unused); see [`Viewport::set_surface`].
   surface_radius: f64,
   /// Size the projection was built for; see [`Viewport::fit`].
   size: (u32, u32),
@@ -226,33 +231,34 @@ impl Viewport {
     }
   }
 
-  /// Caps how close the camera can zoom in to its target.
+  /// Caps how close the camera can zoom in to its target (m).
   pub fn set_min_distance(&mut self, min_distance: f64) {
     self.min_distance = min_distance;
     self.clamp_distance();
   }
 
-  /// Caps how far the camera can zoom out from its target.
+  /// Caps how far the camera can zoom out from its target (m).
   pub fn set_max_distance(&mut self, max_distance: f64) {
     self.max_distance = max_distance;
     self.clamp_distance();
   }
 
-  /// Sets the desired orbit distance (clamped to `min_distance..=max_distance`).
+  /// Sets the desired orbit distance in metres (clamped to
+  /// `min_distance..=max_distance`).
   pub fn set_distance(&mut self, distance: f64) {
     self.desired_distance = distance;
     self.clamp_distance();
   }
 
-  /// Sets the closest distance terrain-collision avoidance will zoom in to.
+  /// Sets the closest distance (m) terrain-collision avoidance will zoom in to.
   pub fn set_collision_min_distance(&mut self, distance: f64) {
     self.collision_min_distance = distance;
   }
 
-  /// Re-centers the orbit on `center` with a world-up frame, unlocked, and the
-  /// default viewing angle, restoring default terrain-collision behavior (used when
-  /// returning from gameplay to the World Builder). Keeps the current distance
-  /// limits; set them afterwards as needed.
+  /// Re-centers the orbit on `center` with a world-up frame, unlocked axis,
+  /// cleared surface radius, default viewing angle and default collision
+  /// minimum distance (used when returning from gameplay to the World Builder).
+  /// Keeps the current distance limits; set them afterwards as needed.
   pub fn reset_orbit(&mut self, center: Point3<f64>) {
     self.target = Isometry3::translation(center.x, center.y, center.z);
     let eye: Point3<f64> = [0., 1.8, 5.].into();
@@ -363,8 +369,8 @@ impl Viewport {
   }
 
   /// Sweeps a sphere of [`Self::COLLISION_RADIUS`] from slightly above the
-  /// target toward the desired camera position and zooms in if the Earth's
-  /// terrain comes too close (preventing near-plane surface clipping). Stops
+  /// target toward the desired camera position and zooms in if terrain or
+  /// another collider comes too close (skipping `exclude_node`, if any). Stops
   /// zooming in at `collision_min_distance` so the camera doesn't crowd the
   /// target, then lifts the eye clear of the ground under it.
   pub fn resolve_collision(&mut self, scene: &Scene, exclude_node: Option<&str>) {
@@ -474,7 +480,7 @@ impl Viewport {
 /// The camera as the renderer sees it: at the origin, with everything else
 /// placed relative to it in 32 bits.
 ///
-/// The world is 64-bit ([`Scene`](crate::scene::Scene)), but the GPU only has 32-bit
+/// The world is 64-bit ([`Scene`]), but the GPU only has 32-bit
 /// floats, which 64 km from the world's origin keep about 4 mm. Subtracting
 /// the eye first, in 64 bits, leaves small numbers wherever the camera is:
 /// what's near it is placed to a fraction of a millimetre, and what's far is
@@ -511,15 +517,22 @@ impl EyeView {
 }
 
 /// A camera flight between two viewport states around a planet: the eye swings
-/// around the planet `center` to above the destination while descending (on a
-/// logarithmic altitude scale, so the approach slows as it nears the ground),
-/// and the look target slides from the start target to the end target.
+/// around the planet `center` to above the destination while descending on a
+/// logarithmic altitude scale (so the approach slows near the ground), slerping
+/// the camera's orientation toward `end` and logarithmically interpolating the
+/// look distance.
 pub struct ViewportFlight {
+  /// Starting viewport state.
   start: Viewport,
+  /// Destination viewport state.
   end: Viewport,
+  /// World-space planet centre (m).
   center: Point3<f64>,
+  /// Planet sea-level radius (m).
   radius: f64,
+  /// Total flight duration (s).
   duration: f64,
+  /// Time elapsed since flight start (s).
   elapsed: f64,
 }
 

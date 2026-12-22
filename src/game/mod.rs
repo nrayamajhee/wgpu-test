@@ -1,4 +1,8 @@
-//! Gameplay: the [`Player`] capsule and [`Shuttle`].
+//! Gameplay simulation: on-foot movement ([`Player`], [`motion`], [`Gait`]),
+//! shuttle [`flight`] and telemetry ([`Shuttle`], [`FlightWatch`]), chase
+//! camera ([`Chase`]), and saved games ([`save`]).
+//!
+//! See the book's *Movement* and *Flight* chapters for the physics model.
 
 pub mod motion;
 mod chase;

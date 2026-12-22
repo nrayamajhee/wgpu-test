@@ -14,41 +14,50 @@ use web_sys::{
 use super::{as_bytes, EyeView, DEPTH_FORMAT};
 use crate::utils::iter_to_array;
 
-/// Most segments and markers drawn.
+/// Maximum line segments uploaded per frame; excess segments are truncated.
 const MAX_SEGMENTS: usize = 4096;
+/// Maximum round markers uploaded per frame; excess markers are truncated.
 const MAX_MARKS: usize = 16;
-/// Floats per segment (two ends and a color) and per marker.
+/// Floats per segment (`Segment` in `trajectory.wgsl`: two `vec4` endpoints and RGBA color).
 const SEGMENT_FLOATS: usize = 12;
+/// Floats per marker (`Mark` in `trajectory.wgsl`: `vec4(position, diameter)` and RGBA color).
 const MARK_FLOATS: usize = 8;
-/// Line width (px).
+/// Screen-space line width (px).
 const WIDTH: f32 = 3.;
 
-/// Lines and markers to draw, in world positions; see
+/// Lines and markers to draw, in world positions (m); see
 /// [`Renderer::set_trajectory`](super::Renderer::set_trajectory).
 #[derive(Clone, Debug, Default)]
 pub struct TrajectoryLines {
-  /// Polylines, each with its color (linear RGBA).
+  /// Polylines in world coordinates (m), each paired with a linear RGBA color.
   pub lines: Vec<(Vec<Vector3<f64>>, [f32; 4])>,
-  /// Markers: where, size (px) and color.
+  /// Point markers: `(world position (m), diameter (px), linear RGBA color)`.
   pub marks: Vec<(Vector3<f64>, f32, [f32; 4])>,
 }
 
-/// Draws [`TrajectoryLines`]: wide lines and round markers, depth tested,
-/// blended over the world.
+/// Draws [`TrajectoryLines`]: constant-width lines and round markers, depth
+/// tested and alpha-blended over the world.
 pub struct Trajectory {
+  /// Render pipeline for screen-space line quads (`vs_line` / `fs_line`).
   line: GpuRenderPipeline,
+  /// Render pipeline for round marker quads (`vs_mark` / `fs_mark`).
   mark: GpuRenderPipeline,
+  /// Screen uniform buffer (`[width, height, line_width, fade_distance]`).
   uniform: GpuBuffer,
+  /// Storage buffer holding up to [`MAX_SEGMENTS`] eye-relative segments.
   segments: GpuBuffer,
+  /// Storage buffer holding up to [`MAX_MARKS`] eye-relative markers.
   marks: GpuBuffer,
+  /// Bind groups `[line_frame, line_own, mark_frame, mark_own]`, created by [`Self::bind`].
   groups: Option<[GpuBindGroup; 4]>,
-  /// What to draw, in world positions.
+  /// Polylines and markers to draw, in world coordinates (m).
   shown: TrajectoryLines,
-  /// Segments and markers uploaded for this frame.
+  /// `(segments, marks)` uploaded for the current frame.
   counts: (u32, u32),
 }
 
 impl Trajectory {
+  /// Allocates line/marker pipelines and storage buffers for a canvas in `format`.
   pub fn new(device: &GpuDevice, format: GpuTextureFormat) -> Self {
     let buffer = |size: usize, usage: u32| device.create_buffer(&GpuBufferDescriptor::new(size as f64, usage));
     let storage = gpu_buffer_usage::STORAGE | gpu_buffer_usage::COPY_DST;
@@ -124,8 +133,9 @@ impl Trajectory {
     self.shown = lines;
   }
 
-  /// Uploads what's shown relative to the eye of `view`, for a canvas of
-  /// `size` pixels.
+  /// Uploads eye-relative segments, markers, and screen uniforms for `view` on
+  /// a `size`-pixel canvas (lines fade over at least 2 km or the farthest segment
+  /// start).
   pub fn prepare(&mut self, queue: &GpuQueue, view: &EyeView, size: (u32, u32)) {
     let near = |p: &Vector3<f64>| (p - view.origin).cast::<f32>();
     let mut segments = Vec::new();
@@ -159,7 +169,8 @@ impl Trajectory {
     queue.write_buffer_with_u32_and_u8_array(&self.uniform, 0, as_bytes(&uniform));
   }
 
-  /// Draws the lines, then the markers on them, into `pass`.
+  /// Draws the uploaded lines, then markers, into `pass`; no-op before
+  /// [`Self::bind`] or when empty.
   pub fn draw(&self, pass: &GpuRenderPassEncoder) {
     let Some(groups) = &self.groups else {
       return;

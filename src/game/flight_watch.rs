@@ -8,44 +8,58 @@ use crate::game::{Player, Shuttle};
 use crate::renderer::TrajectoryLines;
 use crate::scene::Scene;
 
-/// Colors (linear RGBA) of the coasting path, the powered one, and the
-/// highest, lowest, impact and escape markers.
+/// Coasting trajectory line color (linear RGBA).
 const COASTING: [f32; 4] = [0.35, 0.8, 1.0, 0.9];
+/// Powered trajectory line color (linear RGBA).
 const POWERED: [f32; 4] = [1.0, 0.55, 0.15, 0.9];
+/// Highest-point (apoapsis) marker color (linear RGBA).
 const HIGHEST: [f32; 4] = [0.4, 0.9, 1.0, 1.0];
+/// Lowest-point (periapsis) marker color (linear RGBA).
 const LOWEST: [f32; 4] = [0.95, 0.95, 0.95, 1.0];
+/// Ground-impact marker color (linear RGBA).
 const IMPACT: [f32; 4] = [1.0, 0.2, 0.2, 1.0];
+/// Escape-trajectory end marker color (linear RGBA).
 const ESCAPE: [f32; 4] = [0.6, 0.25, 1.0, 1.0];
 /// Marker size (px).
 const MARK: f32 = 14.;
-/// Most points a drawn path keeps.
+/// Approximate cap on sampled points kept per drawn trajectory line.
 const MOST_POINTS: usize = 1500;
 
-/// Predicts where the shuttle goes about ten times a second ([`Self::EVERY`])
-/// and reads its instruments every frame.
+/// Predicts the shuttle's trajectory every [`Self::EVERY`] s and reads its
+/// [`Telemetry`] every frame.
 #[derive(Default)]
 pub struct FlightWatch {
-  /// Seconds since the last prediction.
+  /// Seconds elapsed since the last trajectory prediction.
   since: f64,
-  /// Coasting from the last prediction on, and holding the throttle.
+  /// Cached coasting trajectory (engines cut immediately).
   coasting: Option<Path>,
+  /// Cached powered trajectory (current throttle held for [`POWERED_BURN`] s,
+  /// then coasting).
   powered: Option<Path>,
-  /// G-load shown: eased, since the ground's push comes and goes step by
-  /// step on bumpy ground.
+  /// Smoothed G-load displayed to the pilot, dampening step-to-step ground
+  /// contact jitter.
   g: Option<f64>,
 }
 
 impl FlightWatch {
-  /// How often (s) the path is predicted again.
+  /// Interval (s) between trajectory recomputations.
   const EVERY: f64 = 0.1;
-  /// How fast the shown g-load follows the felt one (1/s).
+  /// Smoothing rate (1/s) at which displayed G-load follows instantaneous felt
+  /// G.
   const G_RATE: f64 = 4.;
 
-  /// Reads the shuttle `dt` seconds on: the panel's telemetry and the lines to
-  /// draw. Nothing while not piloting it. `north` is the planet's north pole's
-  /// direction (it's turned). `ground` gives the ground's distance
-  /// (m) from the centre along a direction, the sea's included; `relief` is the
-  /// highest it rises above sea level.
+  /// Updates cached predictions and reads [`Telemetry`] and [`TrajectoryLines`]
+  /// after `dt` (s).
+  ///
+  /// Resets cached state and returns `(None, empty)` when the player is not
+  /// piloting the shuttle. Recomputes trajectories every [`Self::EVERY`] s when
+  /// airborne or faster than 40 m/s (with a powered preview whenever throttle
+  /// or reverse exceeds 2% and fuel remains).
+  ///
+  /// `north` is the planet's world-space north-pole direction, `relief` is the
+  /// highest terrain elevation (m) above sea level, and `ground` returns the
+  /// surface radius (m, including sea level) from the planet's centre along a
+  /// unit direction.
   pub fn update(
     &mut self,
     player: &Player,
@@ -83,10 +97,13 @@ impl FlightWatch {
     (Some(telemetry), self.lines(&pose, drawn))
   }
 
-  /// The predicted paths as lines from where the shuttle is drawn (`drawn`),
-  /// with markers. A path was predicted up to [`Self::EVERY`] ago, from
-  /// where the shuttle was then: its points it has flown past since (22 m in
-  /// 0.1 s at 800 km/h) are left out, or the line would start back behind it.
+  /// Converts cached paths into [`TrajectoryLines`] anchored at the rendered
+  /// position `drawn`.
+  ///
+  /// Drops points the shuttle has already passed since the last prediction (up
+  /// to [`Self::EVERY`] s ago, e.g. ~22 m at 800 km/h) so lines start at
+  /// `drawn` rather than behind the ship. Adds escape, apoapsis/periapsis (> 1
+  /// s ahead), and impact markers only for the coasting path.
   fn lines(&self, pose: &Pose, drawn: Vector3<f64>) -> TrajectoryLines {
     let mut out = TrajectoryLines::default();
     let mut add = |path: &Path, color: [f32; 4], marks: bool| {

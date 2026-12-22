@@ -36,12 +36,6 @@ pub enum TextureSource {
   },
 }
 
-/// Surface description consumed by [`Mesh::new`](crate::renderer::Mesh::new).
-///
-/// PBR values follow glTF metallic-roughness: each factor multiplies its
-/// texture, and missing textures act as white (flat for normals). The
-/// emissive factor defaults to black, so nothing glows unless set.
-/// Colors are linear.
 /// Procedural bump mapping evaluated per pixel in the PBR shader (fBM height →
 /// bumped normal, like Blender's *Noise Texture → Bump*). Applies to triplanar
 /// meshes (the planet layers), in mesh-local units (metres for the planet).
@@ -58,7 +52,7 @@ pub struct ProceduralBump {
   pub octaves: u32,
   /// Amplitude multiplier per octave (`0.0..=1.0`).
   pub persistence: f32,
-  /// Frequency multiplier per octave (`> 1.0`).
+  /// Frequency multiplier per octave (`>= 1.0`).
   pub lacunarity: f32,
   /// Height of the full `0..=1` noise range in local units: how deep the bumps are.
   pub distance: f32,
@@ -111,6 +105,13 @@ impl Default for ProceduralBump {
   }
 }
 
+/// Surface description consumed by [`Mesh::new`](crate::renderer::Mesh::new)
+/// and [`Mesh::new_packed`](crate::renderer::Mesh::new_packed).
+///
+/// PBR values follow glTF metallic-roughness: each factor multiplies its
+/// texture, and missing textures act as white (flat for normals). The
+/// emissive factor defaults to black, so nothing glows unless set.
+/// Colors are linear.
 pub struct Material {
   /// Pipeline selection.
   pub material_type: MaterialType,
@@ -154,13 +155,14 @@ pub struct Material {
   /// color texture (under 40% alpha), e.g. around strands of hair.
   pub double_sided: bool,
   /// Drawn in the wireframe overlay (see [`Renderer::set_wireframe`]) when
-  /// `true`: only the land opts in.
+  /// `true` (e.g. planet land and water).
   ///
   /// [`Renderer::set_wireframe`]: crate::renderer::Renderer::set_wireframe
   pub wireframe: bool,
-  /// When `> 0.0`, samples albedo, normal, and roughness via 3-axis triplanar
-  /// projection from local 3D vertex position at `triplanar_scale` tiles per
-  /// world unit (eliminating UV seams across spheres/planets).
+  /// When `> 0.0`, samples `base_color_texture` and `metallic_roughness_texture`
+  /// via 3-axis triplanar projection from local 3D vertex position at
+  /// `triplanar_scale` tiles per local unit (ignoring UVs and `normal_texture`,
+  /// eliminating UV seams across spheres/planets).
   pub triplanar_scale: f32,
   /// Per-pixel procedural bump (triplanar meshes only); [`ProceduralBump::NONE`] by default.
   pub bump: ProceduralBump,
@@ -305,15 +307,14 @@ impl Material {
     self
   }
 
-  /// Enables seamless 3-axis triplanar texture projection at `scale` tiles per
-  /// local world unit (ignoring per-vertex UVs).
+  /// Enables seamless 3-axis triplanar projection for base color and
+  /// metallic-roughness textures at `scale` tiles per local unit (ignoring UVs
+  /// and `normal_texture`).
   pub fn with_triplanar(mut self, scale: f32) -> Self {
     self.triplanar_scale = scale;
     self
   }
 
-  /// Sets the base color alpha (`0.0` fully transparent, `1.0` opaque).
-  /// Values below `1.0` automatically select the alpha-blended PBR pipeline.
   /// Sets the per-pixel [`ProceduralBump`] (used by triplanar meshes).
   pub fn with_bump(mut self, bump: ProceduralBump) -> Self {
     self.bump = bump;
@@ -326,6 +327,8 @@ impl Material {
     self
   }
 
+  /// Sets the base color alpha (`0.0` fully transparent, `1.0` opaque).
+  /// Values below `1.0` automatically select the alpha-blended PBR pipeline.
   pub fn with_alpha(mut self, alpha: f32) -> Self {
     self.color.a = alpha;
     self

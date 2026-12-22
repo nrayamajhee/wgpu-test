@@ -1,12 +1,12 @@
-//! Startup World Generator store ([`WorldGeneratorState`]) and two-stage UI
-//! ([`WorldGeneratorUI`]) for designing water and terrain procedural noise,
-//! tectonic plates, normal maps, albedo, and combined roughness on the live
-//! [`PlanetPreview`](crate::world::PlanetPreview) (`S=4` water, `S=6` land).
+//! World Builder state ([`WorldGeneratorState`]) and tabbed UI
+//! ([`WorldGeneratorUI`]) for editing terrain, water, climate, biomes, LOD,
+//! atmosphere, and clouds on the live [`PlanetPreview`](crate::world::PlanetPreview)
+//! (see the book's *World Builder* chapter).
 //!
-//! Flow: `Menu -> Create (Water -> Land) -> Game`.
-//! Worlds are saved whole (water and land together) under a name, in browser
-//! `localStorage` as one JSON map (`name -> PlanetParams`) under `world.saves`.
-//! Games played on them are saved apart ([`GameSaves`](crate::ui::GameSaves)).
+//! Flow: `Menu -> Create -> Game`.
+//! Worlds are saved whole under a name in browser `localStorage` as one JSON
+//! map (`name -> PlanetParams`) under `world.saves`. Games played on them are
+//! saved separately ([`GameSaves`](crate::ui::GameSaves)).
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -49,13 +49,16 @@ const LOD_STORAGE_KEY: &str = "world.lod.v2";
 /// `localStorage` key for the air and sun settings, shared by every world.
 const SKY_STORAGE_KEY: &str = "world.sky.v2";
 
-/// Where [`LOD_STORAGE_KEY`] and [`SKY_STORAGE_KEY`] were kept while the planet
-/// was [`Planet::LEGACY_RADIUS`] wide. Read, grown to this planet, when the new
-/// ones are missing.
+/// Legacy `localStorage` key for [`LOD_STORAGE_KEY`] from when the planet had
+/// radius [`Planet::LEGACY_RADIUS`]; migrated when the v2 key is absent.
 const LEGACY_LOD_STORAGE_KEY: &str = "world.lod";
+
+/// Legacy `localStorage` key for [`SKY_STORAGE_KEY`] from when the planet had
+/// radius [`Planet::LEGACY_RADIUS`]; migrated and scaled when the v2 key is absent.
 const LEGACY_SKY_STORAGE_KEY: &str = "world.sky";
 
-/// How many times wider the planet is than it was ([`Planet::LEGACY_RADIUS`]).
+/// Ratio of [`Planet::RADIUS`] to [`Planet::LEGACY_RADIUS`], used to scale
+/// migrated sky settings.
 fn growth() -> f32 {
   Planet::RADIUS / Planet::LEGACY_RADIUS
 }
@@ -68,6 +71,7 @@ pub(crate) fn read_json<T: DeserializeOwned>(key: &str) -> Option<T> {
   serde_json::from_str(&raw).ok()
 }
 
+/// Reads one JSON value from browser `localStorage` (always `None` outside `wasm32`).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_json<T: DeserializeOwned>(_key: &str) -> Option<T> {
   None
@@ -84,10 +88,12 @@ pub(crate) fn write_json<T: Serialize>(key: &str, value: &T) {
   }
 }
 
+/// Persists one JSON value to browser `localStorage` (no-op outside `wasm32`).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_json<T: Serialize>(_key: &str, _value: &T) {}
 
-/// Generates a short unique world name such as `world-3f9a1c0b`.
+/// Generates a unique `{prefix}-{hex}` identifier (e.g. `world-3f9a1c0b`) not
+/// present in `existing`.
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn generate_id<T>(prefix: &str, existing: &BTreeMap<String, T>, _nonce: &Cell<u32>) -> String {
   loop {
@@ -99,6 +105,8 @@ pub(crate) fn generate_id<T>(prefix: &str, existing: &BTreeMap<String, T>, _nonc
   }
 }
 
+/// Generates a deterministic unique `{prefix}-{hex}` identifier not present in
+/// `existing`, advancing `nonce` (used outside `wasm32`, e.g. in unit tests).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn generate_id<T>(prefix: &str, existing: &BTreeMap<String, T>, nonce: &Cell<u32>) -> String {
   loop {
@@ -111,49 +119,58 @@ pub(crate) fn generate_id<T>(prefix: &str, existing: &BTreeMap<String, T>, nonce
   }
 }
 
-/// Reactive store holding the live [`PlanetParams`], the named saved worlds
-/// (`world.saves`), preview display toggles, launch trigger, and canvas-only
-/// orbit drag state for the World Generator preview.
+/// Reactive store holding live [`PlanetParams`], shared [`LodParams`] and
+/// [`SkyParams`], named saved worlds (`world.saves`), preview/debug toggles,
+/// launch requests, and canvas orbit-drag input for the World Builder.
 pub struct WorldGeneratorState {
+  /// Reactive owner context used to register canvas event listeners.
   ctx: Context,
+  /// Active planet parameters (terrain, water, and climate).
   params: Rc<Signal<PlanetParams>>,
-  /// How terrain detail is spread: one setting for every world and view.
+  /// Terrain level-of-detail settings, shared across every world and view.
   lod: Rc<Signal<LodParams>>,
-  /// The air, and where the sun stands.
+  /// Atmosphere, sun, moon, and cloud settings, shared across every world.
   sky: Rc<Signal<SkyParams>>,
-  /// Where the camera is (world), whose local time the Atmosphere tab shows.
+  /// Camera position in the planet's body frame (m), whose local solar time
+  /// the Atmosphere tab displays and edits.
   view_place: Rc<Signal<[f32; 3]>>,
   /// Saved worlds (`name -> PlanetParams`, water and land together).
   worlds: Rc<Signal<BTreeMap<String, PlanetParams>>>,
   /// Name of the world last loaded or saved (the "current world").
   active_world: Rc<Signal<Option<String>>>,
-  /// Open save form's default world name, if the form is open.
+  /// Open save form's prefilled world name, or `None` when closed.
   save_draft: Rc<Signal<Option<String>>>,
   /// Name of the last launched world, whose settings the menu backdrop shows.
   last_world: Rc<Signal<Option<String>>>,
+  /// Whether the water layer is hidden in the World Builder (to see the seabed).
   hide_water_in_terrain: Rc<Signal<bool>>,
   /// Whether the land is hidden in the World Builder (to see the sea alone).
   hide_land: Rc<Signal<bool>>,
+  /// Whether clouds are hidden on non-LOD World Builder tabs.
   hide_clouds: Rc<Signal<bool>>,
-  /// The same while the LOD tab is open, which starts with them hidden.
+  /// Cloud-hide state for the LOD tab (resets to `true` on tab switch).
   hide_lod_clouds: Rc<Signal<bool>>,
-  /// What the globe is colored with: its biomes, the plates or a climate map.
+  /// Globe surface overlay on non-LOD tabs (biomes, plates, or climate map).
   ground_view: Rc<Signal<GroundView>>,
-  /// The same while the LOD tab is open, which starts with the biomes.
+  /// Globe surface overlay for the LOD tab (resets to [`GroundView::Biomes`]).
   lod_ground_view: Rc<Signal<GroundView>>,
+  /// Wireframe debug overlay state outside the LOD tab.
   show_wireframe: Rc<Signal<bool>>,
-  /// The same while the LOD tab is open, which starts with it on.
+  /// Wireframe state for the LOD tab (resets to `true` on tab switch).
   show_lod_wireframe: Rc<Signal<bool>>,
-  /// Whether surfaces show their ambient occlusion alone.
+  /// Whether surfaces show ambient occlusion alone (debug view).
   show_occlusion: Rc<Signal<bool>>,
-  /// What the grass's colors show (top bar): its own, or its level of detail.
+  /// Whether grass is colored by its LOD layer (debug view).
   show_grass_lod: Rc<Signal<bool>>,
+  /// Pending launch request, consumed by the frame loop.
   launch_requested: Cell<bool>,
+  /// Linear congruential generator state for [`Self::random_seed`].
   seed_nonce: Cell<u32>,
+  /// Deterministic counter used by [`generate_id`] outside `wasm32`.
   id_nonce: Cell<u32>,
-  /// Pointers (mouse button or touch) held down on the canvas: id and last position.
+  /// Active canvas pointers `(pointer_id, (x, y))` in client pixels.
   pointers: Rc<RefCell<Vec<(i32, (f32, f32))>>>,
-  /// Accumulated orbit drag in pixels.
+  /// Accumulated orbit drag `(dx, dy)` in pixels.
   drag_delta: Rc<Cell<(f32, f32)>>,
   /// Accumulated zoom as a log distance factor (`> 0` out, `< 0` in).
   zoom_delta: Rc<Cell<f32>>,
@@ -371,8 +388,8 @@ impl WorldGeneratorState {
     self.sky.set(sky);
   }
 
-  /// Moves the sun on by `dt` seconds of play, plus `hours_per_second` more.
-  /// Not remembered: it would write to storage every frame.
+  /// Advances the sun and moon by `dt` s of day-cycle time plus
+  /// `hours_per_second * dt` hours. Not persisted to avoid per-frame storage writes.
   pub fn move_sun(&self, dt: f32, hours_per_second: f32) {
     let mut sky = self.sky.cloned();
     sky.advance(dt);
@@ -382,12 +399,13 @@ impl WorldGeneratorState {
     }
   }
 
-  /// Local solar time (hours) under the camera.
+  /// Local solar time (hours, `0..24`) under the camera.
   fn view_time(&self) -> f32 {
     self.sky().local_time(self.view_place.cloned().into())
   }
 
-  /// Tells the Atmosphere tab where the camera is.
+  /// Updates the camera position in the planet's body frame (m) for the
+  /// Atmosphere tab's local solar time display.
   pub fn set_view_place(&self, place: nalgebra::Vector3<f32>) {
     if self.view_place.cloned() != <[f32; 3]>::from(place) {
       self.view_place.set(place.into());
@@ -426,10 +444,12 @@ impl WorldGeneratorState {
     self.active_world().unwrap_or_else(|| self.fresh_save_name())
   }
 
+  /// Generates a fresh unique `world-…` name not yet in `worlds`.
   fn fresh_save_name(&self) -> String {
     self.worlds.with(|w| generate_id("world", w, &self.id_nonce))
   }
 
+  /// Writes `worlds` to `localStorage` and updates the reactive signal.
   fn persist_worlds(&self, worlds: BTreeMap<String, PlanetParams>) {
     write_json(WORLDS_STORAGE_KEY, &worlds);
     self.worlds.set(worlds);
@@ -469,7 +489,8 @@ impl WorldGeneratorState {
     name
   }
 
-  /// Loads the saved world `name` (water and land) into the builder.
+  /// Loads the saved world `name` (water and land) into the builder; returns
+  /// `false` if no saved world has that name.
   pub fn load_world(&self, name: &str) -> bool {
     let Some(world) = self.worlds.with(|w| w.get(name).cloned()) else {
       return false;
@@ -479,7 +500,7 @@ impl WorldGeneratorState {
     true
   }
 
-  /// Deletes the saved world `name`.
+  /// Deletes the saved world `name`; returns `false` if not found.
   pub fn delete_world(&self, name: &str) -> bool {
     let mut worlds = self.worlds.cloned();
     if worlds.remove(name).is_none() {
@@ -496,8 +517,7 @@ impl WorldGeneratorState {
     true
   }
 
-  /// A fresh seed in `0..1000` for one seed field's die button: each roll
-  /// differs from the last.
+  /// Generates the next pseudo-random seed in `0..1000` for a seed field's dice button.
   pub fn random_seed(&self) -> u32 {
     let n = self.seed_nonce.get().wrapping_mul(1664525).wrapping_add(1013904223);
     self.seed_nonce.set(n);
@@ -592,17 +612,17 @@ impl WorldGeneratorState {
     self.show_occlusion.update(|shown| *shown = !*shown);
   }
 
-  /// What the grass's colors show.
+  /// Whether the grass level-of-detail debug view is active (colors grass by LOD layer).
   pub fn show_grass_lod(&self) -> bool {
     self.show_grass_lod.value()
   }
 
-  /// Toggles the grass layer view.
+  /// Toggles the grass level-of-detail debug view.
   pub fn toggle_grass_lod(&self) {
     self.show_grass_lod.update(|shown| *shown = !*shown);
   }
 
-  /// Restores the settings on `tab` to their defaults, and no others.
+  /// Restores the settings on `tab` to their defaults, leaving other tabs untouched.
   pub fn reset(&self, tab: BuilderTab) {
     match tab {
       BuilderTab::Planet => self.update(|p| *p = with_biomes_of(PlanetParams::default(), p)),
@@ -613,10 +633,11 @@ impl WorldGeneratorState {
     }
   }
 
-  /// Requests a launch into full gameplay with the current settings, saving
-  /// them first: as the current world when it is unchanged, else as a new
-  /// world under a fresh name (never silently overwriting a named world).
-  /// Remembers it as the last launched world.
+  /// Requests a launch into full gameplay with the current settings.
+  ///
+  /// Reuses the active world if unchanged, else adopts any saved world with
+  /// identical parameters, else saves under a fresh name (never overwriting a
+  /// named world silently). Records the chosen name as [`Self::last_world`].
   pub fn request_launch(&self) {
     let cur = self.params.cloned();
     let unchanged = self
@@ -707,22 +728,28 @@ struct NumberSpec {
   step: f64,
 }
 
-/// Two-stage startup World Generator UI (`Water` -> `Terrain`) and shared top bar
-/// hosting the stage title and [`FpsCounter`](crate::ui::FpsCounter).
+/// Tabbed World Builder UI and shared top bar hosting the navigation
+/// [`breadcrumb()`], [`BuilderTab`] switcher, [`FpsCounter`](crate::ui::FpsCounter),
+/// and debug/fullscreen toggles.
 pub struct WorldGeneratorUI;
 
 impl WorldGeneratorUI {
-  /// What [`noise_group`]s say the noise is: fBm sums of OpenSimplex noise
+  /// Subtitle shown on [`noise_group`]s backed by OpenSimplex fBm
   /// (`Fbm<OpenSimplex>` and `SimplexFbm` in `planet.rs`).
   const OPEN_SIMPLEX_FBM: &str = "fBm · OpenSimplex";
-  /// Domain warps (`WarpField`): two octaves of SuperSimplex bending where
-  /// the noise is read.
+  /// Subtitle shown on [`noise_group`]s backed by two-octave SuperSimplex
+  /// domain warps (`WarpField` in `planet.rs`).
   const SUPER_SIMPLEX_WARP: &str = "Domain warp · SuperSimplex fBm";
 
-  /// Builds the top bar (title left, FPS right) and the World Generator overlay
-  /// (one scrollable section panel per side below the top bar, saved preset list
-  /// on bottom left, actions along the bottom bar), all owned by `ctx`. Append both elements to
-  /// `document.body`.
+  /// Builds `(top_bar, ui)` owned by `ctx`; append both elements to `document.body`.
+  ///
+  /// - `top_bar`: [`breadcrumb()`] (left), [`BuilderTab`] switcher (center, while
+  ///   in the World Builder), [`FpsCounter`](crate::ui::FpsCounter) and Wireframe /
+  ///   Ambient Occlusion / Grass LOD / Fullscreen toggles (right, hidden while
+  ///   launching), plus the grass-LOD legend.
+  /// - `ui`: World Builder overlay (shown while [`AppState::show_settings`] is
+  ///   true) with per-tab left/right scrollable card stacks, saved-worlds card
+  ///   (bottom-left), active ground-view legend, and bottom action bar.
   pub fn new(
     ctx: &Context,
     app_state: &Rc<AppState>,
@@ -1835,7 +1862,8 @@ impl WorldGeneratorUI {
     [temperature, rain, variation]
   }
 
-  /// One range slider per biome, editing its `roughness`.
+  /// One range slider per biome (shape biomes then climate biomes), editing a
+  /// scalar field of [`Finish`] (currently `roughness`).
   fn biome_pbr_sliders(
     state: &Rc<WorldGeneratorState>,
     min: f64,
@@ -1962,7 +1990,8 @@ impl WorldGeneratorUI {
   }
 
   /// Reusable [`NoiseParams`] control group (`Random Seed`, `Size`, `Details`,
-  /// `Persistence`, `Lacunarity`) shared by the boundary ridge, displacement, normal-map, and albedo sections.
+  /// `Persistence`, `Lacunarity`) shared across wave, ridge, normal-map,
+  /// climate-variation, biome-border, and albedo sections.
   fn noise_controls(
     state: &Rc<WorldGeneratorState>,
     domain: NoiseDomain,
@@ -2077,8 +2106,8 @@ impl WorldGeneratorUI {
   }
 
   /// Logarithmic range slider for a value in `min..=max`, labelled by `describe`
-  /// (e.g. `Size: 12.3 km` or `Scale: 94 (≈ 213 m)`). The log scale keeps both
-  /// fine detail and planet-scale features easy to dial in.
+  /// (e.g. `Size: 12.3 km` or `Strength: 850 m`). Rounds to 3 significant digits
+  /// so both fine detail and planet-scale features remain easy to dial in.
   fn size_slider(
     state: &Rc<WorldGeneratorState>,
     label: &'static str,
@@ -2307,8 +2336,9 @@ impl WorldGeneratorUI {
     ]
   }
 
-  /// The **Clouds** tab's cards: how many there are, and what they look like.
-  /// Where they form is up to the climate.
+  /// The **Clouds** and **Cloud Look** cards on the **Atmosphere** tab: cloud
+  /// coverage, density, altitude/thickness, weather noise, and wind. Regional
+  /// cloudiness is driven by the climate.
   fn cloud_cards(state: &Rc<WorldGeneratorState>) -> [Element; 2] {
     let range = |label, (min, max): (f32, f32), step| NumberSpec { label, min: min as f64, max: max as f64, step };
     let amount = vec![
@@ -2479,16 +2509,18 @@ impl WorldGeneratorUI {
 /// range and the real-world units it is labelled with.
 #[derive(Clone, Copy)]
 enum NoiseDomain {
-  /// Evaluated directly on the planet sphere: sizes reach planet scale (~670 km).
+  /// Evaluated directly on the planet sphere: sizes range from ~664 m (`size = 1`)
+  /// to ~425 km ([`NoiseParams::MAX_PLANET_SIZE`]).
   Planet,
-  /// Per-pixel normal map bump on the planet surface: from ~10 cm to planet scale.
+  /// Per-pixel normal-map bump on the planet surface: from ~7 cm
+  /// ([`BumpParams::MIN_SIZE`]) to ~425 km ([`NoiseParams::MAX_PLANET_SIZE`]).
   Bump,
-  /// Baked into a tileable texture repeating every `tile_m(params)` metres on the
+  /// Baked into a tileable texture repeating every `tile_m(params)` m on the
   /// surface: sizes stay within one tile.
   Texture(fn(&PlanetParams) -> f64),
 }
 
-/// Surface length in metres of one terrain normal/albedo texture tile.
+/// Surface length (m) of one terrain albedo texture tile.
 fn terrain_tile_m(p: &PlanetParams) -> f64 {
   Planet::RADIUS as f64 / p.terrain.uv_scale.max(1e-3) as f64
 }

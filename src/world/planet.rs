@@ -1,8 +1,10 @@
-//! The environment: skybox, global lighting, an icosphere (`S=4` water, `S=6` land)
-//! [`PlanetPreview`] for the World Builder UI, and two camera/entity-driven
-//! **Icosphere Triangle Quadtree (Geodesic Quadtree)** planetary layers — solid
-//! terrain and translucent PBR water — for gameplay. See [`Planet`] and
-//! [`PlanetParams`].
+//! Planet generation, environment lighting, and geodesic quadtree rendering.
+//!
+//! Provides the static environment builder ([`Planet::new_environment`]),
+//! procedural terrain and water configuration ([`PlanetParams`]), the World
+//! Builder [`PlanetPreview`], and gameplay [`Planet`] — two 20-root geodesic
+//! triangle quadtree layers (solid terrain with colliders and translucent PBR
+//! water) plus grass and ground-color maps.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -41,17 +43,18 @@ use lod::LodRule;
 use open_sea::OpenSea;
 use surroundings::{Land, Surroundings};
 
-/// Reusable [`Fbm<OpenSimplex>`] noise configuration (`Seed`, `Size`, `Details`,
-/// `Persistence`, `Lacunarity`) shared across terrain and water displacement and normal maps.
+/// Reusable fBm noise configuration (`seed`, `size`, `details`, `persistence`,
+/// `lacunarity`) shared across terrain ridges, biome borders, water waves,
+/// albedo maps, and procedural bump.
 ///
 /// - `size` (cell size): larger values widen the gradient spacing (coarser
 ///   features); smaller values yield finer detail. Powers of 2 align cleanly
 ///   with power-of-2 texture resolutions.
-/// - `details` (`octaves`): number of FBM octaves (`1..=16`), each additional
-///   octave doubling frequency (2× lacunarity) to add finer-scale layers.
+/// - `details` (`octaves`): number of fBm octaves (`1..=16`), each additional
+///   octave multiplying frequency by `lacunarity` to add finer-scale layers.
 /// - `persistence`: amplitude multiplier per octave (`0.0..=1.0`, passed
-///   directly to [`Fbm::set_persistence`]). Higher values keep finer octaves
-///   stronger for a rougher look.
+///   directly to [`MultiFractal::set_persistence`]). Higher values keep finer
+///   octaves stronger for a rougher look.
 /// - `lacunarity`: frequency multiplier per octave (`1.0..=16.0`, default `2.0`).
 ///   Higher values spread octaves further apart in scale (sparser, more
 ///   contrasted detail); lower values pack them closer (smoother blending).
@@ -94,8 +97,8 @@ impl NoiseParams {
   /// Maximum number of octaves (`details`) any noise layer evaluates.
   pub const MAX_DETAILS: usize = 16;
 
-  /// Largest cell `size` for noise evaluated on the planet sphere: features about
-  /// as large as the planet itself (~430 km).
+  /// Largest cell `size` for noise evaluated on the planet sphere: features
+  /// about as large as the planet's circumference (~425 km).
   pub const MAX_PLANET_SIZE: f64 = 640.0;
 
   /// Approximate surface feature size in metres of planet-sphere noise with cell `size`.
@@ -104,8 +107,8 @@ impl NoiseParams {
   }
 
   /// Builds a configured [`Fbm<OpenSimplex>`] and its amplitude normalization
-  /// divisor for a domain of `domain_span` units (e.g., `128.0` for normal map
-  /// texels or `96.0` for 3D unit-sphere displacement).
+  /// divisor for a domain of `domain_span` units (e.g., `128.0` for albedo map
+  /// texels or `96.0` for 3D unit-sphere wave displacement).
   fn build_fbm(&self, domain_span: f64) -> (Fbm<OpenSimplex>, f64) {
     let octaves = self.details.clamp(1, NoiseParams::MAX_DETAILS);
     let freq = domain_span / self.size.max(1.0);
@@ -151,6 +154,7 @@ pub struct Biome {
   /// begins at or, for [`Biomes::cliff_face`], steepness (degrees).
   #[serde(alias = "altitude")]
   pub start: f32,
+  /// Surface color and roughness.
   #[serde(flatten)]
   pub finish: Finish,
 }
@@ -165,11 +169,12 @@ pub struct ClimateBiome {
   pub temperature: f32,
   /// Rain and snow (mm per year) it's most at home in.
   pub precipitation: f32,
+  /// Surface color and roughness.
   #[serde(flatten)]
   pub finish: Finish,
 }
 
-/// Converts sRGB `0..=255` RGB bytes to linear `0.0..=1.0` floats.
+/// Approximate sRGB `0..=255` to linear `0.0..=1.0` conversion (gamma 2.2).
 fn srgb_u8_to_linear(rgb: [u8; 3]) -> [f32; 3] {
   rgb.map(|c| (c as f32 / 255.0).powf(2.2))
 }
@@ -191,27 +196,38 @@ fn srgb_u8_to_linear(rgb: [u8; 3]) -> [f32; 3] {
 /// shelf is sand, slightly darkened under the water (kept sandy rather than
 /// turquoise so coasts don't glow), the deep seabed fully absorbed (= the water's
 /// own color). All are dielectric (metallic 0, as all ground is) and rough, as natural ground is;
-/// damp shore sand and snow a little less so. See the book's *Realistic defaults*
-/// section.
+/// damp shore sand and snow a little less so. See the *Realistic defaults*
+/// section of the book's *Terrain Generation* chapter.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Biomes {
+  /// Deep abyssal seabed.
   pub ocean_deep: Biome,
+  /// Shallow submerged shelf.
   pub underwater: Biome,
+  /// Beach and intertidal shore.
   pub shoreline: Biome,
   /// Elevation (% of displacement strength) where the beach ends and the
   /// climate's biomes begin.
   pub inland: f32,
   /// Bare rock: what's left of the tundra above this elevation.
   pub highland: Biome,
+  /// Exposed rock wherever land above sea level exceeds `cliff_face.start` degrees.
   pub cliff_face: Biome,
 
+  /// Hot, wet tropical forest.
   pub rainforest: ClimateBiome,
+  /// Warm, seasonally dry grassland and woodland.
   pub savanna: ClimateBiome,
+  /// Arid sand and rock.
   pub desert: ClimateBiome,
+  /// Temperate plains and steppe.
   pub grassland: ClimateBiome,
+  /// Temperate woodland.
   pub forest: ClimateBiome,
+  /// Cold boreal conifer forest.
   pub taiga: ClimateBiome,
+  /// Sub-polar moss and scrub.
   pub tundra: ClimateBiome,
   /// Snow that never melts.
   pub snowcap: ClimateBiome,
@@ -231,18 +247,22 @@ impl Biomes {
   /// sparse on the tundra, none in the snow. Bare rock, cliffs, beaches and
   /// the seabed have none.
   pub const GRASS: [f32; 8] = [0.45, 0.9, 0.04, 1.0, 0.5, 0.35, 0.4, 0.0];
-  /// Where in that order the tundra and the snow are.
+  /// Index of [`Self::tundra`] in [`Self::by_climate`].
   const TUNDRA: usize = 6;
+  /// Index of [`Self::snowcap`] in [`Self::by_climate`].
   const SNOW: usize = 7;
 
+  /// Shape-driven biomes in [`Self::SHAPE_NAMES`] order.
   pub fn by_shape(&self) -> [&Biome; 5] {
     [&self.ocean_deep, &self.underwater, &self.shoreline, &self.highland, &self.cliff_face]
   }
 
+  /// Mutable shape-driven biomes in [`Self::SHAPE_NAMES`] order.
   pub fn by_shape_mut(&mut self) -> [&mut Biome; 5] {
     [&mut self.ocean_deep, &mut self.underwater, &mut self.shoreline, &mut self.highland, &mut self.cliff_face]
   }
 
+  /// Climate-driven biomes in [`Self::CLIMATE_NAMES`] order.
   pub fn by_climate(&self) -> [&ClimateBiome; 8] {
     [
       &self.rainforest,
@@ -256,6 +276,7 @@ impl Biomes {
     ]
   }
 
+  /// Mutable climate-driven biomes in [`Self::CLIMATE_NAMES`] order.
   pub fn by_climate_mut(&mut self) -> [&mut ClimateBiome; 8] {
     [
       &mut self.rainforest,
@@ -291,7 +312,7 @@ impl Biomes {
   /// that, all by elevation. Colors and starts that had been changed stay. The
   /// snow now lies where it's cold, whatever elevation it began at.
   fn migrate(&mut self, raw: &serde_json::Value) {
-    /// Former defaults.
+    // Former defaults.
     const GREENS: [[u8; 3]; 2] = [[62, 106, 48], [42, 92, 46]];
     const ROCKS: [([u8; 3], &[f32]); 2] = [([148, 141, 135], &[66.]), ([118, 108, 98], &[20., 35.])];
     const CLIFF: [u8; 3] = [126, 117, 107];
@@ -404,10 +425,10 @@ pub struct TectonicParams {
   /// Mountain and canyon noise (`Seed`, `Size` = the spacing of the largest
   /// ridges, `Details`, `Persistence`, `Lacunarity`).
   pub ridge: NoiseParams,
-  /// How much the boundary noise shapes the belts (`0.0` keeps a quarter of
-  /// the uplift where the noise is lowest .. `1.0` lets it drop almost to the
-  /// belt's foot). Saves from before this setting
-  /// load as `0.0`, so their terrain is unchanged.
+  /// How strongly the boundary noise shapes the belts (`0.0..=`[`Self::MAX_CONTRAST`]):
+  /// `0.0` keeps a quarter of the uplift where the noise is lowest, while higher
+  /// values push valleys down toward the belt's foot and stretch peaks higher.
+  /// Saves from before this setting load as `0.0`, so their terrain is unchanged.
   #[serde(default)]
   pub ridge_contrast: f32,
   /// Convergent mountain belt, volcanic arc, and mid-ocean ridge bump amplitude (`0.0..=1.0`).
@@ -433,15 +454,15 @@ impl TectonicParams {
   pub const MAX_CONTRAST: f32 = 5.0;
   /// Most that [`Self::terraces`] can be.
   pub const MAX_TERRACES: u32 = 8;
-  /// Ridges about 4 km apart (cells of 6 / 96 radians), branching down to
-  /// about 30 m in 8 details.
-  /// Ridges about 300 m apart: small enough to stay steep under peaks only
-  /// 300 m tall.
+  /// Default mountain/canyon ridge noise: ~860 m cells (ridges roughly 300–600 m
+  /// apart), branching down to ~7 m over 8 octaves.
   const RIDGES: NoiseParams = NoiseParams { seed: 1, size: 1.3, details: 8, persistence: 0.5, lacunarity: 2.0 };
+  /// Default [`Self::ridge_contrast`].
   const CONTRAST: f32 = 1.7;
-  /// The mountain noise and contrast before the erosion filter gave way to
-  /// ridged noise: smooth hills for it to carve.
+  /// Former default mountain noise before the erosion filter gave way to ridged
+  /// noise: smooth hills for it to carve.
   const ERODED_RIDGES: NoiseParams = NoiseParams { seed: 1, size: 4.5, details: 3, persistence: 0.2, lacunarity: 2.0 };
+  /// Former default [`Self::ridge_contrast`] paired with [`Self::ERODED_RIDGES`].
   const ERODED_CONTRAST: f32 = 4.0;
 
   /// Tangent warp amplitude at `edge_twist = 1`.
@@ -461,11 +482,11 @@ impl TectonicParams {
 }
 
 impl Default for TectonicParams {
-  /// 32 plates, half of them continental, with moderately twisted edges,
-  /// wide boundary belts, half tilt, and closely, sharply ridged, rough
-  /// mountains, with trenches deeper than the peaks are high, as on Earth
-  /// (peaks reach about 0.92 of the Strength, trenches 0.93). (The Earth-fitted alternative is
-  /// checked by the `earth_fitted_terrain_matches_earth_hypsometry` test.)
+  /// 32 plates, half continental, with moderately twisted edges, wide boundary
+  /// belts, half tilt, and sharp, rough ridges whose trenches go deeper than
+  /// peaks rise (keeping peaks clear of the soft height limit). The Earth-fitted
+  /// alternative is checked by the `earth_fitted_terrain_matches_earth_hypsometry`
+  /// test.
   fn default() -> Self {
     Self {
       seed: 34,
@@ -554,9 +575,9 @@ impl Default for BumpParams {
   }
 }
 
-/// Land configuration. Relief spans `±displacement_amp × RADIUS` metres;
-/// mountain and rift amplitudes are relative within it and biome stops are
-/// percentages of it. Presets saved in other formats are converted on load
+/// Land configuration. Relief spans `±displacement_amp × `[`Planet::RADIUS`]
+/// metres; mountain and rift amplitudes are relative within it and biome stops
+/// are percentages of it. Presets saved in older formats are converted on load
 /// (see [`TerrainParams::migrate`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(remote = "Self", default)]
@@ -569,7 +590,7 @@ pub struct TerrainParams {
   /// Terrain displacement strength (fraction of [`Planet::RADIUS`]): the
   /// highest peak and deepest trench the relief can reach.
   pub displacement_amp: f64,
-  /// Uses faceted per-triangle normals when `true`, smooth analytic normals when `false`.
+  /// Uses faceted per-triangle normals when `true`, smooth grid normals when `false`.
   pub flat_shading: bool,
 
   // --- Normal Map (per-pixel procedural bump) ---
@@ -597,7 +618,7 @@ pub struct TerrainParams {
   pub band_transition: f32,
   /// Applies the baked lighten/darken albedo texture over biome colors when `true`.
   pub albedo_enabled: bool,
-  /// Albedo lighten/darken [`Fbm<OpenSimplex>`] noise (`Seed`, `Size`, `Details`, `Persistence`).
+  /// Albedo lighten/darken [`Fbm<OpenSimplex>`] noise.
   pub albedo_noise: NoiseParams,
   /// Albedo lighten/darken noise strength (`0.0` flat .. `1.0` strong mottling).
   pub albedo_strength: f32,
@@ -768,14 +789,14 @@ impl Default for TerrainParams {
 #[serde(default)]
 pub struct WaterParams {
   // --- Displacement (OpenSimplex FBM) ---
-  /// Ocean wave [`Fbm<OpenSimplex>`] noise (`Seed`, `Size`, `Details`, `Persistence`).
+  /// Ocean wave [`Fbm<OpenSimplex>`] noise.
   pub displacement: NoiseParams,
   /// Ocean wave displacement amplitude (fraction of [`Planet::RADIUS`]).
   pub displacement_amp: f64,
   /// Distance (m) from the coast over which waves fade in: wider is smoother
   /// along the coast, but leaves more of the water by it calm.
   pub shore_fade: f32,
-  /// Uses faceted per-triangle normals when `true`, smooth analytic normals when `false`.
+  /// Uses faceted per-triangle normals when `true`, smooth grid normals when `false`.
   pub flat_shading: bool,
 
   // --- Normal Map (per-pixel procedural bump) ---
@@ -1085,7 +1106,9 @@ const OCEAN_BASE: f32 = -0.46;
 /// subtle elevation offset, and paired continental/oceanic debug tints.
 #[derive(Clone, Debug)]
 struct Plate {
+  /// Plate index (`0..plate_count`).
   id: usize,
+  /// Unit-sphere seed position of this plate.
   center: Vector3<f32>,
   /// Continental (land) crust when `true`, oceanic crust when `false`.
   continental: bool,
@@ -1154,8 +1177,11 @@ struct ContinuousOpenSimplex {
 }
 
 impl ContinuousOpenSimplex {
+  /// 3D OpenSimplex lattice skew factor.
   const STRETCH: f64 = -1.0 / 6.0;
+  /// 3D OpenSimplex lattice unskew factor.
   const SQUISH: f64 = 1.0 / 3.0;
+  /// Normalization divisor mapping kernel sums into roughly `[-1, 1]`.
   const NORM: f64 = 103.0;
   /// The 26 lattice offsets from the point's cell that the kernel can reach
   /// (checked against a wider neighborhood in tests).
@@ -1181,6 +1207,7 @@ impl ContinuousOpenSimplex {
     g
   }
 
+  /// Evaluates continuous 3D OpenSimplex noise at `[x, y, z]`, in roughly `[-1, 1]`.
   fn get(&self, [x, y, z]: [f64; 3]) -> f64 {
     let stretch = (x + y + z) * Self::STRETCH;
     let cell = [x + stretch, y + stretch, z + stretch].map(|v| v.floor() as i32);
@@ -1213,6 +1240,7 @@ pub(super) struct SimplexFbm {
 }
 
 impl SimplexFbm {
+  /// Builds an fBm from `params` scaled to `domain_span` units.
   pub(super) fn from_noise(params: &NoiseParams, domain_span: f64) -> Self {
     let count = params.details.clamp(1, NoiseParams::MAX_DETAILS);
     let octaves = (0..count)
@@ -1299,22 +1327,26 @@ fn hash_cell(x: i32, y: i32, z: i32, seed: u32) -> u32 {
 /// Octaves finer than the mesh sampling them give way to their average, so a
 /// coarse patch has the height the finer ones average to.
 struct Ridges {
+  /// Ridged multifractal octaves for convergent belts, arcs, and mid-ocean ridges.
   mountains: Vec<ContinuousOpenSimplex>,
+  /// Billowed octaves for rifts and subduction trenches.
   canyons: Vec<ContinuousOpenSimplex>,
-  /// Plain fBm over the mountains, and how much of it.
+  /// Plain fBm octaves roughening mountain slopes and crests.
   rough: Vec<ContinuousOpenSimplex>,
+  /// Mountain roughness weight (`0.0..=1.0`, from [`TectonicParams::roughness`]).
   roughness: f64,
   /// Cells per radian of the first octave.
   freq: f64,
   persistence: f64,
   lacunarity: f64,
-  /// `k` of the soft `|·|`, and what it makes of `|1|`.
+  /// Rounding radius `k` of the soft `|·|` (`√(n² + k²) − k`).
   soft: f64,
+  /// Soft `|1|` normalization factor (`√(1 + k²) − k`).
   soft_one: f64,
   warp: WarpField,
   terraces: u32,
   /// What an octave too fine for the mesh adds on average, before weighting:
-  /// of the mountains and of the canyons.
+  /// `[mountains, canyons]`.
   means: [f64; 2],
   /// Usual extremes (5th and 95th percentile) of the mountains' and the
   /// canyons' sums, mapped to `0..1`.
@@ -1341,12 +1373,14 @@ impl Ridges {
   const FADE: (f64, f64) = (1.5, 4.0);
   /// Share of a terrace step taken by the wall between treads.
   const TERRACE_WALL: f32 = 0.35;
-  /// Octaves of the roughness, and its first's cells against the ridges'.
+  /// Number of octaves in [`Self::rough`].
   const ROUGH_OCTAVES: usize = 6;
+  /// Base frequency multiple of [`Self::rough`] relative to [`Self::freq`].
   const ROUGH_SCALE: f64 = 3.0;
   /// Most the roughness moves the mountains (in their `0..1` range).
   const ROUGH_HEIGHT: f64 = 0.3;
 
+  /// Builds and calibrates mountain/canyon noise from `t`.
   fn new(t: &TectonicParams) -> Self {
     let p = &t.ridge;
     let count = p.details.clamp(1, NoiseParams::MAX_DETAILS);
@@ -1513,16 +1547,25 @@ impl Ridges {
 
 /// Output of the tier-1 Voronoi boundary mask evaluation at a unit-sphere direction.
 struct TectonicField {
+  /// Nearest plate index (in the warped Voronoi diagram).
   primary_plate: usize,
   /// Smooth continental crust blend factor (`0.0` pure ocean .. `1.0` pure continent).
   land_mask: f32,
+  /// Softmax-blended plate base elevation plus plate tilt.
   base_elev: f32,
+  /// Convergent mountain belt, volcanic arc, and mid-ocean ridge uplift weight.
   uplift: f32,
+  /// Divergent rift valley and subduction trench carve weight.
   rift_carve: f32,
+  /// Raised shoulder weight flanking continental rifts.
   shoulder_uplift: f32,
+  /// Transform fault scarp weight along shearing boundaries.
   transform_weight: f32,
+  /// Convergent seam highlight intensity (`0..=1`) for [`GroundView::Plates`].
   conv_debug: f32,
+  /// Divergent seam highlight intensity (`0..=1`) for [`GroundView::Plates`].
   div_debug: f32,
+  /// Transform seam highlight intensity (`0..=1`) for [`GroundView::Plates`].
   trans_debug: f32,
 }
 
@@ -1576,14 +1619,15 @@ struct BiomeMap {
 impl BiomeMap {
   /// Rain (mm per year) that makes as much of a difference to what grows as 1 °C.
   const RAIN_PER_DEGREE: f32 = 60.0;
-  /// Rain (mm per year) that plants have a use for: this much however cold it
-  /// is, and more for each °C above [`Self::DORMANT`]. Any beyond it changes
-  /// nothing, or rainforests would climb to the snow.
+  /// Usable rain cap `(base, per_degree)` (mm/yr): plants use at most `base`
+  /// at or below [`Self::DORMANT`], plus `per_degree` for each °C warmer. Any
+  /// excess changes nothing, or rainforests would climb into snow.
   const USABLE_RAIN: (f32, f32) = (300.0, 100.0);
+  /// Temperature (°C) below which extra precipitation stops helping plants.
   const DORMANT: f32 = -7.0;
-  /// °C that 1 % of [`TerrainParams::band_transition`] stands for, and the widest
-  /// blend there is: much wider would turn everything into one brown.
+  /// Temperature span (°C) that 1 % of [`TerrainParams::band_transition`] represents.
   const BLEND: f32 = 0.55;
+  /// Widest climate-biome blend (°C): wider blends wash biomes into brown.
   const WIDEST: f32 = 8.0;
 
   fn new(t: &TerrainParams) -> Self {
@@ -1637,8 +1681,8 @@ impl BiomeMap {
   }
 }
 
-/// Two-octave SuperSimplex (continuous, see [`SimplexFbm`]) tangent-plane domain warp on the unit sphere, used to
-/// twist the tier-1 plate boundaries.
+/// Two-octave `SuperSimplex` tangent-plane domain warp on the unit sphere, used
+/// to twist tier-1 plate boundaries and bend tier-2 [`Ridges`].
 struct WarpField {
   octaves: [SuperSimplex; 2],
   freq: f64,
@@ -1686,7 +1730,8 @@ impl WarpField {
 }
 
 /// Deterministic two-tier spherical-tectonic terrain sampler on the unit sphere
-/// (elevation, biome vertex-color, debug plate overlay, and per-biome PBR):
+/// (elevation, biome or [`GroundView`] vertex color, per-biome PBR, grass
+/// thickness, and [`Surroundings`] sky occlusion):
 ///
 /// 1. **Plate boundaries** — warped spherical Voronoi plates form the boundary mask.
 /// 2. **Boundary noise** — ridged mountains and terraced canyons inside the
@@ -1732,7 +1777,8 @@ struct TerrainSampler {
   band_transition: f32,
   /// What the surface is colored by: biomes, or a map for the builder.
   view: GroundView,
-  /// Mean of the albedo texture, which the colors are multiplied by.
+  /// Mean linear multiplier of the albedo texture, applied by [`Land::color`]
+  /// where the texture isn't sampled per texel.
   albedo: f32,
   surroundings: Surroundings,
 }
@@ -1838,6 +1884,7 @@ impl TerrainSampler {
     (Planet::RADIUS as f64 * self.amp) as f32
   }
 
+  /// Builds a terrain sampler from `p` and pre-generated `plates` (in the default climate).
   fn from_params_and_plates(p: &TerrainParams, plates: Vec<Plate>) -> Self {
     // More contrast spreads the heights out around the middle (r = 0.5), which
     // rises only up to a contrast of 1: higher belts would just be plateaus.
@@ -2200,7 +2247,9 @@ impl TerrainSampler {
     self.shape(dir, ts, spacing).height
   }
 
-  /// [`Self::height_from_field`], with the ridge map.
+  /// Soft-clamped [`Landform`] (`height` in `(-1.0, 1.0)` and `ridge` map) from
+  /// an already evaluated tectonic field `ts` at `dir`, for a mesh with
+  /// `spacing` (radians) between vertices.
   fn shape(&self, dir: Vector3<f32>, ts: &TectonicField, spacing: f32) -> Landform {
     let ground = self.landform(dir, ts, spacing);
     Landform { height: Self::soft_clamp(ground.height), ..ground }
@@ -2255,8 +2304,8 @@ impl TerrainSampler {
     // Beaches and the seabed have no cliffs.
     let cliff = smooth_step((steepness - start) / CLIFF_EDGE + 0.5) * smooth_step(altitude / 3.0);
     // Sand and gravel washed into the canyons, below the snow. On coarse
-    // triangles the lines are wider (and fainter, see `RIDGE_VERTICES`), or
-    // vertices would miss parts of them and leave rows of dots.
+    // triangles the lines are widened so vertices don't miss parts of them and
+    // leave rows of dots.
     let fine = 1.0 - smooth_step(spacing / FINE - 0.5);
     let washed = self.drainage * smooth_step((-ridge - 0.1 - 0.4 * fine) / 0.4) * (1.0 - snow);
     ground.under(self.cliff.1, cliff).under(self.shore, washed)
@@ -2276,7 +2325,7 @@ impl TerrainSampler {
 
   /// Share of the sea at `dir` that's ice. Its edge wanders like a biome's.
   fn sea_ice(&self, dir: Vector3<f32>) -> f32 {
-    /// °C over which ice takes over, and the most the noise moves that.
+    // Temperature span (°C) over which ice transitions, and max noise wander.
     const EDGE: f32 = 1.5;
     const WANDER: f32 = 6.0;
     let frost = self.climate.sea_frost(dir);
@@ -2295,7 +2344,9 @@ impl TerrainSampler {
     self.debug_color_from_field(&self.eval_tectonic_field(dir))
   }
 
-  /// [`Self::debug_color`] from an already evaluated tectonic field.
+  /// Linear-RGB [`GroundView::Plates`] color from an already evaluated tectonic
+  /// field: per-plate muted tints (green land, blue ocean) with white
+  /// (convergent), teal (divergent), and red (transform) seam highlights.
   fn debug_color_from_field(&self, ts: &TectonicField) -> [f32; 3] {
     let plate = &self.plates[ts.primary_plate];
     let base = [
@@ -2350,7 +2401,7 @@ impl TerrainSampler {
 }
 
 impl SurfaceSampler for TerrainSampler {
-  /// The radius and the ridge map.
+  /// Elevation (m above [`Planet::RADIUS`]) and ridge map value (`-1..=1`).
   fn elevation_for(&self, dir: Vector3<f32>, spacing: f32) -> (f32, f32) {
     let max_disp = (Planet::RADIUS as f64 * self.amp) as f32;
     let ground = self.shape(dir, &self.eval_tectonic_field(dir), spacing);
@@ -2412,8 +2463,8 @@ impl Land for TerrainSampler {
   }
 }
 
-/// Ocean wave sampler on the unit sphere driven by [`Fbm<OpenSimplex>`] with
-/// a uniform [`WaterParams::color`] albedo.
+/// Ocean wave sampler on the unit sphere driven by [`Fbm<OpenSimplex>`], tinted
+/// by [`WaterParams::color`] on open water and lakes and [`Self::ICE`] where frozen.
 ///
 /// **Shore mask:** waves fade in from the coast, from none at the coastline
 /// to full strength [`WaterParams::shore_fade`] out, so the water never rises
@@ -2442,8 +2493,9 @@ struct WaterSampler {
   /// Land heights, for the shore mask and to tell which water is under land, and
   /// the climate.
   land: TerrainSampler,
-  /// The land's shape, and the lakes in it once they're needed.
+  /// Tectonic shape used to cache [`Self::open_sea`] across water-only edits.
   tectonics: TectonicParams,
+  /// Lazy map distinguishing open sea from inland lakes.
   open_sea: OnceCell<Rc<OpenSea>>,
 }
 
@@ -2471,8 +2523,9 @@ impl WaterSampler {
   const FLATTEST_SEABED: f32 = 1e-4;
   /// Share of the fine ripples (the normal map) that lakes keep.
   const LAKE_RIPPLES: f32 = 0.1;
-  /// Old sea ice with snow on it (linear RGB), and its roughness.
+  /// Linear RGB albedo of snow-covered sea ice.
   const ICE: [f32; 3] = [0.62, 0.69, 0.74];
+  /// PBR roughness of sea ice.
   const ICE_ROUGHNESS: f32 = 0.6;
 
   /// Waves from `p`, masked by the land of `land`.
@@ -2573,7 +2626,7 @@ impl WaterSampler {
 }
 
 impl SurfaceSampler for WaterSampler {
-  /// The radius, and how open the sea is.
+  /// Wave elevation (m above [`Planet::RADIUS`]) and open-sea factor (`0..=1`, `0` on ice/lakes).
   fn elevation_for(&self, dir: Vector3<f32>, spacing: f32) -> (f32, f32) {
     let open = self.open_sea().at(dir) * (1. - self.land.sea_ice(dir));
     (self.rise(dir, open, spacing), open)
@@ -2600,9 +2653,9 @@ impl SurfaceSampler for WaterSampler {
 /// Generates a seamlessly tileable `size × size` sRGB RGBA8 neutral
 /// lighten/darken albedo noise map from 4D-torus [`Fbm<OpenSimplex>`].
 ///
-/// Multiplied with either height-based biome colors or a single plain color;
-/// `strength = 0.0` yields uniform white (untouched base color), while higher
-/// values introduce organic light/dark patches.
+/// Multiplied with biome vertex colors when [`TerrainParams::albedo_enabled`]
+/// is `true`; `strength = 0.0` yields uniform white (untouched base color),
+/// while higher values introduce organic light/dark patches.
 fn generate_albedo_map(size: u32, params: &NoiseParams, strength: f32) -> TextureSource {
   let mut job = AlbedoJob::new(size, params, strength);
   job.advance(f64::INFINITY);
@@ -2611,6 +2664,7 @@ fn generate_albedo_map(size: u32, params: &NoiseParams, strength: f32) -> Textur
 
 /// An albedo map being made: by a worker, or here a few rows per frame.
 enum AlbedoBuild {
+  /// Generated incrementally on the main thread, a few rows per frame.
   Frames(AlbedoJob),
   /// Asked of a worker as request `id`; the inputs are kept in case it has
   /// to be made here after all.
@@ -2651,7 +2705,7 @@ impl AlbedoJob {
     }
   }
 
-  /// Generates rows until `deadline` (ms, see `now_ms`); `true` once complete.
+  /// Generates rows until `deadline` (ms, see [`now_ms`]); returns `true` once complete.
   fn advance(&mut self, deadline: f64) -> bool {
     use std::f64::consts::TAU;
     let n = self.size;
@@ -2680,7 +2734,7 @@ impl AlbedoJob {
     self.next_row >= n
   }
 
-  /// The finished (or partially generated, if called early) texture.
+  /// Finishes any remaining rows synchronously and returns the completed texture.
   fn finish(mut self) -> TextureSource {
     if self.next_row < self.size {
       self.advance(f64::INFINITY);
@@ -2920,10 +2974,10 @@ impl PlanetPreview {
     self.planet.build_queue()
   }
 
-  /// Hands the planet over to the game: both layers become visible and keep
-  /// their patches, and land near the focus points gets colliders. Only land
-  /// still showing the plate debug view or awaiting a settings change is
-  /// resampled.
+  /// Hands the planet over to gameplay: both layers become visible and keep
+  /// their patches, and land near focus points gains colliders. Water with
+  /// pending changes, and land with pending changes, a new albedo map, or a
+  /// non-biome [`GroundView`] map, are resampled in place.
   pub fn into_planet(mut self, scene: &mut Scene) -> Planet {
     let albedo_changed = self.albedo_job.is_some();
     match self.albedo_job.take() {
@@ -2993,7 +3047,7 @@ struct LayerConfig {
   with_collider: bool,
   /// Adds downward visual seam skirts along leaf edges when `true`.
   with_skirts: bool,
-  /// Uses faceted per-triangle normals when `true`, smooth analytic normals when `false`.
+  /// Uses faceted per-triangle normals when `true`, smooth grid normals when `false`.
   flat_shading: bool,
 }
 
@@ -3259,6 +3313,7 @@ impl LeafJob {
 /// makes them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GroundView {
+  /// Natural biomes by shape and climate.
   #[default]
   Biomes,
   /// The tectonic plates and their boundaries.
@@ -3359,7 +3414,7 @@ struct LeafBuilds {
 }
 
 impl LeafBuilds {
-  /// Built patches kept waiting for use before the oldest are dropped.
+  /// Maximum built patches retained before [`Self::ready`] is cleared to bound memory.
   const MAX_READY: usize = 2048;
   /// Frames a sent build may go unwanted before it's cancelled. Not one:
   /// a frame whose budget runs out skips part of the tree.
@@ -3721,7 +3776,6 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
       .collect()
   }
 
-  /// Removes every patch group this layer currently has in `scene`.
   /// Shows or hides the layer: hiding moves every on-screen patch into its
   /// node's stash, showing puts them back, so toggling never rebuilds.
   fn set_visible(&mut self, scene: &mut Scene, visible: bool) {
@@ -3750,6 +3804,7 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     }
   }
 
+  /// Removes every patch group this layer has in `scene` and drops stashed groups.
   fn remove_from_scene(&mut self, scene: &mut Scene) {
     fn visit(node: &mut QuadNode, prefix: &str, scene: &mut Scene) {
       node.stash = None;
@@ -3894,6 +3949,9 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     }
   }
 
+  /// Recursively updates one quadtree node: merges distant leaves, rebuilds
+  /// stale or collider-missing leaves in place, and splits nearby leaves once
+  /// all four children are ready.
   fn update_node(
     node: &mut QuadNode,
     ctx: &UpdateCtx<'_, S>,
@@ -4071,6 +4129,8 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     tile * (Self::TEXTURE_PERIOD / tile).round().max(1.)
   }
 
+  /// Uploads `data` into a GPU [`Mesh`] and wraps it in a [`Group`] positioned
+  /// at the patch origin, attaching a static collider when `with_collider` is `true`.
   fn leaf_group(
     node: &QuadNode,
     data: PackedLeaf,
@@ -4115,11 +4175,12 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
   }
 }
 
-/// Manages the planet during gameplay via two 20-root **Icosphere Triangle Quadtrees**:
-/// - **Terrain**: opaque, coupled with Rapier `trimesh` colliders and downward
-///   seam skirts. How detail spreads is set by [`LodParams`].
-/// - **Water**: render-only (no collision), smooth-shaded, double-sided,
-///   subtly transparent PBR dielectric with high-frequency wave displacement.
+/// Manages a planet's terrain, ocean, grass, and ground-color maps in both
+/// gameplay and the World Builder via two 20-root **Icosphere Triangle Quadtrees**:
+/// - **Terrain**: opaque, coupled with Rapier `trimesh` colliders near focus
+///   points and downward seam skirts. How detail spreads is set by [`LodParams`].
+/// - **Water**: render-only (no collision), double-sided translucent PBR
+///   dielectric with coast-masked waves, flat lakes, and sea ice.
 pub struct Planet {
   /// Solid displaced terrain quadtree (with Rapier colliders).
   terrain: QuadtreeLayer<TerrainSampler>,
@@ -4151,8 +4212,8 @@ impl Planet {
 impl Planet {
   /// Planet radius in world units (metres): Earth's mean radius (6371 km) at
   /// 1 : 100. Positions are 64-bit on the CPU and drawn relative to the eye
-  /// (see the scene's Precision notes), which keeps millimetres at this size.
-  /// Also caps gameplay camera zoom-out.
+  /// (see [`crate::scene`]'s Precision notes), which keeps millimetres at this
+  /// size. Also caps gameplay camera zoom-out.
   pub const RADIUS: f32 = 63_710.;
   /// The radius before the planet grew to 1 : 100: settings saved without
   /// the radius they were made for were made for this one.
@@ -4451,8 +4512,9 @@ impl Planet {
     }
   }
 
-  /// Removes all terrain and water quadtree patches from `scene`, consuming the
-  /// planet (used when returning from gameplay to the World Builder).
+  /// Removes all terrain and water quadtree patches from `scene` and resets
+  /// [`Self::FRAME`]'s rotation to identity, consuming the planet (used when
+  /// returning from gameplay to the World Builder).
   pub fn remove_from_scene(mut self, scene: &mut Scene) {
     self.terrain.remove_from_scene(scene);
     self.water.remove_from_scene(scene);
@@ -4461,9 +4523,12 @@ impl Planet {
     self.apply_rotation(scene);
   }
 
-  /// Splits nearby quadtree leaves and merges distant sibling leaves around
-  /// `focus_points` for both terrain and water layers. Call once per frame
-  /// before [`Scene::physics`].
+  /// Advances quadtree refinement, worker results, ground-color/cloud maps,
+  /// grass tiles around `focus_points[0]`, and scene physics queries.
+  ///
+  /// Splits nearby leaves and merges distant sibling leaves around
+  /// `focus_points` for both terrain and water layers within their per-frame
+  /// budgets. Call once per frame before [`Scene::physics`].
   pub fn update(
     &mut self,
     scene: &mut Scene,
@@ -4592,7 +4657,7 @@ impl Planet {
       .sqrt()
   }
 
-  /// Smooth normals for the `(n + 1)(n + 2) / 2` surface `vertices` of a patch
+  /// Smooth normals for the `(n + 1)(n + 2) / 2` surface `points` of a patch
   /// on spherical triangle `[a, b, c]`, in row order (row `i` has weight
   /// `i / n` on `c`, column `j` weight `j / n` on `b`).
   ///
@@ -4662,11 +4727,12 @@ impl Planet {
   /// `subdivisions` times into `4^subdivisions` displaced surface triangles,
   /// plus downward visual skirts along its 3 edges when `skirt_drop > 0.0`.
   ///
-  /// With `smooth_normals`, each vertex gets a normal from central differences
-  /// across its neighbors on the patch's vertex grid, extended by a one-vertex
-  /// border ring beyond the edges (see [`Self::grid_normals`]): about 30 extra
-  /// height samples per patch. Without, normals are left radial for flat
-  /// shading, which derives faceted normals per pixel in the shader.
+  /// [`Self::grid_normals`] is always evaluated (extending the grid by a
+  /// one-vertex border ring of `3 * (n + 2)` extra samples, 54 at
+  /// [`Self::LEAF_SUBDIVISIONS`]) so biome painting knows each vertex's slope.
+  /// When `smooth_normals` is `true` those area-weighted normals are stored on
+  /// the mesh; when `false`, normals stay radial and the shader derives faceted
+  /// triangle normals per pixel.
   fn subdivide_leaf<S: SurfaceSampler>(
     [a, b, c]: [Vector3<f32>; 3],
     [u_axis, v_axis]: [Vector3<f32>; 2],
@@ -6324,8 +6390,9 @@ mod tests {
 mod earth_fit {
   use super::*;
 
-  /// Earth hypsometry: % of total surface per 1 km elevation band (approx., ETOPO).
+  /// Elevation band boundaries (km) for [`EARTH_PCT`].
   const EDGES_KM: [f32; 13] = [-7., -6., -5., -4., -3., -2., -1., 0., 1., 2., 3., 4., 5.];
+  /// Earth hypsometry: % of total surface per 1 km elevation band (approx., ETOPO).
   const EARTH_PCT: [f32; 14] =
     [0.1, 1.0, 15.0, 24.7, 14.0, 4.5, 3.0, 8.5, 20.9, 4.5, 2.2, 1.1, 0.4, 0.1];
 
@@ -6704,7 +6771,7 @@ mod lod_bench {
   }
 }
 
-/// CPU port of the shader's procedural bump (`pbr.wgsl`: `gradient_noise_d`,
+/// CPU port of the shader's procedural bump (`pbr.wgsl`: `gradient_noise_tiled`,
 /// `bump_height_gradient`, `apply_bump`) to measure the surface slopes a
 /// [`ProceduralBump`] produces, so its defaults can be set from target slopes.
 #[cfg(test)]
@@ -6892,29 +6959,29 @@ mod relief {
     pub pct: [f32; 6],
     /// Sorted land elevations (`%`), for band-area queries.
     pub land_alt: Vec<f32>,
-    /// Slope percentiles (degrees, 5 m baseline) on lowland (< 15 %) land.
+    /// Slope percentiles (degrees, 3.2 m baseline) on lowland (< 15 %) land.
     pub low_slope: [f32; 3],
-    /// Slope percentiles (degrees) in mountain belts.
+    /// Slope percentiles (degrees, 3.2 m baseline) in mountain belts.
     pub mtn_slope: [f32; 3],
     /// Fraction of lowland land steeper than 35°.
     pub low_steep: f32,
-    /// Ridge crests (local maxima with ≥ 3 m prominence) per km across mountain belts.
+    /// Ridge crests (local maxima with ≥ 2 m prominence within 64 m) per km across mountain belts.
     pub ridges_per_km: f32,
-    /// Mean crest sharpness: height above the mean of points 20 m either side (m).
+    /// Mean crest sharpness: height above the mean of points 12.8 m either side (m).
     pub crest_sharpness: f32,
-    /// Mountain ridges per km across belts: crests of the 60 m-smoothed
-    /// profile with ≥ 8 m prominence on both sides within 300 m.
+    /// Mountain ridges per km across belts: crests of the ~45 m box-smoothed
+    /// profile with ≥ 5 m prominence on both sides within ~190 m.
     pub major_per_km: f32,
-    /// Median and 90th-percentile slope (degrees) at a 60 m baseline in belts:
+    /// Median and 90th-percentile slope (degrees) at a ~38 m baseline in belts:
     /// the ridge-and-valley steepness visible from a distance.
     pub ridge_slope: [f32; 2],
     /// Fraction of land inside mountain belts.
     pub belt_share: f32,
-    /// Range-scale ridges per km in belts: crests of the 130 m-smoothed
-    /// profile with ≥ 10 m prominence on both sides within 600 m (what the
-    /// orbit view's ~400 m triangles can show).
+    /// Range-scale ridges per km in belts: crests of the ~134 m box-smoothed
+    /// profile with ≥ 6.5 m prominence on both sides within ~380 m (what the
+    /// orbit view's coarse triangles can show).
     pub range_per_km: f32,
-    /// Range-scale slope (degrees, 130 m baseline) in belts: median and p90.
+    /// Range-scale slope (degrees, ~128 m baseline) in belts: median and p90.
     pub range_slope: [f32; 2],
     /// Share of land above 20 % that lies outside the belts (smooth plate tilt).
     pub high_plain_share: f32,

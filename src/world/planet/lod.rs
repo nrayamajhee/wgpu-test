@@ -43,11 +43,14 @@ impl Default for LodParams {
 }
 
 impl LodParams {
-  /// Range of each setting. Detail that stays even far out needs a huge number
-  /// of patches, hence the lowest falloff.
+  /// Valid range for [`Self::detail`].
   pub const DETAIL: (f32, f32) = (1.0, 5.0);
+  /// Valid range for [`Self::sharp_area`] (multiples of height).
   pub const SHARP_AREA: (f32, f32) = (0.5, 3.0);
+  /// Valid range for [`Self::falloff`]; lower values keep high detail too far
+  /// out and explode the patch count.
   pub const FALLOFF: (f32, f32) = (1.0, 4.0);
+  /// Valid range for [`Self::finest`] (quadtree depth).
   pub const FINEST: (u8, u8) = (9, 16);
 
   /// Detail of the synchronous preloads, which build every patch inline.
@@ -61,7 +64,8 @@ impl LodParams {
     Self { finest: self.finest.saturating_add(2), ..self }
   }
 
-  /// The settings with each one inside its range (a stored one may not be).
+  /// Clamps each setting to its valid range, replacing non-finite values with
+  /// defaults (a stored config may be out of bounds).
   pub fn clamped(self) -> Self {
     let default = Self::default();
     let clamp = |v: f32, (min, max): (f32, f32), default: f32| if v.is_finite() { v.clamp(min, max) } else { default };
@@ -109,13 +113,14 @@ impl LodParams {
   }
 }
 
-/// See [`LodParams::outlook`].
+/// Summary of triangle sizes and patch count from [`LodParams::outlook`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LodOutlook {
-  /// Triangle edges (m) straight below, and at the horizon.
+  /// Triangle edge length (m) straight below the focus point.
   pub nearest: f32,
+  /// Triangle edge length (m) at the geometric sea-level horizon.
   pub horizon: f32,
-  /// Roughly how many patches there are.
+  /// Estimated number of visible leaf patches over the globe.
   pub patches: u32,
 }
 
@@ -138,25 +143,28 @@ const LEVELS: usize = LodParams::FINEST.1 as usize + 1;
 
 /// [`LodParams`] applied from one focus point.
 struct LodEye {
+  /// Focus point in the unrotated planet frame (centred at [`Planet::CENTER`]).
   point: Vector3<f32>,
-  /// Distance within which a patch at each depth splits (`0`: never), and
-  /// beyond which its children merge (negative: always).
+  /// Distance (m) within which a patch at each depth splits (`0`: never).
   split: [f32; LEVELS],
+  /// Distance (m) beyond which a node's children at each depth merge (negative: always).
   merge: [f32; LEVELS],
 }
 
 impl LodEye {
   /// Lowest height (m) that counts: about eye level.
   const MIN_HEIGHT: f32 = 2.0;
-  /// Patches merge only this much farther out than they split, and only once
-  /// their detail is this much finer than wanted. Without the gap, a patch
-  /// right at the limit would split and merge on alternate frames.
+  /// Distance hysteresis multiplier so patches merge farther out than they split,
+  /// preventing frame-to-frame thrashing at the boundary.
   const MERGE_DISTANCE: f32 = 1.25;
+  /// Excess-detail hysteresis multiplier required before children stay unmerged.
   const MERGE_HEIGHT: f32 = 1.2;
   /// Least width of each level's ring, in edges of its patches: neighbours
   /// then differ by two levels at most.
   const RING: f32 = 0.5;
 
+  /// Precomputes split and merge thresholds per depth for a focus point `height` m
+  /// above the surface.
   fn new(lod: LodParams, point: Vector3<f32>, height: f32) -> Self {
     let height = height.max(Self::MIN_HEIGHT);
     let view = height * Planet::RADIUS / (height + Planet::RADIUS);
@@ -202,8 +210,11 @@ impl LodEye {
 
 /// One frame's rule for one layer: which patches split and which merge.
 pub(super) struct LodRule {
+  /// Precomputed rules for each active focus point (camera, player, shuttle).
   eyes: Vec<LodEye>,
+  /// Deepest allowed quadtree depth.
   finest: u8,
+  /// Maximum surface deviation (m) from [`Planet::RADIUS`], for horizon culling.
   max_relief: f32,
 }
 
