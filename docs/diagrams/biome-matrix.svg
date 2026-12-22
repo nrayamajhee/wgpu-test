@@ -1,0 +1,246 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 492" width="960" height="492" role="img" aria-label="Whittaker Climate Biome Chart and Shape Overrides">
+  <defs>
+    <style>
+      .title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 18px; font-weight: 700; fill: #e6edf3; }
+      .subtitle { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12.5px; fill: #8b949e; }
+      .heading { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 700; fill: #e6edf3; }
+      .label { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; fill: #e6edf3; }
+      .label-sm { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; fill: #8b949e; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11.5px; fill: #e6edf3; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 10.5px; fill: #8b949e; }
+      .badge { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; }
+    </style>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+    </marker>
+    <marker id="arrow-yellow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#facc15" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80" />
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f97316" />
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#8b949e" />
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171" />
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="960" height="492" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+<text x="28" y="36" class="title">Biome Classification — Climate Space &amp; Shape Overrides</text>
+<text x="28" y="56" class="subtitle">Eight climate biomes blend smoothly by temperature and rainfall; seabed, shoreline, highlands, and steep cliffs override by shape</text>
+  <rect x="28" y="76" width="584" height="398" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="44" y="100" class="heading">1. Climate Biomes (Temperature vs. Yearly Rainfall)</text>
+  <rect x="92.0" y="122.0" width="9.4" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="100.9" y="122.0" width="151.1" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="251.4" y="122.0" width="337.1" height="9.6" fill="rgba(38,108,42,0.48)"/>
+  <rect x="92.0" y="131.1" width="18.2" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="109.7" y="131.1" width="159.9" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="269.1" y="131.1" width="319.4" height="9.6" fill="rgba(38,108,42,0.48)"/>
+  <rect x="92.0" y="140.1" width="35.9" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="127.4" y="140.1" width="168.8" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="295.7" y="140.1" width="292.8" height="9.6" fill="rgba(38,108,42,0.48)"/>
+  <rect x="92.0" y="149.2" width="44.8" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="136.3" y="149.2" width="186.5" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="322.3" y="149.2" width="266.2" height="9.6" fill="rgba(38,108,42,0.48)"/>
+  <rect x="92.0" y="158.2" width="62.5" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="154.0" y="158.2" width="186.5" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="340.0" y="158.2" width="248.5" height="9.6" fill="rgba(38,108,42,0.48)"/>
+  <rect x="92.0" y="167.3" width="71.4" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="162.9" y="167.3" width="204.2" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="366.6" y="167.3" width="221.9" height="9.6" fill="rgba(38,108,42,0.48)"/>
+  <rect x="92.0" y="176.4" width="80.2" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="171.7" y="176.4" width="213.1" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="384.3" y="176.4" width="204.2" height="9.6" fill="rgba(38,108,42,0.48)"/>
+  <rect x="92.0" y="185.4" width="97.9" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="189.4" y="185.4" width="221.9" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="410.9" y="185.4" width="177.6" height="9.6" fill="rgba(38,108,42,0.48)"/>
+  <rect x="92.0" y="194.5" width="106.8" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="198.3" y="194.5" width="239.6" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="437.4" y="194.5" width="151.1" height="9.6" fill="rgba(38,108,42,0.48)"/>
+  <rect x="92.0" y="203.6" width="9.4" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="100.9" y="203.6" width="106.8" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="207.1" y="203.6" width="248.5" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="455.1" y="203.6" width="133.4" height="9.6" fill="rgba(38,108,42,0.48)"/>
+  <rect x="92.0" y="212.6" width="18.2" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="109.7" y="212.6" width="115.6" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="224.9" y="212.6" width="248.5" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="472.9" y="212.6" width="71.4" height="9.6" fill="rgba(148,134,62,0.48)"/>
+  <rect x="543.7" y="212.6" width="44.8" height="9.6" fill="rgba(38,108,42,0.48)"/>
+  <rect x="92.0" y="221.7" width="18.2" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="109.7" y="221.7" width="124.5" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="233.7" y="221.7" width="239.6" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="472.9" y="221.7" width="115.6" height="9.6" fill="rgba(148,134,62,0.48)"/>
+  <rect x="92.0" y="230.8" width="27.1" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="118.6" y="230.8" width="124.5" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="242.6" y="230.8" width="230.8" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="472.9" y="230.8" width="115.6" height="9.6" fill="rgba(148,134,62,0.48)"/>
+  <rect x="92.0" y="239.8" width="35.9" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="127.4" y="239.8" width="133.4" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="260.3" y="239.8" width="213.1" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="472.9" y="239.8" width="115.6" height="9.6" fill="rgba(148,134,62,0.48)"/>
+  <rect x="92.0" y="248.9" width="35.9" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="127.4" y="248.9" width="9.4" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="136.3" y="248.9" width="133.4" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="269.1" y="248.9" width="204.2" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="472.9" y="248.9" width="115.6" height="9.6" fill="rgba(148,134,62,0.48)"/>
+  <rect x="92.0" y="257.9" width="44.8" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="136.3" y="257.9" width="9.4" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="145.1" y="257.9" width="133.4" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="278.0" y="257.9" width="195.4" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="472.9" y="257.9" width="115.6" height="9.6" fill="rgba(148,134,62,0.48)"/>
+  <rect x="92.0" y="267.0" width="44.8" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="136.3" y="267.0" width="18.2" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="154.0" y="267.0" width="142.2" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="295.7" y="267.0" width="177.6" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="472.9" y="267.0" width="115.6" height="9.6" fill="rgba(148,134,62,0.48)"/>
+  <rect x="92.0" y="276.1" width="44.8" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="136.3" y="276.1" width="27.1" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="162.9" y="276.1" width="142.2" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="304.6" y="276.1" width="168.8" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="472.9" y="276.1" width="115.6" height="9.6" fill="rgba(148,134,62,0.48)"/>
+  <rect x="92.0" y="285.1" width="53.6" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="145.1" y="285.1" width="35.9" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="180.6" y="285.1" width="133.4" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="313.4" y="285.1" width="159.9" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="472.9" y="285.1" width="115.6" height="9.6" fill="rgba(148,134,62,0.48)"/>
+  <rect x="92.0" y="294.2" width="53.6" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="145.1" y="294.2" width="44.8" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="189.4" y="294.2" width="142.2" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="331.1" y="294.2" width="142.2" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="472.9" y="294.2" width="115.6" height="9.6" fill="rgba(148,134,62,0.48)"/>
+  <rect x="92.0" y="303.2" width="53.6" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="145.1" y="303.2" width="53.6" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="198.3" y="303.2" width="142.2" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="340.0" y="303.2" width="133.4" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="472.9" y="303.2" width="115.6" height="9.6" fill="rgba(148,134,62,0.48)"/>
+  <rect x="92.0" y="312.3" width="62.5" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="154.0" y="312.3" width="62.5" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="216.0" y="312.3" width="142.2" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="357.7" y="312.3" width="115.6" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="472.9" y="312.3" width="115.6" height="9.6" fill="rgba(148,134,62,0.48)"/>
+  <rect x="92.0" y="321.4" width="62.5" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="154.0" y="321.4" width="71.4" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="224.9" y="321.4" width="133.4" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="357.7" y="321.4" width="53.6" height="9.6" fill="rgba(112,132,62,0.48)"/>
+  <rect x="410.9" y="321.4" width="62.5" height="9.6" fill="rgba(54,104,44,0.48)"/>
+  <rect x="472.9" y="321.4" width="115.6" height="9.6" fill="rgba(148,134,62,0.48)"/>
+  <rect x="92.0" y="330.4" width="71.4" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="162.9" y="330.4" width="71.4" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="233.7" y="330.4" width="124.5" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="357.7" y="330.4" width="115.6" height="9.6" fill="rgba(112,132,62,0.48)"/>
+  <rect x="472.9" y="330.4" width="115.6" height="9.6" fill="rgba(148,134,62,0.48)"/>
+  <rect x="92.0" y="339.5" width="71.4" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="162.9" y="339.5" width="80.2" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="242.6" y="339.5" width="115.6" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="357.7" y="339.5" width="133.4" height="9.6" fill="rgba(112,132,62,0.48)"/>
+  <rect x="490.6" y="339.5" width="97.9" height="9.6" fill="rgba(148,134,62,0.48)"/>
+  <rect x="92.0" y="348.6" width="71.4" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="162.9" y="348.6" width="97.9" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="260.3" y="348.6" width="89.1" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="348.9" y="348.6" width="133.4" height="9.6" fill="rgba(112,132,62,0.48)"/>
+  <rect x="481.7" y="348.6" width="71.4" height="9.6" fill="rgba(194,148,92,0.48)"/>
+  <rect x="552.6" y="348.6" width="35.9" height="9.6" fill="rgba(148,134,62,0.48)"/>
+  <rect x="92.0" y="357.6" width="80.2" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="171.7" y="357.6" width="97.9" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="269.1" y="357.6" width="80.2" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="348.9" y="357.6" width="124.5" height="9.6" fill="rgba(112,132,62,0.48)"/>
+  <rect x="472.9" y="357.6" width="115.6" height="9.6" fill="rgba(194,148,92,0.48)"/>
+  <rect x="92.0" y="366.7" width="80.2" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="171.7" y="366.7" width="106.8" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="278.0" y="366.7" width="62.5" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="340.0" y="366.7" width="124.5" height="9.6" fill="rgba(112,132,62,0.48)"/>
+  <rect x="464.0" y="366.7" width="124.5" height="9.6" fill="rgba(194,148,92,0.48)"/>
+  <rect x="92.0" y="375.8" width="80.2" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="171.7" y="375.8" width="124.5" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="295.7" y="375.8" width="44.8" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="340.0" y="375.8" width="106.8" height="9.6" fill="rgba(112,132,62,0.48)"/>
+  <rect x="446.3" y="375.8" width="142.2" height="9.6" fill="rgba(194,148,92,0.48)"/>
+  <rect x="92.0" y="384.8" width="89.1" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="180.6" y="384.8" width="124.5" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="304.6" y="384.8" width="27.1" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="331.1" y="384.8" width="106.8" height="9.6" fill="rgba(112,132,62,0.48)"/>
+  <rect x="437.4" y="384.8" width="151.1" height="9.6" fill="rgba(194,148,92,0.48)"/>
+  <rect x="92.0" y="393.9" width="89.1" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="180.6" y="393.9" width="133.4" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="313.4" y="393.9" width="18.2" height="9.6" fill="rgba(48,86,56,0.48)"/>
+  <rect x="331.1" y="393.9" width="97.9" height="9.6" fill="rgba(112,132,62,0.48)"/>
+  <rect x="428.6" y="393.9" width="159.9" height="9.6" fill="rgba(194,148,92,0.48)"/>
+  <rect x="92.0" y="402.9" width="97.9" height="9.6" fill="rgba(220,232,242,0.48)"/>
+  <rect x="189.4" y="402.9" width="133.4" height="9.6" fill="rgba(124,118,92,0.48)"/>
+  <rect x="322.3" y="402.9" width="97.9" height="9.6" fill="rgba(112,132,62,0.48)"/>
+  <rect x="419.7" y="402.9" width="168.8" height="9.6" fill="rgba(194,148,92,0.48)"/>
+  <line x1="111.1" y1="122.0" x2="111.1" y2="412.0" stroke="#0d1117" stroke-width="1" opacity="0.45"/>
+  <text x="111.1" y="428.0" text-anchor="middle" class="mono-sm">-20°C</text>
+  <line x1="206.5" y1="122.0" x2="206.5" y2="412.0" stroke="#0d1117" stroke-width="1" opacity="0.45"/>
+  <text x="206.5" y="428.0" text-anchor="middle" class="mono-sm">-10°C</text>
+  <line x1="301.8" y1="122.0" x2="301.8" y2="412.0" stroke="#0d1117" stroke-width="1" opacity="0.45"/>
+  <text x="301.8" y="428.0" text-anchor="middle" class="mono-sm">0°C</text>
+  <line x1="397.2" y1="122.0" x2="397.2" y2="412.0" stroke="#0d1117" stroke-width="1" opacity="0.45"/>
+  <text x="397.2" y="428.0" text-anchor="middle" class="mono-sm">10°C</text>
+  <line x1="492.6" y1="122.0" x2="492.6" y2="412.0" stroke="#0d1117" stroke-width="1" opacity="0.45"/>
+  <text x="492.6" y="428.0" text-anchor="middle" class="mono-sm">20°C</text>
+  <line x1="588.0" y1="122.0" x2="588.0" y2="412.0" stroke="#0d1117" stroke-width="1" opacity="0.45"/>
+  <text x="588.0" y="428.0" text-anchor="middle" class="mono-sm">30°C</text>
+  <line x1="92.0" y1="412.0" x2="588.0" y2="412.0" stroke="#0d1117" stroke-width="1" opacity="0.45"/>
+  <text x="84.0" y="416.0" text-anchor="end" class="mono-sm">0</text>
+  <line x1="92.0" y1="356.2" x2="588.0" y2="356.2" stroke="#0d1117" stroke-width="1" opacity="0.45"/>
+  <text x="84.0" y="360.2" text-anchor="end" class="mono-sm">500</text>
+  <line x1="92.0" y1="300.5" x2="588.0" y2="300.5" stroke="#0d1117" stroke-width="1" opacity="0.45"/>
+  <text x="84.0" y="304.5" text-anchor="end" class="mono-sm">1000</text>
+  <line x1="92.0" y1="244.7" x2="588.0" y2="244.7" stroke="#0d1117" stroke-width="1" opacity="0.45"/>
+  <text x="84.0" y="248.7" text-anchor="end" class="mono-sm">1500</text>
+  <line x1="92.0" y1="188.9" x2="588.0" y2="188.9" stroke="#0d1117" stroke-width="1" opacity="0.45"/>
+  <text x="84.0" y="192.9" text-anchor="end" class="mono-sm">2000</text>
+  <line x1="92.0" y1="133.2" x2="588.0" y2="133.2" stroke="#0d1117" stroke-width="1" opacity="0.45"/>
+  <text x="84.0" y="137.2" text-anchor="end" class="mono-sm">2500</text>
+  <circle cx="549.8" cy="144.3" r="5" fill="rgb(38,108,42)" stroke="#ffffff" stroke-width="1.5"/>
+  <text x="521.8" y="134.3" text-anchor="middle" class="badge" fill="#ffffff">Rainforest</text>
+  <circle cx="530.8" cy="289.3" r="5" fill="rgb(148,134,62)" stroke="#ffffff" stroke-width="1.5"/>
+  <text x="530.8" y="279.3" text-anchor="middle" class="badge" fill="#ffffff">Savanna</text>
+  <circle cx="492.6" cy="406.4" r="5" fill="rgb(194,148,92)" stroke="#ffffff" stroke-width="1.5"/>
+  <text x="492.6" y="394.4" text-anchor="middle" class="badge" fill="#ffffff">Desert</text>
+  <circle cx="397.2" cy="361.8" r="5" fill="rgb(112,132,62)" stroke="#ffffff" stroke-width="1.5"/>
+  <text x="397.2" y="351.8" text-anchor="middle" class="badge" fill="#ffffff">Grassland</text>
+  <circle cx="406.8" cy="289.3" r="5" fill="rgb(54,104,44)" stroke="#ffffff" stroke-width="1.5"/>
+  <text x="406.8" y="279.3" text-anchor="middle" class="badge" fill="#ffffff">Forest</text>
+  <circle cx="301.8" cy="345.1" r="5" fill="rgb(48,86,56)" stroke="#ffffff" stroke-width="1.5"/>
+  <text x="301.8" y="335.1" text-anchor="middle" class="badge" fill="#ffffff">Taiga</text>
+  <circle cx="235.1" cy="378.5" r="5" fill="rgb(124,118,92)" stroke="#ffffff" stroke-width="1.5"/>
+  <text x="235.1" y="368.5" text-anchor="middle" class="badge" fill="#ffffff">Tundra</text>
+  <circle cx="120.6" cy="395.3" r="5" fill="rgb(220,232,242)" stroke="#ffffff" stroke-width="1.5"/>
+  <text x="144.6" y="383.3" text-anchor="middle" class="badge" fill="#ffffff">Snow</text>
+  <rect x="92.0" y="122.0" width="496.0" height="290.0" fill="none" stroke="#8b949e" stroke-width="1.3"/>
+  <text x="340.0" y="448.0" text-anchor="middle" class="label-sm">Mean annual temperature (°C)</text>
+  <text x="44" y="267.0" text-anchor="middle" class="label-sm" transform="rotate(-90 44 267.0)">Rainfall (mm / yr)</text>
+  <text x="44" y="464" class="label-sm">Border noise (~2 km → 62 m) perturbs temperature &amp; rain so transitions meander organically.</text>
+  <rect x="628" y="76" width="304" height="398" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="644" y="100" class="heading">2. Shape &amp; Slope Overrides</text>
+  <text x="644" y="117" class="label-sm">Layered over the climate biomes</text>
+  <rect x="644" y="140" width="272" height="50" rx="6" fill="rgba(148,163,184,0.18)" stroke="#94a3b8" stroke-width="1.3"/>
+  <text x="656" y="158" class="badge" fill="#94a3b8">Cliff Face</text>
+  <text x="656" y="173" class="mono-sm" fill="#e6edf3">Slope ≥ 38° (~30° at 52 m tris)</text>
+  <text x="656" y="185" class="label-sm">Bare rock · no grass</text>
+  <rect x="644" y="202" width="272" height="50" rx="6" fill="rgba(203,213,225,0.16)" stroke="#cbd5e1" stroke-width="1.3"/>
+  <text x="656" y="220" class="badge" fill="#cbd5e1">Highland</text>
+  <text x="656" y="235" class="mono-sm" fill="#e6edf3">Above 20 % of max relief</text>
+  <text x="656" y="247" class="label-sm">Alpine rock &amp; snowline</text>
+  <rect x="644" y="264" width="272" height="50" rx="6" fill="rgba(74,222,128,0.18)" stroke="#4ade80" stroke-width="1.3"/>
+  <text x="656" y="282" class="badge" fill="#4ade80">Climate Zone</text>
+  <text x="656" y="297" class="mono-sm" fill="#e6edf3">Lowland to mid-elevation</text>
+  <text x="656" y="309" class="label-sm">8 biomes + washed drainage</text>
+  <rect x="644" y="326" width="272" height="50" rx="6" fill="rgba(250,204,21,0.18)" stroke="#facc15" stroke-width="1.3"/>
+  <text x="656" y="344" class="badge" fill="#facc15">Shoreline</text>
+  <text x="656" y="359" class="mono-sm" fill="#e6edf3">Near sea level (gentle slope)</text>
+  <text x="656" y="371" class="label-sm">Sand beach · no grass</text>
+  <rect x="644" y="388" width="272" height="50" rx="6" fill="rgba(56,189,248,0.18)" stroke="#38bdf8" stroke-width="1.3"/>
+  <text x="656" y="406" class="badge" fill="#38bdf8">Underwater / Deep</text>
+  <text x="656" y="421" class="mono-sm" fill="#e6edf3">Below sea level</text>
+  <text x="656" y="433" class="label-sm">Shallow shelf → abyssal floor</text>
+</svg>

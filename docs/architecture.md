@@ -14,27 +14,19 @@ flowchart LR
     World --> GPU["Renderer"]
 ```
 
-- **UI never touches the renderer.** Buttons and sliders only write reactive
-  state: the current mode, pause, and the planet parameters. The frame loop
-  reads that state each frame and applies it. A click can't leave the GPU or
-  physics half-updated mid-frame.
-- **Input is queued, not polled.** Key and mouse events are recorded in order
-  and applied once per frame. A key that goes down and up within one frame
-  still registers as a press. One-shot actions (jump, board) fire at most once
-  per frame.
-- **Heavy planet work runs off the main thread.** Trunk compiles a dedicated Web
-  Worker binary alongside the app, and the frame loop keeps a pool of workers
-  busy with terrain and water leaf patches, grass tile scatter, ground color and
-  usual-clouds cube maps, and the World Builder's albedo texture. The main
-  thread only dispatches work and uploads the returned buffers.
-  [Performance](performance.md) has the measurements. See
-  [Planet LOD](planet-lod.md#streaming-without-hitches-or-holes).
+| Subsystem | Role | Key design rule |
+|---|---|---|
+| **UI state** | Reactive signals for mode, pause, and planet parameters | Never touches the GPU or physics directly; the frame loop reads changes once per frame so clicks never cause half-updated state |
+| **Input queue** | Ordered buffer of keyboard and mouse events | Queued rather than polled: same-frame down+up still registers, and one-shot actions (jump, board) fire at most once per frame |
+| **Frame loop + Web Worker pool** | Drives timing, off-thread builds, and GPU uploads | A dedicated worker binary computes terrain/water leaf patches, grass scatter, ground/cloud cube maps, and builder albedo off-thread; main thread only dispatches and uploads ([Performance](performance.md), [Planet LOD](planet-lod.md#streaming-without-hitches-or-holes)) |
+| **Scene + Rapier physics** | 64-bit node tree, detachable patch groups, 60 Hz rigid-body simulation | Runs spherical inverse-square gravity and keeps terrain colliders aligned with visible LOD patches |
+| **WebGPU Renderer** | Eye-relative 32-bit rendering of planet, atmosphere, clouds, grass, and meshes | Receives eye-subtracted transforms and uploads from the frame loop |
 
 ## Two phases
 
-The world is always in one of two underlying phases—**Builder** (live planet
-without physics) or **Playing** (planet with colliders, player, and shuttle)—and
-moves through four user-facing states:
+Under the hood the world is always in either **Builder** (live planet, no
+physics) or **Playing** (planet with colliders, player, and shuttle), moving
+through four user-facing states:
 
 ```mermaid
 stateDiagram-v2
@@ -54,111 +46,70 @@ stateDiagram-v2
     Playing --> Playing: P, then Load saved game
 ```
 
-- **Startup and Menu:** startup builds the planet in view from a black screen
-  (skybox, water, terrain, clouds up to 8 s, then the moon), plays a 2 s opening
-  camera sweep from behind the backlit globe to the front, and fades in the main
-  menu over the live planet.
-- **World Builder:** uses the exact same land and water quadtrees and the same
-  level-of-detail rule as gameplay, without colliders or physics, plus showcase
-  tabs that fly the camera to the **Moon**, **Shuttle**, or **Player**. Edits
-  resample patches in place.
-- **Launch and Spawn Select:** launching runs asynchronously with status lines
-  over the scene. It keeps the existing planet without rebuilding it, enables
-  terrain colliders and turns off the builder's ambient fill light right away,
-  and loads the player and shuttle. The shuttle hovers straight below the camera
-  and the camera flies down to it (1.5 s). You orbit the planet—with the shuttle
-  following below—to pick a spot, or press `Esc` / **Back** to return to the
-  World Builder at the same view. Confirming **Spawn on Ground** (`Enter`) sets
-  the shuttle on that spot with the player on foot beside it; confirming **Spawn
-  in Orbit** (`Shift + Enter`) places the shuttle in circular orbit overhead
-  with the player aboard. Either choice flies the camera into gameplay over 1.5 s
-  and starts the simulation.
-- **Playing and returning:** choosing **Main Menu** while paused tears the game
-  down and rebuilds the preview from the same settings behind the main menu,
-  where **Create** edits and relaunches it. Choosing **Load** while paused (or
-  from the main menu) launches the saved game's world and flies straight into
-  gameplay, skipping spawn selection.
+| State | Active systems | Physics & colliders | Transitions |
+|---|---|---|---|
+| **Main Menu** | Builds skybox, water, terrain, clouds (up to 8 s), and moon from black, sweeps the camera 2 s from backlit globe to front, then fades in the menu | Off | **Create / Edit** → World Builder; **Load** → Playing (skips Spawn Select) |
+| **World Builder** | Same land/water quadtrees and LOD rule as gameplay; edits resample patches in place; showcase tabs fly to **Moon**, **Shuttle**, or **Player** | Off | **Main Menu** → Main Menu; **Launch** → Spawn Select |
+| **Spawn Select** | Async launch keeps existing planet, disables builder fill light, loads player & shuttle, and flies camera 1.5 s down to the hovering shuttle | Terrain colliders enabled; simulation paused | Orbit to pick spot; **Back / `Esc`** → World Builder (same view); **Spawn on Ground (`Enter`)** or **Spawn in Orbit (`Shift + Enter`)** → 1.5 s flight into Playing |
+| **Playing** | Full quadtree planet, player on foot or in shuttle, atmosphere, clouds, and grass | 60 Hz Rapier physics + terrain colliders active | **`P` → Main Menu** tears down and rebuilds preview with same settings; **`P` → Load** launches saved game directly |
 
 ## The frame loop
 
-Rendering follows the display's refresh rate, but physics runs at a fixed
-60 Hz. Each frame adds the elapsed time to an accumulator and takes as many
-1/60 s steps as fit, capped at four so a stalled tab doesn't trigger a burst of
-catch-up steps.
+Rendering tracks the display's refresh rate, while physics runs at a fixed
+60 Hz. Each frame adds elapsed time to an accumulator and runs up to four
+1/60 s steps so a stalled tab never triggers a burst of catch-up steps.
 
-When the game is paused or sitting on the main menu (and the Settings page isn't
-open), the loop waits for any in-flight worker builds and clouds to settle,
-draws for about one second (60 frames) so temporal cloud blending finishes, and
-then halts rendering until something changes (a resize, a debug view toggle,
-opening Settings, or resuming).
+When paused or on the main menu (with **Settings** closed), the loop waits for
+in-flight worker builds and clouds to settle, renders ~1 s (60 frames) so
+temporal cloud blending finishes, and then halts rendering until something
+changes (resize, debug toggle, opening Settings, or resuming).
 
-In each playing frame:
+Each playing frame executes four steps in strict order so the colliders bodies
+touch always match the terrain on screen:
 
-1. Refine the planet's level of detail (and grass tiles) around the player, the
-   shuttle and the camera.
-2. Step physics at 60 Hz: apply player walking or shuttle flight controls and
-   forces (see [Movement](movement.md) and [Flight](flight.md)), hold unmounted
-   bodies steady if the terrain colliders beneath them are still loading, run
-   the Rapier simulation step, and rescue any body that ends up below a newly
-   refined surface.
-3. Advance the sun and moon (time of day), interpolate scene transforms between
-   the last two physics steps for smooth motion, update character animation,
-   compute flight telemetry and the predicted trajectory, and follow the active
-   body with the camera (pulling it in if terrain blocks the view).
-4. Render.
-
-The order matters. The planet is refined **before** physics, so the colliders
-the bodies touch always match the terrain on screen.
+| Step | Work performed |
+|---|---|
+| **1. Refine LOD** | Update planet quadtree patches and grass tiles around the player, shuttle, and camera |
+| **2. Step physics (60 Hz)** | Apply walking or flight controls and forces ([Movement](movement.md), [Flight](flight.md)), hold unmounted bodies while colliders underneath load, advance Rapier, and rescue any body caught below a newly refined surface |
+| **3. Update world & camera** | Advance sun/moon (time of day), interpolate transforms between the last two physics steps, update character animation, compute flight telemetry and predicted trajectory, and follow the active body (pulling the camera in if terrain blocks view) |
+| **4. Render** | Submit eye-relative transforms and draw the frame |
 
 ## Scene and physics
 
-The scene is a tree of string-named nodes. Each node can carry a transform, a
-mesh, a light, a rigid body and a collider. Content is built offline as a
-**group** (a detached subtree) and inserted in one step.
+The scene is a tree of string-named nodes carrying transforms, meshes, lights,
+rigid bodies, and colliders. Content builds offline as a detached **group**
+inserted in one step, and groups can be detached intact with GPU buffers and
+colliders preserved—used to cache off-screen terrain patches and to remove the
+on-foot player body while flying the shuttle.
 
-Groups can also be **taken out** of the scene intact, keeping their GPU
-buffers and colliders. The planet uses this constantly: terrain patches that
-leave the view are detached into a cache and reattached later without
-rebuilding. The player uses it too, removing the on-foot body while flying the
-shuttle.
-
-Rapier runs with **no global gravity**. On a sphere, "down" depends on where
-you stand, so the simulation pulls each body toward the planet's center with
-inverse-square gravity: 25 m/s² at sea level, falling off as `(R / r)²` with
-distance `r` from the center (where `R` is the planet's radius). On foot,
-movement happens in the plane tangent to the surface, relative to where the
-camera faces (see [Movement](movement.md)); in the shuttle, thrust, wings,
-drag and attitude thrusters act freely in 3D space (see [Flight](flight.md)).
+Rapier runs with **no global gravity** because "down" varies across a sphere.
+Instead, each body is pulled toward the planet's center with inverse-square
+gravity: 25 m/s² at sea level, scaling as `(R / r)²` with center distance `r`
+and planet radius `R`. On foot, motion acts in the local tangent plane relative
+to the camera ([Movement](movement.md)); in flight, thrust, wings, drag, and
+thrusters act freely in 3D ([Flight](flight.md)).
 
 ## Precision: 64 bits in the world, 32 on the GPU
 
-The planet is 63.7 km across its radius, Earth at 1:100. A 32-bit float has
-only about 4 mm of resolution that far from zero, enough to make a walking
-player jitter, so the world isn't kept in 32 bits:
+At a 63.7 km radius (Earth at 1:100), a 32-bit float has ~4 mm step spacing—coarse
+enough to make walking visibly jitter. Untethered solves this with four
+layered coordinate spaces:
 
-- **The scene and the physics are 64-bit.** Every position, transform and
-  collider uses 64-bit floating point (64-bit Rapier), good to a fraction of a
-  micrometre anywhere on the planet, or on the moon.
-- **The GPU draws relative to the eye.** Each frame the eye's position is
-  subtracted from every transform in 64 bits, and only the difference is
-  rounded to 32. What's near the eye is placed to a fraction of a millimetre;
-  what's far, more coarsely, where it can't be seen. The view matrix holds the
-  camera's rotation only.
-- **Planet patches have their own origins.** A patch's vertices are relative
-  to its middle, rounded to the metre, and its scene node sits there. Its
-  textures and bumps are sampled from that origin less whole repeats (see
-  [Rendering](rendering.md)), so no shader works with a number near 64 km.
-- **Shadows snap in world space.** Cascades are fitted around the eye but
-  snapped to texels from the world's origin, so they don't swim as the eye
-  moves.
+![64-bit world precision and eye-relative 32-bit rendering](diagrams/eye-relative-precision.svg)
 
-The planet's center is still placed just below the origin (its radius plus
-10 m down), so its north pole sits just under `(0, 0, 0)`, and play still
-starts there: when you confirm a spawn point elsewhere, the whole world
-(planet, sun, moon, stars, shuttle and camera) is turned about the planet's
-center in one go to bring that point to the top. Nothing changes on screen.
+| Layer | Precision & origin | Why it matters |
+|---|---|---|
+| **World & physics** | 64-bit floats (64-bit Rapier) from world origin | Sub-micrometre accuracy everywhere on the planet and moon |
+| **Eye-relative GPU** | `f32(world_64 − eye_64)` computed each frame; view matrix holds rotation only | Sub-millimetre precision near the camera; coarse steps occur only far away where invisible |
+| **Patch-local geometry** | Vertices stored relative to patch midpoint rounded to whole metres; textures/bumps offset modulo repeats | Keeps shader coordinates small so no shader sees values near 64 km ([Rendering](rendering.md)) |
+| **Shadow cascades** | Fitted around the eye, snapped to texels in world space | Prevents shadow edges from swimming as the camera moves |
 
-Settings saved while the planet was 1:1000 (6.4 km) are grown on load: the
-land, the air and the clouds by ten, the level of detail by two levels, while
-what's at a person's scale keeps its size in metres: the waves, the bumps and
-the texture tiles.
+The planet's center sits `R + 10 m` below `(0, 0, 0)` so its north pole lies
+just beneath the origin. When you confirm a spawn point elsewhere, the entire
+world (planet, sun, moon, stars, shuttle, and camera) rotates around the
+planet's center in one step to bring that spot to the top—nothing changes on
+screen.
+
+Legacy saves from the earlier 1:1000 scale (6.4 km radius) upgrade on load:
+land, atmosphere, and clouds scale up 10× and LOD gains two levels, while
+human-scale details (waves, bumps, and texture tiles) keep their size in metres.

@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 422" width="960" height="422" role="img" aria-label="Spherical Walking Mechanics and Shuttle Ground Feelers">
+  <defs>
+    <style>
+      .title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 18px; font-weight: 700; fill: #e6edf3; }
+      .subtitle { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12.5px; fill: #8b949e; }
+      .heading { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 700; fill: #e6edf3; }
+      .label { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; fill: #e6edf3; }
+      .label-sm { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; fill: #8b949e; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11.5px; fill: #e6edf3; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 10.5px; fill: #8b949e; }
+      .badge { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; }
+    </style>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+    </marker>
+    <marker id="arrow-yellow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#facc15" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80" />
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f97316" />
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#8b949e" />
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171" />
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="960" height="422" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+<text x="28" y="36" class="title">Spherical Walking Mechanics &amp; Shuttle Ground Feelers</text>
+<text x="28" y="56" class="subtitle">Walking projects camera-relative input onto the local tangent plane; the shuttle rests on terrain using downward feeler rays instead of a mesh collider</text>
+  <rect x="28" y="76" width="444" height="328" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="44" y="100" class="heading" fill="#4ade80">1. On Foot — Local Tangent Plane &amp; Radial Gravity</text>
+  <clipPath id="walk-clip"><rect x="36" y="116" width="428" height="278" rx="4"/></clipPath>
+  <g clip-path="url(#walk-clip)">
+    <circle cx="250" cy="540" r="270" fill="#1f2937" stroke="#4ade80" stroke-width="2.2"/>
+    <line x1="92" y1="270" x2="408" y2="270" stroke="#facc15" stroke-width="1.5" stroke-dasharray="5 3"/>
+    <text x="404" y="262" text-anchor="end" class="mono-sm" fill="#facc15">Tangent plane</text>
+    <rect x="242" y="232" width="16" height="36" rx="8" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="2"/>
+    <line x1="250" y1="230" x2="250" y2="164" stroke="#38bdf8" stroke-width="2.2" marker-end="url(#arrow-cyan)"/>
+    <text x="258" y="176" class="badge" fill="#38bdf8">Local Up (+12 m/s Jump)</text>
+    <line x1="258" y1="250" x2="348" y2="250" stroke="#4ade80" stroke-width="2.2" marker-end="url(#arrow-green)"/>
+    <text x="306" y="242" text-anchor="middle" class="badge" fill="#4ade80">WASD (tangent)</text>
+    <line x1="250" y1="274" x2="250" y2="348" stroke="#f87171" stroke-width="2.2" marker-end="url(#arrow-red)"/>
+    <text x="260" y="328" class="badge" fill="#f87171">Gravity g·(R/r)²</text>
+    <text x="260" y="343" class="label-sm">toward planet center</text>
+    <text x="64" y="150" class="label-sm">• 2 m upright capsule, swept CCD at speed</text>
+    <text x="64" y="166" class="label-sm">• 1.5× sprint (Shift), no air-steering lock</text>
+  </g>
+  <rect x="488" y="76" width="444" height="328" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="504" y="100" class="heading" fill="#38bdf8">2. Shuttle — Downward Feeler Rays (No Terrain Collider)</text>
+  <polyline points="512,324 650,308 770,294 908,280" fill="none" stroke="#4ade80" stroke-width="2.4"/>
+  <polygon points="512,324 650,308 770,294 908,280 908,388 512,388" fill="rgba(74,222,128,0.08)"/>
+  <g transform="translate(710,236) rotate(-7)">
+    <path d="M -92,16 L 64,16 Q 98,12 108,2 Q 94,-14 52,-18 L -64,-18 L -84,-48 L -100,-48 L -90,-10 L -104,-6 L -104,12 Z" fill="#21262d" stroke="#e6edf3" stroke-width="2"/>
+    <circle cx="-66" cy="18" r="4" fill="#facc15"/>
+    <circle cx="74" cy="18" r="4" fill="#facc15"/>
+    <circle cx="-96" cy="18" r="4" fill="#facc15"/>
+  </g>
+  <line x1="618" y1="266" x2="618" y2="312" stroke="#facc15" stroke-width="2" stroke-dasharray="4 2" marker-end="url(#arrow-yellow)"/>
+  <circle cx="618" cy="312" r="3.5" fill="#4ade80"/>
+  <line x1="648" y1="262" x2="648" y2="308" stroke="#facc15" stroke-width="2" stroke-dasharray="4 2" marker-end="url(#arrow-yellow)"/>
+  <circle cx="648" cy="308" r="3.5" fill="#4ade80"/>
+  <line x1="784" y1="246" x2="784" y2="293" stroke="#facc15" stroke-width="2" stroke-dasharray="4 2" marker-end="url(#arrow-yellow)"/>
+  <circle cx="784" cy="293" r="3.5" fill="#4ade80"/>
+  <text x="648" y="330" text-anchor="middle" class="mono-sm" fill="#facc15">Feeler rays</text>
+  <text x="784" y="314" text-anchor="middle" class="mono-sm" fill="#facc15">Ride height: 5 m</text>
+  <rect x="504" y="346" width="412" height="46" rx="6" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="518" y="365" class="label-sm" fill="#e6edf3">• Convex hull collides with the player, but ignores terrain meshes</text>
+  <text x="518" y="382" class="label-sm" fill="#e6edf3">• Rays keep it above slopes &amp; settle it flat (up to 45° slopes)</text>
+</svg>

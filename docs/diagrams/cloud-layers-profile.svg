@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" width="960" height="430" role="img" aria-label="Cloud Deck Profile, Ray-Marching, and Ground Shadows">
+  <defs>
+    <style>
+      .title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 18px; font-weight: 700; fill: #e6edf3; }
+      .subtitle { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12.5px; fill: #8b949e; }
+      .heading { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 700; fill: #e6edf3; }
+      .label { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; fill: #e6edf3; }
+      .label-sm { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; fill: #8b949e; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11.5px; fill: #e6edf3; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 10.5px; fill: #8b949e; }
+      .badge { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; }
+    </style>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+    </marker>
+    <marker id="arrow-yellow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#facc15" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80" />
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f97316" />
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#8b949e" />
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171" />
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="960" height="430" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+<text x="28" y="36" class="title">Cloud Deck Profile, Ray-Marching &amp; Ground Shadows</text>
+<text x="28" y="56" class="subtitle">Cloud height and tops follow local climate warmth and humidity inside the 4 km air shell</text>
+  <rect x="28" y="76" width="904" height="338" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <line x1="86" y1="110" x2="86" y2="366" stroke="#8b949e" stroke-width="1.3"/>
+  <line x1="82" y1="116" x2="904" y2="116" stroke="#21262d" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="78" y="120" text-anchor="end" class="mono-sm">4 km air top</text>
+  <line x1="82" y1="166" x2="904" y2="166" stroke="#21262d" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="78" y="170" text-anchor="end" class="mono-sm">1,000 m top</text>
+  <line x1="82" y1="264" x2="904" y2="264" stroke="#21262d" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="78" y="268" text-anchor="end" class="mono-sm">300 m base</text>
+  <line x1="82" y1="362" x2="904" y2="362" stroke="#21262d" stroke-width="1" stroke-dasharray="4 3"/>
+  <text x="78" y="366" text-anchor="end" class="mono-sm">0 m sea</text>
+  <circle cx="852" cy="126" r="14" fill="#facc15" opacity="0.85"/>
+  <text x="852" y="154" text-anchor="middle" class="badge" fill="#facc15">Sun / Moon</text>
+  <path d="M 150,264 L 380,264 Q 396,244 370,226 Q 315,212 260,222 Q 204,214 156,232 Q 134,248 150,264 Z" fill="rgba(148,163,184,0.34)" stroke="#94a3b8" stroke-width="1.8"/>
+  <text x="265" y="246" text-anchor="middle" class="badge" fill="#e6edf3">Cool / dry air: flat layers</text>
+  <text x="265" y="202" text-anchor="middle" class="label-sm">Low water content · thin tops</text>
+  <path d="M 476,264 L 728,264 Q 748,236 720,214 Q 704,174 656,174 Q 624,142 574,162 Q 528,166 510,202 Q 462,216 476,264 Z" fill="rgba(226,232,240,0.30)" stroke="#e6edf3" stroke-width="2"/>
+  <text x="602" y="220" text-anchor="middle" class="badge" fill="#e6edf3">Warm &amp; humid: tall towers</text>
+  <text x="602" y="236" text-anchor="middle" class="mono-sm" fill="#38bdf8">12–26 °C &amp; 30–60% humidity</text>
+  <line x1="210" y1="358" x2="646" y2="176" stroke="#38bdf8" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arrow-cyan)"/>
+  <circle cx="566" cy="210" r="4.5" fill="#38bdf8" stroke="#fff" stroke-width="1.2"/>
+  <line x1="566" y1="210" x2="720" y2="162" stroke="#facc15" stroke-width="1.8" marker-end="url(#arrow-yellow)"/>
+  <circle cx="591.7" cy="202.0" r="2.8" fill="#facc15"/>
+  <circle cx="617.3" cy="194.0" r="2.8" fill="#facc15"/>
+  <circle cx="643.0" cy="186.0" r="2.8" fill="#facc15"/>
+  <circle cx="668.7" cy="178.0" r="2.8" fill="#facc15"/>
+  <circle cx="694.3" cy="170.0" r="2.8" fill="#facc15"/>
+  <text x="728" y="160" class="mono-sm" fill="#facc15">5 light steps</text>
+  <text x="378" y="302" class="mono-sm" fill="#38bdf8">Quarter-res view march</text>
+  <line x1="86" y1="362" x2="904" y2="362" stroke="#4ade80" stroke-width="2.4"/>
+  <rect x="406" y="357" width="224" height="10" rx="4" fill="rgba(0,0,0,0.68)" stroke="#c084fc" stroke-width="1.2"/>
+  <text x="518" y="388" text-anchor="middle" class="badge" fill="#c084fc">512² Shade Cube → Cloud shadow on land, water &amp; grass</text>
+  <circle cx="204" cy="358" r="5" fill="#f87171" stroke="#fff" stroke-width="1.3"/>
+  <text x="204" y="386" text-anchor="middle" class="mono-sm" fill="#f87171">Eye</text>
+  <line x1="786" y1="166" x2="786" y2="264" stroke="#4ade80" stroke-width="1.5" marker-start="url(#arrow-green)" marker-end="url(#arrow-green)"/>
+  <text x="794" y="218" class="mono-sm" fill="#4ade80">Thickness</text>
+  <text x="794" y="232" class="label-sm">(default 700 m)</text>
+  <line x1="786" y1="264" x2="786" y2="360" stroke="#38bdf8" stroke-width="1.5" marker-start="url(#arrow-cyan)" marker-end="url(#arrow-cyan)"/>
+  <text x="794" y="314" class="mono-sm" fill="#38bdf8">Base height</text>
+  <text x="794" y="328" class="label-sm">(default 300 m)</text>
+</svg>
