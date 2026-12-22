@@ -606,7 +606,7 @@ mod tests {
       ("WEATHER_PERSISTENCE", PERSISTENCE),
       ("WEATHER_SPREAD", SPREAD),
       ("WEATHER_LOGISTIC", LOGISTIC),
-      ("MOST_WATER", crate::world::climate::Climate::MOST_WATER),
+      ("MOST_WATER", crate::world::Climate::MOST_WATER),
     ] {
       assert!(SHADER.contains(&format!("const {name}: f32 = {value:?};")), "{name}");
     }

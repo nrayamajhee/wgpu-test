@@ -18,13 +18,15 @@ ranges, trenches and coastlines follow a believable logic.
 ```mermaid
 flowchart TD
     D["Direction on the sphere"] --> W["Twist: warp the lookup point"]
+    D --> Cli["Climate: temperature and rain"]
     W --> P["Plates: which plates are near, and how strongly"]
     P --> T["Tilt: slope each plate by what its edges do"]
-    P --> B["Boundaries: mountains, rifts, trenches<br/>from relative plate motion"]
+    P --> B["Boundaries: mountains, rifts, and trenches from relative plate motion"]
     T --> H["Height"]
-    B --> R["Ridged noise for mountains,<br/>terraced billow noise for rifts"] --> H
+    B --> R["Ridged noise for mountains, terraced billow noise for rifts"] --> H
     H --> C["Soft clamp, then × Strength (metres)"]
     C --> Bio["Biome color and roughness"]
+    Cli --> Bio
 ```
 
 ## 1. Plates
@@ -53,9 +55,10 @@ Each height lookup goes through every plate, so more plates cost more time.
 ## 2. Twisted edges
 
 Pure Voronoi cells have perfectly straight edges. To bend them, the point used
-for the plate lookup is nudged sideways by a smooth noise field (a *domain
-warp*) before the lookup. The real geometry never moves; only the question
-"which plate am I on?" changes, so plate edges meander.
+for the plate lookup is nudged sideways in the surface tangent plane by a
+smooth two-octave SuperSimplex noise field (a *domain warp*) before the lookup.
+The real geometry never moves; only the question "which plate am I on?" changes,
+so plate edges meander.
 
 **Edge Twist** sets how far the lookup point moves. The width of each bend is
 tied to the average plate spacing, so the same twist looks equally twisted
@@ -91,12 +94,14 @@ wide these belts are, and **Mountain Height** and **Rift Depth** scale them
 (0.25 and 0.6 by default, see [Earth-like proportions](#earth-like-proportions)).
 Boundary features are then shaped by the noise of the next step (the
 **Mountains & Rifts** panel): ridged mountains on the belts that rise, canyons
-in the rifts and trenches that sink. **Contrast** (0 to 5, 1.5 by default) sets
+in the rifts and trenches that sink. **Contrast** (0 to 5, 1.7 by default) sets
 how much of a belt's height the noise decides. At 0, the lowest spots keep a quarter of the uplift, so a belt is one
 long plateau. The higher it is, the more the belt breaks up into separate peaks
 with low passes between them. The average height stays the same above 1, and the
 passes level off at the belt's foot instead of turning into pits. Saves made
 before the setting existed load at 0.
+
+![Tectonic boundaries and plate tilt](diagrams/tectonic-boundaries.svg)
 
 ## 5. Mountains and canyons: ridged and billow noise
 
@@ -134,23 +139,64 @@ simulation.
   noises over 1,500 points when it's made, and maps them to 0 and 1. Contrast
   means the same whatever the other settings.
 
-**Size** is the spacing of the largest ridges (870 m by default), **Details** the
-number of octaves (8, down to about 7 m) and **Persistence** how strongly each
-finer octave shows.
+**Size** is the spacing of the largest ridges (~860 m by default; 863 m),
+**Details** the number of octaves (8, down to about 7 m) and **Persistence** how
+strongly each finer octave shows.
 
 The noise also gives a **ridge map**: 1 on mountain crests, −1 on canyon floors,
 0 elsewhere. Snow gathers on the crests and sand washes into the canyons (see
 [Surface](#8-surface-biomes-and-finish)).
 
-It is OpenSimplex, but not the `noise` crate's: that version adds up only the
-corners of the lattice cell containing the point. Its kernel also reaches
-lattice points in neighboring cells, so values jump at cell boundaries, which
-shows as steps in the ground. Untethered's own OpenSimplex sums all 26 lattice
-points the kernel can reach, so it's continuous everywhere.
+The generator uses a continuous OpenSimplex implementation rather than a
+cell-corner approximation: implementations that add up only the corners of the
+lattice cell containing the sample miss contributions from neighboring cells
+within the kernel radius, creating value jumps at cell boundaries that show up
+as steps in the ground. Untethered's OpenSimplex sums all 26 lattice points the
+kernel can reach, so it is continuous everywhere.
 
 Saves from before this noise, which had an erosion filter instead, load with
 their erosion settings ignored. If their mountain noise and contrast were the
 defaults of the time (smooth hills for the filter to carve), they get today's.
+
+### Mountain defaults
+
+Ridges about 300 m apart stand across the belts, with smaller ones branching
+off their crests down to about 7 m. Peaks only ~300 m tall (see
+[Height to metres](#7-height-to-metres)) would make wide ridges gentle, so the
+ridges are small instead: their slopes are as steep as when the mountains stood
+four times taller, at four times the spacing. Roughness and a persistence of 0.5
+crumple their faces a little, as rockfall and weathering would. Measured on the
+default planet (ridge slopes on a ~38 m baseline inside belts; local mountain
+slopes on a ~3 m baseline):
+
+| | Default |
+|---|---|
+| Mountain noise | ridged, ~860 m (863 m), 8 octaves, persistence 0.5, contrast 1.7 |
+| Sharpness, Roughness, Warp, Rift Terraces | 0.8, 0.8, 0.5, 4 |
+| Boundary Size, Mountain Height, Rift Depth | 0.16, 0.25, 0.6 |
+| Ridge slope (~38 m baseline), median / 90th percentile | 12° / 31° |
+| Mountain slope (~3 m baseline), median / 90th percentile | 20° / 40° |
+| Ridges per km across a belt | 3.2 |
+| Highest 1 % of land | above 64 % of Strength (205 m) |
+| Lowland ground steeper than 35° | none |
+
+Mountain Height is well below 1 because the height limit of the next step
+flattens what comes close to it, and peaks turned into plateaus. At 0.5, 1 %
+of the whole planet stood above three-quarters of the Strength; at 0.25 high
+ground is rarer, as on Earth. The lowlands barely change: the ridges only grow
+inside the boundary belts, so plains, coasts and plate interiors stay walkable.
+
+The noise is cheap next to the erosion filter it replaced: a land patch takes
+about 290 µs to build, against 630 µs before.
+
+To inspect what a setting does from above without starting the game, render
+top-down relief previews (`VIEWS` takes pairs of metres per pixel and per
+triangle):
+
+```sh
+OUT=/tmp TERRAIN='{"tectonics":{"sharpness":1.0,"warp":0.8}}' VIEWS='4,4 14,82' \
+  cargo test --release draw_relief -- --ignored
+```
 
 ## 6. Tilt: coastlines inside plates
 
@@ -172,45 +218,6 @@ plate grades smoothly from one edge to the next. A continent that collides on
 one side and slides along another ends up with mountains on the first and a
 gentle, drowned coastline running through its interior. **Tilt** scales the
 effect; at 0, plates are flat.
-
-### Mountain defaults
-
-Ridges about 300 m apart stand across the belts, with smaller ones branching
-off their crests down to about 7 m. Peaks only 300 m tall (see
-[Height to metres](#7-height-to-metres)) would make wide ridges gentle, so the ridges are
-small instead: their slopes are as steep as when the mountains stood four times
-taller, at four times the spacing. Roughness and a persistence of 0.5 crumple
-their faces a little, as rockfall and weathering would. Measured on the default
-planet (`relief` tests in `planet.rs`; slopes on a 60 m baseline inside belts):
-
-| | Default |
-|---|---|
-| Mountain noise | ridged, 870 m, 8 octaves, persistence 0.5, contrast 1.7 |
-| Sharpness, Roughness, Warp, Rift Terraces | 0.8, 0.8, 0.5, 4 |
-| Boundary Size, Mountain Height, Rift Depth | 0.16, 0.25, 0.6 |
-| Ridge slope, median / 90th percentile | 12° / 31° |
-| Mountain slope, median / 90th percentile | 20° / 40° |
-| Ridges per km across a belt | 3.2 |
-| Highest 1 % of land | above 64 % of Strength (205 m) |
-| Lowland ground steeper than 35° | none |
-
-Mountain Height is well below 1 because the height limit of the next step
-flattens what comes close to it, and peaks turned into plateaus. At 0.5, 1 %
-of the whole planet stood above three-quarters of the Strength; at 0.25 high
-ground is rarer, as on Earth. The lowlands
-barely change: the ridges only grow inside the boundary belts, so plains,
-coasts and plate interiors stay walkable.
-
-The noise is cheap next to the erosion filter it replaced: a land patch takes
-about 290 µs to build, against 630 µs before (`leaf_build_breakdown`).
-
-To see what a setting does without starting the game, draw the mountains from
-above (`VIEWS` takes pairs of metres per pixel and per triangle):
-
-```sh
-OUT=/tmp TERRAIN='{"tectonics":{"sharpness":1.0,"warp":0.8}}' VIEWS='4,4 14,82' \
-  cargo test --release draw_relief -- --ignored
-```
 
 ## 7. Height to metres
 
@@ -259,8 +266,9 @@ A test compares the resulting elevation bands with Earth's. The fit is:
 - **16 plates:** Earth has about 15 major and minor plates.
 - **45% continental crust:** tilt drowns its shelves, leaving 29% dry land, as
   on Earth.
-- **Narrow, modest mountain belts** and **shallow trenches.**
-- **Boundary Size 0.04, Edge Twist 0.54, Tilt 0.75.**
+- **Narrow, tall mountain belts** (Mountain Height 0.5 — double the default —
+  with Boundary Size narrowed to 0.04) and **shallow trenches** (Rift Depth 0.2).
+- **Edge Twist 0.54, Tilt 0.75.**
 - **Biomes** stay at the defaults, which go by [climate](climate.md).
 
 Only the *shape* is Earth's, not the scale. The planet is Earth at 1:100,
@@ -268,26 +276,26 @@ Only the *shape* is Earth's, not the scale. The planet is Earth at 1:100,
 would be 110 m deep. One unit of height is about 1.1 km of Earth relief, so true
 scale is a Strength of about 110 m, too flat to explore.
 
-The default Strength of **318 m** (0.005 of the radius) exaggerates relief
+The default Strength of **319 m** (0.005 of the radius) exaggerates relief
 about 3×: the highest peaks stand about 290 m, where Everest would be 88 m.
 That's dramatic from the ground without mountains towering over a planet this
 small, as they did at the old default of 1.27 km (12×). Exaggeration steepens
 every slope by the same factor, which is what makes terrain look wrong; here
 the mountains get their steepness from smaller ridges instead (see
-[Mountain defaults](#mountain-defaults)). Measured with the default terrain, on
-a 30 m baseline:
+[Mountain defaults](#mountain-defaults)). Measured with the default terrain on
+a ~3 m local baseline:
 
 | Strength | Exaggeration | Lowland slope, median | 90th percentile | 99th percentile | Mountain slope, median |
 |---|---|---|---|---|---|
-| **318 m** | **3×** | **0.5°** | **4°** | **18°** | **20°** |
+| **319 m** | **3×** | **0.5°** | **4°** | **18°** | **20°** |
 
 The plains are gentle and walkable, and the steep ground is the sides of the
 mountains.
 
 ## 8. Surface: biomes and finish
 
-The ground is made of thirteen **biomes**. Each has a color and a roughness,
-both stored per vertex.
+The ground is made of thirteen **biomes**. Each carries a color, a roughness,
+and a per-biome grass density (see [Grass](grass.md)), all stored per vertex.
 
 **Five go by the shape of the land:**
 
@@ -324,21 +332,22 @@ along the ridges and it slides off into the canyons. Snow also lies on beaches.
 
 The steepness is that of the triangles you see, not of the noise: what the
 mesh can't hold shouldn't make a cliff. Coarse triangles cut corners, so from afar a cliff
-counts as one at a lower angle (about 23° for 52 m triangles). That way the
+counts as one at a lower angle (about 30° for 52 m triangles). That way the
 share of cliff stays about the same at any distance.
 
 The seabed fades linearly with depth.
 
 **Borders wander.** If they followed elevation and climate alone, they would be
 level lines around every mountain and smooth curves in between. OpenSimplex
-noise, in patches from 300 m to 10 m, changes the temperature and rain that the
+noise, in patches from ~2 km to ~62 m, changes the temperature and rain that the
 ground goes by, moves the borders that go by elevation up and down by a share of
 it, and shifts the angle at which cliffs begin (**Wander**). The waterline stays
 where it is.
 
 **Drainage** lays sand and gravel along the creases of the ridge map, up to the
-snow line, as pale branching lines. Triangles above 3 m get wider lines, and by about
-25 m they have faded out: thinner than a triangle, they would break into dots.
+snow line, as pale branching lines. Between ~3 m and ~10 m triangles the lines
+widen and stay visible on coarser triangles so distant vertices don't miss them
+and break them into dots.
 
 Saves from before the climate had a single Green, with rock and snow above it by
 elevation. They load with the default climate. A Green whose color was changed
@@ -361,16 +370,16 @@ Most of its brightness is reflected sky. It's translucent, so the seabed shows
 through: shallow shelves show darkened sand, and the deep seabed matches the
 water color so deep basins blend into the water.
 
-Around the poles it's frozen (see [Climate](climate.md#sea-ice)): white and rough,
-and flat, with an edge that wanders like the biomes' borders.
+Around the poles it's frozen (see [Climate](climate.md#sea-ice)): pale blue-white,
+flat, and matte (roughness 0.6), with an edge that wanders like the biomes'
+borders.
 
 ## Realistic defaults
 
 The defaults are derived from the planet's real scale rather than tuned by eye:
-a 63.7 km radius, 318 m of relief, and triangles from 25 cm underfoot to 520 m
+a 63.7 km radius, 319 m of relief, and triangles from ~25 cm underfoot to ~520 m
 from orbit. Everything is metric and 1:1 locally, so real-world
-measurements apply directly. The tests in `realistic_defaults` check each
-target below.
+measurements apply directly. Automated checks verify each target below.
 
 ### What each layer is for
 
@@ -378,13 +387,13 @@ Each layer covers the range of scales the layer above it can't:
 
 | Layer | Scales | Carries |
 |---|---|---|
-| Land mesh | 6 km → 10 cm | Plates, mountains, ridges and canyons |
+| Land mesh | ~4.2 km → ~25 cm (down to ~6 cm at max subdivisions) | Plates, mountains, ridges and canyons |
 | Albedo texture | 240 m → 5 m | Patchy soil and vegetation (640 m tile, 5 m texels) |
-| Land normal map | 10 m → 4 cm | Clods, stones, ruts the mesh can't hold |
-| Land roughness | < 4 cm | Grain, grass blades: matte |
-| Water mesh | 6 km → 10 cm | The sea's curvature and swell |
-| Water normal map | 12.5 m → 5 cm | Wind waves and ripples |
-| Water roughness | < 5 cm and distant waves | Sun glitter spread |
+| Land normal map | 10 m → ~8 cm | Clods, stones, ruts the mesh can't hold |
+| Land roughness | < 8 cm | Grain, grass blades: matte |
+| Water mesh | ~4.2 km → ~25 cm (down to ~6 cm at max subdivisions) | The sea's curvature and swell |
+| Water normal map | 12.5 m → ~10 cm | Wind waves and ripples |
+| Water roughness | < 10 cm and distant waves | Sun glitter spread |
 
 A normal map that starts at kilometre scale re-shades relief the mesh already
 has. The old 1.5 km land bump added fake 300 m hills of shading, which is why
@@ -463,7 +472,7 @@ reflected sky. This sky is dark, so the default is a little brighter than
 measured: sRGB **[24, 52, 72]**, linear about (0.006, 0.030, 0.062), a dark
 blue. The old color had a 48 % blue albedo, like a lit swimming pool.
 
-**The swell is 13 m by default**: 730 m cells over 4 octaves (lacunarity
+**The swell is 13 m by default**: 7.3 km cells over 4 octaves (lacunarity
 2.75). It was 48 m, sized to read from orbit, which stood out next to 300 m
 mountains; now it's a quarter, as the land is. Wind waves (8–20 m) are far finer than
 the water triangles anywhere but nearby, so the normal map carries those instead. The water
@@ -503,9 +512,8 @@ depth, which steep coasts reach within a few metres, and troughs stopped at
 80 % of the depth with a hard limit. Crests then stood against the beach as
 walls of water. Fading over 100 m of depth instead calmed them, but also a
 fifth of the open sea: every shelf and slope shallower than 100 m. Walking
-lines across the default world's coasts 2 m at a time
-(`water_slopes_gently_against_the_coast`), and over the open sea
-(`shallow_seas_keep_their_waves`):
+lines across the default world's coasts 2 m at a time and sampling over the
+open sea:
 
 | | 13 m of depth | 100 m of depth | 100 m of distance (now) |
 |---|---:|---:|---:|
@@ -519,8 +527,9 @@ the smoothed land doesn't see: the water there slopes at 60 % of the cliff.
 Most of what's still calm is water shallower than about 20 m, where full
 troughs would bare the seabed. The mask costs a land lookup per water
 vertex, and three coarse ones in water under 64 m: a water patch takes about
-500 µs to build, on the workers. It's skipped when the swell strength is 0, and a land change
-rebuilds the water too while it's on.
+500 µs to build, on the workers. Setting swell strength to 0 skips shore-wave
+damping per vertex, though any terrain change still rebuilds the water layer
+for buried-patch culling, lake detection, and the planet-wide color map.
 
 #### Lakes
 
@@ -528,7 +537,7 @@ Waves need open water to build up, so lakes lie flat at sea level and keep only
 10% of the fine ripples. A lake is water with no way out to the sea, and no single
 point on the globe can tell. So the water sampler makes a coarse map first:
 
-1. Lay a grid of points over the globe, about 160 m apart, and mark those below
+1. Lay a grid of points over the globe, about 1.6 km apart, and mark those below
    sea level.
 2. Join neighbouring wet points into bodies of water.
 3. Those that cover at least 1% of the globe are seas, and the rest are lakes.
@@ -549,12 +558,13 @@ These remain judgement calls:
 - **Water alpha** (0.9) stands in for depth-dependent transparency, which a
   single alpha can't represent. It also dims the reflection, which real
   water doesn't.
-- **Biome contrast** (0.35) and the **albedo texture size** (128 px, 640 m
+- **Roughness → Blend** (0.35) and the **albedo texture size** (128 px, 640 m
   tile).
 - **Where the beach ends** (4 %), where rock replaces tundra (20 %), and how much
   colder peaks are (45 °C).
-- **The mountain targets**: ridge slopes of about 10° and up at 60 m, long
-  ridges a kilometre or two apart, and the ridge settings that reach them.
+- **The mountain targets**: ridge slopes of about 10° and up on a ~38 m
+  baseline, long ridges a kilometre or two apart, and the ridge settings that
+  reach them.
 - **Seabed depth stop** (−25 %): the best linear stand-in for exponential
   absorption between 3 m and fully dark.
 
@@ -563,11 +573,12 @@ from orbit every octave is finer than a pixel and is skipped.
 
 ## Noise controls
 
-Every noise layer uses the same five controls:
+Every noise layer uses the same five controls (and **Plate Boundaries** has its
+own **Plate Seed** for the tectonic layout):
 
 | Control | Meaning |
 |---|---|
-| **Seed** | Which random pattern |
+| **Random Seed** | Which random pattern |
 | **Size** | Feature scale, shown as a real distance (centimetres up to planet scale) |
 | **Details** | Number of octaves (layers of finer detail) |
 | **Persistence** | How strong each finer octave is relative to the last |
@@ -575,8 +586,12 @@ Every noise layer uses the same five controls:
 
 ## Plate debug view
 
-**Plates**, in the World Builder's ground view (its bottom bar), replaces biome colors with the
-plate structure:
+The World Builder's bottom bar offers five Ground Views: **Biomes** (normal
+surface colors), **Plates**, **Temperature**, **Rain**, and **Clouds**.
+Choosing any diagnostic view hides the albedo texture and normal map so the
+data colors read cleanly.
+
+**Plates** replaces biome colors with the tectonic structure:
 
 - Green: continental plates.
 - Blue: oceanic plates.

@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use fluid::{Context, Signal};
 
-use crate::game::save::GameSave;
+use crate::game::GameSave;
 use crate::ui::world_generator::{generate_id, read_json, write_json};
 use crate::ui::WorldGeneratorState;
 
@@ -183,8 +183,7 @@ impl GameSaves {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::game::flight::FlightState;
-  use crate::game::save::BodyState;
+  use crate::game::{BodyState, FlightState};
   use crate::world::PlanetParams;
 
   fn game(saved_at: f64) -> GameSave {

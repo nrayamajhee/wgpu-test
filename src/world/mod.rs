@@ -1,17 +1,19 @@
 //! World environment: skybox [`Backdrop`], [`Moon`], [`SkyParams`]/[`CloudParams`],
-//! [`climate`], and the procedural [`Planet`].
+//! [`Climate`], and the procedural [`Planet`].
 //!
 //! Scene-node builders ([`Backdrop::new`], [`Moon::new`], [`Planet::new_environment`])
 //! return a [`Group`](crate::scene::Group) for
 //! [`Scene::add_group`](crate::scene::Scene::add_group).
 
 mod backdrop;
-pub mod climate;
+mod climate;
 mod moon;
 mod planet;
 mod sky;
 
 pub use backdrop::Backdrop;
+#[allow(unused_imports)]
+pub use climate::{Climate, ClimateParams, Conditions, UsualClouds};
 pub use moon::Moon;
 pub use sky::{CloudParams, SkyParams};
 // The `leaf-worker` binary's entry point (unused by the app itself).

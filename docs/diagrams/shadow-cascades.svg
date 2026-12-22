@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 504" width="960" height="504" role="img" aria-label="Cascaded Shadow Maps Frustum and Pullback">
+  <defs>
+    <style>
+      .title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 18px; font-weight: 700; fill: #e6edf3; }
+      .subtitle { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12.5px; fill: #8b949e; }
+      .heading { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 700; fill: #e6edf3; }
+      .label { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; fill: #e6edf3; }
+      .label-sm { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; fill: #8b949e; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11.5px; fill: #e6edf3; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 10.5px; fill: #8b949e; }
+      .badge { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; }
+    </style>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+    </marker>
+    <marker id="arrow-yellow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#facc15" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80" />
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f97316" />
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#8b949e" />
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171" />
+    </marker>
+    <marker id="arrow-pink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f472b6" />
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2dd4bf" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="960" height="504" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+<text x="28" y="36" class="title">Cascaded Shadow Maps (4 Logarithmic Slices + 6 km Sun Pullback)</text>
+<text x="28" y="56" class="subtitle">Each slice fits a 2048² orthographic depth map around the view frustum, giving crisp detail underfoot and broad reach to the horizon</text>
+  <rect x="28" y="76" width="904" height="316" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="44" y="100" class="heading">Top-Down View of the Camera Frustum &amp; Shadow Bounds (On the Ground)</text>
+  <line x1="150" y1="114" x2="188" y2="152" stroke="#facc15" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrow-yellow)"/>
+  <line x1="290" y1="114" x2="328" y2="152" stroke="#facc15" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrow-yellow)"/>
+  <line x1="440" y1="114" x2="478" y2="152" stroke="#facc15" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrow-yellow)"/>
+  <line x1="610" y1="114" x2="648" y2="152" stroke="#facc15" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrow-yellow)"/>
+  <line x1="770" y1="114" x2="808" y2="152" stroke="#facc15" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrow-yellow)"/>
+  <text x="840" y="132" class="badge" fill="#facc15">Sunlight</text>
+  <text x="840" y="146" class="label-sm">(or moonlight at night)</text>
+  <polygon points="154,186 246,162 292,208 200,232" fill="rgba(250,204,21,0.08)" stroke="#facc15" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="148" y="168" class="mono-sm" fill="#facc15">6 km pullback toward sun</text>
+  <text x="148" y="181" class="label-sm">catches off-screen mountains</text>
+  <polygon points="88,258 196,236 196,280 88,258" fill="rgba(74,222,128,0.22)" stroke="#4ade80" stroke-width="1.8"/>
+  <text x="142.0" y="248" text-anchor="middle" class="badge" fill="#4ade80">Cascade 0</text>
+  <text x="142.0" y="265" text-anchor="middle" class="mono-sm" fill="#e6edf3">0 – 9 m</text>
+  <polygon points="196,236 336,212 336,304 196,280" fill="rgba(56,189,248,0.18)" stroke="#38bdf8" stroke-width="1.8"/>
+  <text x="266.0" y="248" text-anchor="middle" class="badge" fill="#38bdf8">Cascade 1</text>
+  <text x="266.0" y="265" text-anchor="middle" class="mono-sm" fill="#e6edf3">9 – 27 m</text>
+  <text x="266.0" y="281" text-anchor="middle" class="label-sm">PCSS soft · ~3–4 cm/px</text>
+  <text x="266.0" y="296" text-anchor="middle" class="mono-sm" fill="#38bdf8">every frame</text>
+  <polygon points="336,212 540,176 540,340 336,304" fill="rgba(250,204,21,0.14)" stroke="#facc15" stroke-width="1.8"/>
+  <text x="438.0" y="248" text-anchor="middle" class="badge" fill="#facc15">Cascade 2</text>
+  <text x="438.0" y="265" text-anchor="middle" class="mono-sm" fill="#e6edf3">27 – 155 m</text>
+  <text x="438.0" y="281" text-anchor="middle" class="label-sm">PCF · ~16–22 cm/px</text>
+  <text x="438.0" y="296" text-anchor="middle" class="mono-sm" fill="#facc15">alternating</text>
+  <polygon points="540,176 888,140 888,376 540,340" fill="rgba(192,132,252,0.12)" stroke="#c084fc" stroke-width="1.8"/>
+  <text x="714.0" y="248" text-anchor="middle" class="badge" fill="#c084fc">Cascade 3</text>
+  <text x="714.0" y="265" text-anchor="middle" class="mono-sm" fill="#e6edf3">155 – 1,500 m</text>
+  <text x="714.0" y="281" text-anchor="middle" class="label-sm">PCF · ~1.5–2 m/px</text>
+  <text x="714.0" y="296" text-anchor="middle" class="mono-sm" fill="#c084fc">alternating</text>
+  <line x1="142" y1="276" x2="142" y2="338" stroke="#4ade80" stroke-width="1.2" stroke-dasharray="3 2"/>
+  <text x="142" y="352" text-anchor="middle" class="label-sm">PCSS soft · ~1 cm/px</text>
+  <text x="142" y="366" text-anchor="middle" class="mono-sm" fill="#4ade80">every frame</text>
+  <circle cx="88" cy="258" r="6" fill="#f87171" stroke="#fff" stroke-width="1.5"/>
+  <text x="88" y="280" text-anchor="middle" class="badge" fill="#f87171">Eye</text>
+  <rect x="28" y="408" width="904" height="74" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="46" y="432" class="badge" fill="#38bdf8">Orbit scaling:</text>
+  <text x="150" y="432" class="label-sm" fill="#e6edf3">Max reach grows by +2 m per metre of altitude, from 1.5 km on the ground up to 400 km in orbit.</text>
+  <text x="46" y="452" class="badge" fill="#4ade80">Stability:</text>
+  <text x="150" y="452" class="label-sm" fill="#e6edf3">Each cascade snaps to world-space texels (no swimming) and skips re-rendering when sun, eye &amp; bodies are still.</text>
+  <text x="46" y="472" class="badge" fill="#facc15">Blend:</text>
+  <text x="150" y="472" class="label-sm" fill="#e6edf3">Cross-fades over the last 10% of each slice so cascade borders disappear.</text>
+</svg>

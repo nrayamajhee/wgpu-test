@@ -7,8 +7,7 @@
 
 use nalgebra::{Point3, Unit, UnitQuaternion, Vector3};
 
-use crate::game::save::GameSave;
-use crate::game::{Chase, Player, Shuttle};
+use crate::game::{Chase, GameSave, Player, Shuttle};
 use crate::renderer::Viewport;
 use crate::scene::Scene;
 use crate::ui::SpawnPlace;
@@ -175,7 +174,7 @@ pub fn follow(camera: &mut Viewport, scene: &Scene, player: &Player) {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::game::motion::Gravity;
+  use crate::game::Gravity;
   use crate::input::{Event, InputState};
   use crate::scene::Group;
   use crate::world::SkyParams;

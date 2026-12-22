@@ -1,7 +1,7 @@
 [book]
 title = "Untethered"
 authors = ["nrayamajhee"]
-description = "How Untethered works: architecture, tectonic terrain generation, geodesic quadtree planet LOD, the World Builder, and rendering."
+description = "How Untethered works: architecture, tectonic terrain generation, climate, geodesic quadtree planet LOD, the World Builder, rendering, atmosphere, clouds, grass, movement, flight, and performance."
 language = "en"
 src = "."
 
@@ -17,7 +17,3 @@ edit-url-template = "https://github.com/nrayamajhee/wgpu-test/edit/main/docs/{pa
 additional-css = ["theme/custom.css"]
 additional-js = ["theme/mermaid-init.js"]
 no-section-label = false
-
-[output.html.fold]
-enable = true
-level = 1

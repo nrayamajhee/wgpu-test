@@ -23,22 +23,68 @@ else covered.
 
 ## Draw order and transparency
 
-Each frame first fills the [atmosphere's tables](atmosphere.md#tables-instead-of-rays),
-then renders the four [shadow maps](#shadows), one depth-only
-pass each, near the ground the [contact shading](#contact-shading), and the
-[grass](grass.md#drawing) culling. The frame itself is one render pass in four
-steps:
+Each frame runs in three stages: pre-pass compute and depth work, one main render pass, and a post-pass cloud composite.
 
-1. Opaque meshes, then the skybox, then grass (three indirect draws).
-2. **Back faces** of double-sided transparent meshes.
+```mermaid
+flowchart TD
+  subgraph Pre["Pre-pass"]
+    direction LR
+    P1["Atmosphere LUTs"] --> P2["Cloud weather & shade"]
+    P2 --> P3["Grass cull"]
+    P3 --> P4["Skinning"]
+    P4 --> P5["Shadow cascades (2–4 passes)"]
+    P5 --> P6["Near depth (opaque + near grass) & Contact shading"]
+  end
+
+  subgraph Main["Main render pass"]
+    direction LR
+    M1["Skybox"] --> M2["Opaque PBR"]
+    M2 --> M3["Alpha-cutout PBR"]
+    M3 --> M4["Grass (4 indirect draws)"]
+    M4 --> M5["Transparent back/front (with depth pre-pass)"]
+    M5 --> M6["Trajectory overlay"]
+    M6 --> M7["Wireframe"]
+  end
+
+  subgraph Post["Post-pass"]
+    direction LR
+    C1["Cloud ray-march"] --> C2["Temporal resolve"]
+    C2 --> C3["Composite"]
+  end
+
+  Pre --> Main --> Post
+```
+
+Before the main render pass, the frame updates the
+[atmosphere's tables](atmosphere.md#tables-instead-of-rays), updates the
+[clouds'](clouds.md#drawing-them) weather and shade maps, runs
+[grass](grass.md#drawing) culling, poses any changed
+[skinned meshes](#animated-meshes), renders 2 to 4 [shadow maps](#shadows)
+(depth-only), and near the ground runs the near depth pass (solid opaque meshes
+within 120 m plus near grass) and [contact shading](#contact-shading).
+
+The main pass draws in five steps:
+
+1. **Skybox**, then **opaque PBR** meshes, then **alpha-cutout PBR** meshes
+   (double-sided surfaces with holes, such as hair, discarding texels below an
+   alpha cutoff of 0.4 in a separate pipeline so ordinary opaque meshes keep
+   hardware early-Z depth rejection), then **grass** (four indirect draws, one
+   per layer).
+2. **Back faces** of double-sided transparent meshes, with a depth pre-pass of
+   their own (drawn only while underwater).
 3. **Depth pre-pass:** the depth of the front faces of double-sided
    transparent meshes, with color writes off.
 4. **Front faces** of transparent meshes, passing only at or in front of that
    depth.
+5. **Overlays:** the **trajectory overlay** (`L`, 3 px screen-space flight-path
+   lines and round markers) and, when enabled, the **wireframe overlay**.
 
-After it, three compute passes and a blend draw the [clouds](clouds.md#drawing-them)
-on top, using the depth the frame left. They stay in the wireframe and ambient
-occlusion views, which are of the land and water alone.
+After the main pass, two cloud compute passes (ray-march and temporal resolve)
+and a fullscreen composite pass draw the [clouds](clouds.md#drawing-them) on
+top, using the depth the frame left (the other two cloud compute passes —
+weather and shade — ran ahead of the main pass). Clouds stay drawn in the
+wireframe and ambient occlusion views; the wireframe covers land and water
+alone, while the ambient occlusion view applies to every PBR mesh.
 
 The water is double-sided so it looks right from below. Back faces are drawn
 only while the camera is below the waves: from above they would be the far
@@ -61,8 +107,7 @@ Surfaces use the glTF metallic-roughness model:
 - **Direct light:** Cook-Torrance (GGX distribution, Smith geometry, Schlick
   Fresnel). It comes from up to four suns and eight point lights.
 - **Reflectance:** a non-metal reflects 4 % of light head-on (F0), as glTF
-  assumes, unless its material says otherwise (`Material::reflectance`):
-  water reflects 2 %.
+  assumes, unless its material overrides reflectance: water reflects 2 %.
 - **Indirect light:** from the [sky and ground](atmosphere.md#what-it-lights),
   and for reflections a cube of the sky, ground and stars around the camera. Rough
   surfaces sample blurrier mip levels of it, and an analytic fit of the
@@ -88,29 +133,32 @@ sees, and what color that ground is, is worked out at three sizes:
 | The ground below | Its color, for everything that isn't land | A map of the whole planet |
 | Where things touch | The soft shade in corners and under feet | On the GPU, for every other pixel |
 
-**Land** gets `sky × open + ground light × nearby color × (1 − open)`, so a valley
-under a red cliff is darker than the plain, and redder. While building a patch,
-the workers look out in 8 directions from each vertex
-(`src/world/planet/surroundings.rs`). Heights and colors come from a grid fixed
-to the globe, three triangles wide, so patches share most of the work and agree
-along their edges. This adds up to about 15 % to the time a patch takes, except
-for the few coarsest. The result travels in the tangent, which triplanar surfaces
-don't use. Where the sun is hidden, the light off the surrounding land is
-dimmed too: much of it lies in the same shadow.
+**Land** blends sky and ground light by how open the sky is and how much the
+surface normal faces upward: `sky_share = open × facing_up`, giving
+`sky × sky_share + ground light × nearby color × (1 − sky_share)`, plus
+starlight and ambient light scaled by `open`. A valley under a red cliff is
+darker than the plain, and redder. While building a patch, the workers look out
+in 8 directions from each vertex. Heights and colors come from a grid fixed to
+the globe, three triangles wide, so patches share most of the work and agree
+along their edges. Canyon floors also add up to 35 % extra sky occlusion on top
+of that horizon check. This adds up to about 15 % to the time a patch takes,
+except for the few coarsest. The result travels in the vertex tangent, which
+triplanar surfaces don't use. Where the sun is hidden, the light off the
+surrounding land is dimmed too: much of it lies in the same shadow.
 
-**Everything else** reads the color map: a cube of 256² texels a face, about 39 m
-each (`src/world/planet/color_map.rs`). The workers paint it when no patches wait
-for them, which takes them about a fifth of a second, and only when the land, water
-or climate change. The higher something is, the more ground it sees, and the
-blurrier the mip level it reads. Reflections use the map as well. Near the player
-39 m is far too coarse, so the game asks the land itself for the color underfoot,
-and whether a mountain shades it (`src/world/planet/underfoot.rs`).
+**Everything else** reads the ground color map: a cube of 256² texels a face,
+about 390 m each. The workers paint it when no patches wait for them, which
+takes them about a fifth of a second, and only when the land, water or climate
+change. The higher something is, the more ground it sees, and the blurrier the
+mip level it reads. Reflections use the map as well. Near the player 390 m is
+far too coarse, so the game asks the land itself for the color underfoot, and
+whether a mountain shades it.
 
 ### Contact shading
 
 Ground-truth ambient occlusion (GTAO, Jimenez et al. 2016) finds how much of its
 surroundings each pixel sees past anything within 2 m. It runs in two compute
-passes at half resolution (`contact.wgsl`):
+passes at half resolution:
 
 1. Look along 2 lines through the pixel, 5 steps each way, for the highest
    things in the depth buffer. The lines turn from pixel to pixel.
@@ -179,18 +227,21 @@ A single shadow map can't be both sharp at your feet and wide enough to reach
 the horizon. So the view is cut into **4 cascades**: slices of increasing
 depth, each with its own 2048 × 2048 depth map rendered from the sun.
 
+![Cascaded shadow maps](diagrams/shadow-cascades.svg)
+
 - **Splits** are mostly logarithmic, so each cascade reaches several times
   farther than the one before. On the ground they end at about 9 m, 27 m,
-  155 m and 1.5 km, with texels of about 1 cm, 4 cm, 22 cm and 2 m. The first
-  cascade holds the player at the default zoom.
+  155 m and 1.5 km, with texels of about 1 cm, 4 cm, 22 cm and 2 m in the wide
+  view — and about 30 % finer in gameplay's narrower default 20 mm lens. The
+  first cascade holds the player at the default zoom.
 - **Range grows with altitude.** On the ground shadows reach 1.5 km; the
-  reach grows by 2 m per metre of height, up to 40 km from orbit. The near
+  reach grows by 2 m per metre of height, up to 400 km from orbit. The near
   end also moves out, since the nearest ground is then far below.
 - **No shimmer.** Each map wraps its slice in a sphere, so its size depends
   only on the slice, not on which way the camera looks. Its centre is snapped
   to whole texels in the sun's frame. Moving or turning the camera shifts the
   map by whole texels, so shadow edges don't crawl.
-- **Casters out of view.** Each map reaches 2 km past its slice toward the
+- **Casters out of view.** Each map reaches 6 km past its slice toward the
   sun, so a mountain behind you still shades the valley ahead.
 - **Culling.** A mesh is drawn into a map only if its bounding sphere
   overlaps it.
@@ -237,13 +288,20 @@ attached to their casters.
 The top bar's wireframe button (next to the frame rate, in any mode) draws
 every edge of the land's and water's triangles as a white line over the shaded
 surface, to show the level of detail. Only meshes whose material opts in
-(`Material::with_wireframe`) are drawn: the player and shuttle stay shaded. The line shader reads each mesh's own index and position buffers
+(land and water) are drawn: the player and shuttle stay shaded. The line shader reads each mesh's own index and position buffers
 (both also bound as storage), so no line buffers are built: vertex `v` is one
 end of edge `(v mod 6) / 2` of triangle `v / 6`. Lines are depth tested
 against the surface and nudged 0.1 % of their distance toward the camera, so
 hidden edges stay hidden and visible ones don't flicker. They are drawn
 last, so the water hides the seabed's lines and only the surface on top shows
 its own.
+
+## Trajectory overlay
+
+Pressing `L` while flying toggles the **trajectory overlay**, which draws the
+shuttle's predicted coasting and powered flight paths as 3 px screen-space lines
+with round markers (such as impact or escape points), depth tested and
+alpha-blended right before the wireframe.
 
 ## Ambient occlusion view
 
@@ -253,10 +311,12 @@ all a pixel can have (see [Indirect light](#indirect-light)): the land's own
 shading, per vertex, a mesh's own occlusion map, and contact shading. It isn't
 laid over the picture: in the normal view the same share dims the light from the
 sky and the ground around (not the sun, which casts its own shadows), and this
-view shows that share alone. It shows on every mesh: the land, the water, the
+view shows that share alone. It shows on every PBR mesh: the land, the water, the
 player, the shuttle and the moon. The clouds and the sky are drawn as usual. It
 works in any mode and together with the wireframe. Hills and valleys hide little of the sky (a few
-percent, 17 % in the deepest places measured), so from afar the land is nearly white.
+percent, 17 % in the deepest places measured), while canyon floors add up to
+35 % extra sky occlusion, so from afar the land is nearly white except inside
+deep canyons.
 Water and grass are plain white, so the shade on what's under them shows: hide
 the water to see the seabed. Under grass the ground is gray to 50 m, where the
 nearest layer ends, and white past it.
@@ -264,15 +324,16 @@ nearest layer ends, and white past it.
 ## Animated meshes
 
 A skinned mesh's vertices each follow up to four bones. Rather than teach the
-shading, shadow and wireframe shaders about bones, a compute pass
-(`skin.wgsl`) runs first each frame and writes the posed positions, normals and
-tangents into the mesh's own vertex buffer. Every later pass reads that buffer
-as usual.
+shading, shadow and wireframe shaders about bones, a compute skinning pass
+runs ahead of the main pass whenever a pose changes and writes the posed
+positions, normals and tangents into the mesh's own vertex buffer. Every later
+pass reads that buffer as usual.
 
-The pose is made on the CPU (`Rig::pose`): each playing clip gives every bone a
+The pose is computed on the CPU: each playing clip gives every bone a
 position, rotation and scale, these are averaged by the clips' weights, and
-the bones' matrices are multiplied down the tree. Only those matrices (49 for
-the player) are uploaded each frame.
+the bones' matrices are multiplied down the tree. Only the active skin's joint
+matrices (102 joints out of 149 bones for the player) are uploaded, and only
+when the pose changes.
 
 ## Planet surfaces
 
@@ -299,14 +360,14 @@ take a different path through the same shader.
   pixels across, it gives way to its mean color (its smallest mip); the color
   of the land then comes from the biomes alone.
 - **Per-vertex material.** Roughness arrives per vertex from the biomes, so
-  each can have its own finish within one mesh (metallic, the other value
-  there, is always 0). The
-  default values come from physical measurements: see
+  each can have its own finish within one mesh (natural land is never metallic,
+  so its second value is always 0). Water is also non-metallic and reuses that
+  metallic slot for ripple strength (`0.1` on calm lakes up to `1.0` on open
+  sea). The default values come from physical measurements: see
   [Realistic defaults](terrain.md#realistic-defaults).
 - **Flat shading on demand.** For a faceted look, the shader rebuilds each
-  triangle's true normal from screen-space derivatives, so the mesh never
-  duplicates vertices, and terrain patches skip their smooth normals
-  entirely.
+  triangle's geometric normal from screen-space derivatives, so the mesh never
+  needs to duplicate vertices per face.
 
 ## Textures
 
@@ -325,9 +386,16 @@ the up axis, dragging up or down goes toward it. The wheel zooms within limits t
 |---|---|---|---|
 | Player | 1 m | 5 m | 15 m |
 | Shuttle | 25 m | 35 m | 180 m |
-| World Builder globe | 3.2 km up | 64 km up | 64 km up |
-| Spawn point view | 40 m above the shuttle | 200 m above the shuttle | 19 km up |
+| World Builder globe | ~510 m up (at default Strength) | ~95.6 km up | ~95.6 km up |
+| Spawn point view | 25 m above the shuttle | 180 m above the shuttle | 19 km up |
 
+- **Field of View / lens.** During gameplay, the camera uses an adjustable
+  full-frame focal length from 10 mm to 100 mm (default 20 mm), changed with
+  `Shift + scroll` or **Settings → Field of View**. The World Builder uses a
+  fixed wide 72° vertical field of view so the whole planet frames cleanly.
+- **Showcase camera flights.** In the World Builder, switching to the **Moon**,
+  **Shuttle**, or **Player** showcase tabs flies the camera smoothly from the
+  planet view to inspect that target and back again.
 - **No spinning when you turn.** On a sphere, "up" changes as you travel. The
   camera rotates its frame by the smallest amount needed to match the new up,
   and takes nothing else from the body. Turning the character never
@@ -336,19 +404,20 @@ the up axis, dragging up or down goes toward it. The wheel zooms within limits t
 - **Always upright in the game.** Up is away from the planet's centre wherever
   you are. The axis is locked to it: the view stops at 85° up or down, so you
   can't go over the top and end up upside down.
-- **North up in the World Builder.** There the axis is the planet's own, the one the sun
-  circles and the climate goes by (`SkyParams::axis`), so the poles are at the top
-  and bottom of the globe, and a drag stops right above either. The moon is seen north up
-  too.
+- **North up in the World Builder.** There the axis is the planet's own spin
+  axis (the one the sun circles and the climate goes by), so the poles are at
+  the top and bottom of the globe, and a drag stops right above either. The
+  moon is seen north up too.
 - **Free while choosing a spawn point.** The camera turns about its own axes, like a
   trackball, so you can go over the poles and on, upside down. No place is special: a
   drag moves the ground the same way everywhere.
-- **Back behind you.** In the game the camera rests behind the player or the
-  shuttle, looking down from 18° above (`src/game/chase.rs`). Move the mouse to look
-  around freely; 5 seconds after you stop, it glides back and stays behind, through the
-  shuttle's turns too. On foot, the 5 seconds also start over when you press or release a
-  direction key. A key held while the camera comes round keeps walking the same way:
-  if it went by the moving camera, you'd walk in circles.
+- **Back behind you.** In the game the chase camera rests behind the player or
+  the shuttle, looking down from 18° above. Move the mouse to look around
+  freely; 5 seconds after you stop, it glides back and stays behind, through
+  the shuttle's turns too. On foot, the 5 seconds also start over when you
+  press or release a direction key. A key held while the camera comes round
+  keeps walking the same way: if it went by the moving camera, you'd walk in
+  circles.
 - **The ground follows the cursor.** A drag turns the view by 0.002 radians per
   pixel, or less around a globe: just enough to keep the ground under the
   cursor, however close the camera is.
@@ -362,10 +431,23 @@ the up axis, dragging up or down goes toward it. The wheel zooms within limits t
   the target. That may bring it a little closer than its zoom limit: staying
   out of the ground comes first.
 
+## Graphics settings
+
+The main menu's **Settings** screen exposes four graphics options, each
+remembered in the browser:
+
+- **Field of View** — gameplay lens from 10 mm to 100 mm (default 20 mm).
+- **Shadows** — enables or disables cascaded directional shadows.
+- **Grass** — enables or disables instanced grass rendering.
+- **Ambient Occlusion** — enables or disables screen-space contact shading.
+
 ## Not yet implemented
 
 - Color bleeding between things that touch: contact shading only darkens.
 - Shadows from point lights, or from the sun and the moon at once.
 - Prefiltered (GGX-convolved) environment maps: reflections use the plain mip
   chain.
-- glTF alpha modes: transparency is set per material.
+- Full glTF alpha modes and double-sided flags: `MASK` and `BLEND` both set a
+  mesh double-sided and render with a fixed `0.4` alpha cutout when base-color
+  alpha is `1` (switching to alpha blending only when base-color alpha is below
+  `1`), while custom `alphaCutoff` and `doubleSided` properties aren't read yet.

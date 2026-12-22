@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 534" width="960" height="534" role="img" aria-label="Tectonic Boundaries and Plate Tilt Cross-Section">
+  <defs>
+    <style>
+      .title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 18px; font-weight: 700; fill: #e6edf3; }
+      .subtitle { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12.5px; fill: #8b949e; }
+      .heading { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 700; fill: #e6edf3; }
+      .label { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; fill: #e6edf3; }
+      .label-sm { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; fill: #8b949e; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11.5px; fill: #e6edf3; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 10.5px; fill: #8b949e; }
+      .badge { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; }
+    </style>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+    </marker>
+    <marker id="arrow-yellow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#facc15" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80" />
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f97316" />
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#8b949e" />
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171" />
+    </marker>
+    <marker id="arrow-pink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f472b6" />
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2dd4bf" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="960" height="534" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+<text x="28" y="36" class="title">Tectonic Boundaries &amp; Plate Tilt</text>
+<text x="28" y="56" class="subtitle">Relative motion across plate edges shapes mountain belts, terraced rifts, and tilted plate interiors</text>
+  <rect x="28" y="76" width="444" height="232" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="44" y="100" class="heading" fill="#f97316">1. Convergent Boundary — Mountain Belt</text>
+  <text x="44" y="117" class="label-sm">Plates push together → broad uplift + multi-octave ridged peaks</text>
+  <line x1="48" y1="226" x2="452" y2="226" stroke="#38bdf8" stroke-width="1.2" stroke-dasharray="5 4" opacity="0.65"/>
+  <text x="450" y="220" text-anchor="end" class="mono-sm" fill="#38bdf8">sea level</text>
+  <polygon points="52.0,235.9 57.0,235.8 61.9,235.8 66.8,235.7 71.8,235.6 76.8,235.5 81.7,235.4 86.7,235.2 91.6,235.0 96.6,234.7 101.5,234.0 106.5,233.2 111.4,232.6 116.4,231.9 121.3,232.0 126.2,231.3 131.2,229.9 136.1,229.0 141.1,228.5 146.1,227.4 151.0,226.5 155.9,224.6 160.9,221.0 165.8,216.6 170.8,212.3 175.8,208.7 180.7,209.0 185.7,206.8 190.6,205.2 195.5,203.1 200.5,201.7 205.5,204.7 210.4,204.2 215.3,200.8 220.3,198.0 225.2,190.3 230.2,178.6 235.2,184.0 240.1,180.6 245.0,167.6 250.0,179.4 254.9,178.4 259.9,178.1 264.9,194.1 269.8,197.5 274.8,198.1 279.7,200.2 284.6,197.0 289.6,193.3 294.6,200.7 299.5,200.7 304.4,199.6 309.4,199.3 314.3,200.3 319.3,205.3 324.2,215.1 329.2,218.5 334.2,221.6 339.1,223.4 344.1,223.7 349.0,224.7 353.9,227.0 358.9,227.8 363.8,229.3 368.8,229.7 373.8,229.1 378.7,230.6 383.7,232.3 388.6,233.2 393.6,234.0 398.5,234.4 403.4,234.6 408.4,234.9 413.3,235.1 418.3,235.3 423.2,235.5 428.2,235.6 433.2,235.6 438.1,235.7 443.1,235.8 448.0,235.9 448.0,264.0 52.0,264.0" fill="rgba(249,115,22,0.16)" stroke="none"/>
+  <polyline points="52.0,235.9 57.0,235.8 61.9,235.7 66.8,235.7 71.8,235.6 76.8,235.4 81.7,235.3 86.7,235.1 91.6,234.8 96.6,234.5 101.5,234.2 106.5,233.7 111.4,233.2 116.4,232.6 121.3,231.9 126.2,231.1 131.2,230.2 136.1,229.1 141.1,227.9 146.1,226.5 151.0,225.0 155.9,223.4 160.9,221.6 165.8,219.7 170.8,217.6 175.8,215.5 180.7,213.2 185.7,210.9 190.6,208.6 195.5,206.2 200.5,203.9 205.5,201.6 210.4,199.4 215.3,197.4 220.3,195.6 225.2,193.9 230.2,192.6 235.2,191.5 240.1,190.7 245.0,190.2 250.0,190.0 254.9,190.2 259.9,190.7 264.9,191.5 269.8,192.6 274.8,193.9 279.7,195.6 284.6,197.4 289.6,199.4 294.6,201.6 299.5,203.9 304.4,206.2 309.4,208.6 314.3,210.9 319.3,213.2 324.2,215.5 329.2,217.6 334.2,219.7 339.1,221.6 344.1,223.4 349.0,225.0 353.9,226.5 358.9,227.9 363.8,229.1 368.8,230.2 373.8,231.1 378.7,231.9 383.7,232.6 388.6,233.2 393.6,233.7 398.5,234.2 403.4,234.5 408.4,234.8 413.3,235.1 418.3,235.3 423.2,235.4 428.2,235.6 433.2,235.7 438.1,235.7 443.1,235.8 448.0,235.9" fill="none" stroke="#facc15" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <polyline points="52.0,235.9 57.0,235.8 61.9,235.8 66.8,235.7 71.8,235.6 76.8,235.5 81.7,235.4 86.7,235.2 91.6,235.0 96.6,234.7 101.5,234.0 106.5,233.2 111.4,232.6 116.4,231.9 121.3,232.0 126.2,231.3 131.2,229.9 136.1,229.0 141.1,228.5 146.1,227.4 151.0,226.5 155.9,224.6 160.9,221.0 165.8,216.6 170.8,212.3 175.8,208.7 180.7,209.0 185.7,206.8 190.6,205.2 195.5,203.1 200.5,201.7 205.5,204.7 210.4,204.2 215.3,200.8 220.3,198.0 225.2,190.3 230.2,178.6 235.2,184.0 240.1,180.6 245.0,167.6 250.0,179.4 254.9,178.4 259.9,178.1 264.9,194.1 269.8,197.5 274.8,198.1 279.7,200.2 284.6,197.0 289.6,193.3 294.6,200.7 299.5,200.7 304.4,199.6 309.4,199.3 314.3,200.3 319.3,205.3 324.2,215.1 329.2,218.5 334.2,221.6 339.1,223.4 344.1,223.7 349.0,224.7 353.9,227.0 358.9,227.8 363.8,229.3 368.8,229.7 373.8,229.1 378.7,230.6 383.7,232.3 388.6,233.2 393.6,234.0 398.5,234.4 403.4,234.6 408.4,234.9 413.3,235.1 418.3,235.3 423.2,235.5 428.2,235.6 433.2,235.6 438.1,235.7 443.1,235.8 448.0,235.9" fill="none" stroke="#f97316" stroke-width="2.2"/>
+  <line x1="90" y1="278" x2="188" y2="278" stroke="#e6edf3" stroke-width="2" marker-end="url(#arrow-orange)"/>
+  <line x1="410" y1="278" x2="312" y2="278" stroke="#e6edf3" stroke-width="2" marker-end="url(#arrow-orange)"/>
+  <text x="139" y="295" text-anchor="middle" class="mono-sm">Plate A →</text>
+  <text x="361" y="295" text-anchor="middle" class="mono-sm">← Plate B</text>
+  <text x="250" y="295" text-anchor="middle" class="badge" fill="#f97316">compression</text>
+  <text x="72" y="156" class="mono-sm" fill="#facc15">broad uplift</text>
+  <text x="318" y="156" class="mono-sm" fill="#f97316">ridged peaks</text>
+  <rect x="488" y="76" width="444" height="232" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="504" y="100" class="heading" fill="#38bdf8">2. Divergent Boundary — Rift &amp; Ocean Trench</text>
+  <text x="504" y="117" class="label-sm">Plates pull apart → stepped rift floor + broad outer shoulders</text>
+  <rect x="512" y="196" width="396" height="68" fill="rgba(56,189,248,0.10)"/>
+  <line x1="508" y1="196" x2="912" y2="196" stroke="#38bdf8" stroke-width="1.4" stroke-dasharray="5 4"/>
+  <text x="910" y="190" text-anchor="end" class="mono-sm" fill="#38bdf8">sea level</text>
+  <polygon points="512.0,185.9 517.0,185.9 521.9,185.8 526.9,185.7 531.8,185.6 536.8,185.4 541.7,185.1 546.6,184.6 551.6,184.1 556.5,183.3 561.5,182.5 566.5,181.4 571.4,180.2 576.4,178.8 581.3,177.2 586.2,175.5 591.2,173.9 596.1,172.5 601.1,171.5 606.0,171.0 611.0,170.9 616.0,171.2 620.9,171.8 625.9,172.8 630.8,174.5 635.8,177.5 640.7,182.2 645.6,188.7 650.6,196.5 655.5,204.9 660.5,212.8 665.5,219.8 670.4,226.0 675.4,232.2 680.3,239.1 685.2,246.7 690.2,254.3 695.1,260.1 700.1,263.0 705.0,262.6 710.0,259.9 715.0,262.6 719.9,263.0 724.9,260.1 729.8,254.3 734.8,246.7 739.7,239.1 744.6,232.2 749.6,226.0 754.5,219.8 759.5,212.8 764.5,204.9 769.4,196.5 774.3,188.7 779.3,182.2 784.2,177.5 789.2,174.5 794.2,172.8 799.1,171.8 804.0,171.2 809.0,170.9 814.0,171.0 818.9,171.5 823.8,172.5 828.8,173.9 833.8,175.5 838.7,177.2 843.7,178.8 848.6,180.2 853.5,181.4 858.5,182.5 863.5,183.3 868.4,184.1 873.3,184.6 878.3,185.1 883.2,185.4 888.2,185.6 893.2,185.7 898.1,185.8 903.0,185.9 908.0,185.9 908.0,264.0 512.0,264.0" fill="rgba(56,189,248,0.16)" stroke="none"/>
+  <polyline points="512.0,185.9 517.0,185.9 521.9,185.8 526.9,185.7 531.8,185.6 536.8,185.4 541.7,185.1 546.6,184.6 551.6,184.1 556.5,183.3 561.5,182.5 566.5,181.4 571.4,180.2 576.4,178.8 581.3,177.2 586.2,175.5 591.2,173.9 596.1,172.5 601.1,171.5 606.0,171.0 611.0,170.9 616.0,171.2 620.9,171.8 625.9,172.8 630.8,174.5 635.8,177.5 640.7,182.2 645.6,188.7 650.6,196.5 655.5,204.9 660.5,212.8 665.5,219.8 670.4,226.0 675.4,232.2 680.3,239.1 685.2,246.7 690.2,254.3 695.1,260.1 700.1,263.0 705.0,262.6 710.0,259.9 715.0,262.6 719.9,263.0 724.9,260.1 729.8,254.3 734.8,246.7 739.7,239.1 744.6,232.2 749.6,226.0 754.5,219.8 759.5,212.8 764.5,204.9 769.4,196.5 774.3,188.7 779.3,182.2 784.2,177.5 789.2,174.5 794.2,172.8 799.1,171.8 804.0,171.2 809.0,170.9 814.0,171.0 818.9,171.5 823.8,172.5 828.8,173.9 833.8,175.5 838.7,177.2 843.7,178.8 848.6,180.2 853.5,181.4 858.5,182.5 863.5,183.3 868.4,184.1 873.3,184.6 878.3,185.1 883.2,185.4 888.2,185.6 893.2,185.7 898.1,185.8 903.0,185.9 908.0,185.9" fill="none" stroke="#38bdf8" stroke-width="2.2"/>
+  <line x1="650" y1="278" x2="552" y2="278" stroke="#e6edf3" stroke-width="2" marker-end="url(#arrow-cyan)"/>
+  <line x1="770" y1="278" x2="868" y2="278" stroke="#e6edf3" stroke-width="2" marker-end="url(#arrow-cyan)"/>
+  <text x="601" y="295" text-anchor="middle" class="mono-sm">← Plate A</text>
+  <text x="819" y="295" text-anchor="middle" class="mono-sm">Plate B →</text>
+  <text x="710" y="295" text-anchor="middle" class="badge" fill="#38bdf8">extension</text>
+  <text x="580" y="156" class="mono-sm" fill="#e6edf3">rift shoulder</text>
+  <text x="710" y="236" text-anchor="middle" class="mono-sm" fill="#38bdf8">terraced trough</text>
+  <rect x="28" y="324" width="904" height="190" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="44" y="348" class="heading" fill="#4ade80">3. Plate Tilt — Coastlines &amp; Sloping Continents Inside One Plate</text>
+  <text x="44" y="365" class="label-sm">Each plate tilts up toward colliding edges and down toward rifts, putting shorelines and shelves inside plates instead of only on seams</text>
+  <rect x="466" y="428" width="436" height="58" fill="rgba(56,189,248,0.12)"/>
+  <line x1="56" y1="428" x2="902" y2="428" stroke="#38bdf8" stroke-width="1.3" stroke-dasharray="6 4"/>
+  <text x="898" y="421" text-anchor="end" class="mono-sm" fill="#38bdf8">sea level</text>
+  <polygon points="60.0,393.3 68.4,388.7 76.8,384.7 85.2,383.9 93.6,386.5 102.0,389.0 110.4,387.7 118.8,383.6 127.2,381.3 135.6,384.2 144.0,390.9 152.4,397.4 160.8,401.5 169.2,403.7 177.6,405.4 186.0,407.3 194.4,409.4 202.8,411.1 211.2,412.5 219.6,413.6 228.0,414.4 236.4,415.1 244.8,415.5 253.2,415.8 261.6,415.9 270.0,415.8 278.4,415.7 286.8,415.5 295.2,415.4 303.6,415.2 312.0,415.2 320.4,415.2 328.8,415.4 337.2,415.8 345.6,416.3 354.0,417.0 362.4,417.9 370.8,419.0 379.2,420.2 387.6,421.5 396.0,422.9 404.4,424.3 412.8,425.7 421.2,427.0 429.6,428.3 438.0,429.4 446.4,430.4 454.8,431.3 463.2,431.9 471.6,432.5 480.0,432.8 488.4,433.0 496.8,433.1 505.2,433.1 513.6,433.0 522.0,432.9 530.4,432.9 538.8,432.9 547.2,433.0 555.6,433.2 564.0,433.5 572.4,434.0 580.8,434.7 589.2,435.5 597.6,436.5 606.0,437.6 614.4,438.8 622.8,440.0 631.2,441.3 639.6,442.6 648.0,443.9 656.4,445.1 664.8,446.2 673.2,447.2 681.6,448.1 690.0,448.8 698.4,449.4 706.8,449.8 715.2,450.1 723.6,450.3 732.0,450.4 740.4,450.5 748.8,450.5 757.2,450.6 765.6,450.9 774.0,451.5 782.4,452.5 790.8,454.1 799.2,456.5 807.6,459.7 816.0,463.7 824.4,468.0 832.8,472.1 841.2,475.3 849.6,477.3 858.0,477.7 866.4,476.7 874.8,474.8 883.2,472.5 891.6,470.4 900.0,468.8 900.0,486.0 60.0,486.0" fill="rgba(74,222,128,0.14)" stroke="none"/>
+  <polyline points="60.0,393.3 68.4,388.7 76.8,384.7 85.2,383.9 93.6,386.5 102.0,389.0 110.4,387.7 118.8,383.6 127.2,381.3 135.6,384.2 144.0,390.9 152.4,397.4 160.8,401.5 169.2,403.7 177.6,405.4 186.0,407.3 194.4,409.4 202.8,411.1 211.2,412.5 219.6,413.6 228.0,414.4 236.4,415.1 244.8,415.5 253.2,415.8 261.6,415.9 270.0,415.8 278.4,415.7 286.8,415.5 295.2,415.4 303.6,415.2 312.0,415.2 320.4,415.2 328.8,415.4 337.2,415.8 345.6,416.3 354.0,417.0 362.4,417.9 370.8,419.0 379.2,420.2 387.6,421.5 396.0,422.9 404.4,424.3 412.8,425.7 421.2,427.0 429.6,428.3 438.0,429.4 446.4,430.4 454.8,431.3 463.2,431.9 471.6,432.5 480.0,432.8 488.4,433.0 496.8,433.1 505.2,433.1 513.6,433.0 522.0,432.9 530.4,432.9 538.8,432.9 547.2,433.0 555.6,433.2 564.0,433.5 572.4,434.0 580.8,434.7 589.2,435.5 597.6,436.5 606.0,437.6 614.4,438.8 622.8,440.0 631.2,441.3 639.6,442.6 648.0,443.9 656.4,445.1 664.8,446.2 673.2,447.2 681.6,448.1 690.0,448.8 698.4,449.4 706.8,449.8 715.2,450.1 723.6,450.3 732.0,450.4 740.4,450.5 748.8,450.5 757.2,450.6 765.6,450.9 774.0,451.5 782.4,452.5 790.8,454.1 799.2,456.5 807.6,459.7 816.0,463.7 824.4,468.0 832.8,472.1 841.2,475.3 849.6,477.3 858.0,477.7 866.4,476.7 874.8,474.8 883.2,472.5 891.6,470.4 900.0,468.8" fill="none" stroke="#4ade80" stroke-width="2.2"/>
+  <circle cx="466" cy="428" r="4.5" fill="#facc15" stroke="#0d1117" stroke-width="1.3"/>
+  <line x1="466" y1="422" x2="466" y2="394" stroke="#facc15" stroke-width="1.3" stroke-dasharray="3 2"/>
+  <text x="466" y="388" text-anchor="middle" class="badge" fill="#facc15">Interior coastline</text>
+  <text x="115" y="498" text-anchor="middle" class="mono-sm" fill="#f97316">Convergent edge (high)</text>
+  <text x="315" y="498" text-anchor="middle" class="mono-sm" fill="#4ade80">Sloping continental plain</text>
+  <text x="640" y="498" text-anchor="middle" class="mono-sm" fill="#38bdf8">Submerged shelf &amp; basin</text>
+  <text x="850" y="498" text-anchor="middle" class="mono-sm" fill="#38bdf8">Rift edge (low)</text>
+</svg>

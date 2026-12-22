@@ -146,7 +146,7 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(0);
 /// (`size-28` here): a sky-and-ground ball with a pitch ladder (a line every
 /// 5°, labelled every 10°) that moves with `pitch` and turns against `bank`
 /// (both degrees; pitch nose up, bank right wing down, as
-/// [`Telemetry`](crate::game::flight::Telemetry)'s), a fixed bank scale at the
+/// [`Telemetry`](crate::game::Telemetry)'s), a fixed bank scale at the
 /// top (10°, 20°, 30°, 45°, 60°) read by a sky pointer that turns with the
 /// ball, and the fixed amber miniature airplane in the middle. Pitch shows up
 /// to ±25°.

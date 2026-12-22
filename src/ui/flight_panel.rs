@@ -8,7 +8,7 @@ use fluid::{Context, Signal};
 use fluid_macro::html;
 use web_sys::Element;
 
-use crate::game::flight::{AttitudeMode, Telemetry, ThrottleMode};
+use crate::game::{AttitudeMode, Telemetry, ThrottleMode};
 use crate::ui::components::{HINT_LOOK, HINT_SPOT};
 use crate::ui::{attitude_indicator, compact_button, compact_toggle, heading_indicator, key_chip, AppMode, AppState, Tone};
 

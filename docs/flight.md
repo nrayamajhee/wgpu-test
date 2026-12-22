@@ -1,9 +1,9 @@
 # Flight
 
-The shuttle flies by its own controls, separate from walking: `Player` only
-boards and leaves it with `F`, and while you're aboard it hands the keys to the
-shuttle's `Flight` (`src/game/flight.rs`). Everything it does is a force over
-its mass, or a turning force over its inertia: nothing is set directly.
+The shuttle flies by its own controls, separate from walking: press `F` to
+board or step out beside it, and while you're aboard the flight controls take
+over. Everything it does is a force over its mass, or a turning force over its
+inertia: nothing is set directly.
 
 ## Controls
 
@@ -24,8 +24,9 @@ its mass, or a turning force over its inertia: nothing is set directly.
 
 ### Throttle modes
 
-The panel's throttle button (**Auto Thr** or **Hold Thr**, or `T`) picks how `W` and `S` work it. It's
-lit blue on Auto, like a switch that's on. The choice is remembered in the browser.
+The panel's throttle button (**Auto Thr** or **Hold Thr**, or `T`) picks how
+`W` and `S` work it. It's lit blue on **Hold** and gray on **Auto**. The choice
+is remembered in the browser.
 
 - **Auto** (the default): holding `W` opens the throttle (fully in 2 s).
   Let go and it eases back to idle, so the shuttle slows down by itself.
@@ -77,8 +78,10 @@ Landed, stopped, at idle, the tanks refill (5% a second), wherever it is.
 
 Low orbit over this planet needs about 1.2 km/s (4,300 km/h), and escaping it
 for good 1.8 km/s. The thick low air and gravity take their share on the way up.
-A climb that turns toward the horizon reaches orbit with about a quarter of the
-fuel left, enough to come back down. Climbing straight up wastes most of it.
+A climb that turns toward the horizon reaches orbit with about two fifths
+(~40 %) of the fuel left, enough to come back down. Climbing straight up wastes
+most of it. (To start in space right away, choose **Spawn in Orbit** with
+`Shift + Enter` on the spawn screen — see [Movement](movement.md#orbit).)
 One way up:
 
 1. Full throttle along the ground; at about 450 km/h pull the nose up (`↓`).
@@ -98,8 +101,11 @@ throttle to slow back into orbit. It stays while it lasts, going again under 88%
 ## Wings
 
 The air's push grows with its density and the speed squared (pressure
-q = ½ρv²). Air is 1.225 kg/m³ at sea level, thinning by *e* every 500 m, and
-ends 4 km up (the [sky's](atmosphere.md) air, as seen). The planet is at
+q = ½ρv²). Air density at sea level is fixed at Earth's value (1.225 kg/m³),
+independent of the visual **Air Density** slider; its top and scale height
+follow the World Builder's **Atmosphere Height** setting (4 km top and 500 m
+scale height by default, thinning by *e* every eighth of its height — see
+[Atmosphere](atmosphere.md)). The planet is at
 1:100 but the shuttle at 1:1: this is about four times as deep as Earth's
 air would be at 1:100, so that the wings fly. Holding level takes about
 850 km/h over the highest mountains (319 m) and about 1,700 km/h at 1 km.
@@ -134,11 +140,12 @@ pressure), so they're sluggish when slow, firm when fast, and do nothing in
 space. There only the small thrusters turn it, gently: a fifth of the
 surfaces' pitch and roll, under a third of the rudder's yaw. The panel's
 **RCS** row (under AoA) names the axes the thrusters are turning, in amber
-(**Pitch · Yaw · Roll**), wherever they give at least half the turning force
-there: in space, or slow and high where the air is thin.
+(**Pitch · Yaw · Roll**), whenever control torque exceeds 10 % of that axis's
+authority and the thrusters supply at least 50 % of the turning force there: in
+space, or slow and high where the air is thin.
 
 Off the ground the thrusters also **strafe**: `Q` / `E` push left / right
-and `R` / `V` up / down, along the shuttle's own axes, about 0.6 m/s² (1.2
+and `R` / `V` up / down, along the shuttle's own axes, about 0.6 m/s² (~1.3
 m/s² with the tanks dry), for lining up rather than changing orbit. They burn
 fuel, and the RCS row shows **Strafe** while they push. In the air it also:
 
@@ -212,12 +219,14 @@ ground.
 
 ## The predicted path
 
-About ten times a second (`FlightWatch`), the same physics runs ahead from where
-the shuttle is, without the pilot (`Flight::predict`). Steps are short near the
-ground and in the air, and long above it. It stops after going once round the
-planet, on meeting the ground, or after an hour. It's drawn as lines that keep
-their width on screen, hidden by the ground in front of them
-(`trajectory.wgsl`):
+![Shuttle aerodynamic forces and predicted trajectory](diagrams/flight-forces.svg)
+
+About ten times a second, the same physics runs ahead from where the shuttle
+is, without the pilot. Steps are short near the ground and in the air, and long
+above it. It stops after going once round the planet, on meeting the ground, or
+after an hour. Lines are computed only when airborne or rolling faster than
+40 m/s, and drawn at a fixed screen width, hidden by the ground in front of
+them:
 
 - **Blue**: coasting from now with the engines cut. The attitude is as the
   attitude hold mode holds it, taken as reached at once: held to the horizon
@@ -226,17 +235,20 @@ their width on screen, hidden by the ground in front of them
   vacuum it's the exact orbit.
 - **Orange**: holding the current throttle along the nose (or the reverse
   thrusters against it) for 30 s, or until the tanks run dry, then coasting.
-  Shown while the engines or the reverse thrusters push.
-- **Markers** on the blue line: highest (blue), lowest (white), and where it meets the
-  ground (red). On a path that leaves for good (it ends neither down nor
-  round, fast enough there that gravity can't bring it back), a violet dot
-  marks where the hour's prediction ends, in place of the highest, which is
-  the same point.
+  Shown whenever throttle or reverse thrust exceeds 2 % and fuel remains.
+- **Markers** on the blue line: highest (blue), lowest (white, omitted when the
+  path impacts the ground), and where it meets the ground (red). Highest and
+  lowest markers less than 1 s ahead are skipped so they don't sit on top of
+  the shuttle. On a path that leaves for good (ending neither down nor round,
+  fast enough there that gravity can't bring it back), a violet dot marks where
+  the hour's prediction ends, in place of the highest marker, which is the same
+  point.
 
-While the lines are drawn, a key to them sits at the bottom centre of the
-screen, between the flight panel's cards, in the climate map legends' card:
-a short bar for each line (Coasting, Powered) and a dot for each marker
-(Highest, Lowest, Impact, Escape), in the colors drawn.
+Whenever **Path** (`L`) is toggled on, a key to the lines sits at the bottom
+centre of the screen, between the flight panel's cards (shifting up whenever
+the `Shift + scroll` FOV readout shows there): a short bar for each line
+(Coasting, Powered) and a dot for each marker (Highest, Lowest, Impact,
+Escape), in the colors drawn.
 
 Low in thick air, with attitude hold keeping the nose (Hold or Prograde), the
 prediction lands within about 10% of where the flight actually does. Inertial
@@ -246,7 +258,7 @@ closer. Prediction and panel take about 0.2 ms a frame.
 
 ## The panel
 
-While you're in the shuttle, its instruments (`FlightPanel`) sit in two cards
+While you're in the shuttle, its instruments sit in two cards
 in the bottom corners, the middle left clear for the shuttle. The left card is
 for flying it: the throttle gauge down its full height, as the fuel gauge's,
 the attitude indicator beside it, then Speed, Altitude and Orbit with lines
@@ -267,10 +279,10 @@ reading.
 | Fuel | What's left of the fuel (amber below 20%) |
 | Speed | In km/h: through the air (the planet doesn't turn, so also relative to the ground), along the ground at sea level, and climb rate (m/s) |
 | Altitude | Above sea level, and above the ground under it |
-| Attitude | Angle of attack, and **RCS**: the thrusters firing, in amber (pitch and bank are on the attitude indicator, heading on the heading indicator) |
+| Attitude | Angle of attack, and **RCS**: firing thrusters in amber (shown on an axis when control torque exceeds 10 % of authority and thrusters supply at least 50 % of it, plus **Strafe** while strafing; pitch and bank are on the attitude indicator, heading on the heading indicator) |
 | Path | Highest and lowest points of the coasting path and when, then one line for how it ends: impact time, **In orbit** once it goes round without coming down, or **Escaping** once it's fast enough to leave for good. Rows don't come and go, so the panel keeps its size |
 | Orbit | The speed a circular orbit at this height needs, and the **Lowest** height an orbit can go round at: the top of the air, or the highest ground if that's higher (below it drag or the mountains bring it down). Beside Speed and Altitude, to compare |
-| Status | Mass now, g-load along the shuttle's up (in surface gravities; 1 standing still on the ground), and **Stall**, red while stalled |
+| Status | Mass now, g-load along the shuttle's up (in surface gravities; 1 standing still on the ground), and **Stall**, red while airborne past 18° AoA above 50 Pa dynamic pressure (so thin air and space don't trigger false stalls) |
 
 The attitude indicator is a small artificial horizon, after a Cessna 172's.
 Pitch and bank are read from it:
@@ -292,16 +304,22 @@ index at the top, which the fixed amber airplane in the middle points at.
 It has a tick every 5°, a longer one every 10°, and N, 3, 6, E, 12 … 33
 every 30° (tens of degrees: 3 is 30°).
 
-The left card has the switches. On top of the card, above the attitude
-indicator and lined up with its right edge, attitude hold: a compact segmented control, **Off | Hold | Pro | Retro |
-Inert** with its `H` key at the end, the mode on lit blue (Off lit dim); a
-click picks a mode, and hovering it explains them. Along the bottom,
-compact buttons, all always there, in this order: the throttle mode,
-**Auto Thr** or **Hold Thr** (`T`), blue while it holds and gray on Auto; **Path** (`L`), which
-draws the predicted path's lines and their key or stops, remembered from
-flight to flight; **Gear** (`G`), lit while it's down; and **Brakes** (`C`),
-lit while they're on, which is only ever on the ground. The mouse is
-captured while flying: pause (`P`) to click them, or press their keys.
+The left card holds the switches and status indicators. Across its top, above
+the attitude indicator and the Speed / Altitude / Orbit column and lined up
+with the left card's right edge, sits attitude hold: a compact segmented
+control, **Off | Hold | Pro | Retro | Inert** with its `H` key at the end, the
+active mode lit blue (Off lit dim); a click picks a mode, and hovering explains
+them. Along the bottom sit compact controls, always in the same order: the
+clickable throttle mode button, **Auto Thr** or **Hold Thr** (`T`), lit blue on
+Hold and gray on Auto; the clickable **Path** button (`L`), which shows or
+hides the predicted path lines and key and is remembered from flight to flight;
+and two read-only status indicators — **Gear** (`G`), lit while it's down, and
+**Brakes** (`C`), lit while they're on (on the ground only). Because the mouse
+is captured while flying and pausing (`P`) covers the panel with the pause
+overlay, clicking the interactive panel buttons works only when the pointer is
+unlocked without the pause menu up (for example, after pressing `Esc` from the
+pause menu into the "Click to play" state); otherwise press their keys while
+flying.
 
 Near a pole, heading changes quickly; crossing one swings the card round by
 180°.

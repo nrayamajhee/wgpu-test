@@ -11,10 +11,10 @@ its own cards on the left and right:
 
 | Tab | Left | Right |
 |---|---|---|
-| **Planet** | Land: Displacement (strength, mountain height, rift depth, shading), Plate Boundaries (plate seed, plate count, edge twist, boundary size, tilt, land ratio), Mountains & Rifts (ridges and rifts, roughness, warp, rift terraces). Water: Displacement (strength, waves, shore fade, smooth or flat shading) | Land: Normal, Roughness. Water: Normal, Material (color, roughness, transparency) |
+| **Planet** | Land: Displacement (strength, mountain height, rift depth, shading), Plate Boundaries (plate seed, plate count, edge twist, boundary size, tilt, land ratio), Mountains & Rifts (ridges and rifts, roughness, warp, rift terraces). Water: Displacement (strength, waves, shore fade, smooth or flat shading) | Land: Normal, Roughness. Water: Normal, Material (color, roughness, Alpha) |
 | **LOD** | — | Level of Detail: Spread, Triangle Size (see [The settings](planet-lod.md#the-settings)) |
-| **Atmosphere** | Sun and Moon: time of day, day length, the moon's phase. Clouds: cover, density | Air: height, amount, haze, sunset color (see [The settings](atmosphere.md#the-settings)). Cloud Look: weather size, height, thickness, wind speed, swirl (see [The settings](clouds.md#the-settings)) |
-| **Biomes** | Climate: Temperature (sun strength, axial tilt, how much colder peaks are, when the sea freezes), Rain and Snow by latitude, Variation from place to place (see [Climate](climate.md)) | Biomes by Climate (the temperature and rain each is at home in, color), Biomes by Shape (where each begins, color, drainage), Biome Borders (wander, blend, noise), Albedo Texture (noise) |
+| **Atmosphere** | Sun and Moon: time of day, day length, the moon's phase. Clouds: cover, density | Air: Height, Air, Haze, Sunset Color (see [The settings](atmosphere.md#the-settings)). Cloud Look: weather size, height, thickness, wind speed, swirl (see [The settings](clouds.md#the-settings)) |
+| **Biomes** | Climate: Temperature (sun strength, axial tilt, how much colder peaks are, when the sea freezes), Rain and Snow by latitude, Variation from place to place (see [Climate](climate.md)) | Biomes by Climate (the temperature and rain each is at home in, color), Biomes by Shape (where each begins, color, drainage), Biome Borders (wander, blend, noise), Albedo Texture (Enabled, noise, Lighten/Darken) |
 | **Moon** | — | — |
 | **Shuttle** | — | — |
 | **Player** | — | — |
@@ -59,9 +59,12 @@ show in full; when a side's cards don't fit, that side scrolls as one.
 Every seed field (Plate Seed, and each noise group's Random Seed) has a die
 button beside it that rolls a new seed for that setting alone.
 
-On the left of the bottom bar are **Save**, which stores the whole world, and
-**Reset**, which restores the settings on the open tab and no others. In the
-middle, on every tab but Moon, Shuttle and Player, are two groups:
+On the **Moon**, **Shuttle**, and **Player** tabs, the entire builder overlay
+hides—including the cards, saved worlds, and the bottom bar (**Save**,
+**Reset**, layer toggles, ground views, and **Launch**)—until you return to a
+planet-settings tab. On all other tabs, the left of the bottom bar holds
+**Save**, which stores the whole world, and **Reset**, which restores the
+settings on the open tab and no others. In the middle are two groups:
 
 - **Hide Land**, **Hide Water** and **Hide Clouds**, toggles that stay
   pressed, and read **Show Land**, **Show Water** and **Show Clouds**, while
@@ -78,29 +81,33 @@ middle, on every tab but Moon, Shuttle and Player, are two groups:
   a climate map is up, the water and the clouds are hidden so the whole globe
   shows it, seabed included. The workers repaint the land when you switch.
 
-The top bar's wireframe button (next to the frame rate) draws the land's
-and water's triangle edges in white, in any mode, to show the level of detail
-(the player and shuttle stay shaded): small triangles near the camera, large
-ones far away, and the skirts along patch seams. The button beside it shows
-[ambient occlusion](rendering.md#ambient-occlusion-view) alone, in gray, on
-the land and water only. Neither hides the clouds.
+To the right of the frame rate, the top bar holds four buttons that work in any
+mode (and hide while a world is launching):
 
-The rightmost button is **Launch** (or `↵ Enter`, unless a name is being typed). [Terrain Generation](terrain.md) explains
+- **Wireframe** draws the land's and water's triangle edges in white to show the
+  level of detail (the player, shuttle, and moon stay shaded): small triangles
+  near the camera, large ones far away, and the skirts along patch seams.
+- **Ambient Occlusion** shows [ambient occlusion](rendering.md#ambient-occlusion-view)
+  alone, in gray, on every mesh (land, water, player, shuttle, moon, and grass;
+  water and grass show white so shade beneath them shows through). Neither
+  Wireframe nor Ambient Occlusion hides the clouds.
+- **Grass Level of Detail** colors each grass clump by its LOD layer and shows a
+  four-layer key at the top (red for full clumps to 50 m, blue for simple clumps
+  to 100 m, yellow for crossed cards to 200 m, purple for single cards to 500 m;
+  see [Grass](grass.md#level-of-detail-view)).
+- **Fullscreen** toggles fullscreen mode for the browser window.
+
+The rightmost button on the bottom bar is **Launch** (or `↵ Enter`, unless a name is being typed). [Terrain Generation](terrain.md) explains
 what each land control does.
 
 ## The moon
 
 On the **Moon** tab the camera flies to the [moon](atmosphere.md#the-moon) in 4 to 8 seconds, and you can
-drag and zoom around it as around the planet. The moon has no settings, so every
-card and button hides until you're back. Any other tab flies back to the view you left.
-
-The flight (`TargetFlight`) first turns the camera to where it's going, once. From
-then on it looks there all the way, both going and coming back. The camera swings around
-the planet until it's on the moon's side of it, crosses over, and swings around the
-moon into place. So it never passes through either, even when the moon is behind the
-planet. Every turn is a quaternion rotation, eased in and out, and the distance changes
-evenly on a log scale: fast in between, slow near both. Clicking
-another tab midway turns it back.
+drag and zoom around it as around the planet. The moon has no settings, so the
+builder overlay hides until you return to a planet-settings tab. Switching to
+**Planet**, **LOD**, **Atmosphere**, or **Biomes** flies back to the planet
+view you left; switching directly to **Shuttle** or **Player** passes through
+that planet view without stopping and continues straight to the new target.
 
 The view is from between the side that faces the planet and the sunlit one, so
 at least half of the moon is lit in any phase.
@@ -118,28 +125,31 @@ does: dragging across turns around, and dragging up and down goes over. The
 player always shows, inside the shuttle; on the Player tab the shuttle hides,
 so the player can be seen. Going there it hides as the camera zooms in through
 its hull, and going back to the Shuttle tab it shows once the camera has
-zoomed out clear of it, about 28 m from its middle. Neither tab has settings, so the cards and buttons
-hide until you're back.
+zoomed out clear of it, about 28 m from its middle. Neither tab has settings, so
+the builder overlay hides until you return.
 
-Every change of tab is one flight from where the camera is to where it's
-going, without stopping on the way. Each view is by a body:
-the moon, or the planet (the planet view, the shuttle and the player).
+Every change of tab is one continuous flight from where the camera is to where
+it's going, without stopping on the way, and clicking another tab midway turns
+it immediately toward the new target. Each view belongs to a body: the moon, or
+the planet (the planet view, the shuttle, and the player).
 
-- **Between bodies** (`TargetFlight`), as between the planet and the moon:
-  the camera turns to face where it's going, keeping the horizon level if it
-  starts low over the ground, then crosses looking at the centre of the body
-  it's going to. It swings round each body while still far from it, and comes
-  straight in at the end, tipping from the body's centre to the view (level
-  behind the shuttle, say) only in the last stretch. It never comes closer to either
-  centre than at its ends, so it never passes through the planet, wherever
-  the moon is.
-- **Between the moon and the shuttle or player**, it goes by the planet
-  view, without stopping: it zooms out to it and flies on to the moon, or
-  flies from the moon to it and zooms on down.
-- **By the same body** (`OrbitFlight`): it turns and zooms about what's
-  looked at, which stays in the middle of the screen. The planet view looks
-  straight down through the spot, so going to the shuttle swings round
-  behind it as it zooms in, and from the shuttle to the player it only zooms.
+- **Between bodies** (between the planet and the moon): the camera first turns
+  to face where it's going—keeping the horizon level if it starts low over the
+  ground—and looks there all the way across. It swings around the starting body
+  until it's on the destination's side, crosses over, swings around the target
+  body into place, and tips from the body's centre to the final view only in the
+  last stretch. Every turn is a quaternion rotation eased in and out, and the
+  distance changes evenly on a log scale (fast in between, slow near both ends),
+  so the camera never passes through either body, even when the moon is behind
+  the planet.
+- **Between the moon and the shuttle or player:** the flight passes through the
+  planet view without stopping—zooming out to it and flying on to the moon, or
+  flying from the moon to it and zooming straight down.
+- **By the same body:** the camera turns and zooms smoothly about what it's
+  looking at, keeping that target centered on screen. The planet view looks
+  straight down through the spawn spot, so going to the shuttle swings round
+  behind it as it zooms in, and moving between the shuttle and the player only
+  zooms.
 
 The models load the first time either tab opens, and stay loaded for next
 time. Launching from either tab spawns below the view you left, not the
@@ -162,8 +172,9 @@ where the camera ends up, not where it starts.
 
 - **Zoom.** From 96 km up (2.5 times the radius from the centre) down to the
   spawn view's height: 180 m over where the shuttle would hover there, which
-  is just over the highest mountains the Strength allows (about 350 m up at
-  the default Strength). That's as far as the camera behind the shuttle zooms
+  is just over the highest mountains the Strength allows (about 330 m up at
+  the default Strength, putting the closest builder camera about 510 m above
+  sea level). That's as far as the camera behind the shuttle zooms
   out in the game, so launching, or going to the shuttle or the player, only
   ever flies in, never out first. A higher Strength keeps it higher. Each step
   scales the height above the sea, so the steps get smaller near the ground.
@@ -189,7 +200,7 @@ the land over.
 
 ## Saving worlds
 
-A world (water and land settings together) is saved under a name in the
+A world (land, water, and climate settings together) is saved under a name in the
 browser's local storage:
 
 - **Save** offers the current world's name, so saving again updates it.
@@ -207,8 +218,8 @@ scheme comes back as **Last World**.
 
 ## Saving games
 
-Games are saved apart from worlds, under names like `game-3f9a1c0b`, in
-local storage under `game.saves`. A game save holds:
+Games are saved apart from worlds, under names like `game-3f9a1c0b`, in the
+browser's local storage. A game save holds:
 
 - a copy of its world's settings and the world's name, so the game loads as it
   was even after that world is edited or deleted;
@@ -239,7 +250,9 @@ Game** or **Pause / Settings**; **Pause** goes back too.
 - **In fullscreen,** the first `Esc` while paused leaves fullscreen and the
   page never sees it, so going back or resuming takes one more press. `P`
   always resumes in one press and keeps fullscreen.
-- **On the main menu,** `Esc` goes back from **Load** or **Settings**.
+- **On the main menu,** `Esc` goes back from **Settings** (saved games are
+  listed directly on the main menu; only the pause menu has a separate **Load**
+  page).
 - **Dialogs, ⋮ menus and name cards:** `Esc` closes them and does nothing else.
 
 Chrome refuses the mouse for about a second after you let it go with `Esc`.
@@ -324,17 +337,18 @@ short status lines show over the globe:
    the player aboard and flying it, and the camera moves in behind it. With
    nothing pressed it keeps going round.
 
-Positions are only precise near the [world's
-origin](architecture.md#the-planet-sits-below-the-origin), just above the
-planet's top. So when the spawn point is confirmed, the whole world is turned
-about the planet's centre, once, to bring that point there: the planet, the sun, the moon, the
-stars, the shuttle and the camera. They all turn alike, so nothing moves on
-screen and the time of day stays what it was. Every land and water patch
-hangs under one scene node that holds this turn, and the game converts positions
-into the planet's frame for detail, ground height and local time.
-A patch's collider has no rigid body of its own: a body would pin
-the patch in world space, so patches built after the turn would
-appear where they'd be on the unturned planet.
+Positions are 64-bit everywhere (see
+[Precision](architecture.md#precision-64-bits-in-the-world-32-on-the-gpu)), so
+the planet doesn't need to stay near the origin for accuracy. Still, play always
+starts at the top of the planet, just under the world's origin: when the spawn
+point is confirmed, the whole world is turned about the planet's centre, once,
+to bring that point there—the planet, the sun, the moon, the stars, the shuttle
+and the camera. They all turn alike, so nothing moves on screen and the time of
+day stays what it was. Every land and water patch hangs under one scene node
+that holds this turn, and the game converts positions into the planet's frame
+for detail, ground height and local time. A patch's collider has no rigid body
+of its own: a body would pin the patch in world space, so patches built after
+the turn would appear where they'd be on the unturned planet.
 
 From the game, **P → Main Menu** (after asking) discards the running world
 and rebuilds the builder planet from the same settings behind the main menu;

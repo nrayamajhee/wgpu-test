@@ -21,7 +21,7 @@ it:
 2. **The weather.** A noise pattern, carried by the wind, says how cloudy each
    place is right now. Where its value is below the usual cover, there's a
    cloud. Over time each place is cloudy as often as the climate says. A test
-   checks this at five covers, to within 2 %.
+   checks this at five covers, to within 4 %.
 
 The weather has no state. It's worked out from how far the wind has blown, in
 metres, so it's the same every time for the same moment, and it costs nothing
@@ -52,27 +52,43 @@ other fades out, every 24 km of wind. Neither lives long enough to shear far.
 
 ## Drawing them
 
-Each frame:
+Cloud passes split around the main render pass so terrain and water can read
+cloud shadows while clouds composite cleanly against the finished depth buffer:
 
-1. **Weather map.** A compute pass writes the cover and cloud tops of one face
-   of a 256² cube map.
-2. **Shade map.** A second pass marches 8 steps from sea level toward the sun
-   (or, at night, the moon) and stores how much light gets through, in a 512²
-   cube map. The ground and sea look it up for their shadows.
-3. **March.** At half resolution, a ray from the camera through the layer
-   samples two baked noises: a 128³ Perlin-Worley shape and a 32³ Worley
-   detail that erodes the edges. Bases are flat. From a quarter of the way up
-   a cloud, less and less of the sky counts as cloud, so only the shape
-   noise's strongest billows reach the top, and the cloud also thins toward
-   it (to 30 % at the very top). Tops are then rounded and uneven even when
-   the clouds are dense, rather than a flat lid. The number of steps along
+```mermaid
+flowchart LR
+  U["Usual clouds cube"] --> WS["Pre-pass: Weather & Shade"]
+  WS --> M["Main render pass (reads cloud shade)"]
+  M --> MR["Post-pass: March"]
+  MR --> TR["Temporal resolve"]
+  TR --> C["Composite"]
+```
+
+Once the workers finish baking the usual-clouds cube map, the clouds fade in
+smoothly over 3 seconds. Each frame:
+
+1. **Weather map.** Before the main pass, a compute pass writes the cover,
+   cloud tops, and climate water content (third channel) for one face of a
+   256² cube map (or all 6 faces when settings refresh).
+2. **Shade map.** A second pre-pass marches 8 steps from sea level toward the
+   sun (or, at night, the moon) and stores how much light gets through in a
+   512² cube map. The ground and sea look it up for their shadows during the
+   main pass.
+3. **March.** After the main pass, at half resolution, a ray from the camera
+   through the layer samples two baked noises: a 128³ Perlin-Worley shape and
+   a 32³ Worley detail that erodes the edges. Bases are flat. From a quarter of
+   the way up a cloud, less and less of the sky counts as cloud, so only the
+   shape noise's strongest billows reach the top, and the cloud also thins
+   toward it (to 30 % at the very top). Tops are then rounded and uneven even
+   when the clouds are dense, rather than a flat lid. The number of steps along
    the ray isn't rounded to a whole number: rounded, it jumped along circles
    around the point under the camera, and thin flat clouds turned see-through
    and speckled on one side. Each sample marches 5 short steps toward the
-   light. The light uses Wrenninge's three copies of the scattering, for the
-   bright edges of thick clouds, and a phase function with a forward and a
-   back lobe, for the silver lining. The air between the camera and the
-   clouds hazes them, as it does the ground.
+   light — switching from sunlight to moonlight at night whenever moonlight is
+   brighter. The light uses Wrenninge's three copies of the scattering, for the
+   bright edges of thick clouds, and a phase function with a forward and a back
+   lobe, for the silver lining. The air between the camera and the clouds hazes
+   them, as it does the ground.
 4. **Resolve.** At full resolution, each pixel blends the half-resolution
    samples around it, weighted by depth so clouds don't bleed over the ground in
    front of them. It mixes in 10 % of the new frame with last frame's,
@@ -130,38 +146,40 @@ True to the planet's 1:100 the clouds would start 10 m up and end 30 m up
 is about 0.6 of the way to the horizon (480 m away from 1.8 m up), against
 about 0.2 on Earth.
 
-How dense a cloud is doesn't depend on the air: as on Earth, it's the water
-in it. Clouds are thinner in cold places, which hold little water, and
-toward their own tops.
+How dense a cloud is doesn't depend on air pressure: as on Earth, it depends
+on the water in it, and cold air holds about 7 % less water for each degree
+colder. So a cloud's water content — and how much light it stops — follows the
+local temperature (see [Usual clouds](climate.md#usual-clouds)) while also
+thinning toward its top. Polar clouds are thin enough to see the ice through;
+tropical towers are the darkest underneath.
 
 Everything about them is ten times the size it was when the planet was 1:1000,
 and they stop a tenth as much light per metre, so they look as they did, only
 bigger. Their shapes' noise tiles are 6.4 km and 900 m across.
-
-Cold air holds little water: about 7 % less for each degree colder. So a cloud's
-water, and how much light it stops, goes with the temperature where it is
-(see [Usual clouds](climate.md#usual-clouds)). Polar clouds are thin enough to
-see the ice through; tropical towers are the darkest underneath.
 
 ## The settings
 
 These are on the World Builder's **Atmosphere** tab, in the **Clouds** and
 **Cloud Look** cards. Like the rest of the sky, they cover every world and are
 remembered in the browser. **Reset** on that tab restores the whole sky. There
-are always clouds: no switch turns them off.
+is no dedicated on/off switch button, though setting **Cover** to `0` clears
+and disables the cloud layer.
 
-| Setting | Default | What it does |
-|---|---:|---|
-| Cover | 1 × usual | How cloudy, relative to what the climate makes usual. Below 1 it scales the usual cover. Above 1 it moves the cover toward 85 % of the sky, wet places most, so there are always gaps and deserts stay clearer. It acts unevenly: a noise that stands still (2.5 × the weather's size) makes it count for more in some places and less in others, so changing it grows or clears patches rather than whole belts. At 1 it follows the climate everywhere. |
-| Density | 1 × real clouds | How much light a metre of cloud stops. At 1, a tenth of what a real one does: they're ten times as big, so a whole cloud stops as much. |
-| Weather Size | 14 km | Width of the weather's largest features, so of the biggest clouds. The climate says how often a place is cloudy; this says how big each cloud is. Larger, they follow the climate's map more closely. |
-| Height | 300 m | Bottom of the layer. |
-| Thickness | 700 m | From the bottom to the tops of the tallest clouds. The top stays below the top of the air. |
-| Wind Speed | 8 m/s | How fast the weather moves. It stops when the game is paused. |
-| Swirl | 1 × Earth | How much the weather curls into eddies and polar vortices. At 0 there are none, and the cloudy belts' edges follow the climate's map. |
+| Setting | Default | Range | What it does |
+|---|---:|---:|---|
+| Cover | 1 × usual | 0–2 | How cloudy, relative to what the climate makes usual (`0` disables clouds). Below 1 it scales the usual cover. Above 1 it moves the cover toward 85 % of the sky, wet places most, so there are always gaps and deserts stay clearer. It acts unevenly: a noise that stands still (2.5 × the weather's size) makes it count for more in some places and less in others, so changing it grows or clears patches rather than whole belts. At 1 it follows the climate everywhere. |
+| Density | 1 × real clouds | 0.1–4 | How much light a metre of cloud stops. At 1, a tenth of what a real one does: they're ten times as big, so a whole cloud stops as much. |
+| Weather Size | 14 km | 3–60 km | Width of the weather's largest features, so of the biggest clouds. The climate says how often a place is cloudy; this says how big each cloud is. Larger, they follow the climate's map more closely. |
+| Height | 300 m | 200 m–4 km | Bottom of the layer. |
+| Thickness | 700 m | 300 m–4 km | From the bottom to the tops of the tallest clouds. The top stays below the top of the air. |
+| Wind Speed | 8 m/s | 0–40 m/s | How fast the weather moves. It stops when the game is paused. |
+| Swirl | 1 × Earth | 0–2 | How much the weather curls into eddies and polar vortices. At 0 there are none, and the cloudy belts' edges follow the climate's map. |
 
-**Hide Clouds**, a toggle in the World Builder's bottom bar, hides them while you build,
-to see the ground under them. It isn't remembered, and the game always has them.
+**Hide Clouds**, a toggle in the World Builder's bottom bar (flipping to
+**Show Clouds** when active), hides them while you build so you can inspect the
+ground underneath. Clouds also hide automatically on the **LOD** tab and in the
+climate Ground Views (**Temperature**, **Rain**, and **Clouds**). The toggle
+isn't remembered, and gameplay always shows clouds unless **Cover** is `0`.
 
 ## Not yet implemented
 

@@ -64,7 +64,7 @@ fn polar(radius: f64, degrees: f64) -> (f64, f64) {
 
 /// A Cessna-style heading indicator, an inline SVG that fills its box
 /// (`size-28` here): a compass card that turns with `heading` (degrees from
-/// north, clockwise, as [`Telemetry`](crate::game::flight::Telemetry)'s), so
+/// north, clockwise, as [`Telemetry`](crate::game::Telemetry)'s), so
 /// the heading flown is under the fixed index at the top, with a tick every
 /// 5°, a longer one every 10°, and N, 3, 6, E, 12 … 33 every 30°; and a fixed
 /// amber airplane in the middle, pointing at the index.

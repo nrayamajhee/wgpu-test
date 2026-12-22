@@ -11,8 +11,8 @@ sunlight scatters, after Sébastien Hillaire's
 
 | Constituent | Does | Thins out by *e* every |
 |---|---|---|
-| Molecules (Rayleigh) | Scatter blue light about six times as much as red: blue skies, red sunsets | 1/8 of the air's height (1 km) |
-| Haze (Mie) | Scatters all colors, mostly forward: the glow around the sun | 1/20 of it (400 m) |
+| Molecules (Rayleigh) | Scatter blue light about six times as much as red: blue skies, red sunsets | 1/8 of the air's height (500 m) |
+| Haze (Mie) | Scatters all colors, mostly forward: the glow around the sun | 1/20 of it (200 m) |
 | Ozone | Absorbs some green and red, which keeps twilight blue | Not so: a layer around a quarter of the way up |
 
 The air is 4 km high by default, thinning every 500 m. Earth's, at this
@@ -27,8 +27,7 @@ on Earth, whatever the height.
 ## Tables instead of rays
 
 Adding up scattered light along the view for every pixel would be far too slow.
-Compute passes (`atmosphere_luts.wgsl`) fill small tables that the shaders look
-up:
+Compute passes fill small lookup tables that the shaders sample:
 
 | Table | Size | Holds | Filled |
 |---|---|---|---|
@@ -37,7 +36,7 @@ up:
 | Irradiance | 128 × 16 | Light of the whole sky on the ground, by height and sun angle | Same |
 | Sky view | 192 × 144 | The sky around the camera, finest at the horizon | When the view or sun changes, in the air |
 | Aerial | 48 × 32 × 64 (two) | Light added and removed by the air up to each distance in view | Same |
-| Environment | 128² cube | Sky, ground and stars all around, for reflections | When the view or sun changes |
+| Environment | 128² cube | Sky, ground and stars all around, for reflections | When the view, sun, or ground color map changes |
 
 Light that scatters many times is what keeps a sky bright away from the sun. The
 paper's shortcut is to treat it as equal from all sides: each round returns the
@@ -47,10 +46,10 @@ the second.
 ### From space
 
 The sky view and aerial tables only work from inside the air. Above it, sky
-pixels cross the air directly, in 32 steps, and only those that meet any. For
-the ground this is done per vertex and blended across each triangle: the haze
-changes smoothly, and per pixel it cost a third of the frame rate. Both ways add
-up the same light, so the changeover doesn't show.
+pixels cross the air directly in 32 steps, and only those that meet any. For
+the ground this is done per vertex in 16 steps and blended across each
+triangle: the haze changes smoothly, and per pixel it cost a third of the frame
+rate. Both ways add up the same light, so the changeover doesn't show.
 
 ## What it lights
 
@@ -75,14 +74,17 @@ up the same light, so the changeover doesn't show.
 
 ## Sunsets on a small planet
 
-Light from Earth's horizon crosses about 35 times as much air as from straight
-up. This planet curves away so soon that it's about 10 times, and an honest
-sunset is pale yellow.
+![Atmosphere scale heights and small-planet sunset path](diagrams/atmosphere-sunset-curve.svg)
 
-So light from a low sun counts as having crossed more air than it did, up to
-3.4× at the horizon for an Earth-like sunset and nothing extra overhead. This is
-the one place where the model isn't physical. **Sunset Color** sets how far it
-goes: 0 is this planet's real sunset, 1 is Earth's.
+Light from Earth's horizon crosses about 35 times as much air as from straight
+up. This planet curves away so soon that at the default 4 km air height it's
+about 14 times, and an honest sunset is pale yellow.
+
+So light from a low sun counts as having crossed more air than it did: up to
+~2.5× at the horizon for an Earth-like sunset (1.0) — and ~3.25× at the default
+setting of 1.5 — with nothing extra overhead. This is the one place where the
+model isn't physical. **Sunset Color** sets how far it goes: 0 is this planet's
+real sunset, 1 is Earth's.
 
 ## Time of day
 
@@ -92,8 +94,8 @@ sun sets.
 
 ## The moon
 
-The moon is [NASA's model](../gltf/README.md#moon), a real object in the scene
-that the sun lights, so its phases come about by themselves.
+The moon is NASA's 3D lunar model, a real object in the scene that the sun
+lights, so its phases come about by themselves.
 
 | | Real moon | Shrunk like the planet (1:100) | In the game |
 |---|---:|---:|---:|
@@ -114,8 +116,9 @@ horizon.
   sky with the sun. The same side always faces the planet.
 - **Moonlight** is strongest at full moon and fades faster than the lit part of
   the disc. A real full moon is 400,000 times dimmer than the sun. This one is
-  about 50 times dimmer, as it seems to eyes used to the dark. Once the sun has
-  set, the shadows are the moon's.
+  about 50 times dimmer, as it seems to eyes used to the dark. Moonlight also
+  fades down as you approach the moon itself, so it doesn't light its own dark
+  side. Once the sun has set, the shadows are the moon's.
 - **Eclipses.** A new moon passes in front of the sun. Its shadow is a dark spot
   on the globe, and from inside it the sky darkens. A full moon rides 5° off the
   sun's path, clear of the planet's shadow.
@@ -125,21 +128,22 @@ horizon.
 These are on the World Builder's **Atmosphere** tab. Like the level of
 detail, they cover every world and are remembered in the browser.
 
-| Setting | Default | What it does |
-|---|---:|---|
-| Time of Day | Noon at the default sun | Local time under the camera, which is where you land if you don't move on before confirming the spawn point. |
-| Moon | Two days before full | The moon's phase, from one new moon to the next. |
-| Day Length | 24 min | Real minutes for a whole day, up to 60, or 0 for a sun that stands still. At 24, a game minute passes each real second. Time passes while playing. |
-| Height | 800 m | Top of the air. Space begins there for [flight](movement.md#the-medium) too, from the next launch. |
-| Air | 1 × Earth | Amount of air overhead: more is paler by day and redder at dusk. Looks only; it doesn't change drag. |
-| Haze | 1.5 × a clear day | Size of the glow around the sun, and how far you can see. |
-| Sunset Color | 1.5 × Earth | How red a low sun gets. |
+| Setting | Default | Range | What it does |
+|---|---:|---:|---|
+| Time of Day | Noon at the default sun | 0–24 h | Local time under the camera, which is where you land if you don't move on before confirming the spawn point. |
+| Moon | ~2.8 days before full | 0–29.53 days | The moon's phase, from one new moon to the next (nearly three days before full by default). |
+| Day Length | 24 min | 0–60 min | Real minutes for a whole day, or 0 for a sun that stands still. At 24, a game minute passes each real second. Time passes while playing. |
+| Height | 4 km | 3–30 km | Top of the air. Space begins there for [flight](flight.md#wings) too, from the next launch. |
+| Air | 1 × Earth | 0–5 | Amount of air overhead: more is paler by day and redder at dusk. Looks only; it doesn't change drag. |
+| Haze | 1.5 × a clear day | 0–20 | Size of the glow around the sun, and how far you can see. |
+| Sunset Color | 1.5 × Earth | 0–3 | How red a low sun gets. |
 
 While playing, hold `[` or `]` to turn the time back or forward by 1.5 hours a
 second. The moon moves along with it.
 
-The [clouds](clouds.md) have a tab of their own. They're lit by the same tables
-as the sky, and the air hazes them as it does the ground.
+The [clouds](clouds.md) share the **Atmosphere** tab, in the **Clouds** and
+**Cloud Look** cards. They're lit by the same tables as the sky, and the air
+hazes them as it does the ground.
 
 ## Not yet implemented
 

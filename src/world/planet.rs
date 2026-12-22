@@ -561,8 +561,8 @@ impl BumpParams {
 impl Default for BumpParams {
   fn default() -> Self {
     Self {
-      // Sub-mesh ground detail: 10 m cells (twice the finest 5 m triangle)
-      // down to 4 cm over 8 octaves, ~7° RMS slope (`0.24 × 0.494`).
+      // Sub-mesh ground detail: ~10 m cells down to ~8 cm over 8 octaves,
+      // ~7° RMS slope (`0.24 × 0.494`).
       noise: NoiseParams {
         seed: 100,
         size: 0.015,
@@ -753,7 +753,7 @@ impl Default for TerrainParams {
       bump: BumpParams::default(),
 
       biomes: Biomes::default(),
-      // Patches from 200 m down to 6 m.
+      // Patches from ~2 km down to ~62 m.
       border_noise: NoiseParams {
         seed: 400,
         size: 3.0,
@@ -857,8 +857,8 @@ impl Default for WaterParams {
       flat_shading: false,
 
       normal_enabled: true,
-      // Wind sea at 5 m/s over a 10 km fetch: 12.5 m cells (peak waves) down
-      // to 5 cm over 8 octaves, equal slope per octave (Phillips k^-3), RMS
+      // Wind sea at 5 m/s over a 10 km fetch: ~12.5 m cells (peak waves) down
+      // to ~10 cm over 8 octaves, equal slope per octave (Phillips k^-3), RMS
       // slope 0.149 = the resolved 8 of ~10 octaves of Cox-Munk's 0.0286.
       bump: BumpParams {
         noise: NoiseParams {
@@ -7608,7 +7608,7 @@ mod relief {
 #[cfg(test)]
 mod walking {
   use super::*;
-  use crate::game::{motion::Gravity, Player};
+  use crate::game::{Gravity, Player};
   use crate::input::{Event, InputState};
 
   const DT: f64 = 1. / 60.;

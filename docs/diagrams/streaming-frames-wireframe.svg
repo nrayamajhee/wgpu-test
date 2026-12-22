@@ -31,11 +31,11 @@
   </defs>
   <rect x="0" y="0" width="960" height="460" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
 
-<text x="28" y="36" class="title">Progressive Per-Frame LOD Loading (MAX_SPLITS_PER_FRAME = 4)</text>
-<text x="28" y="56" class="subtitle">As the focus point moves across terrain, distant siblings merge immediately while new splits are amortized across frames</text>
+<text x="28" y="36" class="title">Progressive LOD Streaming as a Focus Point Moves</text>
+<text x="28" y="56" class="subtitle">Distant leaves merge immediately into cache while workers build finer children ahead; parents stay visible until all 4 arrive</text>
   <rect x="28" y="80" width="212" height="294" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
   <text x="40" y="102" class="heading" font-size="12.5">Frame 0 (Preload)</text>
-  <text x="40" y="118" class="label-sm" font-size="10.5">Unlimited budget around spawn</text>
+  <text x="40" y="118" class="label-sm" font-size="10.5">Initial tree built around spawn</text>
   <rect x="34" y="132" width="200" height="170" rx="5" fill="#0a101a" stroke="#30363d" stroke-width="1"/>
   <polygon points="44.0,287.0 89.0,287.0 44.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
   <polygon points="89.0,287.0 134.0,287.0 89.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
@@ -72,7 +72,7 @@
   <line x1="242" y1="217" x2="256" y2="217" stroke="#8b949e" stroke-width="1.6" marker-end="url(#arrow-muted)"/>
   <rect x="258" y="80" width="212" height="294" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
   <text x="270" y="102" class="heading" font-size="12.5">Frame N (Move →)</text>
-  <text x="270" y="118" class="label-sm" font-size="10.5">Budget caps new splits ahead</text>
+  <text x="270" y="118" class="label-sm" font-size="10.5">Workers build nearest ahead</text>
   <rect x="264" y="132" width="200" height="170" rx="5" fill="#0a101a" stroke="#30363d" stroke-width="1"/>
   <polygon points="274.0,287.0 319.0,287.0 274.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
   <polygon points="319.0,287.0 364.0,287.0 319.0,252.0" fill="rgba(45, 212, 191, 0.15)" stroke="#2dd4bf" stroke-width="1.0"/>
@@ -172,7 +172,7 @@
   <text x="730" y="342" class="label-sm">2 final splits → steady state</text>
   <rect x="28" y="392" width="904" height="48" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
   <rect x="46" y="410" width="12" height="12" rx="2" fill="rgba(74,222,128,0.28)" stroke="#4ade80" stroke-width="1.4"/>
-  <text x="64" y="420" class="label-sm" fill="#e6edf3">Newly split children (consumes 1 split if uncached; cache hits are free)</text>
+  <text x="64" y="420" class="label-sm" fill="#e6edf3">Newly swapped children (from cache or worker results, 2 ms/frame cap)</text>
   <rect x="466" y="410" width="12" height="12" rx="2" fill="rgba(192,132,252,0.24)" stroke="#c084fc" stroke-width="1.4"/>
   <text x="484" y="420" class="label-sm" fill="#e6edf3">Merged to parent (4 → 1, cached)</text>
   <circle cx="748" cy="416" r="4.5" fill="#f87171" stroke="#fff" stroke-width="1.2"/>

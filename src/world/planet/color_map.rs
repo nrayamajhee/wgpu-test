@@ -5,7 +5,7 @@
 //!   the shuttle in flight, the water, and into what shiny surfaces reflect.
 //!   The six faces of a cube, [`SIZE`] texels wide (about 390 m each), painted
 //!   in strips once no patch waits for them.
-//! - **Usual clouds**, from the [climate](crate::world::climate): how cloudy each
+//! - **Usual clouds**, from [`Climate`]: how cloudy each
 //!   place is as a rule, how tall its clouds grow, and their water content. The
 //!   weather varies around that. [`CLOUD_SIZE`] texels a side (about 1.6 km
 //!   each), painted in one go before anything else, as it's quick and the sky
@@ -17,7 +17,7 @@ use std::rc::Rc;
 use nalgebra::Vector3;
 
 use super::surroundings::Land;
-use crate::world::climate::Climate;
+use crate::world::Climate;
 use super::{LeafWorkers, Planet, SurfaceSampler, WaterSampler};
 use crate::renderer::{GROUND_MAP_SIZE as SIZE, USUAL_CLOUDS_SIZE as CLOUD_SIZE};
 

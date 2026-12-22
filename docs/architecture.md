@@ -1,14 +1,16 @@
 # Architecture
 
-The app has four parts, and data flows between them in one direction:
+The app is organized into cooperating layers, with data flowing mostly in one
+direction:
 
 ```mermaid
 flowchart LR
-    DOM["Browser events"] --> UI["UI state<br/>(reactive signals)"]
+    DOM["Browser events"] --> UI["UI state (reactive signals)"]
     DOM --> Input["Input queue"]
     UI --> Loop["Frame loop"]
     Input --> Loop
-    Loop --> World["Scene + physics<br/>planet, player, shuttle"]
+    Loop <--> Workers["Web Worker pool (patches, grass, maps)"]
+    Loop --> World["Scene + physics (planet, player, shuttle)"]
     World --> GPU["Renderer"]
 ```
 
@@ -20,58 +22,89 @@ flowchart LR
   and applied once per frame. A key that goes down and up within one frame
   still registers as a press. One-shot actions (jump, board) fire at most once
   per frame.
-- **Planet patches are built off the main thread.** Trunk builds two
-  binaries from the same crate: the app (`wgpu-test`) and `leaf-worker`, a Web
-  Worker target. The frame loop sends patch jobs to a pool of these workers
-  and only uploads the returned geometry. The World Builder's albedo map is
-  made there too. [Performance](performance.md) has the measurements. See
+- **Heavy planet work runs off the main thread.** Trunk compiles a dedicated Web
+  Worker binary alongside the app, and the frame loop keeps a pool of workers
+  busy with terrain and water leaf patches, grass tile scatter, ground color and
+  usual-clouds cube maps, and the World Builder's albedo texture. The main
+  thread only dispatches work and uploads the returned buffers.
+  [Performance](performance.md) has the measurements. See
   [Planet LOD](planet-lod.md#streaming-without-hitches-or-holes).
 
 ## Two phases
 
-The world is always in one of two phases:
+The world is always in one of two underlying phases—**Builder** (live planet
+without physics) or **Playing** (planet with colliders, player, and shuttle)—and
+moves through four user-facing states:
 
 ```mermaid
 stateDiagram-v2
-    Builder: Builder (planet quadtrees, builder tuning)
-    Playing: Playing (quadtree planet + physics)
-    [*] --> Builder
-    Builder --> Playing: Launch (async, with loading screen)
-    Playing --> Builder: Main Menu, or Load, from the pause menu
+    state "Main Menu (live preview)" as Menu
+    state "World Builder (planet, Moon, Shuttle, Player)" as Builder
+    state "Spawn Select (ground or orbit)" as Spawn
+    state "Playing (quadtree planet + physics)" as Playing
+
+    [*] --> Menu: Startup load + 2 s sweep
+    Menu --> Builder: Create / Edit
+    Builder --> Menu: Main Menu
+    Builder --> Spawn: Launch (async)
+    Spawn --> Builder: Back / Esc
+    Spawn --> Playing: Spawn on Ground / Orbit (1.5 s flight)
+    Menu --> Playing: Load saved game
+    Playing --> Menu: P, then Main Menu
+    Playing --> Playing: P, then Load saved game
 ```
 
-- **Builder:** the same land and water quadtrees as the game, tuned for an
-  orbit view and without colliders, built in view at startup (skybox, water,
-  then land) before the menu appears.
-  Edits resample them in place. There's no physics.
-- **Playing:** the planet is a streamed quadtree with colliders, plus the
-  player and shuttle.
-
-Launching runs asynchronously with status lines over the scene. It keeps the
-same planet without rebuilding it and loads the player and shuttle, which
-hovers straight below the camera. The camera flies from orbit down to the
-shuttle, the player orbits the planet, with the shuttle following below, to
-pick the spawn point, and confirming switches the planet to gameplay tuning (colliders, gameplay split
-rule), sets the shuttle down on that spot with the player on foot beside it,
-and starts the simulation. Choosing **Main Menu** while paused tears the game down and rebuilds
-the preview from the same settings behind the main menu, where **Create** edits
-and relaunches it. **Load** while paused does the same, then launches the saved
-game's world and puts the game back (skipping the spawn choice).
+- **Startup and Menu:** startup builds the planet in view from a black screen
+  (skybox, water, terrain, clouds up to 8 s, then the moon), plays a 2 s opening
+  camera sweep from behind the backlit globe to the front, and fades in the main
+  menu over the live planet.
+- **World Builder:** uses the exact same land and water quadtrees and the same
+  level-of-detail rule as gameplay, without colliders or physics, plus showcase
+  tabs that fly the camera to the **Moon**, **Shuttle**, or **Player**. Edits
+  resample patches in place.
+- **Launch and Spawn Select:** launching runs asynchronously with status lines
+  over the scene. It keeps the existing planet without rebuilding it, enables
+  terrain colliders and turns off the builder's ambient fill light right away,
+  and loads the player and shuttle. The shuttle hovers straight below the camera
+  and the camera flies down to it (1.5 s). You orbit the planet—with the shuttle
+  following below—to pick a spot, or press `Esc` / **Back** to return to the
+  World Builder at the same view. Confirming **Spawn on Ground** (`Enter`) sets
+  the shuttle on that spot with the player on foot beside it; confirming **Spawn
+  in Orbit** (`Shift + Enter`) places the shuttle in circular orbit overhead
+  with the player aboard. Either choice flies the camera into gameplay over 1.5 s
+  and starts the simulation.
+- **Playing and returning:** choosing **Main Menu** while paused tears the game
+  down and rebuilds the preview from the same settings behind the main menu,
+  where **Create** edits and relaunches it. Choosing **Load** while paused (or
+  from the main menu) launches the saved game's world and flies straight into
+  gameplay, skipping spawn selection.
 
 ## The frame loop
 
 Rendering follows the display's refresh rate, but physics runs at a fixed
 60 Hz. Each frame adds the elapsed time to an accumulator and takes as many
-1/60 s steps as fit. It takes at most four, so a stalled tab doesn't trigger a
-burst of catch-up steps.
+1/60 s steps as fit, capped at four so a stalled tab doesn't trigger a burst of
+catch-up steps.
+
+When the game is paused or sitting on the main menu (and the Settings page isn't
+open), the loop waits for any in-flight worker builds and clouds to settle,
+draws for about one second (60 frames) so temporal cloud blending finishes, and
+then halts rendering until something changes (a resize, a debug view toggle,
+opening Settings, or resuming).
 
 In each playing frame:
 
-1. Refine the planet's level of detail around the player, the shuttle and the
-   camera.
-2. Step physics: player and shuttle movement (see [Movement](movement.md)), then the Rapier simulation.
-3. Follow the active body with the camera and pull the camera in if terrain
-   blocks the view.
+1. Refine the planet's level of detail (and grass tiles) around the player, the
+   shuttle and the camera.
+2. Step physics at 60 Hz: apply player walking or shuttle flight controls and
+   forces (see [Movement](movement.md) and [Flight](flight.md)), hold unmounted
+   bodies steady if the terrain colliders beneath them are still loading, run
+   the Rapier simulation step, and rescue any body that ends up below a newly
+   refined surface.
+3. Advance the sun and moon (time of day), interpolate scene transforms between
+   the last two physics steps for smooth motion, update character animation,
+   compute flight telemetry and the predicted trajectory, and follow the active
+   body with the camera (pulling it in if terrain blocks the view).
 4. Render.
 
 The order matters. The planet is refined **before** physics, so the colliders
@@ -90,9 +123,12 @@ rebuilding. The player uses it too, removing the on-foot body while flying the
 shuttle.
 
 Rapier runs with **no global gravity**. On a sphere, "down" depends on where
-you stand, so the player code pulls each body toward the planet's center
-(25 m/s²). Movement happens in the plane tangent to the surface, relative to
-where the camera faces.
+you stand, so the simulation pulls each body toward the planet's center with
+inverse-square gravity: 25 m/s² at sea level, falling off as `(R / r)²` with
+distance `r` from the center (where `R` is the planet's radius). On foot,
+movement happens in the plane tangent to the surface, relative to where the
+camera faces (see [Movement](movement.md)); in the shuttle, thrust, wings,
+drag and attitude thrusters act freely in 3D space (see [Flight](flight.md)).
 
 ## Precision: 64 bits in the world, 32 on the GPU
 
@@ -101,7 +137,7 @@ only about 4 mm of resolution that far from zero, enough to make a walking
 player jitter, so the world isn't kept in 32 bits:
 
 - **The scene and the physics are 64-bit.** Every position, transform and
-  collider is `f64` (Rapier's `rapier3d-f64`), good to a fraction of a
+  collider uses 64-bit floating point (64-bit Rapier), good to a fraction of a
   micrometre anywhere on the planet, or on the moon.
 - **The GPU draws relative to the eye.** Each frame the eye's position is
   subtracted from every transform in 64 bits, and only the difference is

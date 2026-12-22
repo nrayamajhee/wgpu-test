@@ -7,7 +7,7 @@ a single blade.
 
 ## Where it grows
 
-Each biome has a grass thickness from 0 to 1 (`Biomes::GRASS`):
+Each biome has a grass thickness from 0 to 1:
 
 | Biome      | Grass | Why                                          |
 |------------|-------|----------------------------------------------|
@@ -31,6 +31,8 @@ eye. Neither the land's [level of detail](planet-lod.md) nor how high the eye
 is changes them, so orbiting the shuttle or climbing a little only moves the
 grass a little further off. Each layer is one size of [tile](#tiles) and one
 way of drawing:
+
+![Grass level of detail layers and tile tiers](diagrams/grass-lod-layers.svg)
 
 | Layer | Distance | Tile | Drawn as | Widened |
 |---|---|---|---|---|
@@ -78,12 +80,12 @@ but drawn as thick, so the swap is hard to see, and it only happens past 50 m.
 Tiles are scattered on the [leaf workers](planet-lod.md), alongside the land's
 own patches and in the same nearest-first queue:
 
-1. The land is sampled on a small lattice over the tile: edges cut 8 times
-   in the smallest tiles, about 1 m apart, and up to 32 times in bigger ones,
-   about 2 to 4 m apart. This gives heights, colors, grass thickness and how
-   much of the sky the land around hides. Between the lattice points, clumps
-   sit on flat triangles; a test keeps them within 25 cm of the true ground in
-   the smallest tiles.
+1. The land is sampled on a small lattice over the tile: edges are cut 8, 16,
+   and 32 times across layers 0–2 (about 1 m apart) and capped at 32 cuts in
+   layer 3 (about 2 m apart). This gives heights, colors, grass thickness and
+   how much of the sky the land around hides. Between the lattice points,
+   clumps sit on flat triangles; a test keeps them within 25 cm of the true
+   ground in the smallest tiles.
 2. Each lattice triangle gets up to 44 clumps a m², times its thickness and
    the tile's share. A 3 m noise thins them into patches, so thin grass has
    more bare ground than thick. A 9 m noise makes some stands taller than
@@ -91,7 +93,8 @@ own patches and in the same nearest-first queue:
 3. Each clump gets a height, the color of the ground under it and how open to
    the sky the ground there is. Packed, a clump takes 16 bytes: its position,
    then one word with the color's square root in 8 bits a channel, the height
-   in 5 and the openness in 3. Its turn is a hash of its place in the pool.
+   in 5 bits (encoding 0.2 to 2.0 m), and the openness in 3. Its turn is a hash
+   of its place in the pool.
 4. The clumps are shuffled into a random order. That's what lets the renderer
    thin them with distance by drawing only the first so many.
 
@@ -106,15 +109,17 @@ clump's position is stored relative to its tile's origin. Each frame, every
 tile's origin is worked out relative to the eye in 64 bits (see
 [Precision](architecture.md)), so the clumps themselves never move.
 
-One compute pass (`grass_cull.wgsl`) looks at every clump:
+One compute pass inspects every clump:
 
 - **Whole tiles first.** A tile out of view or past 500 m is passed over, and
   so are a tile's clumps past the most any part of it draws, before they're
   read.
 - **Thinning.** All the clumps within 12.5 m, and past it a share falling as
   the square of the distance, over the share the tile was scattered with (see
-  [Layers](#layers)). The ones left are drawn wider, both ways, by as much, up
-  to eight times.
+  [Layers](#layers)). As the kept count drops with distance, the last kept
+  clump in each tile's shuffled list shrinks smoothly to zero rather than
+  popping out. The ones left are drawn wider, both ways, by as much, up to
+  eight times.
 - **View.** Clumps outside the view are left out.
 - **Look.** By the tile's layer: full clumps (11 curved, tapering blades of 4
   segments), simple clumps (5 wider blades of 2 segments), crossed cards (3
@@ -127,13 +132,14 @@ over-full draws back to their room.
 
 ## Look
 
-- **Meshes.** The three meshes are built in code at startup: curved blades,
-  leaning and tapering, with normals rounded across them.
-- **Textures** (`grass_bake.wgsl`). These are baked once on the GPU: a blade's
-  color and normal map (midrib, veins, a paler foot and a drier tip), and a card
-  of 18 blades for far off. Every mip level is worked out from the shapes
-  themselves rather than from the level above. Lower levels of the card are
-  made fuller, so far cards don't wear thin.
+- **Meshes.** The four meshes (full clumps, simple clumps, crossed cards, and
+  one billboard card) are built in code at startup: curved blades, leaning and
+  tapering, with normals rounded across them.
+- **Textures.** These are baked once on the GPU: a blade's color and normal map
+  (midrib, veins, a paler foot and a drier tip), and a card of 18 blades for
+  far off. Every mip level is worked out from the shapes themselves rather than
+  from the level above. Lower levels of the card are made fuller, so far cards
+  don't wear thin.
 - **Color.** Each clump takes the color of the ground it grows on, made a
   little lighter: the ground's color is that of grass seen from afar, with its
   shadows and soil blended in.
@@ -141,13 +147,13 @@ over-full draws back to their room.
   into the depth that [contact shading](rendering.md#contact-shading) reads, so
   clumps shade the ground between them, and each other's lower blades, as the
   player shades the ground at their feet.
-- **Light** (`grass.wgsl`). Grass is lit like the ground: the sun with its
-  cascaded and cloud shadows, the sky, light bounced off the ground, and the
-  air in front. It's darker low in the clump, where the other blades hide the
-  sky. The land around hides some of the sky too, as it does from the ground
-  under the clump (valley sides, canyon walls; see
-  [Indirect light](rendering.md#indirect-light)): that share of the sky light gives way to light
-  bounced off the land, as on the ground. Seen against the sun, light shines through the blades. Normals lean
+- **Light.** Grass is lit like the ground: the sun with its cascaded and cloud
+  shadows, the sky, light bounced off the ground, and the air in front. It's
+  darker low in the clump, where the other blades hide the sky. The land around
+  hides some of the sky too, as it does from the ground under the clump (valley
+  sides, canyon walls; see [Indirect light](rendering.md#indirect-light)): that
+  share of the sky light gives way to light bounced off the land, as on the
+  ground. Seen against the sun, light shines through the blades. Normals lean
   towards the sky, and the underside of a leaning blade is lit like its top,
   so a clump's light changes softly.
 - **Wind.** Blades bend across the planet's axis. Gusts roll over the land
@@ -170,19 +176,27 @@ own, still lit as grass, and shows a key:
 | Purple | 3: one card, to 500 m |
 
 The colors are far apart and in blocks, none blended, so each change of layer
-shows as an edge. The culling pass picks them (`LAYER_COLORS` in
-`grass_cull.wgsl`, which the key in `src/ui/world_generator.rs` must match).
-The ambient occlusion view wins over it: there grass is plain white.
+shows as an edge. The culling pass assigns those four solid layer colors to
+match the key shown on screen. The ambient occlusion view wins over it: there
+grass is plain white.
+
+**Settings → Grass** turns grass rendering on or off (remembered in the
+browser). Grass also hides automatically in the World Builder whenever land is
+hidden (**Hide Land**) or while viewing the **Plates** or climate Ground Views
+(**Temperature**, **Rain**, and **Clouds**).
 
 ## Cost
 
-On an Apple GPU, landed in thick grassland, a whole frame takes about 11.5 ms
-of GPU time and 3 ms of CPU, grass out to 300 m included. Earlier runs, with
-grass to 75 m, found frames vary by more from run to run than grass costs.
+On an Apple GPU, landed in thick grassland, an earlier measurement at 300 m
+reach (before reach was extended to 500 m) took about 11.5 ms of GPU time and
+3 ms of CPU for a whole frame, grass included. Even earlier runs at 75 m reach
+found frame times varied more from run to run than grass cost.
 
 ## Limits
 
 - Grass grows under and through objects, such as the shuttle, because nothing
   takes it out where something stands.
-- Grass casts no shadows, and isn't in the contact shading.
+- Grass casts no directional shadows, and layers 1–3 beyond 50 m aren't
+  included in the contact-shading depth pass (only layer 0 within 50 m
+  participates).
 - Trees and bushes will come next.

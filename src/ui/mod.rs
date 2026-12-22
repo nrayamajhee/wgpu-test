@@ -8,7 +8,7 @@ mod app_state;
 mod attitude_indicator;
 mod heading_indicator;
 mod breadcrumb;
-pub mod components;
+mod components;
 mod dialog;
 mod flight_panel;
 mod fps_counter;

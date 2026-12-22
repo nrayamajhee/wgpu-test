@@ -7,24 +7,26 @@ it only answers questions, so clouds and plants can ask the same ones.
 The method is from Devote's video
 [*How I Built a Truly Accurate Planet Generator*](https://www.youtube.com/watch?v=CeJz8tsgCPw).
 
-## Asking about a place
+## What climate provides
 
-`src/world/climate.rs` has all of it:
+Given a direction from the planet's center and an altitude above sea level, the
+climate model returns four yearly means (independent of time of day):
 
-```rust
-let climate = Climate::new(&params.climate, params.terrain.highest());
-let here = climate.at(direction, altitude);
-```
+- **Temperature (°C):** air temperature at that latitude and elevation. Seabed
+  altitudes are clamped to sea level so the ocean floor is never warmer than the
+  surface above it.
+- **Yearly rainfall and snowfall (mm per year):** precipitation for that
+  latitude, noise region, and air temperature.
+- **Sea-ice freezing:** how far sea-level air sits below the freezing threshold,
+  determining where polar sea ice forms.
+- **Usual clouds:** baseline cloud cover, convective tower height, and water
+  content that the live weather varies around.
 
-| Call | Gives |
-|---|---|
-| `at(direction, altitude)` | Temperature (°C) and precipitation (mm per year) there, `altitude` metres above the sea |
-| `at_sea_level(direction)` | The same, if the place lay by the sea |
-| `sea_level_temperature(direction)` | Only the temperature, in about half the time |
-| `sea_frost(direction)` | °C below what keeps the sea frozen all year; negative where it's open |
+All climate settings live in the World Builder under **Biomes → Climate**, and
+the bottom bar's **Temperature**, **Rain**, and **Clouds** Ground Views paint
+those fields directly onto the globe.
 
-`direction` points from the planet's center. Everything is a **yearly mean**, so
-it doesn't change with the time of day.
+![Global climate bands and sea-level curves](diagrams/climate-bands.svg)
 
 ## Temperature
 
@@ -77,20 +79,25 @@ climate, so that they never change it. The workers ask each place:
 
 - **Humidity:** the rain, as a share of the rain plus what the warmth could
   evaporate (after Turc). Wet, cool places are humid; hot deserts aren't.
-- **Cover:** none below 8 % humidity, rising to 80 % of the time at 70 %. With
-  the defaults the equator is cloudy two thirds of the time, the desert belts
-  3 %, and the temperate west 79 %.
-- **Towers:** clouds grow tall where it's both warm (from 12 °C, fully at 26 °C)
-  and humid. Elsewhere their tops are flat.
+- **Cover:** none below 8 % humidity, rising to 80 % of the time at 70 %. Above
+  65° latitude, **polar highs** — sinking, dry air — cut cloud cover by up to
+  60 % toward the poles so they stay relatively clear even though cold air
+  counts as humid. With the defaults the equator is cloudy about two thirds of
+  the time, the desert belts about 3 %, and the temperate belts about 79 %.
+- **Towers:** clouds grow tall where air is both warm (ramping from 12 °C to
+  26 °C) and humid (ramping from 30 % to 60 % humidity). Elsewhere their tops
+  stay flat.
 - **Water:** warm air holds more water, about 7 % more per degree. A cloud at
   15 °C holds as much as the Density setting says; at the poles a tenth of that,
   and in the tropics a quarter more.
 
-The answers fill a cube map, 64² texels a face, sent along with the ground
-colors.
+The answers fill a 64²-per-face cube map (about 1.6 km per texel), painted by
+the workers as its own urgent job ahead of terrain patches and ground-color
+strips because it finishes quickly and the sky waits for it.
 
 ## Cost
 
 A question takes two noise lookups of four octaves each. For the land that adds about
-5 % to building a patch, on the workers. `sea_frost` skips the noise wherever it
-couldn't decide anything, which is most of the globe.
+5 % to building a patch, on the workers. Sea-ice checks skip the noise far from
+the freezing band where variation couldn't change the outcome, which covers most
+of the globe.

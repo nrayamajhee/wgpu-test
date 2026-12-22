@@ -32,7 +32,7 @@
   <rect x="0" y="0" width="960" height="520" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
 
 <text x="28" y="36" class="title">How a Quadtree Triangle Splits (1 → 4 Children &amp; Spherical Projection)</text>
-<text x="28" y="56" class="subtitle">QuadNode::split_corners splits each triangle at normalized edge midpoints, preserving CCW outward winding at every depth</text>
+<text x="28" y="56" class="subtitle">Each spherical triangle splits at normalized edge midpoints, preserving outward counter-clockwise winding at every depth</text>
   <rect x="28" y="76" width="560" height="260" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
   <text x="42" y="100" class="heading">1. Midpoint Split &amp; Child Indexing (CCW Outward Winding)</text>
   <polygon points="61.0,276.9 223.0,276.9 142.0,136.6" fill="rgba(76, 120, 168, 0.14)" stroke="#4c78a8" stroke-width="2.2"/>
@@ -74,7 +74,7 @@
   <text x="444" y="328" text-anchor="middle" class="mono-sm">4 Children (depth d + 1)</text>
   <rect x="604" y="76" width="328" height="260" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
   <text x="618" y="100" class="heading">2. Projecting Midpoints to Unit Sphere</text>
-  <text x="618" y="117" class="label-sm">normalize() pushes chords onto the curved sphere</text>
+  <text x="618" y="117" class="label-sm">Normalizing pushes flat chord midpoints onto the sphere</text>
   <path d="M 625.9,219.3 A 195 195 0 0 1 910.1,219.3" fill="none" stroke="#334155" stroke-width="1.5" stroke-dasharray="5 4"/>
   <text x="852" y="178" class="label-sm">Unit sphere</text>
   <line x1="768" y1="312" x2="647.9" y2="197.3" stroke="#21262d" stroke-width="1" stroke-dasharray="3 3"/>
@@ -88,12 +88,12 @@
   <circle cx="768.0" cy="197.3" r="4" fill="#8b949e"/>
   <text x="768.0" y="214.3" text-anchor="middle" class="mono-sm">(a+b)/2</text>
   <circle cx="768.0" cy="156.0" r="4.5" fill="#f472b6" stroke="#fff" stroke-width="1.2"/>
-  <text x="768.0" y="145.0" text-anchor="middle" class="badge" fill="#f472b6">ab = (a+b).normalize()</text>
+  <text x="768.0" y="145.0" text-anchor="middle" class="badge" fill="#f472b6">ab = unit(a + b)</text>
   <circle cx="647.9" cy="197.3" r="4" fill="#e6edf3"/>
   <text x="635.9" y="201.3" class="badge" fill="#e6edf3">a</text>
   <circle cx="888.1" cy="197.3" r="4" fill="#e6edf3"/>
   <text x="898.1" y="201.3" class="badge" fill="#e6edf3">b</text>
-  <text x="768" y="326" text-anchor="middle" class="mono-sm">↓ toward Planet::CENTER</text>
+  <text x="768" y="326" text-anchor="middle" class="mono-sm">↓ toward planet center</text>
   <rect x="28" y="352" width="904" height="148" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
   <text x="42" y="374" class="heading">3. Recursive Quadtree Subdivision Progression (Single Root Face: 4ᵈ Quadtree Nodes)</text>
   <polygon points="92.0,468.9 188.0,468.9 140.0,385.8" fill="rgba(76, 120, 168, 0.14)" stroke="#4c78a8" stroke-width="1.80"/>

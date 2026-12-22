@@ -36,9 +36,7 @@ mod ui;
 mod utils;
 mod world;
 
-use game::motion::{Environment, Gravity};
-use game::save::GameSave;
-use game::{Chase, FlightWatch, Player, Shuttle};
+use game::{Chase, Environment, FlightWatch, GameSave, Gravity, Player, Shuttle};
 use input::{EventQueue, InputState};
 use lights::Light;
 use nalgebra::{Isometry3, Point3, UnitQuaternion, Vector3};

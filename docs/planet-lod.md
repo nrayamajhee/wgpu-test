@@ -72,15 +72,15 @@ for flight and for orbit, and the ground visibly rebuilt itself at each border.
 ### The settings
 
 The World Builder's **LOD** tab sets the rule.
-It's one setting for all worlds, remembered in the browser (`world.lod`), and
-the game uses it too.
+It's one setting for all worlds, remembered in the browser (`world.lod.v2`, with
+older `world.lod` saves migrated automatically), and the game uses it too.
 
 | Setting | Default | What it does |
 |---|---:|---|
 | Detail | 3.0 | Triangle size everywhere: higher is finer. |
 | Sharp Area | 2.0 × height | How far the finest detail in view reaches before triangles start to grow. |
 | Falloff | 1.3 | How fast they grow past that: 1 keeps them about the same size on screen, 4 drops fastest. |
-| Subdivisions | 16 (10 cm) | The smallest triangles, however close you are. Matters near the ground. |
+| Subdivisions | 18 (25.6 cm) | The smallest triangles, however close you are (range 13–20, ~8.2 m down to ~6.4 cm). Matters near the ground. |
 
 However steep the falloff, each level keeps a ring at least half a patch wide,
 so neighbours are at most two levels apart.
@@ -90,8 +90,8 @@ Standing, the levels end about 32, 56, 99, 174, 308 and 547 m away, and
 triangles there are 7 to 16 pixels across (1080 lines, 60° view). The old
 defaults (sharp area 1.5, falloff 2.5) were made for a planet ten times smaller.
 On this one they ended the finest level 13 m away and left triangles about 25
-pixels across everywhere, for about a quarter of the patches (estimated by
-`LodParams::outlook`, land and water):
+pixels across everywhere, for about a quarter of the patches (estimated for land
+and water):
 
 | | Old defaults | Defaults |
 |---|---|---|
@@ -106,8 +106,9 @@ up the defaults.
 
 Below the sliders, a table shows what the settings come to on foot and 100 m,
 1 km and 10 km up: triangle size straight below and at the horizon, and roughly
-how many land and water patches that takes. The tab opens with the
-**Wireframe** (top bar) on, to show the triangles themselves.
+how many land and water patches that takes. Opening the tab turns **Wireframe**
+(top bar) on, hides **Clouds**, and defaults the Ground View to **Biomes** so
+the triangles read clearly.
 
 More patches cost frame time. Each layer stops refining at 4,000, so extreme
 settings slow the app down but can't stall it.
@@ -132,41 +133,53 @@ Building a patch means sampling terrain and uploading buffers. Doing that for a
 hundred patches in one frame would stutter, so the work is spread out:
 
 - **Built on Web Workers.** Sampling the terrain for a patch is the expensive
-  part, so it runs off the main thread. The app starts a second Trunk binary,
-  `leaf-worker` (a `data-type="worker"` target with a loader shim), once per
-  spare core: all cores but two, or all but one past eight cores, up to ten.
-  Each worker keeps the samplers the layers last sent it, rebuilt from the
-  same parameters. It posts each patch back **packed for upload**: vertices
-  already interleaved in the GPU layout, plus bounds, as transferred typed
-  arrays. The main thread copies those straight into a GPU buffer without
-  passing them through wasm memory. Jobs carry the layer's sampler tag, so
-  results for settings that have since changed are dropped. Trunk doesn't
-  hash a worker's file names, so after each build `scripts/hash-worker.nu`
-  renames them after their contents and names the loader in index.html's
-  `<meta name="leaf-worker">`. Otherwise a browser could pair a cached old
-  `leaf-worker.js` with a new `leaf-worker_bg.wasm`, and the worker would fail
-  to link. If a worker fails to start or to load its wasm, its jobs are
-  rebuilt inline (the color and cloud maps are only made by workers); native tests build inline too, and so
-  do the loading screens' synchronous preloads.
+  part, so it runs off the main thread in a dedicated worker pool — one worker
+  per spare CPU core (all cores minus two, or minus one past eight cores, up to
+  ten). The same worker pool also handles grass tile scatter, the World
+  Builder's tileable albedo texture, and the planet-wide ground-color and
+  usual-clouds cube maps. Each worker keeps the latest samplers sent by the
+  layers, rebuilt from the same parameters, and posts each finished patch back
+  **packed for upload**: vertices already interleaved in the GPU layout, plus
+  bounds, as transferred typed arrays. The main thread copies those straight
+  into a GPU buffer without passing them through wasm memory. Jobs carry the
+  layer's sampler tag, so results for settings that have since changed are
+  dropped. Worker assets are content-hashed after builds so a browser never
+  pairs a stale cached loader script with a new wasm binary. If a worker fails
+  to start or crashes, its unanswered jobs fall back to another worker or run
+  inline (the planet-wide color and cloud maps run on workers only); synchronous
+  loading-screen preloads also run inline, temporarily capping **Detail** at
+  1.0 so loading finishes quickly while workers refine the scene immediately
+  afterward.
+- **Patch-local origins for precision.** A planet 64 km in radius would lose
+  millimetre precision in 32-bit GPU floats if vertices were stored from the
+  planet's center. Each patch instead computes its positions in 64-bit
+  coordinates and shifts them relative to a patch-local origin rounded to the
+  nearest whole metre, so GPU vertices stay within a few kilometres of zero and
+  remain sub-millimetre accurate everywhere on the globe.
 - **Nearest first, and cancelled when no longer wanted.** Each frame the
   quadtree walk lists the patches it wants. The nearest are sent first, up to
-  8 in flight per worker: deep enough that no worker idles between frames,
-  short enough that a nearer patch never waits long. Each worker also builds
-  its own queue nearest first, one patch per task, so messages get through
-  between builds. A patch nothing has wanted for 30 frames (the camera moved
-  on) is cancelled, and the worker skips it if it hasn't started.
+  8 combined patch and grass builds in flight per worker: deep enough that no
+  worker idles between frames, short enough that a nearer patch never waits
+  long. Each worker drains its own queue by priority — urgent albedo and
+  usual-clouds jobs first, then terrain patches and grass tiles nearest first,
+  then ground-color map strips — one task at a time so cancellations and updated
+  settings are seen between builds. A patch nothing has wanted for 30 frames
+  (the camera moved on) is cancelled, and the worker skips it if it hasn't
+  started.
 - **A time budget per frame.** The main thread turns finished geometry into
-  GPU meshes and colliders within 3 ms per frame for terrain and 1 ms for
+  GPU meshes and colliders within 2 ms per frame for terrain and 2 ms for
   water (at least one patch always goes in). Roots and children are visited
   nearest first, so the budget goes to the patches closest to the camera and
   detail ripples outward over a few frames instead of popping in scattered
   spots.
-- **Smooth normals come from the patch's own grid.** Each vertex normal sums
-  the normals of the six triangles around it, using a one-vertex border ring
-  sampled past the patch's edges, so patches meeting at an edge agree there.
-  That's about 30 extra samples per patch, making a smooth patch only about
-  60% more expensive than a flat one, for which the shader derives faceted
-  normals itself.
+- **Smooth normals come from the patch's own grid.** Each vertex normal is the
+  area-weighted sum of the normals of the six triangles around it, using a
+  one-vertex border ring sampled past the patch's edges so neighboring patches
+  agree there. That takes 54 extra samples per 16-per-edge patch. Grid normals
+  are always computed even when flat shading is enabled, because biome painting
+  needs each vertex's slope to place cliff faces; flat shading simply stores
+  radial normals on the mesh and lets the shader derive faceted triangle normals
+  per pixel.
 - **A cache of detached patches.** Leaves that merge away aren't destroyed.
   They're detached from the scene, GPU buffers and colliders intact, into a
   256-entry least-recently-used cache. Re-splitting a cached area costs nothing
@@ -207,19 +220,40 @@ Two measures hide the seams:
   below, where hanging skirts would be in plain view: there a second set, rising
   above the surface, is drawn instead. Skirts are visual only and left
   out of colliders, so nothing can catch on them.
-- **Shared normals.** Normals come from the terrain function itself, by finite
-  differences, not from the patch's triangles. Two neighboring leaves compute
-  identical normals at a shared point whatever their depth, so lighting has no
-  seams either.
+- **Shared normals.** Each vertex normal is the area-weighted sum of its six
+  surrounding grid triangles, using the one-vertex border ring sampled one step
+  past the patch's edges. Because the stencil is symmetric, two equal-depth
+  neighbors compute identical normals along their shared edge, so lighting has
+  no seams there either.
 
 ![T-junction cracks and the skirts that hide them](diagrams/lod-seam-skirts-wireframe.svg)
 
 ## Keeping bodies above ground
 
-When a coarse patch refines, the ground under a resting body can rise. Usually
-this is by centimetres, which physics absorbs. If it rises by more than 4 m,
-which can happen for something sitting on a large, coarse patch, the body is
-lifted back onto the new surface and its downward velocity is cancelled. The
-check runs after every physics step.
+Two safeguards protect the player and shuttle while patches stream in and
+refine:
 
-![Atomic swaps and the underground rescue](diagrams/physics-and-rescue.svg)
+- **Ground-loading hold.** If a body is within 50 m of the surface and no ground
+  collider exists beneath it yet (for instance, right after spawning while
+  colliders within 300 m finish building), its velocity is zeroed to hold it in
+  place until the terrain collider arrives.
+- **Underground rescue.** When a coarse patch refines, the ground under a
+  resting body can rise. Usually this is by centimetres, which physics absorbs.
+  If a body ends up more than 4 m below the exact terrain surface, it is lifted
+  back onto the surface with clearance (1.1 m for the player, 6 m for the
+  shuttle) and its inward radial velocity is cancelled. The check runs after
+  every physics step.
+
+```mermaid
+flowchart TD
+    Swap["Atomic quadtree swap (all 4 children ready)"] --> Reach{"Within 300 m of focus?"}
+    Reach -- "Yes" --> Col["Build static Rapier collider"]
+    Reach -- "No" --> Mesh["Render mesh only"]
+    Col --> Ray["Rebuild raycast tree"]
+    Ray --> Hold{"Body within 50 m of ground without collider below?"}
+    Hold -- "Yes" --> Freeze["Hold body still (zero velocity) until collider loads"]
+    Hold -- "No" --> Step["Physics step"]
+    Step --> Depth{"Body more than 4 m below exact surface?"}
+    Depth -- "Yes" --> Lift["Lift above surface (1.1 m player / 6 m shuttle) and cancel downward speed"]
+    Depth -- "No" --> Ok["Continue normal motion"]
+```

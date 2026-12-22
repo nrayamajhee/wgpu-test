@@ -7,9 +7,13 @@ WebGPU and simulated with Rapier.
 
 ```mermaid
 flowchart LR
-    Menu["Main menu<br/>saved games"] -- Create --> Builder["World Builder<br/>land + water"]
-    Builder -- Launch --> Game["Game<br/>quadtree planet + physics"]
-    Menu -- Load --> Game
+    Menu["Main menu (saved games)"] -- "Create / Edit" --> Builder["World Builder (land, water, climate, LOD, sky & previews)"]
+    Builder -- "Main Menu" --> Menu
+    Builder -- "Launch" --> Spawn["Choose spawn (ground or orbit)"]
+    Spawn -- "Back" --> Builder
+    Spawn -- "Spawn" --> Game["Game (quadtree planet + physics)"]
+    Menu -- "Load" --> Game
+    Game -- "Load" --> Game
     Game -- "P, then Main Menu" --> Menu
 ```
 
@@ -18,13 +22,18 @@ types, fields and functions, see the [API reference](api/wgpu_test/index.html).
 
 | Chapter | What it covers |
 |---|---|
-| [Architecture](architecture.md) | How the UI, frame loop, scene, physics and renderer cooperate |
+| [Architecture](architecture.md) | How the UI, frame loop, workers, scene, physics and renderer cooperate |
 | [Terrain Generation](terrain.md) | How a few dozen parameters become continents, mountains and coastlines |
-| [Planet LOD](planet-lod.md) | Streaming a whole planet at 5 m detail with a geodesic quadtree |
+| [Climate](climate.md) | Temperature, rainfall, sea ice and usual clouds from latitude, height and noise |
+| [Planet LOD](planet-lod.md) | Streaming a whole planet at ~25 cm detail (down to ~6 cm) with a geodesic quadtree |
 | [World Builder](world-builder.md) | The live preview, saving worlds and games, and the handoff to gameplay |
-| [Rendering](rendering.md) | Reversed-Z, transparency ordering, and per-pixel planetary shading |
+| [Rendering](rendering.md) | Reversed-Z, transparency ordering, shadows, ambient occlusion and planetary shading |
+| [Atmosphere](atmosphere.md) | Physically based sky scattering, sunsets, time of day and the moon |
+| [Clouds](clouds.md) | Climate-driven volumetric cloud layers, wind advection and level of detail |
+| [Grass](grass.md) | Biome-driven instanced grass tiles, four-layer LOD and ground shading |
 | [Movement](movement.md) | Walking, gravity, air and water, and terrain collisions |
 | [Flight](flight.md) | The shuttle's engines, fuel, wings, controls, predicted path and instruments |
+| [Performance](performance.md) | The performance overlay, native measurements and off-thread work budgets |
 
 ## Controls
 
@@ -57,11 +66,15 @@ In the World Builder, and while choosing the spawn point:
 | Touchpad two-finger scroll (both axes) | Orbit |
 | `Cmd` + scroll (`Ctrl` + scroll off macOS), touchpad pinch | Zoom |
 | Two-finger pinch (touch screen) | Zoom; moving both fingers orbits |
+| `Enter` | Launch from the World Builder (unless typing a name); confirm **Spawn on Ground** while choosing the spawn point |
+| `Shift` + `Enter` | Confirm **Spawn in Orbit** while choosing the spawn point |
+| `Esc` | Return to the World Builder while choosing the spawn point (also closes dialogs, menus and name fields) |
 
 ## Building
 
-`trunk serve` builds and serves the app. Each Trunk build also runs
-`scripts/build-docs.nu`, which builds this book into `docs/` and the rustdoc API
-reference into `docs/api/`, and `scripts/hash-worker.nu`, which gives the
-leaf worker's files hashed names so browsers never mix cached old copies with
-new ones. To work on the book alone, run `mdbook serve docs`.
+`trunk serve` builds and serves the app. Trunk's post-build hooks require
+Nushell (`nu`): `scripts/build-docs.nu` writes this book into `dist/docs/` and
+the rustdoc API reference into `dist/docs/api/` (served at `/docs/` and
+`/docs/api/`), and `scripts/hash-worker.nu` gives the worker files hashed names
+so browsers never mix cached old copies with new ones. To work on the book
+alone, run `mdbook serve docs`.
