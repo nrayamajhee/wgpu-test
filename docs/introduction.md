@@ -23,23 +23,27 @@ types, fields and functions, see the [API reference](api/wgpu_test/index.html).
 | [Planet LOD](planet-lod.md) | Streaming a whole planet at 5 m detail with a geodesic quadtree |
 | [World Builder](world-builder.md) | The live preview, saving worlds, and the handoff to gameplay |
 | [Rendering](rendering.md) | Reversed-Z, transparency ordering, and per-pixel planetary shading |
-| [Movement](movement.md) | Shared walking and flight physics, orbits, and terrain collisions |
+| [Movement](movement.md) | Walking, gravity, air and water, and terrain collisions |
+| [Flight](flight.md) | The shuttle's engines, fuel, wings, controls, predicted path and instruments |
 
 ## Controls
 
 | Input | On foot | In the shuttle |
 |---|---|---|
-| `W` `S` | Move forward / back, relative to the camera | Thrust forward / back along the nose |
-| `A` `D` | Move left / right, relative to the camera | Turn left / right |
-| `↑` `↓` | — | Tilt the nose down / up (like a flight stick) |
+| `W` `S` | Move forward / back, relative to the camera | Throttle up / down; on the ground `S` brakes, then reverses |
+| `A` `D` | Move left / right, relative to the camera | Turn the nose left / right (yaw) |
+| `↑` `↓` | — | Nose down / up (like a flight stick) |
 | `←` `→` | — | Bank left / right |
-| `Shift` | Sprint | Boost |
+| `T` / `G` / `M` | — | Stability assist / gear / Arcade or Manual throttle |
+| `Shift` | Sprint | — |
 | `Space` | Jump | — |
 | `F` | Board the shuttle when nearby | Exit beside it |
 | Mouse / wheel | Orbit / zoom the camera, which stays upright. 5 s after you let go it returns behind you | Same; rolling the shuttle doesn't roll it |
 | `Esc` or `P` | Pause (opens the menu) | Pause (opens the menu) |
 | `` ` `` | Performance overlay (anywhere) | Performance overlay |
 | `[` / `]` | Turn back / advance the time of day | Same |
+
+See [Flight](flight.md) for how the shuttle flies.
 
 In the World Builder, and while choosing the spawn point:
 

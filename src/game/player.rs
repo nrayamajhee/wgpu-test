@@ -1,8 +1,8 @@
 //! Playable character and the shuttle it pilots. See [`Player`].
 //!
-//! Both move through the shared [`motion`] physics (thrust, gravity and
-//! resistance); only their controls differ: walking is camera-relative WASD,
-//! flying is thrust along the nose with pitch, yaw and roll.
+//! On foot it moves through the shared [`motion`] physics (thrust, gravity
+//! and resistance) with camera-relative WASD. Aboard, `F` hands the keys to the
+//! shuttle's own [`Flight`]: engines, fuel, wings and wheels.
 
 
 use nalgebra::{vector, Isometry3, Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
@@ -13,6 +13,7 @@ use rapier3d::{
 use wasm_bindgen::JsValue;
 
 use crate::game::chase::Chase;
+use crate::game::flight::{Controls, Flight, Grip, Pose, GRIP};
 use crate::game::motion::{self, Body, Environment, Gravity, Handling};
 use crate::game::{Gait, Shuttle};
 use crate::input::InputState;
@@ -83,9 +84,9 @@ pub struct Player {
   environment: Environment,
   /// Last world-space facing direction of the player capsule.
   facing: Vector3<f64>,
-  /// Shuttle turn rates (rad/s) about its own right, up and back axes:
-  /// pitch, yaw, roll.
-  shuttle_rates: Vector3<f64>,
+  /// The shuttle's throttle, fuel, turning and switches: its own controls,
+  /// worked only while piloting it.
+  flight: Flight,
   /// Points of the shuttle's hull that feel for the ground ([`Shuttle::new`]).
   shuttle_feelers: Vec<Vector3<f64>>,
   /// Despawned player [`Group`] held while piloting the shuttle.
@@ -149,19 +150,6 @@ impl Player {
     ground_friction: 10.,
     lift: 0.,
   };
-  /// Flying: engines push the same anywhere (top speed ~130 m/s in sea-level
-  /// air, unlimited in space), wings turn the path toward the nose in air.
-  const SHUTTLE: Handling = Handling {
-    thrust: 40.,
-    air_control: 1.,
-    drag: 0.3,
-    ground_friction: 1.5,
-    lift: 1.2,
-  };
-  /// Shuttle top turn rates (rad/s): pitch, yaw, roll.
-  const SHUTTLE_TURN_RATES: Vector3<f64> = Vector3::new(1.0, 1.6, 1.8);
-  /// How fast the shuttle's turn rates follow the keys (1 / s).
-  const SHUTTLE_TURN_RESPONSE: f64 = 5.;
   /// How fast a landed shuttle tips over to lie flat on the ground (1 / s).
   const SHUTTLE_SETTLE_RATE: f64 = 1.5;
   /// Maximum distance from the shuttle to board it with F.
@@ -186,7 +174,7 @@ impl Player {
       gravity,
       environment: Environment::default(),
       facing: -Vector3::z(),
-      shuttle_rates: Vector3::zeros(),
+      flight: Flight::default(),
       shuttle_feelers: Vec::new(),
       stashed_player: None,
       gait: None,
@@ -247,7 +235,8 @@ impl Player {
     shuttle.set_translation(shuttle_pos, true);
     shuttle.set_rotation(attitude, true);
     shuttle.set_linvel(Vector3::zeros(), true);
-    self.shuttle_rates = Vector3::zeros();
+    self.flight.rates = Vector3::zeros();
+    self.flight.throttle = 0.;
     if self.in_shuttle() {
       self.toggle_vehicle(scene);
     }
@@ -278,6 +267,34 @@ impl Player {
   pub fn with_shuttle_feelers(mut self, feelers: Vec<Vector3<f64>>) -> Self {
     self.shuttle_feelers = feelers;
     self
+  }
+
+  /// The shuttle's flight: throttle, fuel, turning and switches.
+  pub fn flight(&self) -> &Flight {
+    &self.flight
+  }
+
+  /// See [`Self::flight`].
+  pub fn flight_mut(&mut self) -> &mut Flight {
+    &mut self.flight
+  }
+
+  /// The planet's pull, and the air and water around it.
+  pub fn surroundings(&self) -> (&Gravity, &Environment) {
+    (&self.gravity, &self.environment)
+  }
+
+  /// Where the shuttle is and how it's moving; `grounded` if any of its hull
+  /// is on the ground.
+  pub fn shuttle_pose(&self, scene: &Scene) -> Option<Pose> {
+    let body = scene.get_body(Shuttle::NODE)?;
+    let ground = Self::feel_ground(scene, &self.gravity, body.position(), &self.shuttle_feelers);
+    Some(Pose {
+      position: *body.translation(),
+      velocity: *body.linvel(),
+      attitude: *body.rotation(),
+      grounded: ground.iter().any(|g| g.gap < Self::FOOTING),
+    })
   }
 
   /// Whether the player is currently inside the [`Shuttle`].
@@ -511,10 +528,10 @@ impl Player {
 
     let (gravity, environment) = (self.gravity, self.environment);
     if self.in_shuttle() {
-      Self::step_shuttle_body(scene, &gravity, &environment, &self.shuttle_feelers, &mut self.shuttle_rates, Some(input), dt)
+      Self::step_shuttle_body(scene, &gravity, &environment, &self.shuttle_feelers, &mut self.flight, Some(input), dt)
     } else {
       // The parked shuttle still falls, coasts and slows like anything else.
-      let _ = Self::step_shuttle_body(scene, &gravity, &environment, &self.shuttle_feelers, &mut self.shuttle_rates, None, dt);
+      let _ = Self::step_shuttle_body(scene, &gravity, &environment, &self.shuttle_feelers, &mut self.flight, None, dt);
       Self::step_player_body(
         scene,
         &self.node,
@@ -770,10 +787,9 @@ impl Player {
   }
 
   /// `velocity` changed just enough that none of the points felt over the
-  /// `ground` is in it after `dt`, with friction along it.
-  fn keep_above(ground: &[Felt], velocity: Vector3<f64>, dt: f64) -> Vector3<f64> {
-    /// Sliding friction over weight: holds the hull still on slopes up to 35°.
-    const FRICTION: f64 = 0.7;
+  /// `ground` is in it after `dt`, with friction along it: `grip` along the
+  /// nose and sideways, over the ground's push.
+  fn keep_above(ground: &[Felt], velocity: Vector3<f64>, grip: &Grip, dt: f64) -> Vector3<f64> {
     /// Part of the depth of a buried point to lift it by in a step, and the
     /// fastest to do so (m/s).
     const LIFT: (f64, f64) = (0.2, 6.);
@@ -790,25 +806,25 @@ impl Player {
       return out;
     };
     let along = out - normal * out.dot(&normal);
-    let speed = along.norm();
-    out - along * (FRICTION * push.norm() / speed.max(1e-6)).min(1.)
+    let nose = (grip.nose - normal * grip.nose.dot(&normal)).try_normalize(1e-6);
+    let ahead = nose.map_or_else(Vector3::zeros, |n| n * along.dot(&n));
+    let slowed = |v: Vector3<f64>, friction: f64| v * (1. - friction * push.norm() / v.norm().max(1e-6)).max(0.);
+    out - along + slowed(ahead, grip.along) + slowed(along - ahead, grip.side)
   }
 
-  /// Advances the shuttle. Its attitude is carried around the planet with it
-  /// (held relative to the horizon), then turned by the keys: ↑/↓ pitch the
-  /// nose down/up, ←/→ roll and A/D turn (yaw), each easing toward its top
-  /// rate. W/S thrust along the nose; [`motion::step`] adds gravity, lift and resistance. With
-  /// `input` `None` (parked) it only coasts and settles.
+  /// Advances the shuttle by `dt` with its [`Flight`]: the keys in `input`
+  /// work its throttle and turn it (see [`Controls::from_input`]); `None`
+  /// (parked) cuts the engines and sets the brakes.
   ///
   /// The hull is kept out of the ground here ([`Self::keep_above`]), not by the
   /// physics engine. Touching the ground it tips over to lie flat on it, unless
-  /// it's being pitched or rolled.
+  /// its nose is being pulled up or it's being rolled.
   fn step_shuttle_body(
     scene: &mut Scene,
     gravity: &Gravity,
     environment: &Environment,
     feelers: &[Vector3<f64>],
-    rates: &mut Vector3<f64>,
+    flight: &mut Flight,
     input: Option<&InputState>,
     dt: f64,
   ) -> Option<()> {
@@ -820,39 +836,33 @@ impl Player {
     let velocity = *body.linvel();
     let up = gravity.up(position);
 
-    // Moving over the curved planet turns the local horizon: turn with it, so
-    // a nose pointed along an orbit stays along it.
-    let radius = (position - gravity.center).norm().max(1.);
-    let across = velocity - up * velocity.dot(&up);
-    let mut attitude = motion::turn(*body.rotation(), up.cross(&across), across.norm() / radius, dt);
-
-    let mut push = Vector3::zeros();
-    let mut target = Vector3::zeros();
-    if let Some(input) = input {
-      let axis = |plus, minus| (input.is_held(plus) as i8 - input.is_held(minus) as i8) as f64;
-      target = Self::SHUTTLE_TURN_RATES.component_mul(&Vector3::new(
-        axis("ArrowDown", "ArrowUp"),    // like a stick: ↓ pulls the nose up, ↑ pushes it down (about +X)
-        axis("KeyA", "KeyD"),            // turn the nose left / right: about the ship's up (+Y)
-        axis("ArrowLeft", "ArrowRight"), // bank left / right: about the tail (+Z)
-      ));
-      push = attitude * -Vector3::z() * axis("KeyW", "KeyS") * MovementSpeed::from_input(input).factor();
-    }
-    *rates += (target - *rates) * (Self::SHUTTLE_TURN_RESPONSE * dt).min(1.);
-    attitude *= UnitQuaternion::from_scaled_axis(*rates * dt);
-    if grounded && target.x == 0. && target.z == 0. {
+    let attitude = *body.rotation();
+    let controls = match input {
+      Some(input) => {
+        flight.switch(input, grounded);
+        Controls::from_input(input)
+      }
+      None => {
+        (flight.throttle, flight.reverse) = (0., 0.);
+        Controls::default()
+      }
+    };
+    let pose = Pose { position, velocity, attitude, grounded };
+    let (velocity, mut attitude) = flight.step(&pose, &controls, gravity, environment, dt);
+    if grounded && controls.turn.x <= 0. && controls.turn.z == 0. {
       let under: Vec<_> = ground.iter().map(|g| g.point).collect();
       let flat = Self::flat_on(attitude, up, &under).unwrap_or(attitude);
       attitude = attitude.slerp(&flat, (Self::SHUTTLE_SETTLE_RATE * dt).min(1.));
     }
-
-    let state = Body {
-      position,
-      velocity,
-      grounded,
-      nose: Some(attitude * -Vector3::z()),
-    };
-    let velocity = motion::step(&state, push, &Self::SHUTTLE, gravity, environment, dt);
-    let velocity = Self::keep_above(&ground, velocity, dt);
+    let mut grip = flight.grip(attitude);
+    if input.is_none() {
+      // Parked: brakes on, enough to hold it on any slope it can stand on.
+      grip.along = GRIP;
+    }
+    let kept = Self::keep_above(&ground, velocity, &grip, dt);
+    // The ground's push is felt too.
+    flight.felt += (kept - velocity) / dt;
+    let velocity = kept;
     body.set_rotation(attitude, true);
     body.set_linvel(velocity, true);
     Some(())
@@ -994,7 +1004,7 @@ mod tests {
 
     // Hold W while in shuttle with camera looking sideways (+X) -> shuttle still moves along its own heading (-Z), not camera!
     input.apply([Event::KeyUp("KeyF".to_owned()), Event::KeyDown("KeyW".to_owned())]);
-    for _ in 0..30 {
+    for _ in 0..90 {
       player
         .update_with_basis(&mut scene, Vector3::x(), Vector3::z(), &input, Player::DT)
         .unwrap();

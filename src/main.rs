@@ -32,7 +32,7 @@ mod utils;
 mod world;
 
 use game::motion::{Environment, Gravity};
-use game::{Player, Shuttle};
+use game::{FlightWatch, Player, Shuttle};
 use input::{EventQueue, InputState};
 use lights::Light;
 use nalgebra::{Point3, UnitQuaternion, Vector3};
@@ -40,7 +40,7 @@ use renderer::{Atmosphere, Renderer, TargetFlight, Viewport, ViewportFlight};
 use scene::Scene;
 use ui::{
   yield_frame, AppMode, AppState, BuilderTab, FpsCounter, FrameSample, LoadingScreen, LoadingState, MainMenu,
-  PerfOverlay, SpawnPrompt, WorldGeneratorState, WorldGeneratorUI,
+  FlightPanel, PerfOverlay, SpawnPrompt, WorldGeneratorState, WorldGeneratorUI,
 };
 use world::{take_upload_stats, GroundView, LodParams, Moon, Planet, PlanetPreview, SkyParams, Underfoot};
 
@@ -208,6 +208,7 @@ async fn async_main() -> Result<(), JsValue> {
     WorldGeneratorUI::new(&ctx, &app_state, &world_gen, fps_counter.element().clone());
   let main_menu = MainMenu::new(&ctx, &app_state, &world_gen);
   let spawn_prompt = SpawnPrompt::new(&ctx, &app_state);
+  let flight_panel = FlightPanel::new(&ctx);
   // The opening shot: from behind the planet, round to the builder's view,
   // with the menu fading in toward the end.
   let fading = [&top_bar, &main_menu];
@@ -218,6 +219,7 @@ async fn async_main() -> Result<(), JsValue> {
   body().append_child(&world_gen_ui)?;
   body().append_child(&main_menu)?;
   body().append_child(&spawn_prompt)?;
+  body().append_child(flight_panel.element())?;
   // Two frames, so the browser has drawn it see-through before it fades.
   yield_frame().await;
   yield_frame().await;
@@ -261,6 +263,7 @@ async fn async_main() -> Result<(), JsValue> {
     world_gen,
     fps_counter,
     perf,
+    flight_panel,
   );
   Ok(())
 }
@@ -490,6 +493,10 @@ async fn launch_world(
   .with_gait(gait)
   .with_shuttle_start(player_group)
   .with_shuttle_feelers(feelers);
+  let mut player = player;
+  if let Some(mode) = FlightPanel::stored_mode() {
+    player.flight_mut().mode = mode;
+  }
 
   {
     let mut rt = runtime.borrow_mut();
@@ -541,6 +548,7 @@ fn run_loop(
   world_gen: Rc<WorldGeneratorState>,
   mut fps_counter: FpsCounter,
   mut perf: PerfOverlay,
+  flight_panel: FlightPanel,
 ) {
   /// Fixed simulation step (60 Hz), matching Rapier's default `IntegrationParameters::dt`.
   const FIXED_DT: f64 = 1. / 60.;
@@ -560,6 +568,7 @@ fn run_loop(
   let mut clear_around = 0f64;
   let mut last_time_ms = fluid::now();
   let mut underfoot = Underfoot::default();
+  let mut flight_watch = FlightWatch::default();
   let mut last_frame_ms = frame_time_ms();
   // While paused: frames drawn since, and what was drawn last.
   let mut paused_frames = 0u32;
@@ -844,9 +853,32 @@ fn run_loop(
             player.steer_camera(scene, viewport, camera_moved, frame_dt.clamp(0., MAX_FRAME_DT));
             viewport.resolve_collision(scene, Some(player.active_node()));
           }
+          // The throttle mode, from the panel's toggle or M, is remembered.
+          let mode = player.flight().mode;
+          if let Some(asked) = flight_panel.take_asked_mode() {
+            player.flight_mut().mode = asked;
+          }
+          if player.flight().mode != mode {
+            FlightPanel::store_mode(player.flight().mode);
+          }
+          // The pilot's instruments and the predicted path.
+          let watch_started = fluid::now();
+          let sea = Planet::RADIUS as f64;
+          let ground = |dir: Vector3<f64>| planet.surface_radius(dir).max(sea);
+          let watched = (!paused).then_some(frame_dt.clamp(0., MAX_FRAME_DT));
+          let (reading, lines) =
+            flight_watch.update(player, scene, planet.max_relief() as f64, ground, watched.unwrap_or(0.));
+          flight_panel.show(reading.filter(|_| app_state.mode() == AppMode::Game));
+          r.set_trajectory(lines);
+          sample.sim_ms += fluid::now() - watch_started;
         }
       }
 
+      // Instruments only while flying.
+      if !matches!(&*phase, WorldPhase::Playing { launch: None, .. }) {
+        flight_panel.show(None);
+        r.set_trajectory(Default::default());
+      }
       // Below the waves, the water is drawn from its underside.
       let underwater = matches!(&*phase, WorldPhase::Playing { planet, .. } if planet.is_underwater(viewport.eye_position()));
       r.set_transparent_back_faces(underwater);

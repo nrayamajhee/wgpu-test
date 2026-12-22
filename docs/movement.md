@@ -1,14 +1,14 @@
 # Movement
 
-The player on foot and the shuttle have separate controls but move through
-the same physics (`src/game/motion.rs`). Each step, a body's controls give a
-**push**, and then:
+The player on foot moves through simple shared physics (`src/game/motion.rs`).
+The shuttle has its own flight model, with mass, engines, wings and wheels: see
+[Flight](flight.md). Both feel the same gravity and the same air and water.
+
+Each step, the walker's controls give a **push**, and then:
 
 1. **Gravity** pulls it toward the planet's centre: 25 m/s² at sea level,
    falling off with the square of the distance.
-2. **Lift** (shuttle only) turns its velocity toward the nose, at a rate
-   proportional to the air's density, like wings do. Speed is kept.
-3. **Thrust against resistance.** The push accelerates the body; resistance
+2. **Thrust against resistance.** The push accelerates the body; resistance
    slows it. Resistance is drag from the medium it's in, proportional to
    that medium's density, plus friction on the along-ground part of the
    velocity while it touches the ground. The two are solved exactly over the
@@ -20,19 +20,17 @@ a vacuum nothing does: a body keeps its speed.
 
 ## Handling
 
-Each body has its own numbers (`Handling`):
+Walking (`Player::WALKER`, a `Handling`):
 
-| | Walking | Shuttle |
-|---|---|---|
-| Thrust | 78 m/s² | 40 m/s² |
-| Control off the ground | 10 % | 100 % |
-| Drag in sea-level air | 0.42 /s | 0.3 /s |
-| Ground friction | 10 /s | 1.5 /s |
-| Lift | none | 1.2 rad/s in sea-level air |
+| | |
+|---|---|
+| Thrust | 78 m/s² |
+| Control off the ground | 10 % |
+| Drag in sea-level air | 0.42 /s |
+| Ground friction | 10 /s |
 
 So walking tops out at 7.5 m/s (11 m/s with Shift), and friction stops you in
-about 0.3 s. A fall in air tops out at about 60 m/s. The shuttle tops out
-near 130 m/s in sea-level air and has no limit in space.
+about 0.3 s. A fall in air tops out at about 60 m/s.
 
 ## The medium
 
@@ -40,8 +38,8 @@ near 130 m/s in sea-level air and has no limit in space.
 air:
 
 - **Air** is the air you see (see [Atmosphere](atmosphere.md)). It thins by a
-  factor of *e* every eighth of its height, and ends at the top: 100 m and
-  800 m by default. Above that is space.
+  factor of *e* every eighth of its height, and ends at the top: 1 km and
+  8 km by default. Above that is space.
 - **Water** below sea level is 25× as dense as air, so swimming and sinking
   are slow and a shuttle that ditches stops quickly.
 
@@ -56,34 +54,24 @@ spawn point, and the player is on foot beside it, facing it. Press `F` within
 25 m to board.
 
 Nothing stops a body in space, so a shuttle going fast enough sideways never
-lands: a circular orbit at distance *r* from the centre needs √(g·R²/r),
-about 375 m/s just above the air, or about two minutes per orbit.
-Above it, a shuttle coasts round on gravity alone. Climb until the sky is black
-and thrust along the horizon to about 375 m/s to orbit; hold `S` to slow down and drop back into the air.
+lands: a circular orbit at distance *r* from the centre needs √(g·R²/r), about
+1.2 km/s just above the air, or about six and a half minutes per orbit. How the
+shuttle flies (engines, fuel, wings, wheels, stability assist), its controls,
+the predicted path and the instrument panel are in [Flight](flight.md).
 
-The shuttle's attitude is held relative to the horizon: as it moves over the
-curved planet, its orientation turns with the local up, so a nose pointed
-along the orbit stays along it.
+## Controls on foot
 
-## Controls
+| Input | Action |
+|---|---|
+| `W` / `S` | Walk forward / back, relative to the camera |
+| `A` / `D` | Walk left / right |
+| `Shift` | Run (1.5×) |
+| `Space` | Jump (when on the ground) |
+| `F` | Board the shuttle within 25 m |
+| `[` / `]` | Turn the time of day back / forward |
 
-| Input | On foot | In the shuttle |
-|---|---|---|
-| `W` / `S` | Walk forward / back, relative to the camera | Thrust along / against the nose |
-| `A` / `D` | Walk left / right | Turn the nose left / right |
-| `↑` / `↓` | — | Tilt the nose down / up (like a flight stick) |
-| `←` / `→` | — | Bank left / right |
-| `Shift` | Run (1.5×) | 1.5× thrust |
-| `Space` | Jump (when on the ground) | — |
-| `F` | Board the shuttle within 25 m | Step out beside it, moving with it |
-| `[` / `]` | Turn the time of day back / forward | Same |
-
-The shuttle's turn rates ease toward their top values (pitch 1.0, turn 1.6,
-roll 1.8 rad/s) and back to zero on release. Turning only points the nose: in
-the air the wings then swing the path after it (at up to 1.2 rad/s in
-sea-level air, so a hard turn skids), but in space the shuttle keeps going the
-way it was, and only thrust changes that. At speed its collider sweeps between
-steps, so orbital speed can't carry it through the ground.
+In the shuttle, see [Flight](flight.md#controls). At speed its collider sweeps
+between steps, so orbital speed can't carry it through the ground.
 
 ## The body
 
@@ -154,7 +142,8 @@ Some 100 points of the mesh feel for the ground instead (`Shuttle::feelers`): th
 lowest in every 3 m square under it, and the ones that stick out farthest every
 way. The ground never overhangs, so a ray straight down from each tells how far it
 is, and `Player::keep_above` changes the velocity just enough to keep them all out,
-with friction along the slope.
+with the wheels' friction: little along the nose, a strong grip sideways (see
+[Flight](flight.md#turning)).
 
 On the ground the shuttle tips over to lie flat, on the plane closest to the
 ground under it, unless you're pitching or rolling it.

@@ -5,6 +5,7 @@
 mod app_state;
 mod breadcrumb;
 pub mod components;
+mod flight_panel;
 mod fps_counter;
 mod loading;
 mod menu;
@@ -18,6 +19,7 @@ pub use components::{
   accordion, button, card_stack, icon_button, icons, link_button, noise_group, section, toggle,
   toggle_buttons, toggle_icon_button, ToggleButton,
 };
+pub use flight_panel::FlightPanel;
 pub use fps_counter::FpsCounter;
 pub use loading::{yield_frame, LoadingScreen, LoadingState};
 pub use menu::MainMenu;

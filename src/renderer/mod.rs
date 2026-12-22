@@ -27,6 +27,7 @@ mod shadows;
 mod skin;
 mod target_flight;
 mod textures;
+mod trajectory;
 mod viewport;
 
 pub use atmosphere::Atmosphere;
@@ -40,6 +41,7 @@ pub use material::{Material, MaterialType, ProceduralBump, TextureSource};
 pub use mesh::{bounding_sphere, interleave_pbr, Floats, Indices, Mesh, CUBEMAP_UNIFORM_SIZE, PBR_UNIFORM_SIZE, PBR_VERTEX_FLOATS};
 pub use rig::{blend_rotations, Layer, Model, Part, Rig};
 pub use target_flight::TargetFlight;
+pub use trajectory::TrajectoryLines;
 pub use textures::{Mipmapper, TextureCache, GROUND_MAP_SIZE};
 pub use viewport::{EyeView, Viewport, ViewportFlight};
 
@@ -145,6 +147,8 @@ pub struct Renderer {
   frame_bind_group_wireframe: GpuBindGroup,
   /// Whether opaque meshes get a wireframe overlay; see [`Renderer::set_wireframe`].
   wireframe: bool,
+  /// The shuttle's predicted path; see [`Renderer::set_trajectory`].
+  trajectory: trajectory::Trajectory,
   /// See [`Renderer::set_occlusion_view`].
   occlusion_view: bool,
   /// Opaque ball `(centre, radius)` that hides what's behind it, e.g. the
@@ -535,6 +539,8 @@ impl Renderer {
     let mut grass = Grass::new(&device, surface_format);
     grass.frame_groups = Some(grass.pipelines().map(frame_group));
     let pipeline_wireframe = Self::create_wireframe_pipeline(&device, surface_format);
+    let mut trajectory = trajectory::Trajectory::new(&device, surface_format);
+    trajectory.bind(&device, &frame_buffer);
     let frame_bind_group_wireframe = device.create_bind_group(&GpuBindGroupDescriptor::new(
       &iter_to_array([JsValue::from(&GpuBindGroupEntry::new(
         0,
@@ -589,6 +595,7 @@ impl Renderer {
       pipeline_wireframe,
       frame_bind_group_wireframe,
       wireframe: false,
+      trajectory,
       occlusion_view: false,
       occluder: None,
       air: Atmosphere::default(),
@@ -823,6 +830,12 @@ impl Renderer {
     self.shadows.set_range(near, far);
   }
 
+  /// Draws `lines` over the world from the next frame: the shuttle's
+  /// predicted path. Empty draws nothing.
+  pub fn set_trajectory(&mut self, lines: TrajectoryLines) {
+    self.trajectory.set(lines);
+  }
+
   /// Skips drawing meshes wholly hidden behind an opaque ball `(centre,
   /// radius)` from the camera, such as the planet's lowest possible ground.
   pub fn set_occluder(&mut self, occluder: Option<(Point3<f64>, f64)>) {
@@ -981,6 +994,7 @@ impl Renderer {
     };
     self.clouds.prepare(&queue, &command_encoder, &cloud_view);
     self.grass.get_mut().prepare(&queue, &command_encoder, &view, now_ms() / 1000., 1.);
+    self.trajectory.prepare(&queue, &view, size);
     // Pose animated meshes before anything draws them.
     if meshes.iter().any(|(m, _)| m.skin.as_ref().is_some_and(Skin::is_stale)) {
       let pass = command_encoder.begin_compute_pass();
@@ -1134,6 +1148,9 @@ impl Renderer {
       draw_seen(mesh, !below);
       stats.drawn += 1;
     }
+
+    // The shuttle's predicted path, over the water's surface.
+    self.trajectory.draw(&pass);
 
     // Wireframe overlay of the meshes that opt in (land and water). Last, so
     // the water's depth hides the seabed's lines and only the surface on top
