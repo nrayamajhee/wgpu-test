@@ -6,12 +6,13 @@ use fluid::Context;
 use fluid_macro::html;
 use web_sys::Element;
 
-use crate::ui::{button, AppState};
+use crate::ui::{keyed_button, toggle, AppState, SpawnPlace, HINT_CARD};
 
 /// Prompt shown while choosing where the shuttle spawns
 /// ([`AppState::choosing_spawn`]): a hint at the top (drag to fly over the
-/// planet), and **Back to World Builder** (or Escape) and **Confirm Spawn
-/// Point** (or the Enter key) at the bottom. The buttons are there because the
+/// planet), and at the bottom **Back** (or Escape), where to spawn (**Orbit**
+/// over the place, or the **Ground** below it), and **Spawn** (or the Enter
+/// key), the buttons with their keys on them. They're there because the
 /// mouse isn't captured by the player controls yet.
 pub struct SpawnPrompt;
 
@@ -22,28 +23,27 @@ impl SpawnPrompt {
     let hide = app_state.clone();
     let on_confirm = app_state.clone();
     let on_back = app_state.clone();
+    let (place_now, place_set) = (app_state.clone(), app_state.clone());
     ctx.run(|| {
-      let back = button("Back to World Builder", move |_| on_back.back_to_builder());
-      let confirm = button("Confirm Spawn Point", move |_| on_confirm.confirm_spawn());
+      let back = keyed_button("Back", "Esc", move |_| on_back.back_to_builder());
+      let place = toggle(
+        "Spawn place",
+        &[("Orbit", SpawnPlace::Orbit), ("Ground", SpawnPlace::Ground)],
+        move || place_now.spawn_place(),
+        move |p| place_set.set_spawn_place(p),
+      );
+      let _ = place.set_attribute("title", "Orbit: going round above the air and the mountains, aboard. Ground: landed below, on foot beside it");
+      let confirm = keyed_button("Spawn", "↵", move |_| on_confirm.confirm_spawn());
       html! {
         div
-          class="pointer-events-none fixed inset-x-0 top-20 bottom-12 z-20 flex-col items-center justify-between"
+          class="pointer-events-none fixed inset-x-0 bottom-12 z-20 flex-col items-center"
           class:flex={ move || show.choosing_spawn() }
           class:hidden={ move || !hide.choosing_spawn() }
         {
-          p class="select-none text-center text-lg font-medium text-white [text-shadow:0_1px_8px_rgba(0,0,0,0.6)]" {
-            "Drag to fly over the planet. Press "
-            kbd class="mx-1 inline-flex items-center gap-1 rounded-ui border border-glass-border bg-glass px-2 py-0.5 font-sans text-base" {
-              span { "↵" }
-              "Enter"
-            }
-            " to land here, "
-            kbd class="mx-1 inline-flex items-center gap-1 rounded-ui border border-glass-border bg-glass px-2 py-0.5 font-sans text-base" {
-              "Esc"
-            }
-            " to go back."
+          p class={ format!("{HINT_CARD} select-none whitespace-nowrap px-4 py-2 text-sm font-medium text-white") } {
+            "Drag to fly over the planet"
           }
-          span class="pointer-events-auto flex gap-3" { { back } { confirm } }
+          span class="pointer-events-auto flex items-center gap-3" { { back } { place } { confirm } }
         }
       }
     })

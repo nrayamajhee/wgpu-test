@@ -32,7 +32,10 @@ pub struct SkyParams {
 impl Default for SkyParams {
   fn default() -> Self {
     Self {
-      height: 8_000.,
+      // Half again Earth's at 1:100 (1 km would leave the 1:1 shuttle's wings
+      // flying only a few hundred metres up): thinning every 500 m, it keeps
+      // orbits 4 km up, and wings working up to a kilometre or two.
+      height: 4_000.,
       density: 1.,
       haze: 1.5,
       sunset: 1.5,
@@ -70,11 +73,13 @@ pub struct CloudParams {
 
 impl Default for CloudParams {
   fn default() -> Self {
-    // Set for how they look from the ground, where the horizon is only about
-    // 500 m away (1.5 km from 20 m up): on Earth the cloud base is about 0.3
-    // of the way to it. The highest peaks rise into them, as real high
-    // mountains do.
-    Self { cover: 1., height: 600., thickness: 1_200., density: 1., wind: 8., swirl: 1., size: 14_000. }
+    // Placed by how much air is left, as on Earth but kept off the ground:
+    // the base at the height of the highest peaks (55% of sea-level air,
+    // like Earth's 5 km, where mid-level clouds sit), so they rise into
+    // them as real high mountains do, and the tops at 1 km (13.5%, like the
+    // tops of Earth's storms). Below them is room to fly; above them the air
+    // is nearly gone. True to the 1:100 planet they'd be fog 10–30 m up.
+    Self { cover: 1., height: 300., thickness: 700., density: 1., wind: 8., swirl: 1., size: 14_000. }
   }
 }
 
@@ -381,7 +386,7 @@ mod tests {
   fn clouds_stay_inside_the_air() {
     let mut sky = SkyParams::default();
     let layer = sky.cloud_layer().unwrap();
-    assert_eq!((layer.bottom, layer.top), (600., 1_800.));
+    assert_eq!((layer.bottom, layer.top), (300., 1_000.));
     sky.height = 3_000.;
     let layer = sky.cloud_layer().unwrap();
     assert!(layer.top <= 2_850. && layer.bottom < layer.top, "{layer:?}");
@@ -418,7 +423,7 @@ mod tests {
         sun_hours: 1.,
         moon_days: sky.moon_days,
         day_minutes: 60.,
-        clouds: CloudParams { cover: 0., height: 4_000., thickness: 1_200., density: 0.1, wind: 40., swirl: 0., size: 3_000. },
+        clouds: CloudParams { cover: 0., height: 4_000., thickness: default.clouds.thickness, density: 0.1, wind: 40., swirl: 0., size: 3_000. },
       }
     );
     assert!((sky.moon_days - 1.).abs() < 1e-3);

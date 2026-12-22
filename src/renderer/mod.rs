@@ -830,6 +830,13 @@ impl Renderer {
     self.shadows.set_range(near, far);
   }
 
+  /// The bodies moving this frame, each a world centre and a radius that
+  /// holds it: shadow maps that would otherwise be reused from last frame
+  /// are redrawn where they are, so their shadows keep up.
+  pub fn set_moving_casters(&mut self, moving: Vec<(nalgebra::Vector3<f64>, f32)>) {
+    self.shadows.set_moving(moving);
+  }
+
   /// Draws `lines` over the world from the next frame: the shuttle's
   /// predicted path. Empty draws nothing.
   pub fn set_trajectory(&mut self, lines: TrajectoryLines) {

@@ -6,6 +6,7 @@
 //! Flow: `Menu -> Create (Water -> Land) -> Game`.
 //! Worlds are saved whole (water and land together) under a name, in browser
 //! `localStorage` as one JSON map (`name -> PlanetParams`) under `world.saves`.
+//! Games played on them are saved apart ([`GameSaves`](crate::ui::GameSaves)).
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -21,7 +22,8 @@ use web_sys::{
 };
 
 use crate::ui::{
-  accordion, breadcrumb, button, card_stack, icon_button, icons, noise_group, section, toggle,
+  accordion, breadcrumb, button, card_stack, confirm, icon_button, icons, more_menu, noise_group, section, toggle,
+  Confirm, MenuItem, HINT_CARD,
   toggle_buttons, toggle_icon_button, ToggleButton,
   AppState, BuilderTab,
 };
@@ -60,20 +62,20 @@ fn growth() -> f32 {
 
 /// Reads one JSON value from browser `localStorage`, or `None` if absent or invalid.
 #[cfg(target_arch = "wasm32")]
-fn read_json<T: DeserializeOwned>(key: &str) -> Option<T> {
+pub(crate) fn read_json<T: DeserializeOwned>(key: &str) -> Option<T> {
   let storage = window().local_storage().ok()??;
   let raw = storage.get_item(key).ok()??;
   serde_json::from_str(&raw).ok()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn read_json<T: DeserializeOwned>(_key: &str) -> Option<T> {
+pub(crate) fn read_json<T: DeserializeOwned>(_key: &str) -> Option<T> {
   None
 }
 
 /// Persists one JSON value to browser `localStorage`.
 #[cfg(target_arch = "wasm32")]
-fn write_json<T: Serialize>(key: &str, value: &T) {
+pub(crate) fn write_json<T: Serialize>(key: &str, value: &T) {
   let Ok(Some(storage)) = window().local_storage() else {
     return;
   };
@@ -83,11 +85,11 @@ fn write_json<T: Serialize>(key: &str, value: &T) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn write_json<T: Serialize>(_key: &str, _value: &T) {}
+pub(crate) fn write_json<T: Serialize>(_key: &str, _value: &T) {}
 
 /// Generates a short unique world name such as `world-3f9a1c0b`.
 #[cfg(target_arch = "wasm32")]
-fn generate_id<T>(prefix: &str, existing: &BTreeMap<String, T>, _nonce: &Cell<u32>) -> String {
+pub(crate) fn generate_id<T>(prefix: &str, existing: &BTreeMap<String, T>, _nonce: &Cell<u32>) -> String {
   loop {
     let n = (js_sys::Math::random() * (u32::MAX as f64)) as u32;
     let id = format!("{prefix}-{n:08x}");
@@ -98,7 +100,7 @@ fn generate_id<T>(prefix: &str, existing: &BTreeMap<String, T>, _nonce: &Cell<u3
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn generate_id<T>(prefix: &str, existing: &BTreeMap<String, T>, nonce: &Cell<u32>) -> String {
+pub(crate) fn generate_id<T>(prefix: &str, existing: &BTreeMap<String, T>, nonce: &Cell<u32>) -> String {
   loop {
     let n = nonce.get().wrapping_add(1);
     nonce.set(n);
@@ -607,7 +609,7 @@ impl WorldGeneratorState {
       BuilderTab::Biomes => self.update(|p| *p = with_biomes_of(p.clone(), &PlanetParams::default())),
       BuilderTab::Lod => self.update_lod(|l| *l = LodParams::default()),
       BuilderTab::Atmosphere => self.update_sky(|s| *s = SkyParams::default()),
-      BuilderTab::Moon => {}
+      BuilderTab::Moon | BuilderTab::Shuttle | BuilderTab::Player => {}
     }
   }
 
@@ -635,14 +637,27 @@ impl WorldGeneratorState {
     self.launch_requested.set(true);
   }
 
-  /// Loads the saved world `name` and launches it, skipping the World Builder.
-  /// Returns `false` if no such world is saved.
-  pub fn launch_world(&self, name: &str) -> bool {
-    if !self.load_world(name) {
-      return false;
-    }
+  /// Launches a world with settings `planet` (a saved game's), skipping the
+  /// World Builder: as the saved world `name` if that still has them, else as
+  /// any saved world that does, else saved anew.
+  pub fn launch_planet(&self, planet: PlanetParams, name: &str) {
+    self.edit_planet(planet, name);
     self.request_launch();
-    true
+  }
+
+  /// Puts the settings `planet` (a saved game's world) in the builder: as the
+  /// saved world `name` if that still has them, else unsaved, so a **Save**
+  /// is needed to keep changes and no saved world changes by itself.
+  pub fn edit_planet(&self, planet: PlanetParams, name: &str) {
+    let planet = planet.for_this_planet();
+    let same = self.worlds.with(|w| w.get(name) == Some(&planet));
+    self.update(|p| *p = planet);
+    self.active_world.set(same.then(|| name.to_owned()));
+  }
+
+  /// Whether a launch is asked for and not yet taken.
+  pub fn launch_pending(&self) -> bool {
+    self.launch_requested.get()
   }
 
   /// Consumes and returns any pending launch request.
@@ -885,40 +900,36 @@ impl WorldGeneratorUI {
       let terrain_boundaries = section(
         "Plate Boundaries",
         vec![
-          noise_group("Plates", "Spherical Voronoi", vec![
-            Self::seed_field(
-              state,
-              "Plate Seed",
-              |p| p.terrain.tectonics.seed as f64,
-              |p, v| p.terrain.tectonics.seed = v.round().max(0.) as u32,
-            ),
-            Self::slider(
-              state,
-              SliderSpec {
-                label: "Plates",
-                min: 4.,
-                max: 48.,
-                step: 1.,
-                decimals: 0,
-                get: |p| p.terrain.tectonics.plate_count as f64,
-                set: |p, v| p.terrain.tectonics.plate_count = v.round().clamp(4., 48.) as usize,
-              },
-            ),
-          ]),
-          noise_group("Edge Twist", Self::SUPER_SIMPLEX_WARP, vec![
-            Self::slider(
-              state,
-              SliderSpec {
-                label: "Edge Twist",
-                min: 0.0,
-                max: 1.0,
-                step: 0.01,
-                decimals: 2,
-                get: |p| p.terrain.tectonics.edge_twist as f64,
-                set: |p, v| p.terrain.tectonics.edge_twist = v.clamp(0.0, 1.0) as f32,
-              },
-            ),
-          ]),
+          Self::seed_field(
+            state,
+            "Plate Seed",
+            |p| p.terrain.tectonics.seed as f64,
+            |p, v| p.terrain.tectonics.seed = v.round().max(0.) as u32,
+          ),
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Plate Count",
+              min: 4.,
+              max: 48.,
+              step: 1.,
+              decimals: 0,
+              get: |p| p.terrain.tectonics.plate_count as f64,
+              set: |p, v| p.terrain.tectonics.plate_count = v.round().clamp(4., 48.) as usize,
+            },
+          ),
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Edge Twist",
+              min: 0.0,
+              max: 1.0,
+              step: 0.01,
+              decimals: 2,
+              get: |p| p.terrain.tectonics.edge_twist as f64,
+              set: |p, v| p.terrain.tectonics.edge_twist = v.clamp(0.0, 1.0) as f32,
+            },
+          ),
           Self::slider(
             state,
             SliderSpec {
@@ -1324,7 +1335,7 @@ impl WorldGeneratorUI {
             div class="min-h-0 flex-1" {}
             // Saved presets (and the save-name form) share one scrollable card.
             div
-              class="panel-scroll pointer-events-auto max-h-[240px] shrink-0 flex-col divide-y divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]"
+              class="panel-scroll pointer-events-auto max-h-[240px] shrink-0 flex-col divide-y-2 divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]"
               class:flex={ move || card_show_state.has_worlds() || card_show_state.save_draft().is_some() }
               class:hidden={ move || !card_hide_state.has_worlds() && card_hide_state.save_draft().is_none() }
             {
@@ -1400,11 +1411,11 @@ impl WorldGeneratorUI {
 
     html! {
       div class="fixed left-1/2 top-[72px] z-20 flex max-w-[calc(100vw-600px)] -translate-x-1/2 flex-wrap items-center justify-center gap-x-4 gap-y-1.5 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/55 px-3.5 py-2 backdrop-blur-[10px]" {
-        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#5f8a52]", "Green", "Continental crust") }
-        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#3a6290]", "Blue", "Oceanic crust") }
-        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#f4f4f5]", "White", "Convergent (mountains / subduction)") }
-        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#14b8a6]", "Teal", "Divergent (rifts / ridges)") }
-        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border border-white/40 bg-[#ef4444]", "Red", "Transform (shear fault)") }
+        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border-2 border-white/40 bg-[#5f8a52]", "Green", "Continental crust") }
+        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border-2 border-white/40 bg-[#3a6290]", "Blue", "Oceanic crust") }
+        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border-2 border-white/40 bg-[#f4f4f5]", "White", "Convergent (mountains / subduction)") }
+        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border-2 border-white/40 bg-[#14b8a6]", "Teal", "Divergent (rifts / ridges)") }
+        { swatch("inline-block h-3 w-3 shrink-0 rounded-full border-2 border-white/40 bg-[#ef4444]", "Red", "Transform (shear fault)") }
       }
     }
   }
@@ -1506,7 +1517,7 @@ impl WorldGeneratorUI {
           class:hidden={ move || !hide.0.show_grass_lod() || hide.1.generating() != building }
         {
           span class="text-xs font-semibold text-white" { "Grass layers" }
-          div class="h-2.5 rounded-full border border-white/30" style={ bar } {}
+          div class="h-2.5 rounded-full border-2 border-white/30" style={ bar } {}
           div class="flex" { { names } }
           span class="text-[10px] leading-snug text-white/70" {
             "By distance from the eye. Each layer is scattered on tiles twice as wide as the last, a quarter as thick; fewer are drawn the further off, wider to cover the ground."
@@ -1541,9 +1552,9 @@ impl WorldGeneratorUI {
       .collect();
     let bar = format!("background: linear-gradient(to right, {gradient})");
     html! {
-      div class="fixed left-1/2 top-[72px] z-20 flex w-[420px] -translate-x-1/2 flex-col gap-1.5 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/55 px-4 pb-5 pt-2 backdrop-blur-[10px]" {
+      div class={ format!("{HINT_CARD} flex w-[420px] flex-col gap-1.5 px-4 pb-5 pt-2") } {
         span class="text-xs font-semibold text-white" { { title } }
-        div class="h-2.5 rounded-full border border-white/30" style={ bar } {}
+        div class="h-2.5 rounded-full border-2 border-white/30" style={ bar } {}
         div class="relative mx-0" {
           { ticks }
         }
@@ -1566,7 +1577,7 @@ impl WorldGeneratorUI {
         placeholder="World name"
         aria-label="World name"
         spellcheck="false"
-        class="min-w-0 flex-1 rounded-[var(--radius-ui)] border border-white/15 bg-black/30 px-2 py-1 text-sm text-white focus:border-white/30 focus:outline-none"
+        class="min-w-0 flex-1 rounded-[var(--radius-ui)] border-2 border-white/15 bg-black/30 px-2 py-1 text-sm text-white focus:border-white/30 focus:outline-none"
       {}
     };
     let Ok(input) = input_el.clone().dyn_into::<HtmlInputElement>() else {
@@ -1609,9 +1620,9 @@ impl WorldGeneratorUI {
     }
   }
 
-  /// Renders one saved world row in the saves card: `<name>` with **Load** and
-  /// **Delete** icon buttons (labelled by hover popups). The current world is
-  /// highlighted.
+  /// Renders one saved world row in the saves card: `<name>` with a **Load**
+  /// icon button and a **⋮** menu with **Delete**, which asks first. The current
+  /// world is highlighted.
   fn save_row(name: &str, state: &Rc<WorldGeneratorState>) -> Element {
     let load_state = state.clone();
     let load_name = name.to_owned();
@@ -1633,7 +1644,23 @@ impl WorldGeneratorUI {
           { label }
         }
         { icon_button(icons::LOAD, "Load", move |_| { load_state.load_world(&load_name); }) }
-        { icon_button(icons::DELETE, "Delete", move |_| { del_state.delete_world(&del_name); }) }
+        { more_menu("More", vec![MenuItem {
+          label: "Delete",
+          danger: true,
+          action: Box::new(move || {
+            let (state, name) = (del_state.clone(), del_name.clone());
+            confirm(Confirm {
+              title: "Delete world".to_owned(),
+              subject: name.clone(),
+              message: "The saved world is gone for good. Games played on it keep their own copy.".to_owned(),
+              confirm: "Delete",
+              danger: true,
+              on_confirm: Box::new(move || {
+                state.delete_world(&name);
+              }),
+            });
+          }),
+        }]) }
       }
     }
   }
@@ -2177,7 +2204,7 @@ impl WorldGeneratorUI {
         min={ spec.min }
         max={ spec.max }
         step={ spec.step }
-        class="w-24 rounded-[var(--radius-ui)] border border-white/15 bg-black/30 px-2 py-1 text-sm text-white focus:border-white/30 focus:outline-none"
+        class="w-24 rounded-[var(--radius-ui)] border-2 border-white/15 bg-black/30 px-2 py-1 text-sm text-white focus:border-white/30 focus:outline-none"
         @input={ move |e: Event| {
           let Some(target) = e.target() else { return };
           let Ok(input) = target.dyn_into::<HtmlInputElement>() else { return };
@@ -2610,12 +2637,32 @@ mod tests {
     assert!(fresh.starts_with("world-"));
     assert_eq!(state.worlds()["Earth"].water.alpha, defaults.water.alpha, "Earth untouched");
 
-    // The menu launches a world by name.
+    // A saved game launches its own copy of a world: as that world while it's
+    // unchanged, else as a world with the same settings.
+    let earth = state.worlds()["Earth"].clone();
     state.reset(BuilderTab::Planet);
-    assert!(state.launch_world("Earth"));
+    state.launch_planet(earth.clone(), "Earth");
     assert!(state.take_launch_request());
     assert_eq!(state.params().water.roughness, 0.25);
-    assert!(!state.launch_world("Mars"));
+    assert_eq!(state.last_world().as_deref(), Some("Earth"));
+    let earth_again = earth.clone();
+    state.launch_planet(earth, "Mars");
+    assert_eq!(state.last_world().as_deref(), Some("Earth"), "the world with its settings");
+    assert_eq!(state.world_names().len(), 2, "nothing saved anew");
+
+    // Editing a saved game's world opens it, without launching: as that
+    // world while unchanged, else unsaved.
+    assert!(state.take_launch_request());
+    state.reset(BuilderTab::Planet);
+    state.edit_planet(earth_again.clone(), "Earth");
+    assert!(!state.take_launch_request(), "no launch");
+    assert_eq!(state.params().water.roughness, 0.25);
+    assert_eq!(state.active_world().as_deref(), Some("Earth"));
+    let mut changed = earth_again;
+    changed.water.alpha = 0.3;
+    state.edit_planet(changed, "Earth");
+    assert_eq!(state.active_world(), None, "not Earth any more: unsaved");
+    assert_eq!(state.world_names().len(), 2, "nothing saved by itself");
 
     // Deleting forgets it as current and last launched.
     assert!(state.delete_world("Earth"));
@@ -2662,6 +2709,8 @@ mod tests {
       (BuilderTab::Lod, all.clone()),
       (BuilderTab::Atmosphere, all.clone()),
       (BuilderTab::Moon, all.clone()),
+      (BuilderTab::Shuttle, all.clone()),
+      (BuilderTab::Player, all.clone()),
     ] {
       state.update(|p| *p = all.clone());
       state.update_lod(|l| l.detail += 1.);

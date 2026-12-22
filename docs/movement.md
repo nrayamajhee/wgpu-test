@@ -38,8 +38,8 @@ about 0.3 s. A fall in air tops out at about 60 m/s.
 air:
 
 - **Air** is the air you see (see [Atmosphere](atmosphere.md)). It thins by a
-  factor of *e* every eighth of its height, and ends at the top: 1 km and
-  8 km by default. Above that is space.
+  factor of *e* every eighth of its height, and ends at the top: 500 m and
+  4 km by default. Above that is space.
 - **Water** below sea level is 25× as dense as air, so swimming and sinking
   are slow and a shuttle that ditches stops quickly.
 
@@ -56,7 +56,7 @@ spawn point, and the player is on foot beside it, facing it. Press `F` within
 Nothing stops a body in space, so a shuttle going fast enough sideways never
 lands: a circular orbit at distance *r* from the centre needs √(g·R²/r), about
 1.2 km/s just above the air, or about six and a half minutes per orbit. How the
-shuttle flies (engines, fuel, wings, wheels, stability assist), its controls,
+shuttle flies (engines, fuel, wings, wheels, attitude hold), its controls,
 the predicted path and the instrument panel are in [Flight](flight.md).
 
 ## Controls on foot

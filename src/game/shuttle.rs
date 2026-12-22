@@ -31,7 +31,7 @@ impl Shuttle {
   /// The model, nose along −Z (forward). Credited in `gltf/README.md`.
   const MODEL: &'static str = "gltf/Space Shuttle Discovery.glb";
   /// Length (m) from nose to tail, as the real one; the model is scaled to it.
-  const LENGTH: f64 = 37.2;
+  pub const LENGTH: f64 = 37.2;
 
   /// Returns a [`Shuttle::NODE`] group with a dynamic rigid body and collider,
   /// spawned next to the player, with `"shuttle_visuals"` and one `shuttle_{i}`

@@ -155,6 +155,9 @@ pub struct Shadows {
   cascade_bind_groups: Vec<GpuBindGroup>,
   /// Camera depth range covered, set by [`Shadows::set_range`].
   range: (f32, f32),
+  /// Bodies moving this frame (world centre, radius), set by
+  /// [`Shadows::set_moving`]: the far cascades they're in can't be kept.
+  moving: Vec<(Vector3<f64>, f32)>,
   /// Which maps to re-render each frame.
   cache: CascadeCache,
 }
@@ -173,9 +176,17 @@ impl CascadeCache {
   /// This frame's cascades from freshly `fitted` ones, and which maps to
   /// re-render. The near cascades always update; the far two take turns,
   /// keeping last frame's map otherwise (it still covers its slice unless the
-  /// view moved far, which forces an update).
+  /// view moved far, which forces an update). A kept map holds its casters
+  /// where they were, so a far cascade that a `moving` body (world centre and
+  /// radius) overlaps updates too: else a fast shuttle low over the ground is
+  /// shaded every other frame by its own shadow from a frame before.
   /// `fitted` are relative to the eye at `origin`; kept ones are moved there.
-  fn advance(&mut self, fitted: [Cascade; CASCADES], origin: Vector3<f64>) -> ([Cascade; CASCADES], [bool; CASCADES]) {
+  fn advance(
+    &mut self,
+    fitted: [Cascade; CASCADES],
+    origin: Vector3<f64>,
+    moving: &[(Vector3<f64>, f32)],
+  ) -> ([Cascade; CASCADES], [bool; CASCADES]) {
     self.frame += 1;
     let mut cascades = fitted;
     let mut fresh = [true; CASCADES];
@@ -190,7 +201,10 @@ impl CascadeCache {
         let (old, new) = (&old, &fitted[i]);
         let turn = (self.frame as usize + i) % 2 == 0;
         let drifted = (new.center - old.center).norm() > old.size * 0.05 || (new.size - old.size).abs() > old.size * 0.01;
-        if !turn && !drifted {
+        let stirred = moving
+          .iter()
+          .any(|(at, radius)| overlaps(new, Point3::from((at - origin).cast::<f32>()), *radius));
+        if !turn && !drifted && !stirred {
           // Old map, new split: the old map still covers this slice.
           cascades[i] = Cascade { split: new.split, ..*old };
           fresh[i] = false;
@@ -291,13 +305,20 @@ impl Shadows {
       cascade_buffer,
       cascade_bind_groups,
       range: (0.1, 1500.),
+      moving: Vec::new(),
       cache: CascadeCache::default(),
     }
   }
 
   /// This frame's cascades and which maps to re-render; see [`CascadeCache::advance`].
   pub fn advance(&mut self, fitted: [Cascade; CASCADES], origin: Vector3<f64>) -> ([Cascade; CASCADES], [bool; CASCADES]) {
-    self.cache.advance(fitted, origin)
+    self.cache.advance(fitted, origin, &self.moving)
+  }
+
+  /// The bodies moving this frame, each a world centre and a radius that
+  /// holds it (see [`CascadeCache::advance`]).
+  pub fn set_moving(&mut self, moving: Vec<(Vector3<f64>, f32)>) {
+    self.moving = moving;
   }
 
   /// The pipeline whose group 1 a casting mesh's shadow bind group is made for.
@@ -468,7 +489,7 @@ mod tests {
   #[test]
   fn far_cascades_alternate_unless_the_view_moves_far() {
     let (mut cache, sun) = (CascadeCache::default(), Vector3::new(0.4, -1., 0.2));
-    let mut advance = |fitted| cache.advance(fitted, Vector3::zeros());
+    let mut advance = |fitted| cache.advance(fitted, Vector3::zeros(), &[]);
     let mut cam = camera();
     let (_, first) = advance(fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros()));
     assert_eq!(first, [true; CASCADES], "everything renders the first time");
@@ -488,6 +509,24 @@ mod tests {
     cam.forward = Vector3::new(-0.8, -0.2, 0.5).normalize();
     let (_, fresh) = advance(fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros()));
     assert_eq!(fresh, [true; CASCADES]);
+  }
+
+  #[test]
+  fn a_moving_body_keeps_its_far_cascade_fresh() {
+    let (mut cache, sun) = (CascadeCache::default(), Vector3::new(0.4, -1., 0.2));
+    let cam = camera();
+    let fitted = || fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros());
+    cache.advance(fitted(), Vector3::zeros(), &[]);
+    // A shuttle-sized body in cascade 2's slice, moving.
+    let c2 = fitted()[2];
+    let at = (cam.eye + cam.forward * (c2.split.0 + c2.split.1) / 2.).coords.cast::<f64>();
+    for _ in 0..6 {
+      let (_, fresh) = cache.advance(fitted(), Vector3::zeros(), &[(at, 20.)]);
+      assert!(fresh[2], "cascade 2 re-renders every frame while it moves in it");
+    }
+    // Still: it takes turns again.
+    let updates: u32 = (0..6).map(|_| cache.advance(fitted(), Vector3::zeros(), &[]).1[2] as u32).sum();
+    assert_eq!(updates, 3);
   }
 
   #[test]

@@ -37,7 +37,7 @@ stateDiagram-v2
     Playing: Playing (quadtree planet + physics)
     [*] --> Builder
     Builder --> Playing: Launch (async, with loading screen)
-    Playing --> Builder: Create from the pause menu
+    Playing --> Builder: Main Menu, or Load, from the pause menu
 ```
 
 - **Builder:** the same land and water quadtrees as the game, tuned for an
@@ -53,8 +53,10 @@ hovers straight below the camera. The camera flies from orbit down to the
 shuttle, the player orbits the planet, with the shuttle following below, to
 pick the spawn point, and confirming switches the planet to gameplay tuning (colliders, gameplay split
 rule), sets the shuttle down on that spot with the player on foot beside it,
-and starts the simulation. Choosing **Create** while paused tears the game down and rebuilds
-the preview from the same settings, so you can edit the world and relaunch it.
+and starts the simulation. Choosing **Main Menu** while paused tears the game down and rebuilds
+the preview from the same settings behind the main menu, where **Create** edits
+and relaunches it. **Load** while paused does the same, then launches the saved
+game's world and puts the game back (skipping the spawn choice).
 
 ## The frame loop
 

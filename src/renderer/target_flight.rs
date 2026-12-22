@@ -8,15 +8,21 @@ use super::Viewport;
 
 /// A camera flight from orbiting one body to orbiting another, both ways.
 ///
-/// The camera first turns to the body it's going to, once, and then looks at it
-/// all the way. Meanwhile the eye swings around the first body until it's
-/// between the two, crosses over, and swings around the second into place. It
-/// never comes closer to either than it is at that end, so it can't pass through
+/// The camera first turns to the body it's going to, once, and then looks at
+/// its centre all the way, tipping into the view at the end only close to it
+/// (a view level behind a shuttle, say). Turning away from a view that looks
+/// out over the ground, the horizon stays level. Meanwhile the eye swings
+/// around the first body until it's between the two, crosses over, and swings
+/// around the second, easing off to come straight in to the view. It never
+/// comes closer to either than it is at that end, so it can't pass through
 /// one, wherever they are. It speeds up as it gets away and slows down as it
 /// gets near. All turns are quaternion rotations, eased in and out.
 pub struct TargetFlight {
   from: Viewport,
   to: Viewport,
+  /// The bodies it flies between, and keeps its distance from: by default
+  /// what `from` and `to` look at.
+  bodies: (Point3<f64>, Point3<f64>),
   /// Time the eye takes to cross, and the camera to turn (s).
   seconds: (f64, f64),
   /// Where the eye is: 0 at `from`, 1 at `to`.
@@ -30,20 +36,36 @@ pub struct TargetFlight {
 impl TargetFlight {
   /// Time to cross straight from one body to the other (s), and what swinging
   /// half around one adds.
-  const CROSS: (f64, f64) = (3.7, 1.6);
+  const CROSS: (f64, f64) = (3.7, 1.8);
   /// Shortest time to turn to the other body (s), and what half a turn adds.
   const TURN: (f64, f64) = (0.9, 1.7);
+  /// The part of each half's time the eye swings round its body in, from
+  /// halfway: the rest it goes straight out from (in to) the view.
+  const SWINGING: f64 = 0.85;
+  /// How many times its distance from what it looks at the eye is from a view
+  /// when it starts tipping from the body's centre into it.
+  const TIP: f64 = 1000.;
 
   /// Flight between the bodies `from` and `to` look at, starting at `from`.
+  #[cfg(test)]
   pub fn new(from: Viewport, to: Viewport) -> Self {
-    let across = to.target_position() - from.target_position();
-    let swings = (from.eye_position() - from.target_position()).angle(&across)
-      + (to.eye_position() - to.target_position()).angle(&-across);
+    let bodies = (from.target_position(), to.target_position());
+    Self::between(from, bodies.0, to, bodies.1)
+  }
+
+  /// Flight from `from`, by the body at `a`, to `to`, by the body at `b`,
+  /// whatever the views look at: say, from beside a shuttle on a planet,
+  /// keeping clear of the planet (`a` its centre), to the moon. It starts and
+  /// ends with the views as they are, and keeps its distance from the bodies.
+  pub fn between(from: Viewport, a: Point3<f64>, to: Viewport, b: Point3<f64>) -> Self {
+    let across = b - a;
+    let swings = (from.eye_position() - a).angle(&across) + (to.eye_position() - b).angle(&-across);
     let cross = Self::CROSS.0 + Self::CROSS.1 * swings / PI;
-    Self { from, to, seconds: (cross, 0.), progress: 0., facing: 0., way: 1. }.plan_turn()
+    Self { from, to, bodies: (a, b), seconds: (cross, 0.), progress: 0., facing: 0., way: 1. }.plan_turn()
   }
 
   /// The same flight, but starting at `to`, for going back.
+  #[cfg(test)]
   pub fn at_end(mut self) -> Self {
     (self.progress, self.facing) = (1., 1.);
     self.plan_turn()
@@ -51,7 +73,7 @@ impl TargetFlight {
 
   /// Picks the shorter way round to turn from here, and the time for it.
   fn plan_turn(mut self) -> Self {
-    let (_, [first, second]) = self.views(self.progress);
+    let (_, [first, second], _) = self.views(self.progress);
     let turn = first.inverse() * second;
     self.way = if turn.w < 0. { -1. } else { 1. };
     self.seconds.1 = Self::TURN.0 + Self::TURN.1 * turn.angle() / PI;
@@ -88,44 +110,102 @@ impl TargetFlight {
 
   /// Eye and orientation (looking along +Z, up along +Y) now.
   fn pose(&self) -> (Point3<f64>, UnitQuaternion<f64>) {
-    let (eye, [first, second]) = self.views(self.progress);
+    let (eye, [first, second], level) = self.views(self.progress);
     // Keeps turning the same way where the two views are opposite, instead of
     // jumping to the other way round when that becomes shorter.
     let turn = (first.inverse() * second).into_inner() * self.way;
     let angle = 2. * turn.imag().norm().atan2(turn.w);
     let turn = Unit::try_new(turn.imag(), 1e-9)
       .map_or(UnitQuaternion::identity(), |axis| UnitQuaternion::from_axis_angle(&axis, angle * smooth(self.facing)));
-    (eye, first * turn)
+    // The ground's up where it starts, straight away from the body, if it
+    // starts looking out over it (behind a shuttle, say), not down at it.
+    let ground = (self.from.eye_position() - self.bodies.0).normalize();
+    let over = smooth((self.from.forward().cross(&ground).norm() - 0.3) / 0.4);
+    (eye, Self::level(first * turn, ground, level * over))
   }
 
-  /// Eye at `progress`, and the orientations that look at each body from there.
-  fn views(&self, progress: f64) -> (Point3<f64>, [UnitQuaternion<f64>; 2]) {
-    let (a, b) = (self.from.target_position(), self.to.target_position());
+  /// Eye at `progress`, the orientations that look at each body from there,
+  /// and how level with the start's horizon the camera's kept.
+  ///
+  /// Away from the ends both look at the bodies' centres. A view that looks
+  /// elsewhere (say, level behind a shuttle) is tipped to the body's centre as
+  /// it leaves, and back as it comes in, close to it ([`Self::TIP`]). The turn
+  /// to the far body keeps the horizon of where it starts level, and its
+  /// up comes round to the far view's only on the way. The eye swings round
+  /// each body away from it, easing off to go straight out from and in to
+  /// the views.
+  fn views(&self, progress: f64) -> (Point3<f64>, [UnitQuaternion<f64>; 2], f64) {
+    let (a, b) = self.bodies;
     let (rel_a, rel_b) = (self.from.eye_position() - a, self.to.eye_position() - b);
     let (near_a, near_b) = (rel_a.norm(), rel_b.norm());
     let half = (b - a).norm() / 2.;
     let across = (b - a) / (2. * half);
     let swing_a = Self::swing(rel_a / near_a, across, self.from.up());
     let swing_b = Self::swing(-across, rel_b / near_b, self.to.up());
+    let (from_at, from_tip) = Self::at_body(&self.from, a);
+    let (to_at, to_tip) = Self::at_body(&self.to, b);
     // Looking at each body from halfway.
-    let (back, ahead) = (swing_a * Self::orientation(&self.from), swing_b.inverse() * Self::orientation(&self.to));
+    let (back, ahead) = (swing_a * from_at, swing_b.inverse() * to_at);
 
     // Distance grows evenly on a log scale up to halfway, then shrinks.
     let (grow, shrink) = ((half / near_a).ln().max(1e-3), (half / near_b).ln().max(1e-3));
     let along = smooth(progress) * (grow + shrink);
-    // Swinging starts and ends gently halfway. Near the bodies, `smooth` sees to it.
-    let swung = |x: f64| x * x * (2. - x);
-    if along < grow {
-      let orbit = swing_a.powf(1. - swung(1. - along / grow));
+    // Swings around a body happen away from it, spread evenly over the time
+    // between leaving (arriving) and halfway, so a long one doesn't whip
+    // round where the eye moves fastest.
+    let halfway = unsmooth(grow / (grow + shrink));
+    let swung = |x: f64| {
+      let x = (x / Self::SWINGING).clamp(0., 1.);
+      x * x * (3. - 2. * x)
+    };
+    let (eye, first, second) = if along < grow {
+      let orbit = swing_a.powf(1. - swung(1. - progress / halfway));
       let eye = a + orbit * rel_a * along.exp();
       let aim = Self::swing(across, (b - eye).normalize(), self.from.up());
-      (eye, [orbit * swing_a.inverse() * back, aim * ahead])
+      (eye, orbit * swing_a.inverse() * back, aim * ahead)
     } else {
-      let orbit = swing_b.powf(swung((along - grow) / shrink));
+      let orbit = swing_b.powf(swung((progress - halfway) / (1. - halfway)));
       let eye = b - orbit * across * near_b * (grow + shrink - along).exp();
       let aim = Self::swing(-across, (a - eye).normalize(), self.to.up());
-      (eye, [aim * back, orbit * ahead])
+      (eye, aim * back, orbit * ahead)
+    };
+    let first = first * from_tip.powf(self.tipped(&self.from, eye));
+    let second = second * to_tip.powf(self.tipped(&self.to, eye));
+    // Level with the horizon where it starts, until well away.
+    (eye, [first, second], smooth(1. - along / grow))
+  }
+
+  /// How far from looking at its body's centre to looking as `view` does the
+  /// camera at `eye` is tipped: 1 at the view, 0 from [`Self::TIP`] times its
+  /// distance from what it looks at.
+  fn tipped(&self, view: &Viewport, eye: Point3<f64>) -> f64 {
+    let close = (view.target_position() - view.eye_position()).norm().max(1.);
+    let off = (eye - view.eye_position()).norm().max(close);
+    smooth(1. - (off / close).ln() / Self::TIP.ln())
+  }
+
+  /// `view`'s orientation tipped (no roll) to look at the body at `body`,
+  /// and the local turn from that back to the view's own.
+  fn at_body(view: &Viewport, body: Point3<f64>) -> (UnitQuaternion<f64>, UnitQuaternion<f64>) {
+    let own = Self::orientation(view);
+    let tip = Self::swing(own * Vector3::z(), (body - view.eye_position()).normalize(), own * Vector3::y());
+    let at = tip * own;
+    (at, at.inverse() * own)
+  }
+
+  /// `q` rolled about where it looks, by `amount` of the way, to put `up` at
+  /// the top of the screen. Looking nearly along `up`, there's no top to put
+  /// it at, so it rolls less and less.
+  fn level(q: UnitQuaternion<f64>, up: Vector3<f64>, amount: f64) -> UnitQuaternion<f64> {
+    let (forward, top) = (q * Vector3::z(), q * Vector3::y());
+    let want = up - forward * forward.dot(&up);
+    // Less the nearer it looks along `up`, where the top swings fast.
+    let amount = amount * smooth((want.norm() - 0.1) / 0.6);
+    if amount <= 0. {
+      return q;
     }
+    let angle = top.cross(&want).dot(&forward).atan2(top.dot(&want));
+    UnitQuaternion::from_axis_angle(&Unit::new_normalize(forward), angle * amount) * q
   }
 
   /// The turn that takes direction `from` to `to`; around `up` if they're opposite.
@@ -145,6 +225,16 @@ fn smooth(x: f64) -> f64 {
   x * x * x * (x * (x * 6. - 15.) + 10.)
 }
 
+/// The `x` that [`smooth`] eases to `y`.
+fn unsmooth(y: f64) -> f64 {
+  let (mut low, mut high) = (0., 1.);
+  for _ in 0..40 {
+    let mid = (low + high) / 2.;
+    if smooth(mid) < y { low = mid } else { high = mid }
+  }
+  (low + high) / 2.
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -156,6 +246,45 @@ mod tests {
     let mut view = Viewport::for_tests();
     view.set_look_at(target + direction.normalize() * distance, target, Vector3::new(0.1, 1., 0.2));
     view
+  }
+
+  #[test]
+  fn between_bodies_it_keeps_clear_of_them_whatever_the_views_look_at() {
+    // From beside a shuttle 400 m up on planet A, the moon B below its
+    // horizon, and back.
+    let up = Vector3::new(0.3, 1., -0.2).normalize();
+    let shuttle = A + up * 6400.4;
+    let side = up.cross(&Vector3::x()).normalize();
+    let mut beside = Viewport::for_tests();
+    beside.set_look_at(shuttle + (side * 0.97 + up * 0.26) * 35., shuttle, up);
+    let moon = view(B, Vector3::new(-0.4, 0.2, 1.), 4_400.);
+    for there in [true, false] {
+      let (from, a, to, b) = if there { (&beside, A, &moon, B) } else { (&moon, B, &beside, A) };
+      let mut flight = TargetFlight::between(from.clone(), a, to.clone(), b);
+      let (near_a, near_b) = ((from.eye_position() - a).norm(), (to.eye_position() - b).norm());
+      assert!((flight.pose().0 - from.eye_position()).norm() < 1e-6, "starts in place");
+      let mut seconds = 0.;
+      while seconds == 0. || flight.arrived().is_none() {
+        flight.advance(1. / 60., true);
+        seconds += 1. / 60.;
+        let (eye, rotation) = flight.pose();
+        assert!((eye - a).norm() > near_a - 0.01 && (eye - b).norm() > near_b - 0.01, "too close at {seconds}");
+        // Once turned, it looks at where it's going, not past it, until close.
+        let close = (to.target_position() - to.eye_position()).norm();
+        if flight.facing >= 1. && (eye - to.eye_position()).norm() > TargetFlight::TIP * close {
+          let off = (rotation * Vector3::z()).angle(&(b - eye)).to_degrees();
+          assert!(off < 1., "looks {off}° off the body at {seconds}");
+        }
+        // Turning away from beside the shuttle, the horizon stays level.
+        if there && flight.progress < 0.05 {
+          let tilt = (rotation * Vector3::x()).dot(&up).asin().to_degrees().abs();
+          assert!(tilt < 2., "rolls {tilt}° at {seconds}");
+        }
+        assert!(seconds < 15., "never lands");
+      }
+      assert!((flight.pose().0 - to.eye_position()).norm() < 1e-6, "ends in place");
+      assert!((flight.pose().1 * Vector3::z()).angle(&to.forward()) < 1e-3, "looking as the view does");
+    }
   }
 
   #[test]

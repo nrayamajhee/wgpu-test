@@ -1,6 +1,6 @@
 # Clouds
 
-The clouds are ray-marched through a layer of air 600 to 1,800 m up, lit by the
+The clouds are ray-marched through a layer of air 300 m to 1 km up, lit by the
 [atmosphere's](atmosphere.md) tables, and blown along by the wind. They cast
 shadows that move over the ground and the sea.
 
@@ -116,11 +116,23 @@ them all.
 
 ## How high
 
-The heights are set for how the sky looks from the ground, where the player
-spends their time. From 1.8 m up the horizon is only about 480 m away (1.6 km
-from 20 m up); on Earth it's 4.8 km, and the cloud base is about 0.3 of that.
-So the clouds start at 600 m, above the tallest peaks (about 300 m). From orbit the layer looks thin. The
-air goes on to 8 km.
+The heights are set by how much air is left, as on Earth, but kept off the
+ground. The air thins by *e* every 500 m, so the base, at 300 m, has 55% of
+sea-level air, as Earth's air has at about 5 km, where its mid-level clouds
+sit. The tops, at 1 km, have 13.5%, as Earth's at about 17 km, the tops of
+its biggest storms. The base is at the height of the tallest peaks (about
+300 m), which rise into the clouds as real high mountains do. Below them is
+room to fly under the clouds; above them the air is nearly gone. The air
+goes on to 4 km.
+
+True to the planet's 1:100 the clouds would start 10 m up and end 30 m up
+(storms 150 m): fog around the player, not clouds. From the ground the base
+is about 0.6 of the way to the horizon (480 m away from 1.8 m up), against
+about 0.2 on Earth.
+
+How dense a cloud is doesn't depend on the air: as on Earth, it's the water
+in it. Clouds are thinner in cold places, which hold little water, and
+toward their own tops.
 
 Everything about them is ten times the size it was when the planet was 1:1000,
 and they stop a tenth as much light per metre, so they look as they did, only
@@ -143,8 +155,8 @@ are always clouds: no switch turns them off.
 | Cover | 1 × usual | How cloudy, relative to what the climate makes usual. Below 1 it scales the usual cover. Above 1 it moves the cover toward 85 % of the sky, wet places most, so there are always gaps and deserts stay clearer. It acts unevenly: a noise that stands still (2.5 × the weather's size) makes it count for more in some places and less in others, so changing it grows or clears patches rather than whole belts. At 1 it follows the climate everywhere. |
 | Density | 1 × real clouds | How much light a metre of cloud stops. At 1, a tenth of what a real one does: they're ten times as big, so a whole cloud stops as much. |
 | Weather Size | 14 km | Width of the weather's largest features, so of the biggest clouds. The climate says how often a place is cloudy; this says how big each cloud is. Larger, they follow the climate's map more closely. |
-| Height | 600 m | Bottom of the layer. |
-| Thickness | 1.2 km | From the bottom to the tops of the tallest clouds. The top stays below the top of the air. |
+| Height | 300 m | Bottom of the layer. |
+| Thickness | 700 m | From the bottom to the tops of the tallest clouds. The top stays below the top of the air. |
 | Wind Speed | 8 m/s | How fast the weather moves. It stops when the game is paused. |
 | Swirl | 1 × Earth | How much the weather curls into eddies and polar vortices. At 0 there are none, and the cloudy belts' edges follow the climate's map. |
 

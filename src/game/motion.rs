@@ -71,10 +71,10 @@ pub struct Environment {
 }
 
 impl Default for Environment {
-  /// The default sky's air: up to 8 km, thinning by `e` every kilometre (see
+  /// The default sky's air: up to 4 km, thinning by `e` every 500 m (see
   /// `SkyParams` and [`Environment::with_air`]).
   fn default() -> Self {
-    Self::with_air(8_000.0, 1_000.0)
+    Self::with_air(4_000.0, 500.0)
   }
 }
 

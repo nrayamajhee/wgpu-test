@@ -32,15 +32,16 @@ mod utils;
 mod world;
 
 use game::motion::{Environment, Gravity};
-use game::{FlightWatch, Player, Shuttle};
+use game::save::GameSave;
+use game::{Chase, FlightWatch, Player, Shuttle};
 use input::{EventQueue, InputState};
 use lights::Light;
-use nalgebra::{Point3, UnitQuaternion, Vector3};
+use nalgebra::{Isometry3, Point3, UnitQuaternion, Vector3};
 use renderer::{Atmosphere, Renderer, TargetFlight, Viewport, ViewportFlight};
-use scene::Scene;
+use scene::{Group, Scene};
 use ui::{
   yield_frame, AppMode, AppState, BuilderTab, FpsCounter, FrameSample, LoadingScreen, LoadingState, MainMenu,
-  FlightPanel, PerfOverlay, SpawnPrompt, WorldGeneratorState, WorldGeneratorUI,
+  ConfirmDialog, FlightPanel, GameSaves, PerfOverlay, SpawnPrompt, WorldGeneratorState, WorldGeneratorUI,
 };
 use world::{take_upload_stats, GroundView, LodParams, Moon, Planet, PlanetPreview, SkyParams, Underfoot};
 
@@ -59,8 +60,9 @@ enum WorldPhase {
   Builder {
     preview: Option<PlanetPreview>,
     launching: bool,
-    /// The look at the moon, until the camera is back at the planet.
-    moon_visit: Option<MoonVisit>,
+    /// The look at the moon, the shuttle or the player, until the camera is
+    /// back at the planet.
+    visit: Option<Visit>,
   },
   /// Full gameplay simulation with quadtree [`Planet`], shuttle, and player.
   Playing {
@@ -206,9 +208,11 @@ async fn async_main() -> Result<(), JsValue> {
   let perf = PerfOverlay::new(&ctx);
   let (top_bar, world_gen_ui) =
     WorldGeneratorUI::new(&ctx, &app_state, &world_gen, fps_counter.element().clone());
-  let main_menu = MainMenu::new(&ctx, &app_state, &world_gen);
+  let games = Rc::new(GameSaves::new(&ctx));
+  let main_menu = MainMenu::new(&ctx, &app_state, &world_gen, &games, &loading);
+  let dialog = ConfirmDialog::new(&ctx);
   let spawn_prompt = SpawnPrompt::new(&ctx, &app_state);
-  let flight_panel = FlightPanel::new(&ctx);
+  let flight_panel = FlightPanel::new(&ctx, &app_state);
   // The opening shot: from behind the planet, round to the builder's view,
   // with the menu fading in toward the end.
   let fading = [&top_bar, &main_menu];
@@ -220,6 +224,7 @@ async fn async_main() -> Result<(), JsValue> {
   body().append_child(&main_menu)?;
   body().append_child(&spawn_prompt)?;
   body().append_child(flight_panel.element())?;
+  body().append_child(dialog.element())?;
   // Two frames, so the browser has drawn it see-through before it fades.
   yield_frame().await;
   yield_frame().await;
@@ -250,7 +255,7 @@ async fn async_main() -> Result<(), JsValue> {
     phase: WorldPhase::Builder {
       preview: Some(preview),
       launching: false,
-      moon_visit: None,
+      visit: None,
     },
   }));
 
@@ -264,6 +269,7 @@ async fn async_main() -> Result<(), JsValue> {
     fps_counter,
     perf,
     flight_panel,
+    games,
   );
   Ok(())
 }
@@ -328,30 +334,52 @@ fn configure_builder_camera(viewport: &mut Viewport) {
   viewport.lock_axis(Some(POLES.to_radians()));
   // Raise the limit first: gameplay leaves `max_distance` at `RADIUS`, below the builder minimum.
   viewport.set_max_distance(BUILDER_MAX_DISTANCE);
-  // As close as the spawn view's; the run loop sets it from the Strength
-  // (`spawn::closest_view`).
-  viewport.set_min_distance(Planet::RADIUS as f64 + spawn::CLOSEST_VIEW);
+  // As close as the spawn view's height; the run loop sets it from the
+  // Strength (`spawn::builder_closest`).
+  viewport.set_min_distance(Planet::RADIUS as f64 + spawn::VIEW_HEIGHT);
   viewport.set_distance((Planet::RADIUS as f64) * 2.55);
   viewport.set_surface(Planet::RADIUS as f64);
 }
 
-/// The World Builder's look at the moon: the camera flies there, orbits it, and
-/// flies back to the view of the planet it left.
-struct MoonVisit {
+/// A look away from the planet in the World Builder, at the moon, the shuttle
+/// or the player ([`Showcase`]), and the camera's flights between them and
+/// back. Each change of tab is one flight, straight from where the camera is
+/// to where it's going: between the moon and anything else a [`TargetFlight`]
+/// (it turns to face where it's going, then crosses), and near the planet an
+/// [`OrbitFlight`]: the planet view looks straight down through where the
+/// shuttle hovers, so going down to it turns about it to the side as it
+/// zooms in, the shuttle in the middle of the screen all the way.
+struct Visit {
   /// The view to come back to.
   planet_view: Viewport,
-  /// The flight there or back; `None` while orbiting the moon.
-  flight: Option<TargetFlight>,
+  /// Where the shuttle hovers (with the player inside), below the planet
+  /// view: the default spawn point. `None` without a planet.
+  place: Option<Isometry3<f64>>,
+  /// Where the camera is, or last was: the moon, the shuttle or the player;
+  /// `None` at the planet view.
+  at: Option<BuilderTab>,
+  /// The flight under way: where it lands, the view there, and the flight.
+  flight: Option<(Option<BuilderTab>, Viewport, Leg)>,
+  /// Where the flight under way is meant to get to: where it lands, or past
+  /// it, when it only goes by the planet view.
+  aim: Option<BuilderTab>,
+  /// How much faster than on its own the flight under way plays: the two
+  /// legs of a trip by the planet view go faster, to take about as long as
+  /// one flight to the moon.
+  pace: f64,
+  /// The view at the moon, and its centre.
+  moon_view: Viewport,
+  moon: Point3<f64>,
 }
 
-impl MoonVisit {
+impl Visit {
   /// Distance (m) from the moon's centre on arrival, and its limits.
   const DISTANCE: f64 = (Moon::RADIUS as f64) * 2.2;
   const MIN_DISTANCE: f64 = (Moon::RADIUS as f64) * 1.1;
   const MAX_DISTANCE: f64 = (Moon::RADIUS as f64) * 8.;
 
-  /// Leaves `viewport`'s view of the planet for the moon.
-  fn new(viewport: &Viewport, sky: &SkyParams) -> Self {
+  /// Leaves `viewport`'s view of `planet` (if there is one).
+  fn new(viewport: &Viewport, planet: Option<&Planet>, sky: &SkyParams) -> Self {
     let moon = Point3::from(sky.moon_transform().isometry.translation.vector);
     let (direction, north) = sky.moon_viewpoint();
     let mut moon_view = viewport.clone();
@@ -360,27 +388,316 @@ impl MoonVisit {
     moon_view.set_surface(Moon::RADIUS as f64);
     let (moon, direction, north) = (moon.cast::<f64>(), direction.cast::<f64>(), north.cast::<f64>());
     moon_view.set_look_at(moon + direction * Self::DISTANCE, moon, north);
-    let flight = Some(TargetFlight::new(viewport.clone(), moon_view));
-    Self { planet_view: viewport.clone(), flight }
+    let place = planet.map(|planet| {
+      let (at, turn) = spawn::hover_point(viewport, planet);
+      Isometry3::from_parts(at.into(), turn)
+    });
+    Self { planet_view: viewport.clone(), place, at: None, flight: None, aim: None, pace: 1., moon_view, moon }
   }
 
-  /// Flies `viewport` on for `dt` seconds, to the moon or back. Returns whether
-  /// it's still in flight.
-  fn update(&mut self, viewport: &mut Viewport, to_moon: bool, dt: f64) -> bool {
-    if self.flight.is_none() && !to_moon {
-      self.flight = Some(TargetFlight::new(self.planet_view.clone(), viewport.clone()).at_end());
+  /// The view of the shuttle (35 m off) or the player's head (5 m off),
+  /// `tab`: from behind, a little above (as the game's chase camera rests),
+  /// or, once the camera's by them, from where it is, so going from one to
+  /// the other only zooms. It orbits about the ground's up, as the chase
+  /// camera does.
+  fn model_view(&self, base: &Viewport, tab: BuilderTab) -> Option<Viewport> {
+    /// The player's head above the body's centre (m).
+    const HEAD: f64 = 0.82;
+    /// How far above behind it looks from (rad).
+    const ABOVE: f64 = std::f64::consts::PI * 15. / 180.;
+    let place = self.place?;
+    let (at, up) = (Point3::from(place.translation.vector), place.rotation * Vector3::y());
+    let ((distance, closest, farthest), look_at) = match tab {
+      BuilderTab::Shuttle => ((35., 25., 600.), at),
+      _ => ((5., 1.5, 60.), at + up * HEAD),
+    };
+    let by_them = self.flight.is_none() && matches!(self.at, Some(BuilderTab::Shuttle | BuilderTab::Player));
+    let toward_eye = if by_them {
+      (base.eye_position() - base.target_position()).normalize()
+    } else {
+      // Behind: the nose points along −Z.
+      place.rotation * Vector3::z() * ABOVE.cos() + up * ABOVE.sin()
+    };
+    let mut view = base.clone();
+    view.set_max_distance(farthest);
+    view.set_min_distance(closest);
+    view.set_surface(0.);
+    view.lock_axis(Some(Chase::LIMIT));
+    view.set_look_at(look_at + toward_eye * distance, look_at, up);
+    Some(view)
+  }
+
+  /// The view of `to`: the planet view for `None`.
+  fn view_of(&self, base: &Viewport, to: Option<BuilderTab>) -> Option<Viewport> {
+    match to {
+      None => Some(self.planet_view.clone()),
+      Some(BuilderTab::Moon) => Some(self.moon_view.clone()),
+      Some(tab) => self.model_view(base, tab),
     }
-    let Some(flight) = &mut self.flight else {
+  }
+
+  /// The point `view` turns about near the planet: what it looks at, but for
+  /// the planet view, which looks at the planet's centre through the shuttle.
+  fn pivot(&self, view: &Viewport, at_planet: bool) -> Point3<f64> {
+    match (at_planet, self.place) {
+      (true, Some(place)) => {
+        let along = (place.translation.vector - view.eye_position().coords).norm();
+        view.eye_position() + view.forward() * along
+      }
+      _ => view.target_position(),
+    }
+  }
+
+  /// The body the camera is by at `eye`: the moon's centre or the planet's,
+  /// whichever's nearer.
+  fn body(&self, eye: Point3<f64>) -> Point3<f64> {
+    let planet = Point3::from(Planet::center());
+    if (eye - self.moon).norm() < (eye - planet).norm() { self.moon } else { planet }
+  }
+
+  /// Plans the flight from `viewport` to `want`, any to any. Each view is by a
+  /// body: the moon, or the planet (the planet view, the shuttle and the
+  /// player). Between bodies, a [`TargetFlight`] about their centres: it
+  /// turns to face where it's going, then crosses, and never comes closer to
+  /// either centre than at its ends, so never through the planet. By the same
+  /// body, an [`OrbitFlight`] about what's looked at. Between the moon and the
+  /// shuttle or player it goes by the planet view: this plans the flight
+  /// there, and [`Self::update`] goes on from it.
+  fn plan(&self, viewport: &Viewport, want: Option<BuilderTab>) -> Option<(Option<BuilderTab>, Viewport, Leg)> {
+    let resting = self.flight.is_none();
+    let (from, to) = (self.body(viewport.eye_position()), if want == Some(BuilderTab::Moon) { self.moon } else { Planet::center().into() });
+    let at_planet_view = resting && self.at.is_none();
+    let by_planet_view = from != to && want.is_some() && !(want == Some(BuilderTab::Moon) && at_planet_view);
+    if by_planet_view {
+      return self.plan(viewport, None);
+    }
+    let view = self.view_of(viewport, want)?;
+    // Always forward, from where the camera is: A to B plays the same
+    // whichever A and B are, and turning back midway is a flight from there.
+    let leg = if from != to {
+      Leg::Target(TargetFlight::between(viewport.clone(), from, view.clone(), to))
+    } else if want == Some(BuilderTab::Moon) {
+      // Already by the moon.
+      return None;
+    } else {
+      let start = self.pivot(viewport, resting && self.at.is_none());
+      let end = self.pivot(&view, want.is_none());
+      let ratio = ((start - viewport.eye_position()).norm() / (end - view.eye_position()).norm().max(1e-3)).ln().abs();
+      Leg::Orbit(OrbitFlight::new(viewport, start, &view, end, 1.2 + 0.35 * ratio))
+    };
+    Some((want, view, leg))
+  }
+
+  /// How much faster each leg of a trip by the planet view plays.
+  const BY_PLANET_VIEW: f64 = 1.4;
+
+  /// Flies `viewport` on for `dt` seconds toward `want` (`None` for the
+  /// planet view). Returns whether it's in flight.
+  fn update(&mut self, viewport: &mut Viewport, want: Option<BuilderTab>, dt: f64) -> bool {
+    let replan = match &self.flight {
+      Some(_) => self.aim != want,
+      None => self.at != want,
+    };
+    if replan {
+      if let Some(plan) = self.plan(viewport, want) {
+        self.pace = if plan.0 == want { 1. } else { Self::BY_PLANET_VIEW };
+        self.flight = Some(plan);
+      }
+      self.aim = want;
+    }
+    let Some((to, view, leg)) = &mut self.flight else {
       return false;
     };
-    flight.advance(dt, to_moon);
-    if let Some(view) = flight.arrived() {
+    leg.advance(dt * self.pace);
+    leg.apply(viewport);
+    if leg.done() {
       *viewport = view.clone();
+      self.at = *to;
       self.flight = None;
+      // Only by the planet view: straight on from it.
+      if self.at != self.aim {
+        self.flight = self.plan(viewport, self.aim);
+        self.pace = Self::BY_PLANET_VIEW;
+        return self.flight.is_some();
+      }
       return false;
     }
-    flight.apply(viewport);
     true
+  }
+
+  /// Whether the camera is back at the planet view, with nothing under way.
+  fn home(&self) -> bool {
+    self.at.is_none() && self.flight.is_none()
+  }
+
+  /// Whether the moon is where the camera is or is going: the planet's detail
+  /// then follows the view to come back to.
+  fn by_moon(&self) -> bool {
+    self.at == Some(BuilderTab::Moon) || matches!(self.flight, Some((Some(BuilderTab::Moon), ..)))
+  }
+
+  /// Which of the shuttle and the player show while the camera's by them,
+  /// `eye` where it is: the player always, inside the shuttle; the shuttle
+  /// but at the Player tab, and in flight while the camera's within its hull,
+  /// so it hides as the camera zooms in through it and shows once it's
+  /// zoomed back out clear of it.
+  fn shown(&self, eye: Point3<f64>) -> Vec<BuilderTab> {
+    /// How far from the shuttle's centre the camera's clear of its hull (m).
+    const CLEAR: f64 = Shuttle::LENGTH * 0.75;
+    let near = |t: Option<BuilderTab>| matches!(t, Some(BuilderTab::Shuttle | BuilderTab::Player));
+    let heading = self.flight.as_ref().and_then(|(to, ..)| *to);
+    if self.place.is_none() || !(near(self.at) || near(heading)) {
+      return Vec::new();
+    }
+    let inside = self.place.is_some_and(|p| (eye - Point3::from(p.translation.vector)).norm() < CLEAR);
+    let resting_there = self.at == Some(BuilderTab::Player) && self.flight.is_none();
+    // In flight, wherever it's from or to, say turning back midway.
+    let by_player = resting_there || inside && self.flight.is_some();
+    if by_player { vec![BuilderTab::Player] } else { vec![BuilderTab::Shuttle, BuilderTab::Player] }
+  }
+
+}
+
+/// One flight of a [`Visit`].
+enum Leg {
+  /// Across, between bodies.
+  Target(TargetFlight),
+  /// A turn and zoom about what's looked at.
+  Orbit(OrbitFlight),
+}
+
+impl Leg {
+  fn advance(&mut self, dt: f64) {
+    match self {
+      Self::Target(flight) => flight.advance(dt, true),
+      Self::Orbit(flight) => flight.elapsed = (flight.elapsed + dt).min(flight.duration),
+    }
+  }
+
+  fn apply(&mut self, viewport: &mut Viewport) {
+    match self {
+      Self::Target(flight) => flight.apply(viewport),
+      Self::Orbit(flight) => flight.apply(viewport),
+    }
+  }
+
+  fn done(&self) -> bool {
+    match self {
+      Self::Target(flight) => flight.arrived().is_some(),
+      Self::Orbit(flight) => flight.elapsed >= flight.duration,
+    }
+  }
+}
+
+/// A camera move that turns about what it looks at, as an orbit does: the
+/// point looked at (the pivot) slides from one to the other, the camera turns
+/// about it, and its distance changes evenly on a log scale, all eased over
+/// the same time. What it turns about stays in the middle of the screen.
+struct OrbitFlight {
+  /// Pivot, the camera's turn (+Z toward the pivot) and distance, at each end.
+  from: (Point3<f64>, UnitQuaternion<f64>, f64),
+  to: (Point3<f64>, UnitQuaternion<f64>, f64),
+  duration: f64,
+  elapsed: f64,
+}
+
+impl OrbitFlight {
+  /// From `start` looking at `start_pivot` to `end` looking at `end_pivot`,
+  /// over `duration` seconds.
+  fn new(start: &Viewport, start_pivot: Point3<f64>, end: &Viewport, end_pivot: Point3<f64>, duration: f64) -> Self {
+    let pose = |v: &Viewport, pivot: Point3<f64>| {
+      let toward = pivot - v.eye_position();
+      (pivot, UnitQuaternion::face_towards(&toward, &v.up()), toward.norm().max(1e-3))
+    };
+    Self { from: pose(start, start_pivot), to: pose(end, end_pivot), duration, elapsed: 0. }
+  }
+
+  /// Moves `viewport` to where the flight is now.
+  fn apply(&self, viewport: &mut Viewport) {
+    let t = (self.elapsed / self.duration.max(f64::EPSILON)).clamp(0., 1.);
+    let s = t * t * t * (t * (t * 6. - 15.) + 10.);
+    let ((p0, r0, d0), (p1, r1, d1)) = (self.from, self.to);
+    let turn = r0.slerp(&r1, s);
+    let pivot = p0 + (p1 - p0) * s;
+    let distance = d0 * (d1 / d0).powf(s);
+    // Its limits mustn't hold it back on the way.
+    viewport.set_max_distance(f64::INFINITY);
+    viewport.set_min_distance(0.);
+    viewport.set_look_at(pivot - turn * Vector3::z() * distance, pivot, turn * Vector3::y());
+  }
+}
+
+/// The shuttle and the player as their World Builder tabs show them,
+/// together, the player inside the shuttle: each loaded the first time, then
+/// put in the scene still (the builder runs no physics) and taken out again,
+/// kept for next time.
+#[derive(Default)]
+struct Showcase {
+  /// Loaded, and not in the scene.
+  shelf: Vec<(BuilderTab, Group)>,
+  /// Loads finished since last frame.
+  arrived: Rc<RefCell<Vec<(BuilderTab, Group)>>>,
+  /// Asked for (loading, or loaded).
+  asked: Vec<BuilderTab>,
+  /// Those in the scene.
+  shown: Vec<BuilderTab>,
+}
+
+impl Showcase {
+  fn node(tab: BuilderTab) -> &'static str {
+    if tab == BuilderTab::Shuttle { Shuttle::NODE } else { Player::NODE }
+  }
+
+  /// Shows those of the shuttle and the player in `which` at `place` in
+  /// `scene`, and takes the others out: loads them first if need be (a few
+  /// frames on).
+  fn update(&mut self, scene: &mut Scene, renderer: &Rc<RefCell<Renderer>>, place: Option<Isometry3<f64>>, which: &[BuilderTab]) {
+    self.shelf.append(&mut self.arrived.borrow_mut());
+    let which = if place.is_some() { which } else { &[] };
+    for tab in std::mem::take(&mut self.shown) {
+      if which.contains(&tab) {
+        self.shown.push(tab);
+      } else if let Some(group) = scene.take_group(Self::node(tab)) {
+        self.shelf.push((tab, group));
+      }
+    }
+    let Some(place) = place else {
+      return;
+    };
+    for &tab in which {
+      if self.shown.contains(&tab) {
+        continue;
+      }
+      if let Some(i) = self.shelf.iter().position(|(t, _)| *t == tab) {
+        let (_, group) = self.shelf.swap_remove(i);
+        if let Err(err) = scene.add_group(group) {
+          log!("Couldn't show", Self::node(tab), err);
+          continue;
+        }
+        if let Some(body) = scene.get_body_mut(Self::node(tab)) {
+          body.set_position(place, false);
+          body.set_linvel(Vector3::zeros(), false);
+          body.set_angvel(Vector3::zeros(), false);
+        }
+        scene.sync_transforms();
+        self.shown.push(tab);
+      } else if !self.asked.contains(&tab) {
+        self.asked.push(tab);
+        let (renderer, arrived) = (renderer.clone(), self.arrived.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+          let renderer = renderer.borrow();
+          let loaded = match tab {
+            BuilderTab::Shuttle => Shuttle::new(&renderer).await.map(|(group, _)| group),
+            _ => Player::group(&renderer).await.map(|(group, _)| group),
+          };
+          drop(renderer);
+          match loaded {
+            Ok(group) => arrived.borrow_mut().push((tab, group)),
+            Err(err) => log!("Couldn't load", Showcase::node(tab), err),
+          }
+        });
+      }
+    }
   }
 }
 
@@ -404,7 +721,7 @@ fn return_to_builder(
     WorldPhase::Builder {
       preview: None,
       launching: false,
-      moon_visit: None,
+      visit: None,
     },
   );
   if let WorldPhase::Playing { planet, .. } = previous {
@@ -429,7 +746,7 @@ fn return_to_builder(
       preview
     }),
     launching: false,
-    moon_visit: None,
+    visit: None,
   };
 }
 
@@ -549,6 +866,7 @@ fn run_loop(
   mut fps_counter: FpsCounter,
   mut perf: PerfOverlay,
   flight_panel: FlightPanel,
+  games: Rc<GameSaves>,
 ) {
   /// Fixed simulation step (60 Hz), matching Rapier's default `IntegrationParameters::dt`.
   const FIXED_DT: f64 = 1. / 60.;
@@ -562,6 +880,9 @@ fn run_loop(
   /// second, for the clouds, which take in a tenth of each new frame, to
   /// settle.
   const PAUSED_FRAMES: u32 = 60;
+  /// Speed (m/s) a body moves at before its shadow needs drawing afresh each
+  /// frame: under it, a frame-old shadow is off by under a centimetre.
+  const MOVING: f64 = 0.5;
 
   let mut input = InputState::default();
   // Clouds left out around the camera while a spawn point is chosen (m).
@@ -573,6 +894,7 @@ fn run_loop(
   // While paused: frames drawn since, and what was drawn last.
   let mut paused_frames = 0u32;
   let mut drawn = ((0, 0), (false, false, false));
+  let mut showcase = Showcase::default();
 
   on_animation_frame(
     move |_| {
@@ -617,11 +939,34 @@ fn run_loop(
 
       // **Create** from a paused game, or **Back** while choosing where to
       // land: discard the running world and reopen the builder (from the
-      // same view, when coming back from choosing).
-      if matches!(phase, WorldPhase::Playing { .. }) && app_state.generating() {
-        let choosing = matches!(phase, WorldPhase::Playing { launch: Some(LaunchStage::ToSpawnView(_) | LaunchStage::ChoosingSpawn), .. });
+      // same view, when coming back from choosing). **Load** from a paused
+      // game does too, and the builder launches the saved game's world.
+      // **Main Menu** from a paused game does too, behind the menu.
+      let loading_game = world_gen.launch_pending();
+      let leaving = app_state.take_leave_request();
+      if matches!(phase, WorldPhase::Playing { .. }) && (app_state.generating() || loading_game || leaving) {
+        let choosing = !loading_game
+          && !leaving
+          && matches!(phase, WorldPhase::Playing { launch: Some(LaunchStage::ToSpawnView(_) | LaunchStage::ChoosingSpawn), .. });
         return_to_builder(scene, viewport, phase, &r, &world_gen.params(), world_gen.lod(), choosing);
         app_state.discard_world();
+        // A new scene: draw it (the paused game's frames don't count toward
+        // halting), without the game's instruments.
+        paused_frames = 0;
+        flight_panel.show(None);
+        r.set_trajectory(Default::default());
+      }
+
+      // **Save** from the paused game (before a halted frame stops).
+      if games.take_save_request() {
+        if let WorldPhase::Playing { planet, player, launch: None, .. } = &*phase {
+          let world = world_gen.last_world().or_else(|| world_gen.active_world()).unwrap_or_default();
+          let saved_at = js_sys::Date::now();
+          let game = GameSave::capture(scene, player, &world, &world_gen.params(), Planet::center(), planet.rotation(), saved_at);
+          if let Some(game) = game {
+            games.store(game);
+          }
+        }
       }
 
       // Paused, or behind the main menu, nothing on screen changes once the
@@ -630,7 +975,10 @@ fn run_loop(
       // switched on or off draws again.
       let halted = match &*phase {
         WorldPhase::Playing { launch: None, .. } => app_state.paused() || app_state.mode() != AppMode::Game,
-        WorldPhase::Builder { preview: Some(_), launching: false, moon_visit: None } => app_state.mode() == AppMode::Menu,
+        // A launch asked for from the menu (Load) is taken further down.
+        WorldPhase::Builder { preview: Some(_), launching: false, visit: None } => {
+          app_state.mode() == AppMode::Menu && !world_gen.launch_pending()
+        }
         _ => false,
       };
       let views = (
@@ -654,7 +1002,7 @@ fn run_loop(
       paused_frames = if halted { paused_frames.saturating_add(1) } else { 0 };
       drawn = (size, views);
 
-      app_state.set_camera_away(matches!(phase, WorldPhase::Builder { moon_visit: Some(_), .. }));
+      app_state.set_camera_away(matches!(phase, WorldPhase::Builder { visit: Some(_), .. }));
 
       // Debug wireframe overlay (top bar), in any mode.
       let wireframe = world_gen.show_wireframe(app_state.viewing(BuilderTab::Lod));
@@ -664,18 +1012,22 @@ fn run_loop(
         WorldPhase::Builder {
           launching: true, ..
         } => {}
-        WorldPhase::Builder { preview, launching, moon_visit } => {
-          let to_moon = app_state.viewing(BuilderTab::Moon);
-          if to_moon && moon_visit.is_none() {
-            *moon_visit = Some(MoonVisit::new(viewport, &world_gen.sky()));
+        WorldPhase::Builder { preview, launching, visit } => {
+          // The tab looked at away from the planet, if any: one flight
+          // from wherever the camera is to there.
+          let away = Some(app_state.tab()).filter(|tab| tab.visits() && app_state.generating());
+          if away.is_some() && visit.is_none() {
+            *visit = Some(Visit::new(viewport, preview.as_ref().map(|p| p.planet()), &world_gen.sky()));
           }
           let mut flying = false;
-          if let Some(visit) = moon_visit {
-            flying = visit.update(viewport, to_moon, frame_dt.clamp(0., MAX_FRAME_DT));
-            if !flying && !to_moon {
-              *moon_visit = None;
+          if let Some(there) = visit.as_mut() {
+            flying = there.update(viewport, away, frame_dt.clamp(0., MAX_FRAME_DT));
+            if there.home() && away.is_none() {
+              *visit = None;
             }
           }
+          let shown = visit.as_ref().map(|v| v.shown(viewport.eye_position())).unwrap_or_default();
+          showcase.update(scene, &renderer, visit.as_ref().and_then(|v| v.place), &shown);
           // The camera steers itself in flight.
           let ((dx, dy), zoom) = world_gen.take_preview_orbit();
           if !flying && (dx != 0. || dy != 0.) {
@@ -684,17 +1036,18 @@ fn run_loop(
           if !flying && zoom != 0. {
             viewport.zoom_log(zoom as f64);
           }
-          // As close as the spawn view: over the highest mountains the
-          // Strength allows, as the shuttle hovers there.
-          if let (false, None, Some(preview)) = (flying, moon_visit.as_ref(), preview.as_ref()) {
-            viewport.keep_above(spawn::closest_view(preview.planet()));
+          // No closer than the spawn view: its height over the shuttle,
+          // which hovers over the highest mountains the Strength allows. So
+          // launching, or going to the shuttle or the player, never zooms out.
+          if let (false, None, Some(preview)) = (flying, visit.as_ref(), preview.as_ref()) {
+            viewport.keep_above(spawn::builder_closest(preview.planet()));
           }
-          // The planet keeps the detail of the view to come back to.
-          if let Some(visit) = moon_visit {
-            planet_eye = visit.planet_view.eye_position();
-          } else {
-            planet_eye = viewport.eye_position();
-          }
+          // The planet keeps the detail of the view to come back to, from
+          // the moon; by the shuttle or player, it's detailed around them.
+          planet_eye = match visit {
+            Some(there) if there.by_moon() => there.planet_view.eye_position(),
+            _ => viewport.eye_position(),
+          };
 
           if let Some(preview) = preview.as_mut() {
             // The builder shows land and water together (water can be
@@ -722,6 +1075,16 @@ fn run_loop(
           }
 
           if world_gen.take_launch_request() {
+            // From the World Builder, a new game; else a saved one, put back.
+            if !games.restoring() {
+              games.new_game();
+            }
+            // The game brings its own shuttle and player, and spawns below the
+            // planet view.
+            showcase.update(scene, &renderer, None, &[]);
+            if let Some(there) = visit.take() {
+              *viewport = there.planet_view;
+            }
             *launching = true;
             trigger_launch = true;
           }
@@ -734,12 +1097,27 @@ fn run_loop(
           ..
         } => {
           let mut next = None;
+          let mut restored = false;
           match launch.as_mut() {
             Some(LaunchStage::ToSpawnView(flight)) => {
-              flight.advance(frame_dt.clamp(0., MAX_FRAME_DT));
-              flight.apply(viewport);
-              if flight.done() {
-                next = Some(Some(LaunchStage::ChoosingSpawn));
+              if let Some(save) = games.take_restore() {
+                // A saved game: straight down to where it was.
+                let end = spawn::restore(scene, viewport, planet, player, &save);
+                let flight = ViewportFlight::new(
+                  viewport.clone(),
+                  end,
+                  Planet::center().into(),
+                  Planet::RADIUS as f64,
+                  ARRIVAL_SECONDS,
+                );
+                next = Some(Some(LaunchStage::Landing(flight)));
+                restored = true;
+              } else {
+                flight.advance(frame_dt.clamp(0., MAX_FRAME_DT));
+                flight.apply(viewport);
+                if flight.done() {
+                  next = Some(Some(LaunchStage::ChoosingSpawn));
+                }
               }
             }
             Some(LaunchStage::ChoosingSpawn) => {
@@ -757,7 +1135,7 @@ fn run_loop(
               viewport.keep_above(spawn::closest_view(planet));
               if app_state.take_spawn_confirm() {
                 // Physics starts once the camera lands.
-                let end = spawn::set_down(scene, viewport, planet, player);
+                let end = spawn::set_down(scene, viewport, planet, player, app_state.spawn_place());
                 let flight = ViewportFlight::new(
                   viewport.clone(),
                   end,
@@ -790,7 +1168,7 @@ fn run_loop(
           (sample.in_flight, sample.ready, sample.workers) = planet.build_queue();
           if let Some(stage) = next {
             match launch.take() {
-              Some(LaunchStage::ToSpawnView(flight)) => {
+              Some(LaunchStage::ToSpawnView(flight)) if !restored => {
                 *viewport = flight.into_end();
                 app_state.begin_spawn_choice();
               }
@@ -829,6 +1207,10 @@ fn run_loop(
             *accumulator = (*accumulator + frame_dt.clamp(0., MAX_FRAME_DT))
               .min(FIXED_DT * MAX_STEPS_PER_FRAME as f64);
             while *accumulator >= FIXED_DT {
+              // L draws the predicted path, or stops.
+              if input.just_pressed("KeyP") {
+                flight_panel.toggle_path();
+              }
               player.update(scene, viewport, &input, FIXED_DT);
               // Nothing on foot (or parked) falls through ground still loading.
               if !player.in_shuttle() {
@@ -861,15 +1243,19 @@ fn run_loop(
           if player.flight().mode != mode {
             FlightPanel::store_mode(player.flight().mode);
           }
+          // The attitude hold mode, from the panel's control (T cycles it).
+          if let Some(asked) = flight_panel.take_asked_attitude() {
+            player.flight_mut().set_attitude(asked);
+          }
           // The pilot's instruments and the predicted path.
           let watch_started = fluid::now();
           let sea = Planet::RADIUS as f64;
           let ground = |dir: Vector3<f64>| planet.surface_radius(dir).max(sea);
           let watched = (!paused).then_some(frame_dt.clamp(0., MAX_FRAME_DT));
           let (reading, lines) =
-            flight_watch.update(player, scene, planet.max_relief() as f64, ground, watched.unwrap_or(0.));
+            flight_watch.update(player, scene, planet.rotation() * Vector3::y(), planet.max_relief() as f64, ground, watched.unwrap_or(0.));
           flight_panel.show(reading.filter(|_| app_state.mode() == AppMode::Game));
-          r.set_trajectory(lines);
+          r.set_trajectory(if flight_panel.shows_path() { lines } else { Default::default() });
           sample.sim_ms += fluid::now() - watch_started;
         }
       }
@@ -909,6 +1295,16 @@ fn run_loop(
         (0.6 * altitude - 100.0).clamp(0.1, 200_000.0) as f32,
         (1500.0 + 2.0 * altitude).min(400_000.0) as f32,
       );
+      // The shuttle and the player, while they move: their shadows can't
+      // come from a map kept from last frame.
+      let moving = [(Shuttle::NODE, Shuttle::LENGTH * 0.55), (Player::NODE, 1.5)]
+        .into_iter()
+        .filter_map(|(node, radius)| {
+          let body = scene.get_body(node)?;
+          (body.linvel().norm() > MOVING || body.angvel().norm() > 0.05).then(|| (*body.translation(), radius as f32))
+        })
+        .collect();
+      r.set_moving_casters(moving);
       if matches!(&*phase, WorldPhase::Playing { .. }) {
         planet_eye = viewport.eye_position();
       }
@@ -982,4 +1378,141 @@ fn run_loop(
     },
     None,
   );
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// A visit over a planet of radius 6400 at the origin, the planet view
+  /// 2000 m above the spot, the moon far off at `moon`.
+  fn visit(moon: Point3<f64>) -> (Visit, Viewport) {
+    let mut planet_view = Viewport::for_tests();
+    planet_view.set_look_at(Point3::new(0., 6400. + 2000., 0.), Point3::origin(), Vector3::z());
+    let mut moon_view = Viewport::for_tests();
+    moon_view.set_look_at(moon + Vector3::new(0., 0., 3000.), moon, Vector3::y());
+    let place = Some(Isometry3::from_parts(Vector3::new(0., 6450., 0.).into(), UnitQuaternion::face_towards(&-Vector3::z(), &Vector3::y())));
+    (Visit { planet_view: planet_view.clone(), place, at: None, flight: None, aim: None, pace: 1., moon_view, moon }, planet_view)
+  }
+
+  /// Flies `visit` toward `want` until it lands (or 30 s), returning the seconds taken.
+  fn fly(visit: &mut Visit, view: &mut Viewport, want: Option<BuilderTab>) -> f64 {
+    let mut seconds = 0.;
+    while seconds < 30. {
+      seconds += 0.05;
+      if !visit.update(view, want, 0.05) && visit.at == want {
+        break;
+      }
+    }
+    seconds
+  }
+
+  #[test]
+  fn each_tab_change_is_one_flight_and_lands_there() {
+    // The moon above the spot's horizon, and below it.
+    for moon in [Point3::new(0., 300_000., 50_000.), Point3::new(0., -300_000., 50_000.)] {
+    let (mut visit, mut view) = visit(moon);
+    for want in [Some(BuilderTab::Shuttle), Some(BuilderTab::Player), Some(BuilderTab::Moon), Some(BuilderTab::Shuttle), None, Some(BuilderTab::Moon), None] {
+      let seconds = fly(&mut visit, &mut view, want);
+      assert!(seconds < 29., "{want:?} never lands");
+      assert_eq!(visit.at, want);
+      let looked_at = match want {
+        Some(BuilderTab::Moon) => moon,
+        None => Point3::origin(),
+        Some(BuilderTab::Player) => Point3::new(0., 6450.82, 0.),
+        _ => Point3::new(0., 6450., 0.),
+      };
+      let off = view.forward().angle(&(looked_at - view.eye_position()));
+      assert!(off < 0.01, "{want:?}: looks {off} rad off");
+      if want == Some(BuilderTab::Shuttle) {
+        // From behind, a little above: not down from the top.
+        let down = view.forward().angle(&-Vector3::y()).to_degrees();
+        assert!((70.0..80.).contains(&down), "{down}° from straight down");
+      }
+    }
+    }
+  }
+
+  #[test]
+  fn the_moon_and_the_shuttle_or_player_go_by_the_planet_view_without_stopping() {
+    for moon in [Point3::new(0., 300_000., 50_000.), Point3::new(0., -300_000., 50_000.)] {
+      let (mut visit, mut view) = visit(moon);
+      let planet_eye = view.eye_position();
+      for (start, want) in [(Some(BuilderTab::Shuttle), Some(BuilderTab::Moon)), (Some(BuilderTab::Moon), Some(BuilderTab::Player))] {
+        fly(&mut visit, &mut view, start);
+        let (mut by, mut seconds) = (false, 0.);
+        while visit.update(&mut view, want, 0.05) {
+          by |= (view.eye_position() - planet_eye).norm() < 1.;
+          seconds += 0.05;
+          assert!(seconds < 29., "{want:?} never lands");
+        }
+        assert!(by, "{start:?} to {want:?} doesn't go by the planet view");
+        assert_eq!(visit.at, want);
+      }
+    }
+  }
+
+  #[test]
+  fn changing_tabs_midway_still_lands() {
+    for moon in [Point3::new(0., 300_000., 50_000.), Point3::new(0., -300_000., 50_000.)] {
+      let (mut visit, mut view) = visit(moon);
+      // Partway to each, then on to the next.
+      for (want, after) in [(Some(BuilderTab::Moon), 2.), (Some(BuilderTab::Shuttle), 1.), (None, 0.5), (Some(BuilderTab::Player), 0.7), (Some(BuilderTab::Moon), 3.)] {
+        let mut seconds = 0.;
+        while seconds < after {
+          visit.update(&mut view, want, 0.05);
+          seconds += 0.05;
+        }
+      }
+      for want in [Some(BuilderTab::Shuttle), None] {
+        assert!(fly(&mut visit, &mut view, want) < 29., "{want:?} never lands");
+        assert_eq!(visit.at, want);
+      }
+    }
+  }
+
+  #[test]
+  fn the_shuttle_hides_only_with_the_camera_inside_it() {
+    let (mut visit, mut view) = visit(Point3::new(0., 300_000., 50_000.));
+    let shuttle = Point3::new(0., 6450., 0.);
+    let shows = |visit: &Visit, view: &Viewport| visit.shown(view.eye_position()).contains(&BuilderTab::Shuttle);
+    fly(&mut visit, &mut view, Some(BuilderTab::Shuttle));
+    assert!(shows(&visit, &view));
+    // Into the player, then back out before getting there.
+    while (view.eye_position() - shuttle).norm() > 15. {
+      visit.update(&mut view, Some(BuilderTab::Player), 0.05);
+      assert_eq!(shows(&visit, &view), (view.eye_position() - shuttle).norm() >= Shuttle::LENGTH * 0.75);
+    }
+    while visit.update(&mut view, Some(BuilderTab::Shuttle), 0.05) {
+      assert_eq!(shows(&visit, &view), (view.eye_position() - shuttle).norm() >= Shuttle::LENGTH * 0.75);
+    }
+    assert!(shows(&visit, &view));
+  }
+
+  #[test]
+  fn an_orbit_flight_turns_about_its_pivot() {
+    // From straight above the shuttle, 180 m off, round behind it, 35 m off.
+    let mut start = Viewport::for_tests();
+    start.set_look_at(Point3::new(0., 180., 0.), Point3::origin(), Vector3::z());
+    let mut end = start.clone();
+    let head = Point3::new(0., 0.8, 0.);
+    end.set_look_at(head + Vector3::new(0., 0.31, 0.95).normalize() * 35., head, Vector3::y());
+    let mut flight = OrbitFlight::new(&start, Point3::origin(), &end, head, 1.5);
+    let mut view = start.clone();
+    for step in 1..=15 {
+      flight.elapsed = 0.1 * step as f64;
+      flight.apply(&mut view);
+      // What it turns about stays where it looks, all the way.
+      let pivot = view.target_position();
+      assert!(pivot.y >= -1e-9 && pivot.y <= 0.8 + 1e-9, "pivot {pivot:?}");
+      let distance = (view.eye_position() - pivot).norm();
+      assert!((35. - 1e-6..=180. + 1e-6).contains(&distance), "distance {distance}");
+    }
+    assert!((view.eye_position() - end.eye_position()).norm() < 1e-6, "arrives");
+    // Halfway in time, halfway on a log scale.
+    flight.elapsed = 0.75;
+    flight.apply(&mut view);
+    let distance = (view.eye_position() - view.target_position()).norm();
+    assert!((distance - (180f64 * 35.).sqrt()).abs() < 1e-6, "{distance}");
+  }
 }

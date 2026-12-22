@@ -202,7 +202,7 @@
     height: 26px;
     padding: 2px;
     border-radius: var(--radius-ui);
-    border: 1px solid rgba(255, 255, 255, 0.2);
+    border: 2px solid rgba(255, 255, 255, 0.2);
     background: var(--color-glass-well);
     cursor: pointer;
   }

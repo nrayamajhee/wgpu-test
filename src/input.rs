@@ -74,7 +74,10 @@ impl EventQueue {
       Some(Event::KeyUp(e.dyn_into::<KeyboardEvent>().ok()?.code()))
     });
     listen("blur", |_| Some(Event::Blur));
+    // Only with the pointer captured: playing without it (resumed by Escape),
+    // moving to click the world mustn't swing the camera.
     listen("mousemove", |e| {
+      gloo_utils::document().pointer_lock_element()?;
       let e = e.dyn_into::<MouseEvent>().ok()?;
       Some(Event::MouseMove(e.movement_x(), e.movement_y()))
     });

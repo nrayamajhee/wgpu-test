@@ -139,7 +139,7 @@ The noise also gives a **ridge map**: 1 on mountain crests, −1 on canyon floor
 It is OpenSimplex, but not the `noise` crate's: that version adds up only the
 corners of the lattice cell containing the point. Its kernel also reaches
 lattice points in neighboring cells, so values jump at cell boundaries, which
-shows as steps in the ground. Moksha's own OpenSimplex sums all 26 lattice
+shows as steps in the ground. Untethered's own OpenSimplex sums all 26 lattice
 points the kernel can reach, so it's continuous everywhere.
 
 Saves from before this noise, which had an erosion filter instead, load with

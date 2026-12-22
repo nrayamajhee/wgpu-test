@@ -3,24 +3,32 @@
 //! [`WorldGeneratorState`]).
 
 mod app_state;
+mod attitude_indicator;
+mod heading_indicator;
 mod breadcrumb;
 pub mod components;
+mod dialog;
 mod flight_panel;
 mod fps_counter;
+mod game_saves;
 mod loading;
 mod menu;
 mod perf;
 mod spawn_prompt;
 mod world_generator;
 
-pub use app_state::{AppMode, AppState, BuilderTab};
+pub use app_state::{AppMode, AppState, BuilderTab, SpawnPlace};
+pub use attitude_indicator::attitude_indicator;
+pub use heading_indicator::heading_indicator;
 pub use breadcrumb::breadcrumb;
 pub use components::{
-  accordion, button, card_stack, icon_button, icons, link_button, noise_group, section, toggle,
-  toggle_buttons, toggle_icon_button, ToggleButton,
+  accordion, button, card_stack, compact_button, compact_toggle, icon_button, icons, key_chip, keyed_button, HINT_CARD, labeled_icon_button, link_button, more_menu, noise_group, section,
+  toggle, toggle_buttons, toggle_icon_button, MenuItem, ToggleButton, Tone,
 };
+pub use dialog::{confirm, Confirm, ConfirmDialog};
 pub use flight_panel::FlightPanel;
 pub use fps_counter::FpsCounter;
+pub use game_saves::GameSaves;
 pub use loading::{yield_frame, LoadingScreen, LoadingState};
 pub use menu::MainMenu;
 pub use perf::{FrameSample, PerfOverlay};

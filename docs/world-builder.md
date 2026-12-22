@@ -11,11 +11,13 @@ its own cards on the left and right:
 
 | Tab | Left | Right |
 |---|---|---|
-| **Planet** | Land: Displacement (strength, mountain height, rift depth, shading), Plate Boundaries (plates, edge twist, boundary size, tilt, land ratio), Mountains & Rifts (ridges and rifts, roughness, warp, rift terraces). Water: Displacement (strength, waves, shore fade, smooth or flat shading) | Land: Normal, Roughness, Metallic (Single, 0 by default). Water: Normal, Material (color, roughness, transparency) |
+| **Planet** | Land: Displacement (strength, mountain height, rift depth, shading), Plate Boundaries (plate seed, plate count, edge twist, boundary size, tilt, land ratio), Mountains & Rifts (ridges and rifts, roughness, warp, rift terraces). Water: Displacement (strength, waves, shore fade, smooth or flat shading) | Land: Normal, Roughness, Metallic (Single, 0 by default). Water: Normal, Material (color, roughness, transparency) |
 | **LOD** | — | Level of Detail: Spread, Triangle Size (see [The settings](planet-lod.md#the-settings)) |
 | **Atmosphere** | Sun and Moon: time of day, day length, the moon's phase. Clouds: cover, density | Air: height, amount, haze, sunset color (see [The settings](atmosphere.md#the-settings)). Cloud Look: weather size, height, thickness, wind speed, swirl (see [The settings](clouds.md#the-settings)) |
 | **Biomes** | Climate: Temperature (sun strength, axial tilt, how much colder peaks are, when the sea freezes), Rain and Snow by latitude, Variation from place to place (see [Climate](climate.md)) | Biomes by Climate (the temperature and rain each is at home in, color), Biomes by Shape (where each begins, color, drainage), Biome Borders (wander, blend, noise), Albedo Texture (noise) |
 | **Moon** | — | — |
+| **Shuttle** | — | — |
+| **Player** | — | — |
 
 Planet and Biomes settings are part of the world and saved with it. LOD
 and Atmosphere settings (the clouds' included) cover all worlds, the game included, and are remembered by
@@ -23,7 +25,7 @@ themselves.
 
 The **LOD** tab opens with the wireframe on, the clouds hidden and the biomes on
 the ground, so you see the triangles you're changing. It has its own switches
-for these: leaving the tab leaves them as they were everywhere else. Only **Moon** moves the camera.
+for these: leaving the tab leaves them as they were everywhere else. Only **Moon**, **Shuttle** and **Player** move the camera.
 
 ### Noise settings
 
@@ -33,8 +35,6 @@ isn't a noise setting (strengths, heights, colors) stays outside them.
 
 | Card | Group | Kind | Controls |
 |---|---|---|---|
-| Land: Plate Boundaries | Plates | Spherical Voronoi | plate seed, plates |
-| Land: Plate Boundaries | Edge Twist | Domain warp · SuperSimplex fBm | edge twist |
 | Land: Mountains & Rifts | Ridges & Rifts | Ridged Multifractal + Billow · OpenSimplex | seed, size, details, persistence, lacunarity, contrast, sharpness |
 | Land: Mountains & Rifts | Roughness | fBm · OpenSimplex | roughness |
 | Land: Mountains & Rifts | Warp | Domain warp · SuperSimplex fBm | warp |
@@ -61,7 +61,7 @@ button beside it that rolls a new seed for that setting alone.
 
 On the left of the bottom bar are **Save**, which stores the whole world, and
 **Reset**, which restores the settings on the open tab and no others. In the
-middle, on every tab but Moon, are two groups:
+middle, on every tab but Moon, Shuttle and Player, are two groups:
 
 - **Hide Land**, **Hide Water** and **Hide Clouds**, toggles that stay
   pressed, and read **Show Land**, **Show Water** and **Show Clouds**, while
@@ -105,6 +105,46 @@ another tab midway turns it back.
 The view is from between the side that faces the planet and the sunlit one, so
 at least half of the moon is lit in any phase.
 
+## The shuttle and the player
+
+The **Shuttle** and **Player** tabs show the shuttle, with the player inside
+it, where it would hover if you launched from the view you left: the default
+spawn point, above the highest mountains, turned as it would be. They hang
+there, still: the builder runs no physics. The camera looks at them from
+behind, 15° above, 35 m from the shuttle or 5 m from the player's head; once
+it's by them, going from one to the other keeps the angle it's at. You can
+drag and zoom around them, about the ground's up as the game's chase camera
+does: dragging across turns around, and dragging up and down goes over. The
+player always shows, inside the shuttle; on the Player tab the shuttle hides,
+so the player can be seen. Going there it hides as the camera zooms in through
+its hull, and going back to the Shuttle tab it shows once the camera has
+zoomed out clear of it, about 28 m from its middle. Neither tab has settings, so the cards and buttons
+hide until you're back.
+
+Every change of tab is one flight from where the camera is to where it's
+going, without stopping on the way. Each view is by a body:
+the moon, or the planet (the planet view, the shuttle and the player).
+
+- **Between bodies** (`TargetFlight`), as between the planet and the moon:
+  the camera turns to face where it's going, keeping the horizon level if it
+  starts low over the ground, then crosses looking at the centre of the body
+  it's going to. It swings round each body while still far from it, and comes
+  straight in at the end, tipping from the body's centre to the view (level
+  behind the shuttle, say) only in the last stretch. It never comes closer to either
+  centre than at its ends, so it never passes through the planet, wherever
+  the moon is.
+- **Between the moon and the shuttle or player**, it goes by the planet
+  view, without stopping: it zooms out to it and flies on to the moon, or
+  flies from the moon to it and zooms on down.
+- **By the same body** (`OrbitFlight`): it turns and zooms about what's
+  looked at, which stays in the middle of the screen. The planet view looks
+  straight down through the spot, so going to the shuttle swings round
+  behind it as it zooms in, and from the shuttle to the player it only zooms.
+
+The models load the first time either tab opens, and stay loaded for next
+time. Launching from either tab spawns below the view you left, not the
+close-up.
+
 ## The same planet as the game
 
 The builder shows the real planet: the same land and water quadtrees as the
@@ -120,11 +160,12 @@ builder's view in 2 seconds, at the same distance. The first second is the
 turn alone; over the second, the menu and top bar fade in. Detail is built for
 where the camera ends up, not where it starts.
 
-- **Zoom.** From 96 km up (2.5 times the radius from the centre) down to as close as the
-  spawn view comes: 25 m over where the shuttle hovers there, which is just
-  over the highest mountains the Strength allows (about 350 m up at the
-  default Strength). So both views get as close as the camera behind the
-  shuttle in the game, and a higher Strength keeps them higher. Each step
+- **Zoom.** From 96 km up (2.5 times the radius from the centre) down to the
+  spawn view's height: 180 m over where the shuttle would hover there, which
+  is just over the highest mountains the Strength allows (about 350 m up at
+  the default Strength). That's as far as the camera behind the shuttle zooms
+  out in the game, so launching, or going to the shuttle or the player, only
+  ever flies in, never out first. A higher Strength keeps it higher. Each step
   scales the height above the sea, so the steps get smaller near the ground.
 - **The same level of detail rule.** Detail gets finer as you zoom in, down to
   the triangles you'd see from the shuttle at the closest zoom.
@@ -156,13 +197,61 @@ browser's local storage:
   world, that world is reused. If you edited a named world, it's saved as a new
   world, so launching never silently overwrites one.
 
-The main menu lists saved worlds with **Load**, which launches straight into
-the game, and **Delete**. The world launched most recently is highlighted and
-shown behind the menu (the defaults when there is none).
+The builder's saves card lists them. Each row has **Load** and a **⋮** menu
+with **Delete**, which asks first. The world launched most recently is shown
+behind the main menu (the defaults when there is none).
 
-Older saves are upgraded when they load. Presets from earlier height and warp
+Older world saves are upgraded when they load. Presets from earlier height and warp
 formats are converted, and the last world launched under the old storage
 scheme comes back as **Last World**.
+
+## Saving games
+
+Games are saved apart from worlds, under names like `game-3f9a1c0b`, in
+local storage under `game.saves`. A game save holds:
+
+- a copy of its world's settings and the world's name, so the game loads as it
+  was even after that world is edited or deleted;
+- the planet's turn (the world is turned so the spawn point is on top);
+- the shuttle's position, velocity and attitude, and its fuel, throttle, gear
+  and attitude hold;
+- whether the player is aboard, and if not, where they are and how they're
+  moving.
+
+With a game running, the menu (`Esc` pauses; paused, `Esc` goes back from
+Save or Load to it, and from it resumes) has **Save** and
+**Load**, each opening a list with **Back**. The title at the top reads
+**Pause / Save Game** or **Pause / Load Game**; **Pause** goes back too. Resumed with `Esc` the
+game runs at once, but the mouse isn't captured yet (browsers don't let
+`Esc` capture it): click the world to steer the camera again. **Resume**
+captures it straight away, unless clicked within about a second of `Esc`
+letting it go.
+
+- **Save** lists the saved games. Each row saves over that game: the running
+  game's own save (marked **Current**) at once, any other after asking. The
+  running game then saves there. **New**, above the list, opens a card in its place offering a
+  fresh `game-…` name (type any name instead); **Save** or `Enter` saves it,
+  `Escape` closes it. Each save shows **Saved as** and the name for 2.5 s, in a card
+  at the top, as the spawn point prompt and the stall warning do.
+- **Load** lists the saved games as the main menu does, without the **⋮** menu.
+  Loading asks first, as anything not saved in the running game is lost.
+
+A game launched from the builder has no save until it's saved. Without a game
+running, the main menu lists the saved games, the latest first, with their
+world and when they were saved.
+
+**Load** shows the loading screen at once, launches the world and skips
+choosing a place: the camera flies straight down to the player or the
+shuttle, as saved, and the game runs (the click captures the pointer; if the
+browser refuses, it lands paused). From the main menu without a game
+running, each row also has a **⋮** menu:
+
+- **Edit** opens the game's world in the World Builder, to change and launch
+  as any world. It opens as the saved world it came from while that still has
+  its settings, else unsaved: nothing is saved until you **Save**. The game
+  itself is untouched.
+- **Delete** asks first. Deleting a game leaves its world. Games are deleted
+  only here.
 
 ## Launch and return
 
@@ -172,7 +261,7 @@ short status lines show over the globe:
 1. **Loading Player**, then **Loading Shuttle.** The shuttle is placed
    straight into the screen, on the line from the camera to the planet's
    centre, clear of the highest terrain the Strength allows.
-2. **The camera moves straight in** (1.5 s) to the spawn view, 200 m above
+2. **The camera moves straight in** (1.5 s) to the spawn view, 180 m above
    the shuttle, looking down through it, so the shuttle stays at the centre of
    the screen.
 3. **Choose the spawn point.** A hint at the top of the screen says what to
@@ -181,17 +270,27 @@ short status lines show over the globe:
    goes over the poles too, and upside down, in any direction. So
    you can fly around to the night side and land in the dark. Cmd + scroll
    (Ctrl + scroll off macOS) or a pinch zooms, from 25 m above the shuttle
-   (as close as the builder, and as the game's camera on the shuttle) out to
+   (as close as the game's camera on the shuttle; the builder stops at 180 m) out to
    19 km up, well inside the builder's farthest, 96 km. The shuttle stays
-   where it hovers. Press **↵ Enter** or **Confirm Spawn Point** to land
-   there, or **Esc** or **Back to World Builder** to go back to the builder,
+   where it hovers. Between **Back** and **Spawn**, a switch picks where to
+   spawn: **Orbit** or **Ground** (remembered for the next launch; Ground
+   at first). Press **↵ Enter** or **Spawn** to spawn
+   there, or **Esc** or **Back** to go back to the builder,
    at the same view, to change the world. The buttons are there because the
    mouse isn't captured by the player controls yet; confirming captures it.
-4. **The shuttle lands** on the chosen spot, at rest, and the player steps
-   out on foot beside it, facing it. **The camera moves in** to the gameplay
-   camera behind the player, and the game runs straight away: the buttons
-   come back. Walk up to the shuttle and press `F` to fly it (see
+4. **On the ground**, the shuttle lands on the chosen spot, at rest, and the
+   player steps out on foot beside it, facing it. **The camera moves in** to
+   the gameplay camera behind the player, and the game runs straight away:
+   the buttons come back. Walk up to the shuttle and press `F` to fly it (see
    [Movement](movement.md)).
+
+   **In orbit**, the shuttle goes round over the chosen spot, 250 m above
+   the lowest orbit: the top of the air (4 km by default) or the highest
+   mountains, whichever is higher. On the
+   default world that's 4.25 km, at about 4,400 km/h, a lap in about 5.8
+   minutes. It flies level the way its nose pointed, gear up, engines off,
+   the player aboard and flying it, and the camera moves in behind it. With
+   nothing pressed it keeps going round.
 
 Positions are only precise near the [world's
 origin](architecture.md#the-planet-sits-below-the-origin), just above the
@@ -205,5 +304,7 @@ A patch's collider has no rigid body of its own: a body would pin
 the patch in world space, so patches built after the turn would
 appear where they'd be on the unturned planet.
 
-From the game, **Esc → Create** discards the running world and rebuilds the
-builder planet from the same settings, ready to edit and relaunch.
+From the game, **Esc → Main Menu** (after asking) discards the running world
+and rebuilds the builder planet from the same settings behind the main menu;
+**Create** there opens it to edit and relaunch. Loading a saved game while
+playing discards the running world the same way.

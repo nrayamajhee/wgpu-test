@@ -15,8 +15,12 @@ sunlight scatters, after Sébastien Hillaire's
 | Haze (Mie) | Scatters all colors, mostly forward: the glow around the sun | 1/20 of it (400 m) |
 | Ozone | Absorbs some green and red, which keeps twilight blue | Not so: a layer around a quarter of the way up |
 
-The air is 8 km high by default. Earth's, at this planet's 1:100, would end at
-about 1 km. This is far higher so that there is room to fly in it. What colors a sky is how much
+The air is 4 km high by default, thinning every 500 m. Earth's, at this
+planet's 1:100, would end at about 1 km, thinning every 85 m. This is four
+times higher so that the 1:1 shuttle has room to fly in it: in Earth-scale
+air its wings would stop working a few hundred metres up. Any higher, and
+orbits (which must clear the air) would go round far above the ground. The
+[flight physics](flight.md#wings) uses the same air. What colors a sky is how much
 air the light crosses, so each constituent keeps the total it has above a point
 on Earth, whatever the height.
 

@@ -9,6 +9,18 @@ use web_sys::{Event, HtmlCanvasElement, KeyboardEvent};
 
 use crate::renderer::get_window_dimension;
 
+/// Where the shuttle spawns: on the ground below the chosen place, or in orbit
+/// over it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SpawnPlace {
+  #[default]
+  Ground,
+  Orbit,
+}
+
+/// Local storage key for where the shuttle spawns ("orbit" or "ground").
+const SPAWN_PLACE_KEY: &str = "moksha.spawn.place";
+
 /// Active application flow stage (`Menu -> Create -> Game`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AppMode {
@@ -33,17 +45,29 @@ pub enum BuilderTab {
   Biomes,
   /// The moon, which has no settings.
   Moon,
+  /// The shuttle, still, where it hovers on launch. No settings.
+  Shuttle,
+  /// The player, still, where the shuttle hovers on launch. No settings.
+  Player,
 }
 
 impl BuilderTab {
   /// Every tab with its name, in order.
-  pub const ALL: [(&'static str, Self); 5] = [
+  pub const ALL: [(&'static str, Self); 7] = [
     ("Planet", Self::Planet),
     ("LOD", Self::Lod),
     ("Atmosphere", Self::Atmosphere),
     ("Biomes", Self::Biomes),
     ("Moon", Self::Moon),
+    ("Shuttle", Self::Shuttle),
+    ("Player", Self::Player),
   ];
+
+  /// Whether the tab takes the camera away from the planet, to something
+  /// with no settings: the moon, the shuttle or the player.
+  pub fn visits(self) -> bool {
+    matches!(self, Self::Moon | Self::Shuttle | Self::Player)
+  }
 }
 
 /// Reactive UI state: active [`AppMode`], pause, fullscreen and canvas size.
@@ -57,8 +81,12 @@ impl BuilderTab {
 /// [`WorldGeneratorUI`](crate::ui::WorldGeneratorUI) markup via fluid effects.
 ///
 /// # Events handled
-/// - `pointerlockchange`: paused = pointer not locked (Esc pauses).
-/// - `keydown` (`KeyP`): toggles pause by requesting or exiting pointer lock (in [`AppMode::Game`]).
+/// - `pointerlockchange`: paused = pointer not locked (Esc pauses: the
+///   browser lets the pointer go). Escape while paused resumes, from the
+///   [`MainMenu`](crate::ui::MainMenu), without the pointer: browsers don't
+///   take Escape as a gesture that may capture it.
+/// - `pointerdown` on the canvas: captures the pointer, playing without it.
+/// - `keydown`: Return and Escape while choosing the spawn point.
 /// - `fullscreenchange`: syncs the fullscreen signal.
 /// - `resize`: records the new window size.
 pub struct AppState {
@@ -66,6 +94,9 @@ pub struct AppState {
   fullscreen: Rc<Signal<bool>>,
   /// Whether the game is paused. Starts `true`.
   paused: Rc<Signal<bool>>,
+  /// When it last paused ([`fluid::now`], ms): the Escape that let the
+  /// pointer go isn't also the one that resumes.
+  paused_at: Rc<Cell<f64>>,
   /// Current flow mode (`Menu -> Create -> Game`). Starts in `Menu`.
   mode: Rc<Signal<AppMode>>,
   /// The World Builder's open tab.
@@ -83,6 +114,11 @@ pub struct AppState {
   choosing_spawn: Rc<Signal<bool>>,
   /// Set when the spawn point is confirmed; consumed by the frame loop.
   spawn_confirmed: Rc<Cell<bool>>,
+  /// Where the shuttle spawns: on the ground or in orbit (the spawn prompt's
+  /// switch), remembered between visits.
+  spawn_place: Rc<Signal<SpawnPlace>>,
+  /// **Main Menu** from a paused game, until the frame loop discards it.
+  leave_requested: Cell<bool>,
   /// Target canvas size in pixels (the window's inner size).
   size: Rc<Signal<(u32, u32)>>,
   /// Canvas to lock the pointer to on resume (a DOM element, not the renderer).
@@ -97,6 +133,7 @@ impl AppState {
     let document = Rc::new(window.document().expect("should have a document"));
     let fullscreen = context.create_signal(document.fullscreen());
     let paused = context.create_signal(true);
+    let paused_at = Rc::new(Cell::new(f64::NEG_INFINITY));
     let mode = context.create_signal(AppMode::Menu);
     let tab = context.create_signal(BuilderTab::Planet);
     let camera_away = context.create_signal(false);
@@ -104,14 +141,19 @@ impl AppState {
     let launching = context.create_signal(false);
     let choosing_spawn = context.create_signal(false);
     let spawn_confirmed = Rc::new(Cell::new(false));
+    let spawn_place = context.create_signal(Self::stored_spawn_place());
     let size = context.create_signal(get_window_dimension());
 
     context.run(|| {
       {
-        let paused = paused.clone();
+        let (paused, paused_at) = (paused.clone(), paused_at.clone());
         let doc = document.clone();
         listen::<Event>(&document, "pointerlockchange", ListenerOptions::new(), move |_| {
-          paused.set_if_changed(doc.pointer_lock_element().is_none());
+          let now = doc.pointer_lock_element().is_none();
+          if now && !paused.value() {
+            paused_at.set(fluid::now());
+          }
+          paused.set_if_changed(now);
         })
         .owned();
       }
@@ -131,14 +173,25 @@ impl AppState {
         .owned();
       }
       {
-        let paused = paused.clone();
         let mode = mode.clone();
         let launching = launching.clone();
         let choosing_spawn = choosing_spawn.clone();
         let spawn_confirmed = spawn_confirmed.clone();
         let tab = tab.clone();
-        let document = document.clone();
         let canvas = canvas.clone();
+        {
+          // Playing without the pointer (resumed by Escape): a click on the
+          // world captures it.
+          let (paused, mode, launching, doc, target) =
+            (paused.clone(), mode.clone(), launching.clone(), document.clone(), canvas.clone());
+          listen::<Event>(&canvas, "pointerdown", ListenerOptions::new(), move |_| {
+            let playing = mode.value() == AppMode::Game && !paused.value() && !launching.value();
+            if playing && doc.pointer_lock_element().is_none() {
+              target.request_pointer_lock();
+            }
+          })
+          .owned();
+        }
         listen::<KeyboardEvent>(&window, "keydown", ListenerOptions::new(), move |e| {
           // Return confirms the spawn point (and, being a user gesture, may
           // capture the pointer for the player controls).
@@ -158,16 +211,6 @@ impl AppState {
             tab.set_if_changed(BuilderTab::Planet);
             return;
           }
-          if mode.value() != AppMode::Game || launching.value() {
-            return;
-          }
-          if !e.repeat() && e.code() == "KeyP" {
-            if paused.value() {
-              canvas.request_pointer_lock();
-            } else {
-              document.exit_pointer_lock();
-            }
-          }
         })
         .owned();
       }
@@ -176,6 +219,7 @@ impl AppState {
     Self {
       fullscreen,
       paused,
+      paused_at,
       mode,
       tab,
       camera_away,
@@ -183,6 +227,8 @@ impl AppState {
       launching,
       choosing_spawn,
       spawn_confirmed,
+      spawn_place,
+      leave_requested: Cell::new(false),
       size,
       canvas,
     }
@@ -225,10 +271,10 @@ impl AppState {
     self.generating() && self.tab() == tab
   }
 
-  /// Whether the World Builder's settings show: not beside the moon, which has
-  /// none, nor until the camera is back from it.
+  /// Whether the World Builder's settings show: not beside the moon, the
+  /// shuttle or the player, which have none, nor until the camera is back.
   pub fn show_settings(&self) -> bool {
-    self.generating() && self.tab() != BuilderTab::Moon && !self.camera_away.value()
+    self.generating() && !self.tab().visits() && !self.camera_away.value()
   }
 
   /// Tells whether the World Builder's camera is away from the planet.
@@ -261,6 +307,27 @@ impl AppState {
   /// Opens the main menu (a running world stays paused behind it).
   pub fn open_menu(&self) {
     self.set_mode(AppMode::Menu);
+  }
+
+  /// Captures the pointer for the player controls, so the game runs once it's
+  /// up rather than showing the paused menu (call from a click or key press:
+  /// pointer lock needs a user gesture).
+  pub fn capture_pointer(&self) {
+    self.canvas.request_pointer_lock();
+  }
+
+  /// Leaves the running game for the main menu: the frame loop discards the
+  /// world ([`Self::take_leave_request`]) and shows the menu as at start.
+  pub fn leave_game(&self) {
+    if self.world_ready() {
+      self.leave_requested.set(true);
+      self.set_mode(AppMode::Menu);
+    }
+  }
+
+  /// A pending [`Self::leave_game`], once.
+  pub fn take_leave_request(&self) -> bool {
+    self.leave_requested.replace(false)
   }
 
   /// Opens the World Builder (`Create`). When a world
@@ -296,6 +363,25 @@ impl AppState {
   pub fn begin_spawn_choice(&self) {
     self.spawn_confirmed.set(false);
     self.choosing_spawn.set_if_changed(true);
+  }
+
+  /// Where the shuttle spawns: on the ground or in orbit.
+  pub fn spawn_place(&self) -> SpawnPlace {
+    self.spawn_place.value()
+  }
+
+  /// Spawns the shuttle at `place` from now on, remembered in local storage.
+  pub fn set_spawn_place(&self, place: SpawnPlace) {
+    self.spawn_place.set_if_changed(place);
+    if let Some(storage) = window().local_storage().ok().flatten() {
+      let _ = storage.set_item(SPAWN_PLACE_KEY, if place == SpawnPlace::Orbit { "orbit" } else { "ground" });
+    }
+  }
+
+  /// The spawn place last chosen, or the ground.
+  fn stored_spawn_place() -> SpawnPlace {
+    let stored = window().local_storage().ok().flatten().and_then(|s| s.get_item(SPAWN_PLACE_KEY).ok().flatten());
+    if stored.as_deref() == Some("orbit") { SpawnPlace::Orbit } else { SpawnPlace::Ground }
   }
 
   /// Whether the player is choosing the spawn point.
@@ -344,15 +430,33 @@ impl AppState {
     self.size.value()
   }
 
-  /// Returns to the running world and requests pointer lock on the canvas. Must
-  /// run inside a user gesture (click handler); once granted, `pointerlockchange`
-  /// unpauses. Does nothing if no world has been launched.
+  /// Whether it paused just now (under 0.4 s ago): the Escape that paused it
+  /// may still be arriving.
+  pub fn just_paused(&self) -> bool {
+    fluid::now() - self.paused_at.get() < 400.
+  }
+
+  /// Returns to the running world and asks for pointer lock on the canvas. The
+  /// world runs at once; the pointer is captured if the browser grants it (a
+  /// click does; Escape, which isn't a gesture to browsers, doesn't, and nor
+  /// does a click within about a second of Escape letting it go), else at the
+  /// next click on the world. Does nothing if no world has been launched.
   pub fn resume(&self) {
     if !self.world_ready() {
       return;
     }
     self.set_mode(AppMode::Game);
+    self.paused.set_if_changed(false);
     self.canvas.request_pointer_lock();
+  }
+
+  /// Pauses the running world (Escape playing without the pointer captured;
+  /// with it captured the browser lets it go, which pauses).
+  pub fn pause(&self) {
+    if !self.paused.value() {
+      self.paused_at.set(fluid::now());
+      self.paused.set(true);
+    }
   }
 
   /// Enters or exits document fullscreen and updates the signal. Must run

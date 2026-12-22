@@ -18,8 +18,6 @@ use web_sys::{Element, Event};
 pub mod icons {
   /// Folder-open icon used for **Load**.
   pub const LOAD: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M3 7.5V6a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v1.5"/><path d="M3 9.5h18l-2 8.5a2 2 0 0 1-2 1.5H6a2 2 0 0 1-2-1.5z"/></svg>"#;
-  /// Trash-can icon used for **Delete**.
-  pub const DELETE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M4 7h16"/><path d="M9 7V4.5h6V7"/><path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12"/><path d="M10 11v6M14 11v6"/></svg>"#;
   /// Check-mark icon used to confirm.
   pub const CONFIRM: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>"#;
   /// Outward-corners icon used to enter fullscreen.
@@ -42,12 +40,18 @@ pub mod icons {
   pub const WIREFRAME_ON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M12 3.5L21 19.5H3z" fill="currentColor" fill-opacity="0.35"/><path d="M7.5 11.5h9M12 19.5L7.5 11.5M12 19.5l4.5-8"/></svg>"#;
   /// Downward chevron (an open accordion; turned to point right when closed).
   pub const CHEVRON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>"#;
+  /// A floppy disk: save.
+  pub const SAVE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M5 4h11l4 4v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z"/><path d="M8 4v5h7V4"/><path d="M8 20v-6h8v6"/></svg>"#;
+  /// Three dots, one above the other: more actions.
+  pub const MORE: &str = r#"<svg viewBox="0 0 24 24" fill="currentColor" stroke="none" class="h-4 w-4" aria-hidden="true"><circle cx="12" cy="5.5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="18.5" r="1.8"/></svg>"#;
   pub const CANCEL: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>"#;
 }
 
 thread_local! {
   /// Shared floating popup element appended to `document.body` on first use.
   static POPUP: RefCell<Option<Element>> = const { RefCell::new(None) };
+  /// The [`more_menu`] popover open now, if any: closing it takes it off the page.
+  static OPEN_MENU: RefCell<Option<Element>> = const { RefCell::new(None) };
 }
 
 /// Returns the shared body-level popup element, creating it on first use.
@@ -147,6 +151,178 @@ pub fn icon_button(icon: &str, label: &str, on_click: impl FnMut(Event) + 'stati
   el
 }
 
+/// How a [`compact_button`] is lit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+  /// Unlit: a switch that's off.
+  Off,
+  /// Lit blue: a switch that's on.
+  On,
+  /// Lit red: a warning.
+  Warn,
+}
+
+/// The compact variant of a button: a small, tight chip for dense panels
+/// (the shuttle's switches), its `label()` beside the `key` it's on, lit by
+/// `tone()`, shown while `shown()`. With `on_click` it's a button that takes
+/// clicks; without, an indicator the pointer passes through. All are the
+/// same height.
+pub fn compact_button(
+  label: impl Fn() -> String + 'static,
+  key: &str,
+  tone: impl Fn() -> Tone + 'static,
+  shown: impl Fn() -> bool + 'static,
+  on_click: Option<Box<dyn FnMut(Event)>>,
+) -> Element {
+  let tone = Rc::new(tone);
+  let shown = Rc::new(shown);
+  let is = |want: Tone| {
+    let tone = tone.clone();
+    move || tone() == want
+  };
+  let (off, on, warn) = (is(Tone::Off), is(Tone::On), is(Tone::Warn));
+  let (show, hide) = (shown.clone(), shown);
+  let clickable = on_click.is_some();
+  let el = html! {
+    button
+      type="button"
+      class="h-[22px] items-center gap-1 rounded-[4px] border px-1.5 py-0 text-[12px] font-semibold leading-none tracking-normal backdrop-blur-none active:translate-y-0"
+      class:flex={ move || show() }
+      class:hidden={ move || !hide() }
+      class:"pointer-events-auto"={ move || clickable }
+      class:"pointer-events-none"={ move || !clickable }
+      class:"border-white/10 bg-white/5 text-white/40 hover:bg-white/5 focus:bg-white/5"={ move || off() }
+      class:"border-sky-300/60 bg-sky-400/30 text-white hover:bg-sky-400/40 focus:bg-sky-400/40"={ move || on() }
+      class:"border-rose-400/70 bg-rose-500/45 text-white hover:bg-rose-500/55 focus:bg-rose-500/55"={ move || warn() }
+    {
+      span { { move || label() } }
+      span class="rounded-[3px] bg-white/15 px-1 py-0.5 font-sans text-[10px] leading-none text-white/70" { { key.to_owned() } }
+    }
+  };
+  match on_click {
+    Some(click) => listen::<Event>(&el, "click", ListenerOptions::new(), click).owned(),
+    None => {
+      let _ = el.set_attribute("tabindex", "-1");
+      let _ = el.set_attribute("aria-disabled", "true");
+    }
+  }
+  el
+}
+
+/// The compact variant of a [`toggle`]: a segmented control sized as a
+/// [`compact_button`] (its height, 1px border, corners and type) for dense
+/// panels, one segment per `(label, value)` of `options`, then the `key`
+/// that cycles them in a chip. The segment of `selected()` is lit by
+/// `tone(value)`: blue for [`Tone::On`], dimly for [`Tone::Off`] (a mode
+/// that's a switch turned off), red for [`Tone::Warn`]; the others are
+/// unlit. Clicking a segment calls `on_change` with its value.
+pub fn compact_toggle<T: Copy + PartialEq + 'static>(
+  aria_label: &str,
+  options: &[(&str, T)],
+  key: &str,
+  selected: impl Fn() -> T + 'static,
+  tone: impl Fn(T) -> Tone,
+  on_change: impl Fn(T) + 'static,
+) -> Element {
+  let selected = Rc::new(selected);
+  let on_change = Rc::new(on_change);
+  let segments: Vec<Element> = options
+    .iter()
+    .map(|&(label, value)| {
+      let lit = tone(value);
+      let is = |want: Option<Tone>| {
+        let selected = selected.clone();
+        move || (selected() == value).then_some(lit) == want
+      };
+      let (off, on, warn, unlit) = (is(Some(Tone::Off)), is(Some(Tone::On)), is(Some(Tone::Warn)), is(None));
+      let unpressed = is(None);
+      let on_change = on_change.clone();
+      html! {
+        button
+          type="button"
+          class="flex h-full items-center rounded-[3px] border px-1.5 py-0 text-[12px] font-semibold leading-none tracking-normal backdrop-blur-none active:translate-y-0"
+          class:"border-white/20 bg-white/15 text-white/75 hover:bg-white/20 focus:bg-white/20"={ move || off() }
+          class:"border-sky-300/60 bg-sky-400/30 text-white hover:bg-sky-400/40 focus:bg-sky-400/40"={ move || on() }
+          class:"border-rose-400/70 bg-rose-500/45 text-white hover:bg-rose-500/55 focus:bg-rose-500/55"={ move || warn() }
+          class:"border-transparent bg-transparent text-white/40 hover:bg-white/10 hover:text-white/80 focus:bg-transparent"={ move || unlit() }
+          aria-pressed={ move || if unpressed() { "false" } else { "true" } }
+          @click={ move |_| on_change(value) }
+        {
+          { label }
+        }
+      }
+    })
+    .collect();
+  html! {
+    div
+      role="group"
+      aria-label={ aria_label }
+      class="pointer-events-auto flex h-[22px] items-stretch gap-px rounded-[4px] border border-white/10 bg-white/5 p-px"
+    {
+      { segments }
+      span class="mx-1 self-center rounded-[3px] bg-white/15 px-1 py-0.5 font-sans text-[10px] leading-none text-white/70" { { key.to_owned() } }
+    }
+  }
+}
+
+/// Where [`HINT_CARD`] floats, as a literal (for `concat!`).
+macro_rules! hint_spot {
+  () => {
+    "fixed left-1/2 top-[72px] z-20 -translate-x-1/2"
+  };
+}
+
+/// How [`HINT_CARD`] looks, as a literal (for `concat!`).
+macro_rules! hint_look {
+  () => {
+    "rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/55 backdrop-blur-[10px]"
+  };
+}
+
+/// A note floating at the top centre of the screen, in a card: the climate
+/// map legends, the spawn point prompt and the stall warning all look so.
+/// It's [`HINT_SPOT`] and [`HINT_LOOK`] together.
+pub const HINT_CARD: &str = concat!(hint_spot!(), " ", hint_look!());
+
+/// Where a [`HINT_CARD`] floats (top centre), without its look: for a
+/// container stacking several hint cards ([`HINT_LOOK`] each) so they don't
+/// overlap.
+pub const HINT_SPOT: &str = hint_spot!();
+
+/// A [`HINT_CARD`]'s look, without where it floats: for a card inside a
+/// [`HINT_SPOT`] container.
+pub const HINT_LOOK: &str = hint_look!();
+
+/// A key to press, named in a line of text: the look of a
+/// [`compact_button`] (its height, border and type), showing only the key's
+/// symbol, such as `↵` or `↑`.
+pub fn key_chip(key: &str) -> Element {
+  html! {
+    kbd class="mx-1 inline-flex h-[22px] min-w-[22px] items-center justify-center rounded-[4px] border border-white/25 bg-white/15 px-1.5 align-middle font-sans text-[12px] font-semibold leading-none text-white [text-shadow:none]" {
+      { key.to_owned() }
+    }
+  }
+}
+
+/// Compact frosted button showing inline SVG `icon` markup (see [`icons`])
+/// beside the text `label`, as tall as an [`icon_button`] to sit in the same
+/// rows.
+pub fn labeled_icon_button(icon: &str, label: &str, on_click: impl FnMut(Event) + 'static) -> Element {
+  let icon_el = html! { span class="grid place-items-center" aria-hidden="true" {} };
+  icon_el.set_inner_html(icon);
+  let el = html! {
+    button
+      type="button"
+      class="flex h-8 shrink-0 items-center gap-1.5 px-2.5 py-0 text-sm"
+    {
+      { icon_el }
+      span { { label.to_owned() } }
+    }
+  };
+  listen::<Event>(&el, "click", ListenerOptions::new(), on_click).owned();
+  el
+}
+
 /// Square icon-only frosted button that shows `on_icon` while `is_on()` is true
 /// and `off_icon` otherwise (see [`icons`]), labelled by `label` for assistive
 /// tech and in a hover [`popup`].
@@ -194,6 +370,18 @@ pub fn button(label: impl Into<String>, on_click: impl FnMut(Event) + 'static) -
   html! {
     button type="button" @click={ on_click } {
       { label }
+    }
+  }
+}
+
+/// A [`button`] with the key that does the same at its end, in a chip as
+/// [`compact_button`]'s: `[Spawn ↵]`.
+pub fn keyed_button(label: impl Into<String>, key: &str, on_click: impl FnMut(Event) + 'static) -> Element {
+  let label = label.into();
+  html! {
+    button type="button" class="items-center gap-2" style="display: inline-flex" @click={ on_click } {
+      span { { label } }
+      span class="rounded-[3px] bg-white/15 px-1 py-0.5 font-sans text-[11px] leading-none text-white/70" { { key.to_owned() } }
     }
   }
 }
@@ -275,7 +463,7 @@ fn toggle_group(aria_label: &str, segments: Vec<Element>) -> Element {
     div
       role="group"
       aria-label={ aria_label }
-      class="grid auto-cols-fr grid-flow-col gap-1 rounded-[var(--radius-ui)] border border-white/15 bg-black/25 p-0.5"
+      class="grid auto-cols-fr grid-flow-col gap-1 rounded-[var(--radius-ui)] border-2 border-white/15 bg-black/25 p-0.5"
     {
       { segments }
     }
@@ -289,7 +477,7 @@ fn segment(label: Element, is_on: impl Fn() -> bool + 'static, on_click: impl Fn
   html! {
     button
       type="button"
-      class="rounded-[4px] border px-2.5 py-1.5 text-xs font-semibold leading-none backdrop-blur-none transition-colors active:translate-y-0"
+      class="rounded-[4px] border-2 px-2.5 py-1.5 text-xs font-semibold leading-none backdrop-blur-none transition-colors active:translate-y-0"
       class:"border-white/25 bg-white/25 text-white shadow-sm hover:bg-white/30"={ move || active() }
       class:"border-transparent bg-transparent text-white/65 hover:bg-white/10 hover:text-white/90"={ move || !inactive() }
       aria-pressed={ move || if pressed() { "true" } else { "false" } }
@@ -313,7 +501,7 @@ pub fn accordion(title: &str, children: Vec<Element>) -> Element {
   html! {
     details
       open={ true }
-      class="group pointer-events-auto shrink-0 divide-y divide-white/10 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]"
+      class="group pointer-events-auto shrink-0 divide-y-2 divide-white/10 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]"
     {
       summary class="flex cursor-pointer list-none select-none items-center justify-between py-3 text-sm font-bold tracking-wide text-white [&::-webkit-details-marker]:hidden" {
         span { { title } }
@@ -347,7 +535,7 @@ pub fn noise_group(title: &str, kind: &str, children: Vec<Element>) -> Element {
   };
   chevron.set_inner_html(icons::CHEVRON);
   html! {
-    details class="group/noise mt-2 rounded-[6px] border border-white/10 bg-white/5 px-2" {
+    details class="group/noise mt-2 rounded-[6px] border-2 border-white/10 bg-white/5 px-2" {
       summary class="flex cursor-pointer list-none select-none items-center justify-between gap-2 py-1.5 [&::-webkit-details-marker]:hidden" {
         span class="flex min-w-0 flex-col" {
           span class="text-xs font-semibold text-white/85" { { title } }
@@ -391,5 +579,141 @@ mod tests {
     assert_eq!(popup_place(button(500., 16.), size, window), (456., 54.));
     assert_eq!(popup_place(button(960., 16.), size, window).0, 1000. - 120. - 6.);
     assert_eq!(popup_place(button(2., 300.), size, window).0, 6.);
+  }
+}
+
+/// One action in a [`more_menu`].
+pub struct MenuItem {
+  pub label: &'static str,
+  /// Shown in red: it destroys something.
+  pub danger: bool,
+  pub action: Box<dyn Fn()>,
+}
+
+/// Closes the open [`more_menu`] popover, if any.
+pub fn close_menu() {
+  OPEN_MENU.with(|open| {
+    if let Some(menu) = open.borrow_mut().take() {
+      menu.remove();
+    }
+  });
+}
+
+/// Where (left, top) a menu of `size` goes under the box `[left, top, width,
+/// height]` in a window of `window`: below it, right edges lined up; above it if
+/// there's no room below; never past the window's edges.
+fn menu_place([left, top, width, height]: [f64; 4], size: (f64, f64), window: (f64, f64)) -> (f64, f64) {
+  const GAP: f64 = 4.;
+  let x = (left + width - size.0).min(window.0 - size.0 - GAP).max(GAP);
+  let below = top + height + GAP;
+  let y = if below + size.1 <= window.1 - GAP { below } else { (top - GAP - size.1).max(GAP) };
+  (x, y)
+}
+
+/// A **⋮** icon button labelled `label` that opens a popover of `items` under
+/// it. Choosing an item closes the popover, then runs its action. A click or
+/// tap anywhere else, `Escape`, scrolling or resizing closes it too. One
+/// popover is open at a time.
+///
+/// The popover is built here, with the button, and goes on `document.body` only
+/// while open (fixed, so scrolling panels and frosted ancestors never clip it).
+pub fn more_menu(label: &str, items: Vec<MenuItem>) -> Element {
+  let entries: Vec<Element> = items
+    .into_iter()
+    .map(|item| {
+      let action = item.action;
+      let entry = html! {
+        button
+          type="button"
+          role="menuitem"
+          class="flex w-full items-center rounded-[6px] border-0 bg-transparent px-3 py-1.5 text-left text-sm font-semibold backdrop-blur-none transition-colors hover:bg-white/10 focus:bg-white/10 active:translate-y-0"
+          class:text-rose-400={ move || item.danger }
+          class:text-white={ move || !item.danger }
+        {
+          { item.label }
+        }
+      };
+      listen::<Event>(&entry, "click", ListenerOptions::new(), move |e| {
+        e.stop_propagation();
+        close_menu();
+        action();
+      })
+      .owned();
+      entry
+    })
+    .collect();
+  let menu = html! {
+    div
+      role="menu"
+      aria-label={ label.to_owned() }
+      class="fixed z-[55] flex min-w-[140px] flex-col gap-0.5 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 p-1.5 shadow-lg backdrop-blur-[10px]"
+    {
+      { entries }
+    }
+  };
+  // Presses inside the menu aren't "elsewhere".
+  listen::<Event>(&menu, "pointerdown", ListenerOptions::new(), |e| e.stop_propagation()).owned();
+  let anchor = html! { span class="contents" {} };
+  let button = icon_button(icons::MORE, label, {
+    let (menu, anchor) = (menu.clone(), anchor.clone());
+    move |e| {
+      e.stop_propagation();
+      let open = OPEN_MENU.with(|open| open.borrow().as_ref() == Some(&menu));
+      close_menu();
+      if open {
+        return;
+      }
+      let Some(target) = anchor.first_element_child() else { return };
+      let _ = body().append_child(&menu);
+      OPEN_MENU.with(|open| *open.borrow_mut() = Some(menu.clone()));
+      let rect = target.get_bounding_client_rect();
+      let own = menu.get_bounding_client_rect();
+      let side = |side: Result<wasm_bindgen::JsValue, _>| side.ok().and_then(|s| s.as_f64()).unwrap_or(f64::MAX);
+      let screen = (side(window().inner_width()), side(window().inner_height()));
+      let (x, y) = menu_place([rect.left(), rect.top(), rect.width(), rect.height()], (own.width(), own.height()), screen);
+      let _ = menu.set_attribute("style", &format!("left: {x}px; top: {y}px;"));
+    }
+  });
+  let _ = button.set_attribute("aria-haspopup", "menu");
+  let _ = anchor.append_child(&button);
+  // Anything else closes it. Registered once for every menu: each just closes
+  // whichever is open.
+  MENU_DISMISS.with(|done| {
+    if done.replace(true) {
+      return;
+    }
+    for name in ["pointerdown", "resize", "blur"] {
+      std::mem::forget(listen::<Event>(&window(), name, ListenerOptions::new(), |_| close_menu()));
+    }
+    std::mem::forget(listen::<Event>(&document(), "scroll", ListenerOptions::new().capture(), |_| close_menu()));
+    // Escape with a menu open only closes it (capturing, before the pause
+    // menu sees it).
+    std::mem::forget(listen::<web_sys::KeyboardEvent>(&window(), "keydown", ListenerOptions::new().capture(), |e| {
+      if e.key() == "Escape" && OPEN_MENU.with(|open| open.borrow().is_some()) {
+        close_menu();
+        e.prevent_default();
+      }
+    }));
+  });
+  anchor
+}
+
+thread_local! {
+  /// Whether the window listeners that close any [`more_menu`] are installed.
+  static MENU_DISMISS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+mod menu_tests {
+  use super::menu_place;
+
+  #[test]
+  fn the_menu_opens_under_its_button_and_stays_on_screen() {
+    // Under the button, right edges lined up.
+    assert_eq!(menu_place([200., 100., 32., 32.], (140., 80.), (800., 600.)), (92., 136.));
+    // No room below: above it.
+    assert_eq!(menu_place([200., 550., 32., 32.], (140., 80.), (800., 600.)), (92., 466.));
+    // Near the left edge: kept on screen.
+    assert_eq!(menu_place([10., 100., 32., 32.], (140., 80.), (800., 600.)).0, 4.);
   }
 }

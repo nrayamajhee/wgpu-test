@@ -2,123 +2,592 @@
 
 use std::rc::Rc;
 
-use fluid::Context;
+use fluid::{listen, Context, ListenerOptions};
+use gloo_utils::window;
 use fluid_macro::html;
-use web_sys::Element;
+use wasm_bindgen::JsCast;
+use web_sys::{Element, HtmlInputElement, KeyboardEvent};
 
 use crate::ui::{
-  button, icon_button, icons, link_button, AppState, WorldGeneratorState,
+  button, confirm, icon_button, icons, labeled_icon_button, link_button, more_menu, yield_frame, AppState, Confirm,
+  GameSaves, LoadingState, MenuItem, WorldGeneratorState, HINT_CARD,
 };
+
+/// Which part of the menu shows, while a world is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum View {
+  Main,
+  Save,
+  Load,
+}
 
 /// Main menu, styled like the World Builder: the planet stays visible behind a
 /// light dim and one centered vertical stack holds every action:
 ///
 /// - **Resume** — once a world is running.
-/// - **Saved worlds** — a list of named worlds (water and land together), each
-///   with a **Load** button that launches it without the builder and a
-///   **Delete** button (when no world is running). The last launched world is
-///   highlighted.
-/// - **Create** — opens the World Builder; from a paused game it reopens the
-///   builder on the current world's settings for editing and relaunch.
+/// - **Save** — once a world is running: a list of the saved games ([`GameSaves`]),
+///   and **New**, which opens a row atop it to save as a new one (offering a
+///   fresh `game-…` name).
+///   Each row saves over that game: at once for the running game's own save
+///   (marked), after asking for any other. Says under what name it saved.
+/// - **Load** — once a world is running: the saved games, as in the menu
+///   without one but without **Delete**; loading asks first, as the running
+///   game's unsaved progress is lost.
+/// - **Saved games** — when no world is running, the saved games, latest
+///   first, each with its world and when it was saved, a **Load** button that
+///   puts it back as it was, and a **⋮** menu with **Delete** (which asks
+///   first). Saved worlds are the World Builder's.
+/// - **Create** — when no world is running: opens the World Builder.
 ///
+/// - **Main Menu** — once a world is running: leaves it for the main menu as
+///   at start (asking first, as unsaved progress is lost).
 /// - **Book** (the mdBook) and **Docs** (the API docs).
 ///
-/// Every menu button has the same fixed width; the fullscreen toggle lives in
-/// the top bar next to the FPS counter. A divider separates the play actions
-/// from the docs links. The same overlay doubles as the pause screen, with a
-/// **Paused** title at the top center. Both docs links are relative (`docs/` for the mdBook and
+/// **Save** and **Load** open in place of the stack, with **Back**. Every menu
+/// button has the same fixed width; the fullscreen toggle lives in the top bar
+/// next to the FPS counter. A divider separates the play actions from the docs
+/// links. The same overlay doubles as the pause screen, with a **Paused** title
+/// at the top center. Both docs links are relative (`docs/` for the mdBook and
 /// `docs/api/` for rustdoc), built by `scripts/build-docs.nu`.
 ///
-/// Shown while [`AppState::show_menu`] is true. Buttons only act on [`AppState`]
-/// and [`WorldGeneratorState`]; the frame loop applies the resulting state.
+/// Shown while [`AppState::show_menu`] is true. Buttons only act on [`AppState`],
+/// [`WorldGeneratorState`] and [`GameSaves`]; the frame loop applies the
+/// resulting state.
 pub struct MainMenu;
 
+/// What a saved game row needs to load its game.
+struct Loader {
+  games: Rc<GameSaves>,
+  world_gen: Rc<WorldGeneratorState>,
+  app_state: Rc<AppState>,
+  loading: Rc<LoadingState>,
+  view: Rc<fluid::Signal<View>>,
+  /// A game is loading: the menu hides until the launch takes over.
+  busy: Rc<fluid::Signal<bool>>,
+}
+
+impl Loader {
+  /// Loads the saved game `name`: hides the menu and shows the loading
+  /// screen at once, lets it paint, then starts the load (whose first steps
+  /// tear down a running world and rebuild the planet, and keep the page
+  /// busy). Captures the pointer (from the click), so the game runs, not
+  /// paused, once it lands.
+  fn load(self: &Rc<Self>, name: &str) {
+    self.app_state.capture_pointer();
+    self.view.set(View::Main);
+    self.busy.set(true);
+    self.loading.set_status("Loading Game");
+    let (this, name) = (self.clone(), name.to_owned());
+    wasm_bindgen_futures::spawn_local(async move {
+      // Animation callbacks run before the paint: the second frame's come
+      // after the first one's paint.
+      yield_frame().await;
+      yield_frame().await;
+      if !this.games.load(&name, &this.world_gen) {
+        this.busy.set(false);
+        this.loading.finish();
+      }
+    });
+  }
+}
+
 impl MainMenu {
-  /// Builds the overlay element owned by `ctx`; append it to the DOM to display it.
+  /// Builds the menu, owned by `ctx`.
   pub fn new(
     ctx: &Context,
     app_state: &Rc<AppState>,
     world_gen: &Rc<WorldGeneratorState>,
+    games: &Rc<GameSaves>,
+    loading: &Rc<LoadingState>,
   ) -> Element {
-    let show_app = app_state.clone();
-    let hide_app = app_state.clone();
-    let resume_show = app_state.clone();
-    let resume_hide = app_state.clone();
-    let on_resume = app_state.clone();
-    let saved_show_app = app_state.clone();
-    let saved_show_gen = world_gen.clone();
-    let saved_hide_app = app_state.clone();
-    let saved_hide_gen = world_gen.clone();
-    let list_gen = world_gen.clone();
-    let row_gen = world_gen.clone();
-    let on_create = app_state.clone();
-    let paused_show = app_state.clone();
-    let paused_hide = app_state.clone();
+    let view = ctx.create_signal(View::Main);
+    let busy = ctx.create_signal(false);
+    let loader = Rc::new(Loader {
+      games: games.clone(),
+      world_gen: world_gen.clone(),
+      app_state: app_state.clone(),
+      loading: loading.clone(),
+      view: view.clone(),
+      busy: busy.clone(),
+    });
+    // The launch hides the menu from here on.
+    {
+      let (app, busy) = (app_state.clone(), busy.clone());
+      ctx.run(|| {
+        fluid::create_effect(move || {
+          if app.launching() {
+            busy.set_if_changed(false);
+          }
+        })
+      });
+    }
+    // Escape, paused: back to the pause menu from Save or Load, else resume.
+    // Playing, it pauses: with the pointer captured the browser takes it and
+    // lets the pointer go, which pauses; without, here. A dialog, a menu or the
+    // name being typed has it first.
+    {
+      let (app, view, games) = (app_state.clone(), view.clone(), games.clone());
+      ctx.run(|| {
+        listen::<KeyboardEvent>(&window(), "keydown", ListenerOptions::new(), move |e| {
+          if e.key() != "Escape" || e.repeat() || e.default_prevented() || app.mode() != crate::ui::AppMode::Game || !app.world_ready() || app.launching() {
+            return;
+          }
+          if !app.paused() {
+            app.pause();
+          } else if view.value() != View::Main {
+            view.set(View::Main);
+          } else if !app.just_paused() {
+            games.clear_last_saved();
+            app.resume();
+          }
+        })
+        .owned();
+      });
+    }
+    let (show_app, hide_app, blur_app) = (app_state.clone(), app_state.clone(), app_state.clone());
+    let (show_busy, hide_busy) = (busy.clone(), busy.clone());
+    let (paused_show, paused_hide) = (app_state.clone(), app_state.clone());
+    // Which stack shows: the main one, or Save or Load with a world running.
+    let shows = |want: View| {
+      let (app, view) = (app_state.clone(), view.clone());
+      move || if app.world_ready() { view.value() == want } else { want == View::Main }
+    };
+    let (main_show, main_hide) = (shows(View::Main), shows(View::Main));
+    let (save_show, save_hide) = (shows(View::Save), shows(View::Save));
+    let (load_show, load_hide) = (shows(View::Load), shows(View::Load));
+    let (ready_show, ready_hide) = (app_state.clone(), app_state.clone());
+
+    let (on_resume, resume_games, resume_view) = (app_state.clone(), games.clone(), view.clone());
+    let (open_save, open_save_games) = (view.clone(), games.clone());
+    let open_load = view.clone();
+    let (on_create, create_view) = (app_state.clone(), view.clone());
+    let (create_show, create_hide) = (app_state.clone(), app_state.clone());
+    let (leave_show, leave_hide) = (app_state.clone(), app_state.clone());
+    let (on_leave, leave_view) = (app_state.clone(), view.clone());
+    let (list_show_app, list_show_games) = (app_state.clone(), games.clone());
+    let (list_hide_app, list_hide_games) = (app_state.clone(), games.clone());
+    let list_games = games.clone();
+    let row_games = loader.clone();
+    let save_view = Self::save_view(games, &view, ctx.create_signal(false));
+    let load_view = Self::load_view(&loader);
 
     ctx.run(|| {
       html! {
         div
-          class="fixed inset-0 z-10 place-items-center bg-black/25"
-          class:grid={ move || show_app.show_menu() }
-          class:hidden={ move || !hide_app.show_menu() }
+          class="fixed inset-0 z-[25] place-items-center bg-black/25"
+          // Paused, the game behind blurs, as behind a dialog: the flight
+          // panel and the notes (z-20) too, not the top bar (z-30).
+          class:"backdrop-blur-[3px]"={ move || blur_app.paused() }
+          class:grid={ move || show_app.show_menu() && !show_busy.value() }
+          class:hidden={ move || !hide_app.show_menu() || hide_busy.value() }
         {
-          // Pause title, top center on the top bar's row.
+          // Pause title, top center on the top bar's row: a breadcrumb back
+          // from Save or Load.
           div
-            class="fixed inset-x-0 top-0 h-16 items-center justify-center text-[24px] font-bold tracking-tight text-white"
+            class="pointer-events-none fixed inset-x-0 top-0 h-16 items-center justify-center"
             class:flex={ move || paused_show.game_paused() }
             class:hidden={ move || !paused_hide.game_paused() }
           {
-            "Paused"
+            { Self::crumbs(&view) }
           }
-          div class="flex flex-col items-center gap-2.5 [&>button]:w-40 [&>span>button]:w-40 [&>.button]:w-40" {
+          div
+            class="flex-col items-center gap-2.5 [&>button]:w-40 [&>span>button]:w-40 [&>.button]:w-40"
+            class:flex={ move || main_show() }
+            class:hidden={ move || !main_hide() }
+          {
             span
-              class:contents={ move || resume_show.world_ready() }
-              class:hidden={ move || !resume_hide.world_ready() }
+              class:contents={ move || ready_show.world_ready() }
+              class:hidden={ move || !ready_hide.world_ready() }
             {
-              { button("Resume", move |_| on_resume.resume()) }
+              { button("Resume", move |_| {
+                resume_games.clear_last_saved();
+                resume_view.set(View::Main);
+                on_resume.resume();
+              }) }
+              { button("Save", move |_| {
+                open_save_games.clear_last_saved();
+                open_save.set(View::Save);
+              }) }
+              { button("Load", move |_| open_load.set(View::Load)) }
             }
             div
-              class="panel-scroll pointer-events-auto mb-2.5 max-h-[240px] w-60 flex-col divide-y divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]"
-              class:flex={ move || !saved_show_app.world_ready() && saved_show_gen.has_worlds() }
-              class:hidden={ move || saved_hide_app.world_ready() || !saved_hide_gen.has_worlds() }
+              class="panel-scroll pointer-events-auto mb-2.5 max-h-[240px] w-72 flex-col divide-y-2 divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]"
+              class:flex={ move || !list_show_app.world_ready() && list_show_games.has_games() }
+              class:hidden={ move || list_hide_app.world_ready() || !list_hide_games.has_games() }
             {
-              div class="py-2 text-xs font-semibold uppercase tracking-wide text-white/55" { "Saved Worlds" }
-              for |list_gen, row_gen| name in list_gen.world_names(), key = name.clone() {
-                { Self::world_row(&name, &row_gen) }
+              div class="py-2 text-xs font-semibold uppercase tracking-wide text-white/55" { "Saved Games" }
+              for |list_games, row_games| name in list_games.names(), key = name.clone() {
+                { Self::game_row(&name, &row_games, true) }
               }
             }
-            { button("Create", move |_| on_create.create()) }
+            span
+              class:contents={ move || !create_hide.world_ready() }
+              class:hidden={ move || create_show.world_ready() }
+            {
+              { button("Create", move |_| {
+                create_view.set(View::Main);
+                on_create.create();
+              }) }
+            }
             div class="my-6 h-px w-40 bg-white/20" {}
+            span
+              class:contents={ move || leave_show.world_ready() }
+              class:hidden={ move || !leave_hide.world_ready() }
+            {
+              { button("Main Menu", move |_| {
+                let (app, view) = (on_leave.clone(), leave_view.clone());
+                confirm(Confirm {
+                  title: "Leave game".to_owned(),
+                  subject: "Back to the main menu".to_owned(),
+                  message: "Anything not saved in the running game is lost.".to_owned(),
+                  confirm: "Leave",
+                  danger: true,
+                  on_confirm: Box::new(move || {
+                    view.set(View::Main);
+                    app.leave_game();
+                  }),
+                });
+              }) }
+            }
             { link_button("Book", "docs/") }
             { link_button("Docs", "docs/api/") }
+          }
+          div
+            class:contents={ move || save_show() }
+            class:hidden={ move || !save_hide() }
+          {
+            { save_view }
+          }
+          div
+            class:contents={ move || load_show() }
+            class:hidden={ move || !load_hide() }
+          {
+            { load_view }
           }
         }
       }
     })
   }
 
-  /// One saved world row: its name (highlighted when it was launched last),
-  /// a **Load** icon button that launches it, and a **Delete** icon button.
-  fn world_row(name: &str, world_gen: &Rc<WorldGeneratorState>) -> Element {
-    let last_gen = world_gen.clone();
-    let other_gen = world_gen.clone();
-    let on_load = world_gen.clone();
-    let on_delete = world_gen.clone();
-    let delete_name = name.to_owned();
-    let (last_name, other_name, load_name) = (name.to_owned(), name.to_owned(), name.to_owned());
-    let label = name.to_owned();
+  /// The pause title: **Paused**, or `Pause / Save Game` and `Pause / Load
+  /// Game` in those views, **Pause** a link back (styled as the World
+  /// Builder's breadcrumb).
+  fn crumbs(view: &Rc<fluid::Signal<View>>) -> Element {
+    let link = "pointer-events-auto border-0 bg-transparent p-0 text-[24px] font-bold tracking-tight text-white/55 backdrop-blur-none hover:bg-transparent hover:text-white focus:bg-transparent focus:text-white active:translate-y-0";
+    let separator = "text-[24px] font-light text-white/35";
+    let current = "text-[24px] font-bold tracking-tight text-white";
+    let (main_show, main_hide) = (view.clone(), view.clone());
+    let (sub_show, sub_hide, back, page) = (view.clone(), view.clone(), view.clone(), view.clone());
     html! {
-      div class="flex items-center gap-2 py-2" {
+      nav aria-label="Breadcrumb" class="flex select-none items-baseline gap-3" {
         span
-          class="flex-1 truncate text-sm"
-          class:"font-semibold text-white"={ move || last_gen.last_world().as_deref() == Some(last_name.as_str()) }
-          class:"text-white/80"={ move || other_gen.last_world().as_deref() != Some(other_name.as_str()) }
+          class={ current }
+          class:inline={ move || main_show.value() == View::Main }
+          class:hidden={ move || main_hide.value() != View::Main }
         {
-          { label }
+          "Paused"
         }
-        { icon_button(icons::LOAD, "Load", move |_| { on_load.launch_world(&load_name); }) }
-        { icon_button(icons::DELETE, "Delete", move |_| { on_delete.delete_world(&delete_name); }) }
+        span
+          class="items-baseline gap-3"
+          class:flex={ move || sub_show.value() != View::Main }
+          class:hidden={ move || sub_hide.value() == View::Main }
+        {
+          button type="button" class={ link } @click={ move |_| back.set(View::Main) } { "Pause" }
+          span class={ separator } { "/" }
+          span class={ current } aria-current="page" {
+            { move || if page.value() == View::Save { "Save Game" } else { "Load Game" } }
+          }
+        }
       }
     }
   }
+
+  /// A titled card of rows for the **Save** and **Load** views.
+  /// How long the **Saved as** notice stays up (ms).
+  const SAVED_MS: u32 = 2500;
+  const CARD: &'static str = "panel-scroll pointer-events-auto flex max-h-[min(420px,60vh)] w-80 flex-col divide-y-2 divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]";
+
+  /// The **Save** view: **New**, which opens a card in its place to name a
+  /// new save (offering a fresh name) with **Save**, the saved games to save
+  /// over, what it last saved as, and **Back**.
+  fn save_view(games: &Rc<GameSaves>, view: &Rc<fluid::Signal<View>>, adding: Rc<fluid::Signal<bool>>) -> Element {
+    let input_el = html! {
+      input
+        type="text"
+        placeholder="New save name"
+        aria-label="New save name"
+        spellcheck="false"
+        class="min-w-0 flex-1 rounded-[var(--radius-ui)] border-2 border-white/15 bg-black/30 px-2 py-1 text-sm text-white focus:border-white/30 focus:outline-none"
+      {}
+    };
+    let Ok(input) = input_el.clone().dyn_into::<HtmlInputElement>() else {
+      return input_el;
+    };
+    // The new save's row shows after **New**, until it saves or closes.
+    {
+      let (adding, view) = (adding.clone(), view.clone());
+      fluid::create_effect(move || {
+        if view.value() != View::Save {
+          adding.set_if_changed(false);
+        }
+      });
+    }
+    let open_new = {
+      let (input, games, adding) = (input.clone(), games.clone(), adding.clone());
+      move |_| {
+        adding.set(true);
+        games.clear_last_saved();
+        // A fresh name, focused and selected to type over (once shown).
+        input.set_value(&games.fresh_name());
+        let input = input.clone();
+        gloo_timers::callback::Timeout::new(0, move || {
+          let _ = input.focus();
+          input.select();
+        })
+        .forget();
+      }
+    };
+    let save_new = {
+      let (input, games, adding) = (input.clone(), games.clone(), adding.clone());
+      Rc::new(move || {
+        games.save_as(&input.value());
+        adding.set(false);
+      })
+    };
+    {
+      let (save_new, adding) = (save_new.clone(), adding.clone());
+      listen::<KeyboardEvent>(&input_el, "keydown", ListenerOptions::new(), move |e| match e.key().as_str() {
+        "Enter" => save_new(),
+        "Escape" => {
+          adding.set(false);
+          e.prevent_default();
+        }
+        _ => {}
+      })
+      .owned();
+    }
+    let (row_show, row_hide) = (adding.clone(), adding.clone());
+    let (new_show, new_hide) = (adding.clone(), adding.clone());
+    let (empty_show, empty_hide) = (games.clone(), games.clone());
+    let (status_show, status_hide, status_text) = (games.clone(), games.clone(), games.clone());
+    // The notice goes after a while, as the stall note does; a later save
+    // starts it over.
+    {
+      let (games, shown) = (games.clone(), Rc::new(std::cell::Cell::new(0u32)));
+      fluid::create_effect(move || {
+        if games.last_saved().is_none() {
+          return;
+        }
+        let this = shown.get() + 1;
+        shown.set(this);
+        let (games, shown) = (games.clone(), shown.clone());
+        gloo_timers::callback::Timeout::new(Self::SAVED_MS, move || {
+          if shown.get() == this {
+            games.clear_last_saved();
+          }
+        })
+        .forget();
+      });
+    }
+    let (list_games, row_games) = (games.clone(), games.clone());
+    let back = view.clone();
+    html! {
+      div class="flex flex-col items-center gap-2.5 [&>button]:w-40 [&>span>button]:w-40" {
+      span
+        class:contents={ move || !new_show.value() }
+        class:hidden={ move || new_hide.value() }
+      {
+        { button("New", open_new) }
+      }
+      // The new save's name, a card of its own in New's place.
+      div
+        class="pointer-events-auto w-80 items-center gap-2 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 py-2 backdrop-blur-[10px]"
+        class:flex={ move || row_show.value() }
+        class:hidden={ move || !row_hide.value() }
+      {
+        { input_el }
+        { labeled_icon_button(icons::SAVE, "Save", move |_| save_new()) }
+      }
+      div class={ Self::CARD } {
+        div
+          class="py-3 text-sm text-white/60"
+          class:block={ move || !empty_show.has_games() }
+          class:hidden={ move || empty_hide.has_games() }
+        {
+          "No saved games yet."
+        }
+        for |list_games, row_games| name in list_games.names(), key = name.clone() {
+          { Self::save_row(&name, &row_games) }
+        }
+      }
+      // A notice at the top, as the spawn point prompt and stall note are.
+      p
+        role="status"
+        class={ format!("{HINT_CARD} select-none whitespace-nowrap px-4 py-2 text-sm font-medium text-white") }
+        class:block={ move || status_show.last_saved().is_some() }
+        class:hidden={ move || status_hide.last_saved().is_none() }
+      {
+        { move || status_text.last_saved().map(|name| format!("Saved as {name}")).unwrap_or_default() }
+      }
+      { button("Back", move |_| back.set(View::Main)) }
+      }
+    }
+  }
+
+  /// One row of the **Save** view: the saved game, and a button that saves
+  /// over it: at once for the running game's own save (marked **current**),
+  /// after asking for any other.
+  fn save_row(name: &str, games: &Rc<GameSaves>) -> Element {
+    let (current_show, current_hide) = (games.clone(), games.clone());
+    let (show_name, hide_name) = (name.to_owned(), name.to_owned());
+    let (on_save, save_name) = (games.clone(), name.to_owned());
+    let label = name.to_owned();
+    let detail = Self::detail(games, name);
+    html! {
+      div class="flex items-center gap-2 py-2" {
+        div class="flex min-w-0 flex-1 flex-col" {
+          span class="flex items-center gap-1.5 text-sm font-semibold text-white" {
+            span class="truncate" { { label } }
+            span
+              class="shrink-0 rounded-full bg-sky-400/25 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-sky-200"
+              class:inline-block={ move || current_show.current().as_deref() == Some(show_name.as_str()) }
+              class:hidden={ move || current_hide.current().as_deref() != Some(hide_name.as_str()) }
+            {
+              "Current"
+            }
+          }
+          span class="truncate text-[11px] text-white/55" { { detail } }
+        }
+        { icon_button(icons::SAVE, "Save over", move |_| {
+          let (games, name) = (on_save.clone(), save_name.clone());
+          if games.current().as_deref() == Some(name.as_str()) {
+            games.save_as(&name);
+            return;
+          }
+          confirm(Confirm {
+            title: "Save over game".to_owned(),
+            subject: name.clone(),
+            message: "That saved game is replaced by this one.".to_owned(),
+            confirm: "Save over",
+            danger: true,
+            on_confirm: Box::new(move || games.save_as(&name)),
+          });
+        }) }
+      }
+    }
+  }
+
+  /// The **Load** view: the saved games, as in the menu without a world (but
+  /// with no **Delete**: only that menu deletes), and **Back**.
+  fn load_view(loader: &Rc<Loader>) -> Element {
+    let (empty_show, empty_hide) = (loader.games.clone(), loader.games.clone());
+    let list_games = loader.games.clone();
+    let row_games = loader.clone();
+    let back = loader.view.clone();
+    html! {
+      div class="flex flex-col items-center gap-2.5" {
+      div class={ Self::CARD } {
+        div
+          class="py-3 text-sm text-white/60"
+          class:block={ move || !empty_show.has_games() }
+          class:hidden={ move || empty_hide.has_games() }
+        {
+          "No saved games yet."
+        }
+        for |list_games, row_games| name in list_games.names(), key = name.clone() {
+          { Self::game_row(&name, &row_games, false) }
+        }
+      }
+      { button("Back", move |_| back.set(View::Main)) }
+      }
+    }
+  }
+
+  /// A saved game's world and when it was saved.
+  fn detail(games: &GameSaves, name: &str) -> String {
+    games
+      .summary(name)
+      .map(|(world, at)| format!("{world} · {}", saved_when(at)))
+      .unwrap_or_default()
+  }
+
+  /// One saved game row: its name, its world and when it was saved, a
+  /// **Load** button that puts it back, and, if `deletable` (the main
+  /// menu without a game), a **⋮** menu with **Edit**, which opens its world
+  /// in the World Builder, and **Delete**. With a game running,
+  /// loading asks first. Loading shows the loading screen at once
+  /// ([`Loader::load`]).
+  fn game_row(name: &str, loader: &Rc<Loader>, deletable: bool) -> Element {
+    let games = &loader.games;
+    let (on_load, load_name) = (loader.clone(), name.to_owned());
+    let (on_delete, delete_name) = (games.clone(), name.to_owned());
+    let (on_edit, edit_name) = (loader.clone(), name.to_owned());
+    let label = name.to_owned();
+    let detail = Self::detail(games, name);
+    let menu = deletable.then(|| more_menu(
+      "More",
+      vec![MenuItem {
+        label: "Edit",
+        danger: false,
+        action: Box::new(move || {
+          if on_edit.games.edit_world(&edit_name, &on_edit.world_gen) {
+            on_edit.view.set(View::Main);
+            on_edit.app_state.create();
+          }
+        }),
+      }, MenuItem {
+        label: "Delete",
+        danger: true,
+        action: Box::new(move || {
+          let (games, name) = (on_delete.clone(), delete_name.clone());
+          confirm(Confirm {
+            title: "Delete game".to_owned(),
+            subject: name.clone(),
+            message: "The saved game is gone for good. Its world stays.".to_owned(),
+            confirm: "Delete",
+            danger: true,
+            on_confirm: Box::new(move || {
+              games.delete(&name);
+            }),
+          });
+        }),
+      }],
+    ));
+    html! {
+      div class="flex items-center gap-2 py-2" {
+        div class="flex min-w-0 flex-1 flex-col" {
+          span class="truncate text-sm font-semibold text-white" { { label } }
+          span class="truncate text-[11px] text-white/55" { { detail } }
+        }
+        { labeled_icon_button(icons::LOAD, "Load", move |_| {
+          let (loader, name) = (on_load.clone(), load_name.clone());
+          let load = move || loader.load(&name);
+          if !on_load.app_state.world_ready() {
+            load();
+            return;
+          }
+          confirm(Confirm {
+            title: "Load game".to_owned(),
+            subject: load_name.clone(),
+            message: "Anything not saved in the running game is lost.".to_owned(),
+            confirm: "Load",
+            danger: false,
+            on_confirm: Box::new(load),
+          });
+        }) }
+        { menu }
+      }
+    }
+  }
+}
+
+/// When a game was saved (`ms` since 1970), in the browser's own words.
+fn saved_when(ms: f64) -> String {
+  #[cfg(target_arch = "wasm32")]
+  {
+    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms));
+    String::from(date.to_locale_string("default", &wasm_bindgen::JsValue::UNDEFINED))
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  format!("{ms:.0}")
 }

@@ -7,21 +7,37 @@
 
 use nalgebra::{Point3, Unit, UnitQuaternion, Vector3};
 
+use crate::game::save::GameSave;
 use crate::game::{Chase, Player, Shuttle};
 use crate::renderer::Viewport;
 use crate::scene::Scene;
+use crate::ui::SpawnPlace;
 use crate::world::Planet;
 
-/// Height (m) of the spawn view above the shuttle: farther out than the
-/// gameplay camera, so the ground around the place is in view.
-const VIEW_HEIGHT: f64 = 200.0;
-/// Closest the World Builder's and the spawn view's cameras come to the
-/// hovering shuttle (m): as close as the camera behind it zooms in the game.
+/// Height (m) of the spawn view above the shuttle: as far as the camera
+/// behind it zooms out in the game, so the ground around the place is in
+/// view. Also the closest the World Builder's camera comes
+/// ([`builder_closest`]), so flying from it to the spawn view never zooms out.
+pub const VIEW_HEIGHT: f64 = Player::SHUTTLE_ZOOM.1;
+/// Closest the spawn view's camera comes to the hovering shuttle (m): as close
+/// as the camera behind it zooms in the game.
 pub const CLOSEST_VIEW: f64 = Player::SHUTTLE_ZOOM.0;
 /// Farthest the spawn view zooms out, from the planet's centre (m).
 const VIEW_MAX_DISTANCE: f64 = Planet::RADIUS as f64 * 1.3;
 /// Gap (m) between the hovering shuttle and the highest possible terrain.
 const CLEARANCE: f64 = 5.0;
+/// How far (m) above the lowest orbit (the top of the air or the highest
+/// mountains) a shuttle spawned in orbit goes round: just clear, as low as
+/// an orbit goes.
+const ORBIT_MARGIN: f64 = 250.0;
+
+/// Height (m above sea level) a shuttle spawned in orbit goes round at:
+/// [`ORBIT_MARGIN`] over the lowest orbit, which clears the air (`air_top`,
+/// 4 km by default) and the highest mountains the planet
+/// can have: as low as orbits go (lower, the air's drag brings it down).
+pub fn orbit_altitude(planet: &Planet, air_top: f64) -> f64 {
+  air_top.max(planet.max_relief() as f64) + ORBIT_MARGIN
+}
 
 /// Distance (m) from the planet's centre the shuttle hovers at: clear of the
 /// highest terrain possible (the planet's Strength).
@@ -29,26 +45,41 @@ fn hover_radius(planet: &Planet) -> f64 {
   (Planet::RADIUS + planet.max_relief()) as f64 + Shuttle::RIDE_HEIGHT + CLEARANCE
 }
 
-/// Closest (m from the planet's centre) the World Builder's and the spawn
-/// view's cameras come: [`CLOSEST_VIEW`] over the hovering shuttle, which is
-/// over the highest mountains the planet's Strength allows. So it's the same
-/// in both, and higher for a stronger Strength.
+/// Closest (m from the planet's centre) the spawn view's camera comes:
+/// [`CLOSEST_VIEW`] over the hovering shuttle, which is over the highest
+/// mountains the planet's Strength allows, so higher for a stronger Strength.
 pub fn closest_view(planet: &Planet) -> f64 {
   hover_radius(planet) + CLOSEST_VIEW
+}
+
+/// Closest (m from the planet's centre) the World Builder's camera comes:
+/// the spawn view's height ([`VIEW_HEIGHT`]) over the hovering shuttle. Every
+/// flight from there, to the spawn view on launch or down to the shuttle or
+/// the player, only comes closer: none zooms out first.
+pub fn builder_closest(planet: &Planet) -> f64 {
+  hover_radius(planet) + VIEW_HEIGHT
 }
 
 /// Holds the shuttle upright and still on the line from the camera to the
 /// planet's centre: the middle of the screen, its nose toward the top.
 pub fn hover_below_camera(scene: &mut Scene, viewport: &Viewport, planet: &Planet) {
-  let center = Planet::center();
-  let up = (viewport.eye_position().coords - center).normalize();
+  let (at, turn) = hover_point(viewport, planet);
   if let Some(body) = scene.get_body_mut(Shuttle::NODE) {
-    body.set_translation(center + up * hover_radius(planet), true);
-    body.set_rotation(UnitQuaternion::face_towards(&-viewport.up(), &up), true);
+    body.set_translation(at, true);
+    body.set_rotation(turn, true);
     body.set_linvel(Vector3::zeros(), true);
     body.set_angvel(Vector3::zeros(), true);
   }
   scene.sync_transforms();
+}
+
+/// Where the shuttle hovers on launch, below `viewport`'s eye over the
+/// highest mountains, and its turn (nose down the screen): the default spawn
+/// point, before another is chosen.
+pub fn hover_point(viewport: &Viewport, planet: &Planet) -> (Vector3<f64>, UnitQuaternion<f64>) {
+  let center = Planet::center();
+  let up = (viewport.eye_position().coords - center).normalize();
+  (center + up * hover_radius(planet), UnitQuaternion::face_towards(&-viewport.up(), &up))
 }
 
 /// The view to choose a place from: what `viewport` looks at, from
@@ -72,11 +103,12 @@ pub fn spawn_view(viewport: &Viewport, planet: &Planet) -> Viewport {
 }
 
 /// Sets the shuttle down on the place below it, with the player on foot beside
-/// it, and returns the gameplay camera there.
+/// it, or, for [`SpawnPlace::Orbit`], in orbit over it with the player
+/// aboard ([`orbit_altitude`]), and returns the gameplay camera there.
 ///
 /// The world is turned first, all at once, so nothing on screen changes: the
 /// place is at the top of the planet from now on ([`Planet::rotation`]).
-pub fn set_down(scene: &mut Scene, viewport: &mut Viewport, planet: &mut Planet, player: &mut Player) -> Viewport {
+pub fn set_down(scene: &mut Scene, viewport: &mut Viewport, planet: &mut Planet, player: &mut Player, place: SpawnPlace) -> Viewport {
   let center = Planet::center();
   if let Some(pose) = scene.get_body(Shuttle::NODE).map(|b| *b.position()) {
     let offset = pose.translation.vector - center;
@@ -90,8 +122,31 @@ pub fn set_down(scene: &mut Scene, viewport: &mut Viewport, planet: &mut Planet,
       body.set_rotation(turn * pose.rotation, true);
     }
   }
-  player.spawn_beside_shuttle(scene, |dir| planet.surface_radius(dir));
+  match place {
+    SpawnPlace::Ground => player.spawn_beside_shuttle(scene, |dir| planet.surface_radius(dir)),
+    SpawnPlace::Orbit => {
+      let altitude = orbit_altitude(planet, player.surroundings().1.top);
+      player.spawn_in_orbit(scene, altitude);
+    }
+  }
+  game_camera(viewport, scene, player)
+}
 
+/// Puts the saved game `save` back: turns the world as it was then (the camera
+/// with it, so nothing on screen jumps), puts the shuttle and the player where
+/// they were, and returns the gameplay camera there.
+pub fn restore(scene: &mut Scene, viewport: &mut Viewport, planet: &mut Planet, player: &mut Player, save: &GameSave) -> Viewport {
+  let center = Planet::center();
+  let turn = save.planet_turn() * planet.rotation().inverse();
+  planet.rotate(scene, turn);
+  scene.sync_static_colliders();
+  viewport.turn_about(center.into(), turn);
+  save.restore(scene, player, center);
+  game_camera(viewport, scene, player)
+}
+
+/// The gameplay camera, from `viewport`: right behind whoever `player` plays.
+fn game_camera(viewport: &Viewport, scene: &Scene, player: &Player) -> Viewport {
   let mut camera = viewport.clone();
   camera.lock_axis(Some(Chase::LIMIT));
   camera.set_surface(0.);
@@ -207,7 +262,7 @@ mod tests {
       let ground = planet.surface_radius(chosen);
       let heading = view.up();
 
-      let camera = set_down(&mut scene, &mut view, &mut planet, &mut player);
+      let camera = set_down(&mut scene, &mut view, &mut planet, &mut player, SpawnPlace::Ground);
       // Everything turned alike.
       let turn = planet.rotation();
       assert!((turn * chosen - Vector3::y()).norm() < 1e-3);
@@ -235,11 +290,40 @@ mod tests {
   }
 
   #[test]
+  fn spawned_in_orbit_it_goes_round_above_the_air_and_mountains_without_thrust() {
+    let (mut scene, mut planet, mut player, camera) = launched();
+    let mut view = spawn_view(&camera, &planet);
+    hover_below_camera(&mut scene, &view, &planet);
+    let mut camera = set_down(&mut scene, &mut view, &mut planet, &mut player, SpawnPlace::Orbit);
+    assert!(player.in_shuttle(), "aboard");
+    assert!(!player.flight().gear && player.flight().throttle == 0., "gear up, engines off");
+    let (gravity, air_top) = (*player.surroundings().0, player.surroundings().1.top);
+    let altitude = orbit_altitude(&planet, air_top);
+    assert!(altitude > air_top && altitude > planet.max_relief() as f64, "above the air and the mountains: {altitude}");
+    let height = |scene: &Scene| (scene.get_body(Shuttle::NODE).unwrap().translation() - CENTER).norm() - Planet::RADIUS as f64;
+    assert!((height(&scene) - altitude).abs() < 1., "at {altitude} m: {}", height(&scene));
+    let body = scene.get_body(Shuttle::NODE).unwrap();
+    let up = (body.translation() - CENTER).normalize();
+    let (v, nose) = (*body.linvel(), body.rotation() * -Vector3::z());
+    let circular = gravity.circular_speed(Planet::RADIUS as f64 + altitude);
+    assert!((v.norm() - circular).abs() < 1e-6 && v.dot(&up).abs() < 1e-6, "level at the orbit's speed: {v:?}");
+    assert!(nose.angle(&v) < 1e-6, "nose along it");
+    // A minute on, with nothing pressed, it's still going round at that height.
+    let input = InputState::default();
+    for _ in 0..3_600 {
+      player.update(&mut scene, &mut camera, &input, 1. / 60.);
+      scene.physics();
+    }
+    let drift = height(&scene) - altitude;
+    assert!(drift.abs() < 0.01 * altitude, "still at its height a minute on: {drift:.0} m off");
+  }
+
+  #[test]
   fn the_camera_stays_level_while_the_shuttle_rolls_and_pitches() {
     let (mut scene, mut planet, mut player, camera) = launched();
     let mut view = spawn_view(&camera, &planet);
     hover_below_camera(&mut scene, &view, &planet);
-    let mut camera = set_down(&mut scene, &mut view, &mut planet, &mut player);
+    let mut camera = set_down(&mut scene, &mut view, &mut planet, &mut player, SpawnPlace::Ground);
     let mut input = InputState::default();
     input.apply([Event::KeyDown("KeyF".to_owned())]);
     player.update(&mut scene, &mut camera, &input, 1. / 60.);

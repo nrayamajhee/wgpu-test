@@ -6,7 +6,7 @@ the main thread and the workers.
 ## The overlay
 
 Press `` ` `` (backtick) anywhere to show or hide the performance overlay in
-the bottom-left corner. It refreshes four times a second with averages over
+the top-right corner, under the frame rate and buttons. It refreshes four times a second with averages over
 that window:
 
 | Line | Meaning |

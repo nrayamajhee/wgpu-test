@@ -59,7 +59,7 @@ impl PerfOverlay {
     let shown_text = text.clone();
     let root = ctx.run(|| {
       html! {
-        pre class="pointer-events-none fixed bottom-5 left-5 z-50 hidden select-none rounded-[8px] bg-black/60 p-3 font-mono text-[12px] leading-[1.45] text-white backdrop-blur-[10px]" {
+        pre class="pointer-events-none fixed right-5 top-[72px] z-50 hidden select-none rounded-[8px] bg-black/60 p-3 font-mono text-[12px] leading-[1.45] text-white backdrop-blur-[10px]" {
           #text{ |shown_text| shown_text.cloned() }
         }
       }

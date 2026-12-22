@@ -6,6 +6,7 @@ pub mod flight;
 mod flight_watch;
 mod gait;
 mod player;
+pub mod save;
 mod shuttle;
 
 pub use chase::Chase;

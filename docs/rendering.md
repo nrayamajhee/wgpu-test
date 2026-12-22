@@ -195,6 +195,11 @@ depth, each with its own 2048 × 2048 depth map rendered from the sun.
   The two far ones take turns, each keeping last frame's map in between, since
   that map still covers its slice. A turn or move large enough to shift a
   far slice by more than 5 % of its size re-renders it at once.
+  So does a far map that the moving shuttle or player is in (faster than
+  0.5 m/s, or turning): a kept map holds them where they were a frame ago. Seen
+  from the chase camera, the shuttle's own body is in the far maps, and a
+  frame-old shadow of it, metres off at takeoff speed, would fall on it every
+  other frame as a flickering dark band.
 - **Seams.** The last 10 % of each slice fades into the next cascade, and the
   last one fades out to fully lit.
 

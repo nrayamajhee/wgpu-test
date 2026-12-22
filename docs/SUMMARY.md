@@ -1,6 +1,6 @@
 # Summary
 
-[Moksha](introduction.md)
+[Untethered](introduction.md)
 
 - [Architecture](architecture.md)
 - [Terrain Generation](terrain.md)

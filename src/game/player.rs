@@ -255,6 +255,38 @@ impl Player {
     scene.sync_transforms();
   }
 
+  /// Puts the shuttle in a circular orbit `altitude` metres above sea level,
+  /// over where it is: flying the way its nose points (made level) at the
+  /// speed that keeps it going round without thrust, wings level, gear up,
+  /// throttle closed, and the player aboard.
+  pub fn spawn_in_orbit(&mut self, scene: &mut Scene, altitude: f64) {
+    let gravity = self.gravity;
+    let Some(shuttle) = scene.get_body_mut(Shuttle::NODE) else {
+      return;
+    };
+    let up = gravity.up(*shuttle.translation());
+    let nose = shuttle.rotation() * -Vector3::z();
+    let ahead = (nose - up * nose.dot(&up))
+      .try_normalize(1e-6)
+      .unwrap_or_else(|| up.cross(&Vector3::x()).try_normalize(1e-6).unwrap_or_else(Vector3::z));
+    let r = gravity.surface_radius + altitude;
+    shuttle.set_translation(gravity.center + up * r, true);
+    shuttle.set_rotation(UnitQuaternion::face_towards(&-ahead, &up), true);
+    shuttle.set_linvel(ahead * gravity.circular_speed(r), true);
+    shuttle.set_angvel(Vector3::zeros(), true);
+    let mode = self.flight.attitude;
+    self.flight.set_attitude(mode);
+    self.flight.rates = Vector3::zeros();
+    self.flight.throttle = 0.;
+    self.flight.reverse = 0.;
+    self.flight.gear = false;
+    self.flight.braking = false;
+    if !self.in_shuttle() {
+      self.stashed_player = scene.take_group(&self.node);
+    }
+    scene.sync_transforms();
+  }
+
   /// Starts the session inside the [`Shuttle`], stashing `player_group` until
   /// the user presses `F` to disembark next to the ship.
   pub fn with_shuttle_start(mut self, player_group: Group) -> Self {
@@ -295,6 +327,21 @@ impl Player {
       attitude: *body.rotation(),
       grounded: ground.iter().any(|g| g.gap < Self::FOOTING),
     })
+  }
+
+  /// Puts the player aboard the shuttle (wherever they are), or out beside
+  /// it.
+  pub fn set_aboard(&mut self, scene: &mut Scene, aboard: bool) {
+    match (aboard, self.in_shuttle()) {
+      (true, false) => self.stashed_player = scene.take_group(&self.node),
+      (false, true) => self.toggle_vehicle(scene),
+      _ => {}
+    }
+  }
+
+  /// Turns the player on foot to face `direction` (along the ground).
+  pub fn face(&mut self, direction: Vector3<f64>) {
+    self.facing = direction;
   }
 
   /// Whether the player is currently inside the [`Shuttle`].
