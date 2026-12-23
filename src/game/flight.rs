@@ -329,6 +329,8 @@ pub struct Flight {
   pub reverse: f64,
   /// Fuel remaining (kg, `0..=`[`FUEL_MASS`]).
   pub fuel: f64,
+  /// Mass (kg) of what's aboard: the car, while it's stowed.
+  pub cargo: f64,
   /// Body-frame turn rates (rad/s) about right, up, and tail: pitch, yaw, roll.
   pub rates: Vector3<f64>,
   /// Attitude hold mode (cycled by H); change with [`Self::set_attitude`].
@@ -364,6 +366,7 @@ impl Default for Flight {
       throttle: 0.,
       reverse: 0.,
       fuel: FUEL_MASS,
+      cargo: 0.,
       rates: Vector3::zeros(),
       attitude: AttitudeMode::default(),
       held: None,
@@ -459,13 +462,15 @@ impl Flight {
       attitude: state.attitude,
       gear: state.gear,
       mode: self.mode,
+      cargo: self.cargo,
       ..Self::default()
     };
   }
 
-  /// Current total mass (kg): [`DRY_MASS`] plus [`Self::fuel`].
+  /// Current total mass (kg): [`DRY_MASS`] plus [`Self::fuel`] and
+  /// [`Self::cargo`].
   pub fn mass(&self) -> f64 {
-    DRY_MASS + self.fuel
+    DRY_MASS + self.fuel + self.cargo
   }
 
   /// Remaining fuel as a fraction of [`FUEL_MASS`] (`0..=1`).
@@ -1080,7 +1085,7 @@ impl Telemetry {
       lap: path.filter(|p| p.orbits()).map(|p| p.duration),
       next_top: path.and_then(|p| p.next_top),
       push,
-      delta_v: EXHAUST_SPEED * (flight.mass() / DRY_MASS).ln(),
+      delta_v: EXHAUST_SPEED * (flight.mass() / (flight.mass() - flight.fuel)).ln(),
       wind_down: push * flight.throttle.powi(2) / (2. * closing),
       escaping: v.norm_squared() / 2. >= gravity.surface_g * gravity.surface_radius.powi(2) / r.norm(),
       escape_share: v.norm() / (2. * gravity.surface_g * gravity.surface_radius.powi(2) / r.norm()).sqrt(),
@@ -1308,6 +1313,9 @@ pub mod tests {
     flight.fuel = 1.;
     let (v1, _) = flight.clone().step(&pose, &Controls::default(), &gravity, &env, 1.);
     assert!((v1 - pose.velocity).norm() > (v0 - pose.velocity).norm(), "lighter, it speeds up faster");
+    let laden = Flight { cargo: 5_000., ..flight.clone() };
+    let (v, _) = laden.clone().step(&pose, &Controls::default(), &gravity, &env, 1.);
+    assert!(laden.mass() == flight.mass() + 5_000. && (v - pose.velocity).norm() < (v1 - pose.velocity).norm(), "and slower with something aboard");
     flight.fuel = 0.;
     let (v2, _) = flight.step(&pose, &Controls::default(), &gravity, &env, 1.);
     assert!(((v2 - pose.velocity) - gravity.accel(pose.position)).norm() < 1e-9, "dry: only gravity");

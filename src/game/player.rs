@@ -845,6 +845,7 @@ impl Player {
     let (gravity, environment) = (self.gravity, self.environment);
     // What's been left goes on by itself: the shuttle flies, the car rolls.
     let controls = |craft| (self.riding == Some(craft)).then_some(input);
+    self.flight.cargo = if self.vehicle.stowed() { Vehicle::KERB_MASS } else { 0. };
     let shuttle =
       Self::step_shuttle_body(scene, &gravity, &environment, &self.shuttle_feelers, &mut self.flight, controls(Craft::Shuttle), dt);
     self.landed = shuttle.is_some_and(|grounded| grounded)
@@ -1572,6 +1573,7 @@ mod tests {
     press(&mut player, &mut scene, "KeyP");
     press(&mut player, &mut scene, "KeyX");
     assert!(player.vehicle().stowed(), "from on foot, beside the shuttle");
+    assert_eq!(player.flight().cargo, Vehicle::KERB_MASS, "which weighs that much more");
     // Standing where it would go, it goes farther on.
     scene.get_body_mut(Player::NODE).unwrap().set_translation(vector![11.5, 1., -5.], true);
     press(&mut player, &mut scene, "KeyX");
@@ -1600,7 +1602,7 @@ mod tests {
     let car = scene.get_body(Vehicle::NODE).unwrap();
     let from = car.translation() - scene.get_body(Shuttle::NODE).unwrap().translation();
     assert!((from.x - 11.5).abs() < 0.3 && (from.z + 5.).abs() < 0.3, "ahead of its right wing: {from:?}");
-    assert!((car.translation().y - Vehicle::HEIGHT).abs() < 0.1 && !player.vehicle().stowed());
+    assert!((car.translation().y - Vehicle::HEIGHT).abs() < 0.1 && !player.vehicle().stowed() && player.flight().cargo == 0.);
     let charge = player.vehicle().battery();
     assert!((0.55..0.65).contains(&charge), "charged since, aboard and beside it: {charge}");
     let far = Isometry3::translation(50. + Player::STOW_DISTANCE + 5., Vehicle::HEIGHT, 0.);

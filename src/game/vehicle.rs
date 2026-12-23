@@ -333,8 +333,9 @@ impl Vehicle {
   /// slippery there, and manages about 50 km/h.
   const WATER_DRAG: f64 = 0.0035;
 
-  /// Mass (kg) the battery's size goes by: a small electric car's.
-  const KERB_MASS: f64 = 1200.;
+  /// Mass (kg) the battery's size goes by, and that it adds to the shuttle's when
+  /// it's aboard: a small electric car's.
+  pub const KERB_MASS: f64 = 1200.;
   /// Energy (J/kg) in a full battery: 20 kWh, small so that the shuttle's never
   /// far from mind. Flat out it lasts under 3 minutes; at 70 km/h, about 37 km.
   const BATTERY: f64 = 20. * 3.6e6 / Self::KERB_MASS;

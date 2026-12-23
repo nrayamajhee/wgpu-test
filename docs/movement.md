@@ -220,7 +220,8 @@ farther away and you walk back, or bring the shuttle to the car.
 With the shuttle standing still on the ground and the car within 30 m of it, `X` stows
 the car: on foot within 25 m of the shuttle, where its prompt says **Stow car**, or from
 the pilot's seat, where **Stow Car** is lit on the flight panel. The car flies with you, charging,
-keeps its paint, and stays aboard in saved games.
+keeps its paint, and stays aboard in saved games. It adds its 1.2 t to the shuttle's
+mass, so you climb a little slower and get about 1% less out of a full tank.
 
 After landing somewhere else, `X` again (**Drop car**), from the seat or on foot beside
 the shuttle, puts it down ahead of the right wing. The panel's button is faint when

@@ -48,7 +48,7 @@ flowchart TD
 
 | Specification | Value |
 |---|---|
-| Mass | 80 t empty ([`DRY_MASS`](api/wgpu_test/game/flight/constant.DRY_MASS.html), ~78 t real orbiter), 180 t full (100 t [`FUEL_MASS`](api/wgpu_test/game/flight/constant.FUEL_MASS.html)) |
+| Mass | 80 t empty ([`DRY_MASS`](api/wgpu_test/game/flight/constant.DRY_MASS.html), ~78 t real orbiter), 180 t full (100 t [`FUEL_MASS`](api/wgpu_test/game/flight/constant.FUEL_MASS.html)); 1.2 t more with [the car aboard](movement.md#taking-the-car-along) |
 | Full thrust | 1.15 × full sea-level weight ([`THRUST`](api/wgpu_test/game/flight/constant.THRUST.html); g = 25 m/s²; ~4 m/s² vertical climb full) |
 | Wing area & loading | 310 m² ([`WING`](api/wgpu_test/game/flight/constant.WING.html)), 580 kg/m² full (matches the real shuttle) |
 | Full-throttle burn / Δv | ~80 s / ~3.2 km/s |
