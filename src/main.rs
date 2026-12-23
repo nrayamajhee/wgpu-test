@@ -36,7 +36,7 @@ mod ui;
 mod utils;
 mod world;
 
-use game::{Chase, Craft, Environment, FlightWatch, GameSave, Gait, Gravity, Motion, Paint, Player, Prompts, Settings, Shuttle, Vehicle};
+use game::{Airfield, Chase, Craft, Environment, FlightWatch, GameSave, Gait, Gravity, Motion, Paint, Player, Prompts, Settings, Shuttle, Vehicle};
 use input::{EventQueue, InputState};
 use lights::Light;
 use nalgebra::{Isometry3, Point3, UnitQuaternion, Vector3};
@@ -44,7 +44,7 @@ use renderer::{Atmosphere, Graded, Quality, Renderer, TargetFlight, Viewport, Vi
 use scene::{Group, Scene};
 use ui::{
   yield_frame, AppMode, AppState, BuilderTab, FpsCounter, FrameSample, LoadingScreen, LoadingState, MainMenu,
-  ConfirmDialog, FlightPanel, GameSaves, PerfOverlay, SpawnPrompt, VehiclePanel, WorldGeneratorState, WorldGeneratorUI,
+  ConfirmDialog, FlightPanel, GameSaves, PerfOverlay, SpawnPlace, SpawnPrompt, VehiclePanel, WorldGeneratorState, WorldGeneratorUI,
 };
 use world::{take_upload_stats, GroundView, LodParams, Moon, Planet, PlanetPreview, SkyParams, Underfoot};
 
@@ -76,6 +76,8 @@ enum WorldPhase {
     planet: Planet,
     /// Active player controller (on foot or piloting the shuttle).
     player: Player,
+    /// The runway and hangar, if the shuttle starts from them.
+    airfield: Airfield,
     /// Unconsumed simulation time (s) accumulated for the fixed 60 Hz step.
     accumulator: f64,
     /// Launch stage before simulation starts (`None` once playing).
@@ -838,6 +840,7 @@ fn return_to_builder(
     planet.remove_from_scene(scene);
   }
   let _ = scene.take_group(Shuttle::NODE);
+  let _ = scene.take_group(Airfield::NODE);
   let _ = scene.take_group(Vehicle::NODE);
   let _ = scene.take_group(Player::NODE);
   Planet::set_builder_ambient(scene, true);
@@ -897,7 +900,7 @@ async fn launch_world(
     preview.into_planet(scene)
   };
 
-  let (player_group, gait, shuttle_group, feelers, vehicle) = {
+  let (player_group, gait, shuttle_group, feelers, vehicle, airfield) = {
     let r = renderer.borrow();
     loading.step("Loading Player").await;
     let (player_group, gait) = Player::group(&r).await?;
@@ -908,7 +911,8 @@ async fn launch_world(
     // The game goes on without the car if its model isn't there.
     loading.step("Loading Vehicle").await;
     let vehicle = Vehicle::group(&r).await.inspect_err(|err| log!("Couldn't load the car", err)).ok();
-    (player_group, gait, shuttle_group, feelers, vehicle)
+    let airfield = Airfield::load(&r).await?;
+    (player_group, gait, shuttle_group, feelers, vehicle, airfield)
   };
 
   // The air that slows things is the air that's seen.
@@ -946,6 +950,7 @@ async fn launch_world(
     *phase = WorldPhase::Playing {
       planet,
       player,
+      airfield,
       accumulator: 0.,
       launch: Some(LaunchStage::ToSpawnView(flight)),
     };
@@ -995,6 +1000,8 @@ fn run_loop(
   let mut input = InputState::default();
   // Clouds left out around the camera while a spawn point is chosen (m).
   let mut clear_around = 0f64;
+  // What the airfield was last planned for, till the shuttle's moved.
+  let mut planned: Option<SpawnPlace> = None;
   let mut last_time_ms = fluid::now();
   let mut underfoot = Underfoot::default();
   let mut flight_watch = FlightWatch::default();
@@ -1084,10 +1091,11 @@ fn run_loop(
 
       // **Save** from the paused game (before a halted frame stops).
       if games.take_save_request() {
-        if let WorldPhase::Playing { planet, player, launch: None, .. } = &*phase {
+        if let WorldPhase::Playing { planet, player, airfield, launch: None, .. } = &*phase {
           let world = world_gen.last_world().or_else(|| world_gen.active_world()).unwrap_or_default();
           let saved_at = js_sys::Date::now();
-          let game = GameSave::capture(scene, player, &world, &world_gen.params(), Planet::center(), planet.rotation(), saved_at);
+          let game = GameSave::capture(scene, player, &world, &world_gen.params(), Planet::center(), planet.rotation(), saved_at)
+            .map(|game| game.with_airfield(airfield.site(), Planet::center()));
           if let Some(game) = game {
             let settings = Settings {
               lens: app_state.lens(),
@@ -1225,6 +1233,7 @@ fn run_loop(
               *viewport = there.planet_view;
             }
             *launching = true;
+            planned = None;
             trigger_launch = true;
           }
         }
@@ -1232,6 +1241,7 @@ fn run_loop(
         WorldPhase::Playing {
           planet,
           player,
+          airfield,
           launch: launch @ Some(_),
           ..
         } => {
@@ -1241,7 +1251,7 @@ fn run_loop(
             Some(LaunchStage::ToSpawnView(flight)) => {
               if let Some(save) = games.take_restore() {
                 // A saved game: straight down to where it was.
-                let end = spawn::restore(scene, viewport, planet, player, &save);
+                let end = spawn::restore(scene, viewport, planet, player, airfield, &save);
                 if let Some(settings) = save.settings {
                   app_state.set_lens(settings.lens);
                   app_state.set_quality(settings.quality.offered());
@@ -1262,6 +1272,10 @@ fn run_loop(
               } else {
                 flight.advance(frame_dt.clamp(0., MAX_FRAME_DT));
                 flight.apply(viewport);
+                if planned.is_none() {
+                  planned = Some(app_state.spawn_place());
+                  app_state.block_spawn(spawn::plan_airfield(scene, planet, airfield, app_state.spawn_place()));
+                }
                 if flight.done() {
                   next = Some(Some(LaunchStage::ChoosingSpawn));
                 }
@@ -1273,6 +1287,11 @@ fn run_loop(
               if dx != 0. || dy != 0. {
                 viewport.orbit_by(dx as f64, dy as f64);
                 spawn::hover_below_camera(scene, viewport, planet);
+                planned = None;
+              }
+              let place = app_state.spawn_place();
+              if planned.replace(place) != Some(place) {
+                app_state.block_spawn(spawn::plan_airfield(scene, planet, airfield, place));
               }
               if zoom != 0. {
                 viewport.zoom_log(zoom as f64);
@@ -1280,9 +1299,13 @@ fn run_loop(
               // As close as in the builder: the game's closest zoom on the
               // shuttle, over the highest mountains.
               viewport.keep_above(spawn::closest_view(planet));
-              if app_state.take_spawn_confirm() {
+              let confirmed = app_state.take_spawn_confirm();
+              if confirmed && app_state.spawn_blocked().is_some() {
+                // Dragged off good land just as it was confirmed.
+                app_state.begin_spawn_choice();
+              } else if confirmed {
                 // Physics starts once the camera lands.
-                let end = spawn::set_down(scene, viewport, planet, player, app_state.spawn_place());
+                let end = spawn::set_down(scene, viewport, planet, player, airfield, place);
                 let flight = ViewportFlight::new(
                   viewport.clone(),
                   end,
@@ -1334,6 +1357,7 @@ fn run_loop(
           player,
           accumulator,
           launch: None,
+          ..
         } => {
           // The builder's controls are for looking at the car, too.
           let ((dx, dy), zoom) = world_gen.take_preview_orbit();

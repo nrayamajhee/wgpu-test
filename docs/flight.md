@@ -61,8 +61,8 @@ only ~25 % (0.8 km/s).
 
 Climbing straight up wastes most fuel, whereas burning fuel lightens the shuttle
 and boosts acceleration until dry tanks cut the engines. Low orbit needs
-~1.2 km/s (4,300 km/h, ~71 % of escape) and escape needs 1.8 km/s (or press
-`Shift + Enter` to [Spawn in Orbit](movement.md#orbit)).
+~1.2 km/s (4,300 km/h, ~71 % of escape) and escape needs 1.8 km/s (or
+[spawn in **Orbit**](movement.md#orbit)).
 
 ### Reaching orbit
 

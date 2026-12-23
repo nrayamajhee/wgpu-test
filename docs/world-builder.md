@@ -290,8 +290,8 @@ Pressing **Launch** runs [`launch_world`](api/wgpu_test/fn.launch_world.html), k
    freely over poles and upside down (so you can land on the night side), and
    `Cmd`/`Ctrl` + scroll or pinch zooms from 25 m above the shuttle (matching
    gameplay close-up) out to 19 km (inside the builder's 96 km limit). Choose
-   **Back** (`Esc`, returns to the builder at the same view) or a [`SpawnPlace`](api/wgpu_test/ui/app_state/enum.SpawnPlace.html): **Spawn on
-   Ground** (`↵ Enter`), or **Spawn in Orbit** (`⇧ Shift` + `↵ Enter`);
+   **Back** (`Esc`, returns to the builder at the same view) or a [`SpawnPlace`](api/wgpu_test/ui/app_state/enum.SpawnPlace.html): **Ground**
+   or **Orbit** (`⇥ Tab`), then **Spawn** (`↵ Enter`);
    confirming captures the mouse.
 4. **Handoff to gameplay:**
    - **On the ground:** the shuttle rests on the chosen spot, the player stands

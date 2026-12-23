@@ -1198,7 +1198,7 @@ impl Player {
   /// axis with the normal of the least-squares plane fitted to `under`.
   /// Returns `None` with fewer than 3 non-collinear points or if the fitted
   /// slope exceeds 45°.
-  fn flat_on(attitude: UnitQuaternion<f64>, up: Vector3<f64>, under: &[Vector3<f64>]) -> Option<UnitQuaternion<f64>> {
+  pub(super) fn flat_on(attitude: UnitQuaternion<f64>, up: Vector3<f64>, under: &[Vector3<f64>]) -> Option<UnitQuaternion<f64>> {
     let middle = under.iter().sum::<Vector3<f64>>() / under.len().max(1) as f64;
     let (right, back) = (attitude * Vector3::x(), attitude * Vector3::z());
     let (a, b) = (right - up * right.dot(&up), back - up * back.dot(&up));

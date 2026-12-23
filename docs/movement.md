@@ -43,13 +43,35 @@ is measured relative to Earth's sea-level air:
   slow and braking a ditched shuttle quickly.
 
 <div class="shots">
-<figure><a href="screenshots/48-ocean-spawn-seabed.png"><img src="screenshots/48-ocean-spawn-seabed.png" alt="Player and shuttle on the dark blue seabed" loading="lazy"></a><figcaption>Under the sea: choosing Spawn on Ground over the ocean sets you down on the seabed.</figcaption></figure>
+<figure><a href="screenshots/48-ocean-spawn-seabed.png"><img src="screenshots/48-ocean-spawn-seabed.png" alt="Player and shuttle on the dark blue seabed" loading="lazy"></a><figcaption>Under the sea, on the seabed.</figcaption></figure>
 </div>
+
+## The runway
+
+Spawning on the **Ground** builds a runway and a hangar where you land: 800 m by 60 m,
+long enough to take off from, running the way the shuttle's nose points, with the hangar on its left. You see them
+on the land under the hovering shuttle while you choose, and turning the view turns
+the runway.
+
+They lie along the land, so there has to be room for them. Where there isn't, the hint
+at the top turns red and says why, and **Spawn** does nothing:
+
+| Not allowed | Limit |
+|---|---|
+| Steep land | Slopes over 5° under the runway and hangar |
+| Uneven land | More than 4 m between its bumps and dips |
+| Water | Any of it under the sea |
+
+About half the land of the default world will do, mostly plains and coasts. The
+runway's top clears the highest ground under it, so on uneven land its edges stand
+up to a few metres high: take the car off slowly. The hangar is solid for now. Both
+stay where they are in saved games.
 
 ## Orbit
 
-Choose **Spawn on Ground** (`Enter`) to start beside the parked shuttle (press
-`F` within 25 m to board), or **Spawn in Orbit** (`Shift + Enter`) to start
+Choose **Ground** or **Orbit** (`Tab` switches), then **Spawn** (`Enter`).
+**Ground** starts you beside the shuttle, parked on [a runway](#the-runway) (press
+`F` within 25 m to board). **Orbit** starts you
 aboard with gear up and engines off, 250 m
 ([`ORBIT_MARGIN`](api/wgpu_test/spawn/constant.ORBIT_MARGIN.html)) above the
 atmosphere or tallest peaks (placed by

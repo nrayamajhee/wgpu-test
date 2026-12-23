@@ -83,6 +83,6 @@ In the World Builder and during spawn selection:
 | Touchpad two-finger scroll (both axes) | Orbit |
 | `Cmd` + scroll (`Ctrl` + scroll off macOS), touchpad pinch | Zoom |
 | Two-finger pinch (touch screen) | Zoom; moving both fingers orbits |
-| `Enter` | Launch from World Builder (unless typing a name); confirm **Spawn on Ground** in Spawn Select |
-| `Shift` + `Enter` | Confirm **Spawn in Orbit** in Spawn Select |
+| `Enter` | Launch from World Builder (unless typing a name); **Spawn** in Spawn Select |
+| `Tab` | Switch between **Ground** and **Orbit** in Spawn Select |
 | `Esc` | Return to World Builder from Spawn Select (also closes dialogs, menus and name fields) |

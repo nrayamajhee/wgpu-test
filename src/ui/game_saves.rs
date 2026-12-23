@@ -204,6 +204,7 @@ mod tests {
       flight: FlightState::default(),
       vehicle: None,
       driving: false,
+      airfield: None,
       view: None,
       paint: Default::default(),
       battery: 1.,

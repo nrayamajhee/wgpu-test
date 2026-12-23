@@ -4,7 +4,7 @@
 //! The world it's played on is kept with it (its settings and name), so a
 //! game loads as it was even after its world is changed or deleted.
 
-use nalgebra::{Quaternion, UnitQuaternion, Vector3};
+use nalgebra::{Isometry3, Quaternion, UnitQuaternion, Vector3};
 use serde::{Deserialize, Serialize};
 
 use crate::game::flight::FlightState;
@@ -96,6 +96,9 @@ pub struct GameSave {
   /// Whether the player is in the car.
   #[serde(default)]
   pub driving: bool,
+  /// Where the runway and hangar are, if there are any.
+  #[serde(default)]
+  pub airfield: Option<BodyState>,
   /// Where the camera looked: `None` in saves without it, which load looking
   /// ahead.
   #[serde(default)]
@@ -182,9 +185,26 @@ impl GameSave {
       setup: player.vehicle().setup,
       battery: player.vehicle().battery(),
       driving: player.riding() == Some(Craft::Vehicle),
+      airfield: None,
       view: None,
       settings: None,
     })
+  }
+
+  /// The save with the airfield at `site` (`center` is the planet's).
+  pub fn with_airfield(self, site: Option<Isometry3<f64>>, center: Vector3<f64>) -> Self {
+    let still = |site: Isometry3<f64>| BodyState {
+      position: (site.translation.vector - center).into(),
+      velocity: [0.; 3],
+      rotation: site.rotation.coords.into(),
+      spin: [0.; 3],
+    };
+    Self { airfield: site.map(still), ..self }
+  }
+
+  /// Where its airfield is, about the planet's `center`.
+  pub fn airfield_site(&self, center: Vector3<f64>) -> Option<Isometry3<f64>> {
+    self.airfield.map(|at| Isometry3::from_parts((center + Vector3::from(at.position)).into(), at.attitude()))
   }
 
   /// The save with `camera`'s [`View`].

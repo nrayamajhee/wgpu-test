@@ -7,7 +7,7 @@
 
 use nalgebra::{Point3, Unit, UnitQuaternion, Vector3};
 
-use crate::game::{Chase, GameSave, Player, Shuttle};
+use crate::game::{Airfield, Chase, GameSave, Player, Shuttle, Unfit};
 use crate::renderer::Viewport;
 use crate::scene::Scene;
 use crate::ui::SpawnPlace;
@@ -100,23 +100,36 @@ pub fn spawn_view(viewport: &Viewport, planet: &Planet) -> Viewport {
   view
 }
 
+/// Shows `airfield` on the land under the hovering shuttle, running the way it
+/// points, or takes it away if there can't be one there, or none's needed
+/// ([`SpawnPlace::Orbit`]). Returns why there can't be.
+pub fn plan_airfield(scene: &mut Scene, planet: &Planet, airfield: &mut Airfield, place: SpawnPlace) -> Option<Unfit> {
+  let shuttle = scene.get_body(Shuttle::NODE).filter(|_| place == SpawnPlace::Ground).map(|body| *body.position());
+  let site = shuttle.map(|at| Airfield::survey(planet, at.translation.vector, at.rotation * -Vector3::z())).transpose();
+  airfield.place(scene, site.ok().flatten());
+  site.err()
+}
+
 /// Rotates the world so the shuttle's chosen spot sits at `+Y`, spawns the
 /// shuttle and `player` according to `place`, and returns the destination
 /// gameplay [`Viewport`].
 ///
-/// For [`SpawnPlace::Ground`], the shuttle rests on the terrain with the player
-/// on foot beside it; for [`SpawnPlace::Orbit`], the shuttle is placed in a
+/// For [`SpawnPlace::Ground`], the shuttle rests on `airfield`'s runway where
+/// [`plan_airfield`] put it (on the bare land without one) with the player on
+/// foot beside it; for [`SpawnPlace::Orbit`], the shuttle is placed in a
 /// circular orbit at [`orbit_altitude`] with the player aboard. `planet`, its
 /// static colliders, the shuttle, and `viewport` are rotated together about
 /// the planet's centre so the current view does not jump before the arrival
 /// camera flight.
-pub fn set_down(scene: &mut Scene, viewport: &mut Viewport, planet: &mut Planet, player: &mut Player, place: SpawnPlace) -> Viewport {
+pub fn set_down(scene: &mut Scene, viewport: &mut Viewport, planet: &mut Planet, player: &mut Player, airfield: &mut Airfield, place: SpawnPlace) -> Viewport {
   let center = Planet::center();
   if let Some(pose) = scene.get_body(Shuttle::NODE).map(|b| *b.position()) {
     let offset = pose.translation.vector - center;
     let turn = UnitQuaternion::rotation_between(&offset, &Vector3::y())
       .unwrap_or_else(|| UnitQuaternion::from_axis_angle(&Vector3::x_axis(), std::f64::consts::PI));
     planet.rotate(scene, turn);
+    airfield.turn(scene, turn);
+    planet.clear_land(airfield.clearing());
     scene.sync_static_colliders();
     viewport.turn_about(center.into(), turn);
     if let Some(body) = scene.get_body_mut(Shuttle::NODE) {
@@ -125,7 +138,7 @@ pub fn set_down(scene: &mut Scene, viewport: &mut Viewport, planet: &mut Planet,
     }
   }
   match place {
-    SpawnPlace::Ground => player.spawn_beside_shuttle(scene, |dir| planet.surface_radius(dir)),
+    SpawnPlace::Ground => player.spawn_beside_shuttle(scene, |dir| airfield.surface_radius(dir).unwrap_or_else(|| planet.surface_radius(dir))),
     SpawnPlace::Orbit => {
       let altitude = orbit_altitude(planet, player.surroundings().1.top);
       player.spawn_in_orbit(scene, altitude);
@@ -138,10 +151,12 @@ pub fn set_down(scene: &mut Scene, viewport: &mut Viewport, planet: &mut Planet,
 /// saved orientation (keeping the screen seamless before the arrival flight),
 /// restores shuttle and `player` state, and returns the destination gameplay
 /// [`Viewport`].
-pub fn restore(scene: &mut Scene, viewport: &mut Viewport, planet: &mut Planet, player: &mut Player, save: &GameSave) -> Viewport {
+pub fn restore(scene: &mut Scene, viewport: &mut Viewport, planet: &mut Planet, player: &mut Player, airfield: &mut Airfield, save: &GameSave) -> Viewport {
   let center = Planet::center();
   let turn = save.planet_turn() * planet.rotation().inverse();
   planet.rotate(scene, turn);
+  airfield.place(scene, save.airfield_site(center));
+  planet.clear_land(airfield.clearing());
   scene.sync_static_colliders();
   viewport.turn_about(center.into(), turn);
   save.restore(scene, player, center);
@@ -280,7 +295,7 @@ mod tests {
       let ground = planet.surface_radius(chosen);
       let heading = view.up();
 
-      let camera = set_down(&mut scene, &mut view, &mut planet, &mut player, SpawnPlace::Ground);
+      let camera = set_down(&mut scene, &mut view, &mut planet, &mut player, &mut Airfield::default(), SpawnPlace::Ground);
       // Everything turned alike.
       let turn = planet.rotation();
       assert!((turn * chosen - Vector3::y()).norm() < 1e-3);
@@ -322,11 +337,100 @@ mod tests {
   }
 
   #[test]
+  fn on_the_ground_it_starts_from_a_runway_wherever_the_land_is_dry_and_flat() {
+    let (_, planet, ..) = launched();
+    // One place of each kind: good, wet and steep.
+    let mut found = [None; 3];
+    for k in 0..500 {
+      let y = 1. - 2. * (k as f64 + 0.5) / 500.;
+      let (r, turn) = ((1. - y * y).sqrt(), k as f64 * 2.399_963);
+      let up = Vector3::new(r * turn.cos(), y, r * turn.sin());
+      let kind = match Airfield::survey(&planet, CENTER + up * Planet::RADIUS as f64, up.cross(&Vector3::x())) {
+        Ok(_) => 0,
+        Err(Unfit::Water) => 1,
+        Err(Unfit::Steep) => 2,
+      };
+      found[kind].get_or_insert(up);
+    }
+    let [good, wet, steep] = found.map(|place| place.expect("some of each"));
+
+    let (mut scene, mut planet, mut player, camera) = launched();
+    let mut airfield = Airfield::bare();
+    let mut view = spawn_view(&camera, &planet);
+    for (place, why) in [(wet, Unfit::Water), (steep, Unfit::Steep)] {
+      orbit_to(&mut view, place);
+      hover_below_camera(&mut scene, &view, &planet);
+      // The nose may point another way than when looked for: only what's found
+      // there has to agree with what's shown.
+      let blocked = plan_airfield(&mut scene, &planet, &mut airfield, SpawnPlace::Ground);
+      assert_eq!(blocked.is_none(), scene.contains(Airfield::NODE));
+      assert!(why == Unfit::Steep || blocked == Some(why));
+      assert_eq!(plan_airfield(&mut scene, &planet, &mut airfield, SpawnPlace::Orbit), None, "it's needed only on the ground");
+      assert!(!scene.contains(Airfield::NODE));
+    }
+    orbit_to(&mut view, good);
+    hover_below_camera(&mut scene, &view, &planet);
+    assert_eq!(plan_airfield(&mut scene, &planet, &mut airfield, SpawnPlace::Ground), None);
+    set_down(&mut scene, &mut view, &mut planet, &mut player, &mut airfield, SpawnPlace::Ground);
+
+    // Clear of the land all over, but not standing far off it.
+    let site = airfield.site().unwrap();
+    let on = |x: f64, z: f64| (site * Point3::new(x, 0., z)).coords - CENTER;
+    for (x, z) in [(0., 0.), (-29., 39.), (29., 39.), (-29., -759.), (29., -759.), (0., -300.)] {
+      let over = on(x, z).norm() - planet.surface_radius(on(x, z).normalize());
+      assert!((0. ..5.).contains(&over), "{over} m over the land at {x}, {z}");
+    }
+    assert!(airfield.surface_radius(on(31., 0.).normalize()).is_none() && airfield.surface_radius(-on(0., 0.).normalize()).is_none());
+
+    // All three stand on it, still there after a few seconds, the shuttle down its middle.
+    let mut camera = Viewport::for_tests();
+    for _ in 0..240 {
+      player.update(&mut scene, &mut camera, &InputState::default(), 1. / 60.);
+      scene.physics();
+    }
+    for (node, height) in [(Shuttle::NODE, 12.), (Vehicle::NODE, 1.2), (Player::NODE, 2.)] {
+      let at = site.inverse() * scene.get_body(node).unwrap().position();
+      assert!((0. ..height).contains(&at.translation.y), "{node} {} m over the runway", at.translation.y);
+      assert!((at.rotation * Vector3::y()).y > 0.99 && at.translation.x.abs() < 30., "{node}");
+    }
+    let shuttle = site.inverse() * scene.get_body(Shuttle::NODE).unwrap().position();
+    assert!(shuttle.translation.x.abs() < 1. && (shuttle.rotation * -Vector3::z()).z < -0.99, "ready to roll");
+
+    // It's kept in a saved game.
+    let save = GameSave::capture(&scene, &player, "w", &Default::default(), CENTER, planet.rotation(), 0.).unwrap().with_airfield(airfield.site(), CENTER);
+    let save = serde_json::from_str(&serde_json::to_string(&save).unwrap()).unwrap();
+    let (mut scene, mut planet, mut player, mut builder) = launched();
+    let mut airfield = Airfield::bare();
+    restore(&mut scene, &mut builder, &mut planet, &mut player, &mut airfield, &save);
+    let kept = airfield.site().unwrap();
+    assert!(scene.contains(Airfield::NODE) && (kept.translation.vector - site.translation.vector).norm() < 1e-6 && kept.rotation.angle_to(&site.rotation) < 1e-6);
+
+    // At full throttle the shuttle's fast enough to fly before the runway ends, still down its middle.
+    scene.sync_static_colliders();
+    player.ride(&mut scene, Some(Craft::Shuttle));
+    let mut input = InputState::default();
+    input.apply([Event::KeyDown("KeyW".to_owned())]);
+    let mut speed = 0.;
+    for _ in 0..1_200 {
+      player.update(&mut scene, &mut camera, &input, 1. / 60.);
+      scene.physics();
+      let body = scene.get_body(Shuttle::NODE).unwrap();
+      let at = site.inverse() * body.position();
+      if at.translation.z < -740. {
+        break;
+      }
+      speed = body.linvel().norm();
+      assert!(at.translation.x.abs() < 2. && at.translation.y > 0., "{at:?}");
+    }
+    assert!(speed > 172., "lifts off at 620 km/h, but only {speed} m/s at the end");
+  }
+
+  #[test]
   fn spawned_in_orbit_it_goes_round_above_the_air_and_mountains_without_thrust() {
     let (mut scene, mut planet, mut player, camera) = launched();
     let mut view = spawn_view(&camera, &planet);
     hover_below_camera(&mut scene, &view, &planet);
-    let mut camera = set_down(&mut scene, &mut view, &mut planet, &mut player, SpawnPlace::Orbit);
+    let mut camera = set_down(&mut scene, &mut view, &mut planet, &mut player, &mut Airfield::default(), SpawnPlace::Orbit);
     assert!(player.in_shuttle(), "aboard");
     assert!(!player.flight().gear && player.flight().throttle == 0., "gear up, engines off");
     let (gravity, air_top) = (*player.surroundings().0, player.surroundings().1.top);
@@ -355,7 +459,7 @@ mod tests {
     let (mut scene, mut planet, mut player, camera) = launched();
     let mut view = spawn_view(&camera, &planet);
     hover_below_camera(&mut scene, &view, &planet);
-    let mut camera = set_down(&mut scene, &mut view, &mut planet, &mut player, SpawnPlace::Ground);
+    let mut camera = set_down(&mut scene, &mut view, &mut planet, &mut player, &mut Airfield::default(), SpawnPlace::Ground);
     let turn = |scene: &mut Scene, node: &str, angle: f64| {
       let body = scene.get_body_mut(node).unwrap();
       let turned = body.rotation() * UnitQuaternion::from_axis_angle(&Vector3::y_axis(), angle);
@@ -371,7 +475,7 @@ mod tests {
     let save = serde_json::from_str(&serde_json::to_string(&save).unwrap()).unwrap();
 
     let (mut scene, mut planet, mut player, mut builder) = launched();
-    let loaded = restore(&mut scene, &mut builder, &mut planet, &mut player, &save);
+    let loaded = restore(&mut scene, &mut builder, &mut planet, &mut player, &mut Airfield::default(), &save);
     for ((node, angle), turned) in nodes.into_iter().zip(turned) {
       let body = scene.get_body(node).unwrap();
       assert!(body.rotation().angle_to(&turned) < 1e-6, "{node}");
@@ -393,7 +497,7 @@ mod tests {
     let (mut scene, mut planet, mut player, camera) = launched();
     let mut view = spawn_view(&camera, &planet);
     hover_below_camera(&mut scene, &view, &planet);
-    set_down(&mut scene, &mut view, &mut planet, &mut player, SpawnPlace::Ground);
+    set_down(&mut scene, &mut view, &mut planet, &mut player, &mut Airfield::default(), SpawnPlace::Ground);
     player.ride(&mut scene, Some(Craft::Vehicle));
     player.set_vehicle_battery(0.25);
     let setup = Setup { wheels: Wheels::Rear, traction_control: false, regen: false };
@@ -405,7 +509,7 @@ mod tests {
     assert!(save.driving && !save.in_shuttle && save.player.is_none());
 
     let (mut scene, mut planet, mut player, mut camera) = launched();
-    restore(&mut scene, &mut camera, &mut planet, &mut player, &save);
+    restore(&mut scene, &mut camera, &mut planet, &mut player, &mut Airfield::default(), &save);
     assert_eq!(player.riding(), Some(Craft::Vehicle));
     assert!((player.vehicle().battery() - 0.25).abs() < 1e-9);
     assert_eq!(player.vehicle().setup, setup);
@@ -415,11 +519,11 @@ mod tests {
     // Spawned in orbit, the car's in the shuttle, and stays there.
     let (mut scene, mut planet, mut player, camera) = launched();
     let mut view = spawn_view(&camera, &planet);
-    set_down(&mut scene, &mut view, &mut planet, &mut player, SpawnPlace::Orbit);
+    set_down(&mut scene, &mut view, &mut planet, &mut player, &mut Airfield::default(), SpawnPlace::Orbit);
     let save = GameSave::capture(&scene, &player, "w", &Default::default(), CENTER, planet.rotation(), 0.).unwrap();
     assert!(save.vehicle.is_none() && save.in_shuttle && player.vehicle().stowed());
     let (mut scene, mut planet, mut player, mut camera) = launched();
-    restore(&mut scene, &mut camera, &mut planet, &mut player, &save);
+    restore(&mut scene, &mut camera, &mut planet, &mut player, &mut Airfield::default(), &save);
     assert!(player.vehicle().stowed());
   }
 
@@ -428,7 +532,7 @@ mod tests {
     let (mut scene, mut planet, mut player, camera) = launched();
     let mut view = spawn_view(&camera, &planet);
     hover_below_camera(&mut scene, &view, &planet);
-    let mut camera = set_down(&mut scene, &mut view, &mut planet, &mut player, SpawnPlace::Ground);
+    let mut camera = set_down(&mut scene, &mut view, &mut planet, &mut player, &mut Airfield::default(), SpawnPlace::Ground);
     let mut input = InputState::default();
     input.apply([Event::KeyDown("KeyF".to_owned())]);
     player.update(&mut scene, &mut camera, &input, 1. / 60.);

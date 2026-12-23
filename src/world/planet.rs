@@ -37,6 +37,7 @@ pub use jobs::{run_leaf_worker, worker_memory};
 pub use lod::{LodOutlook, LodParams};
 pub use underfoot::Underfoot;
 use color_map::{ColorMap, Painted};
+pub use grass::Clearing;
 use grass::GrassField;
 use jobs::LeafWorkers;
 use lod::LodRule;
@@ -4474,6 +4475,11 @@ impl Planet {
   /// **Grass**). `None`: what's grown goes and no more is scattered.
   pub fn set_grass_reach(&mut self, reach: Option<f64>) {
     self.grass_reach = reach;
+  }
+
+  /// Keeps grass off `cleared` (as the planet's turned now).
+  pub fn clear_land(&mut self, cleared: Option<Clearing>) {
+    self.grass.clear_land(cleared.map(|c| c.turned(self.rotation.inverse())));
   }
 
   /// Changes how detail is spread, in place: patches split and merge into the

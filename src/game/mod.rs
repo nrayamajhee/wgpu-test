@@ -5,6 +5,7 @@
 //!
 //! See the book's *Movement*, *Driving* and *Flight* chapters for the physics model.
 
+mod airfield;
 mod chase;
 mod flight;
 mod flight_watch;
@@ -17,6 +18,7 @@ mod save;
 mod shuttle;
 mod vehicle;
 
+pub use airfield::{Airfield, Unfit};
 pub use chase::Chase;
 #[allow(unused_imports)]
 pub use flight::{AttitudeMode, Flight, FlightState, Path, Pose, Telemetry, ThrottleMode};

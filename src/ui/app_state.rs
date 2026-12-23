@@ -7,6 +7,7 @@ use fluid::{listen, Context, ListenerOptions, Signal};
 use gloo_utils::window;
 use web_sys::{Event, HtmlCanvasElement, KeyboardEvent};
 
+use crate::game::Unfit;
 use crate::renderer::{get_window_dimension, Quality};
 use crate::ui::Units;
 
@@ -14,11 +15,21 @@ use crate::ui::Units;
 /// over it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpawnPlace {
-  /// Landed below the chosen point, with the player on foot beside the shuttle.
+  /// At the start of a runway below the chosen point, with the player on foot
+  /// beside the shuttle.
   #[default]
   Ground,
   /// In orbit above the atmosphere and terrain, with the player aboard.
   Orbit,
+}
+
+impl SpawnPlace {
+  fn other(self) -> Self {
+    match self {
+      Self::Ground => Self::Orbit,
+      Self::Orbit => Self::Ground,
+    }
+  }
 }
 
 /// Exponential focal-length factor per wheel delta unit (~14% per 100-unit step).
@@ -159,6 +170,8 @@ pub struct AppState {
   spawn_confirmed: Rc<Cell<bool>>,
   /// Chosen shuttle spawn placement (`Ground` or `Orbit`) for the current launch.
   spawn_place: Rc<Signal<SpawnPlace>>,
+  /// Why the shuttle can't spawn there, if it can't.
+  spawn_blocked: Rc<Signal<Option<Unfit>>>,
   /// Gameplay camera focal length (mm, full-frame equivalent; see [`Self::LENS`]).
   /// Like the settings below, kept in saved games
   /// ([`Settings`](crate::game::Settings)), not in the browser.
@@ -203,6 +216,7 @@ impl AppState {
     let choosing_spawn = context.create_signal(false);
     let spawn_confirmed = Rc::new(Cell::new(false));
     let spawn_place = context.create_signal(SpawnPlace::Ground);
+    let spawn_blocked = context.create_signal(None);
     let lens = context.create_signal(Self::DEFAULT_LENS);
     let quality = context.create_signal(Quality::default());
     let settings_open = context.create_signal(false);
@@ -293,7 +307,7 @@ impl AppState {
         let spawn_confirmed = spawn_confirmed.clone();
         let canvas = canvas.clone();
         let tab = tab.clone();
-        let spawn_place = spawn_place.clone();
+        let (spawn_place, spawn_blocked) = (spawn_place.clone(), spawn_blocked.clone());
         {
           // Playing without the pointer (the browser refused it on resuming),
           // or at "Click to play": a click on the world captures it, which
@@ -311,11 +325,23 @@ impl AppState {
           })
           .owned();
         }
-        listen::<KeyboardEvent>(&window, "keydown", ListenerOptions::new(), move |e| {
-          // Return spawns on the ground, Shift + Return in orbit (and, being
-          // a user gesture, may capture the pointer for the player controls).
-          if choosing_spawn.value() && matches!(e.code().as_str(), "Enter" | "NumpadEnter") && !e.repeat() {
-            spawn_place.set_if_changed(if e.shift_key() { SpawnPlace::Orbit } else { SpawnPlace::Ground });
+        // Not passive, so Tab doesn't move the focus, nor Return press the
+        // button that has it.
+        listen::<KeyboardEvent>(&window, "keydown", ListenerOptions::new().passive(false), move |e| {
+          if choosing_spawn.value() && e.key() == "Tab" {
+            e.prevent_default();
+            if !e.repeat() {
+              spawn_place.set(spawn_place.value().other());
+            }
+            return;
+          }
+          // Return spawns there (and, being a user gesture, may capture the
+          // pointer for the player controls).
+          if choosing_spawn.value() && matches!(e.code().as_str(), "Enter" | "NumpadEnter") {
+            e.prevent_default();
+            if e.repeat() || spawn_blocked.value().is_some() {
+              return;
+            }
             choosing_spawn.set(false);
             spawn_confirmed.set(true);
             canvas.request_pointer_lock();
@@ -353,6 +379,7 @@ impl AppState {
       choosing_spawn,
       spawn_confirmed,
       spawn_place,
+      spawn_blocked,
       lens,
       quality,
       settings_open,
@@ -531,6 +558,21 @@ impl AppState {
     self.spawn_place.value()
   }
 
+  /// Chooses where the shuttle spawns.
+  pub fn set_spawn_place(&self, place: SpawnPlace) {
+    self.spawn_place.set_if_changed(place);
+  }
+
+  /// Why the shuttle can't spawn there, if it can't.
+  pub fn spawn_blocked(&self) -> Option<Unfit> {
+    self.spawn_blocked.value()
+  }
+
+  /// Keeps the spawn point from being confirmed, or no longer (`None`).
+  pub fn block_spawn(&self, why: Option<Unfit>) {
+    self.spawn_blocked.set_if_changed(why);
+  }
+
 
   /// Valid range of the gameplay camera focal length in mm (full-frame
   /// equivalent), from ultra-wide to short telephoto.
@@ -613,9 +655,8 @@ impl AppState {
 
   /// Confirms the spawn point and captures the pointer for the player controls
   /// (call from a click or key press: pointer lock needs a user gesture).
-  pub fn confirm_spawn(&self, place: SpawnPlace) {
-    if self.choosing_spawn.value() {
-      self.spawn_place.set_if_changed(place);
+  pub fn confirm_spawn(&self) {
+    if self.choosing_spawn.value() && self.spawn_blocked.value().is_none() {
       self.choosing_spawn.set(false);
       self.spawn_confirmed.set(true);
       self.canvas.request_pointer_lock();
