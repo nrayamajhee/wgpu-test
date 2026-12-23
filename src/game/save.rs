@@ -8,11 +8,12 @@ use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 use serde::{Deserialize, Serialize};
 
 use crate::game::flight::FlightState;
-use crate::game::{Player, Shuttle};
+use crate::game::{Craft, Paint, Setup, Player, Shuttle, Vehicle};
+use crate::renderer::Viewport;
 use crate::scene::Scene;
 use crate::world::PlanetParams;
 
-/// Pose and linear velocity of a rigid body relative to the planet's centre.
+/// Pose and velocity of a rigid body relative to the planet's centre.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BodyState {
   /// Offset from the planet's centre in the world frame (m).
@@ -21,6 +22,9 @@ pub struct BodyState {
   pub velocity: [f64; 3],
   /// World-space orientation as a quaternion `[i, j, k, w]`.
   pub rotation: [f64; 4],
+  /// Angular velocity in the world frame (rad/s).
+  #[serde(default)]
+  pub spin: [f64; 3],
 }
 
 impl BodyState {
@@ -33,10 +37,11 @@ impl BodyState {
       position: (body.translation() - center).into(),
       velocity: (*body.linvel()).into(),
       rotation: [q.x, q.y, q.z, q.w],
+      spin: (*body.angvel()).into(),
     })
   }
 
-  /// Writes this pose and linear velocity to `node`'s rigid body in `scene`,
+  /// Writes this pose and velocity to `node`'s rigid body in `scene`,
   /// offsetting position from `center` (m), and wakes it. No-op if `node` has
   /// no rigid body.
   fn apply(&self, scene: &mut Scene, node: &str, center: Vector3<f64>) {
@@ -44,6 +49,7 @@ impl BodyState {
     body.set_translation(center + Vector3::from(self.position), true);
     body.set_linvel(Vector3::from(self.velocity), true);
     body.set_rotation(self.attitude(), true);
+    body.set_angvel(Vector3::from(self.spin), true);
   }
 
   /// Returns [`Self::rotation`] normalized as a [`UnitQuaternion`].
@@ -65,14 +71,48 @@ pub struct GameSave {
   /// Planet orientation as a quaternion `[i, j, k, w]`; `spawn::set_down`
   /// rotates the world so the landing spot sits at `+Y`.
   pub planet_rotation: [f64; 4],
-  /// `true` if aboard the shuttle; `false` if on foot at [`Self::player`].
+  /// `true` if aboard the shuttle; otherwise [`Self::driving`], or on foot at
+  /// [`Self::player`].
   pub in_shuttle: bool,
-  /// On-foot player body state (`None` while [`Self::in_shuttle`] is `true`).
+  /// On-foot player body state (`None` in the shuttle or the car).
   pub player: Option<BodyState>,
   /// Shuttle body state.
   pub shuttle: BodyState,
   /// Shuttle fuel, throttle, attitude mode, and landing gear state.
   pub flight: FlightState,
+  /// Where the car is: `None` while it's stowed in the shuttle, as it is in saves
+  /// from before there was one.
+  #[serde(default)]
+  pub vehicle: Option<BodyState>,
+  #[serde(default)]
+  pub paint: Paint,
+  /// How the car was set up to drive.
+  #[serde(default)]
+  pub setup: Setup,
+  /// Charge left in the car's battery (`0..=1`): full in saves without it.
+  #[serde(default = "full")]
+  pub battery: f64,
+  /// Whether the player is in the car.
+  #[serde(default)]
+  pub driving: bool,
+  /// Where the camera looked: `None` in saves without it, which load looking
+  /// ahead.
+  #[serde(default)]
+  pub view: Option<View>,
+}
+
+/// The gameplay camera's view of the player, or of what they're in.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct View {
+  /// Direction it looks in (world frame): its angles are from a frame that
+  /// drifts as the camera goes round the planet.
+  pub forward: [f64; 3],
+  /// How far (m) it's zoomed out.
+  pub distance: f64,
+}
+
+fn full() -> f64 {
+  1.
 }
 
 impl GameSave {
@@ -96,26 +136,44 @@ impl GameSave {
       saved_at,
       planet_rotation: [q.x, q.y, q.z, q.w],
       in_shuttle: player.in_shuttle(),
-      player: if player.in_shuttle() { None } else { BodyState::of(scene, Player::NODE, center) },
+      player: BodyState::of(scene, Player::NODE, center),
       shuttle: BodyState::of(scene, Shuttle::NODE, center)?,
       flight: player.flight().state(),
+      vehicle: BodyState::of(scene, Vehicle::NODE, center),
+      paint: player.vehicle().paint(),
+      setup: player.vehicle().setup,
+      battery: player.vehicle().battery(),
+      driving: player.riding() == Some(Craft::Vehicle),
+      view: None,
     })
+  }
+
+  /// The save with `camera`'s [`View`].
+  pub fn seen_from(self, camera: &Viewport) -> Self {
+    Self { view: Some(View { forward: camera.forward().into(), distance: camera.distance() }), ..self }
   }
 
   /// Returns [`Self::planet_rotation`] normalized as a [`UnitQuaternion`].
   pub fn planet_turn(&self) -> UnitQuaternion<f64> {
-    BodyState { position: [0.; 3], velocity: [0.; 3], rotation: self.planet_rotation }.attitude()
+    BodyState { position: [0.; 3], velocity: [0.; 3], rotation: self.planet_rotation, spin: [0.; 3] }.attitude()
   }
 
-  /// Restores the shuttle, flight state, boarding state, and (if on foot)
+  /// Restores the shuttle, the car, flight state, boarding state, and (if on foot)
   /// `player` pose and facing in `scene` relative to `center`, then syncs
   /// scene transforms. Expects the planet to already be rotated to
   /// [`Self::planet_turn`].
   pub fn restore(&self, scene: &mut Scene, player: &mut Player, center: Vector3<f64>) {
     self.shuttle.apply(scene, Shuttle::NODE, center);
     player.flight_mut().restore(&self.flight);
-    player.set_aboard(scene, self.in_shuttle);
-    if let (false, Some(state)) = (self.in_shuttle, &self.player) {
+    if let Some(state) = &self.vehicle {
+      player.place_vehicle(scene, Default::default());
+      state.apply(scene, Vehicle::NODE, center);
+    }
+    player.set_vehicle_battery(self.battery);
+    player.set_up_vehicle(self.setup);
+    let craft = if self.driving { Some(Craft::Vehicle) } else { self.in_shuttle.then_some(Craft::Shuttle) };
+    player.ride(scene, craft);
+    if let (None, Some(state)) = (craft, &self.player) {
       state.apply(scene, Player::NODE, center);
       player.face(state.attitude() * -Vector3::z());
     }
@@ -131,7 +189,7 @@ mod tests {
   fn a_body_state_keeps_its_turn() {
     let turn = UnitQuaternion::from_euler_angles(0.3, -1.1, 2.0);
     let q = turn.into_inner().coords;
-    let state = BodyState { position: [1., 2., 3.], velocity: [0.; 3], rotation: [q.x, q.y, q.z, q.w] };
+    let state = BodyState { position: [1., 2., 3.], velocity: [0.; 3], rotation: [q.x, q.y, q.z, q.w], spin: [0.1, 0.2, 0.3] };
     assert!(state.attitude().angle_to(&turn) < 1e-12);
     let json = serde_json::to_string(&state).unwrap();
     assert_eq!(serde_json::from_str::<BodyState>(&json).unwrap(), state);

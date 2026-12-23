@@ -145,7 +145,13 @@ pub fn restore(scene: &mut Scene, viewport: &mut Viewport, planet: &mut Planet, 
   scene.sync_static_colliders();
   viewport.turn_about(center.into(), turn);
   save.restore(scene, player, center);
-  game_camera(viewport, scene, player)
+  let mut camera = game_camera(viewport, scene, player);
+  if let Some(view) = save.view {
+    let (around, elevation) = camera.angles_of(view.forward.into());
+    camera.set_angles(around, elevation);
+    camera.set_distance(view.distance);
+  }
+  camera
 }
 
 /// Clones `viewport` into a gameplay chase camera locked to [`Chase::LIMIT`],
@@ -164,7 +170,12 @@ fn game_camera(viewport: &Viewport, scene: &Scene, player: &Player) -> Viewport 
 /// sets its up axis radially outward from the planet's centre, keeping the
 /// horizon level regardless of the shuttle's roll or pitch.
 pub fn follow(camera: &mut Viewport, scene: &Scene, player: &Player) {
-  if let Some(target) = scene.world_transform(player.camera_target_node()) {
+  follow_node(camera, scene, player.camera_target_node());
+}
+
+/// [`follow`] for any `node`.
+pub fn follow_node(camera: &mut Viewport, scene: &Scene, node: &str) {
+  if let Some(target) = scene.world_transform(node) {
     let place = target.isometry.translation.vector;
     let up = Unit::try_new(place - Planet::center(), 1e-6).unwrap_or(Vector3::y_axis());
     camera.follow(place, up.into_inner());
@@ -174,7 +185,8 @@ pub fn follow(camera: &mut Viewport, scene: &Scene, player: &Player) {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::game::Gravity;
+  use crate::game::{Setup, Wheels};
+  use crate::game::{Craft, Gravity, Vehicle};
   use crate::input::{Event, InputState};
   use crate::scene::Group;
   use crate::world::SkyParams;
@@ -193,7 +205,8 @@ mod tests {
       .with_child(Group::new(format!("{}_head", Player::NODE)));
     let player = Player::new(Player::NODE, Gravity::new(CENTER, Planet::RADIUS as f64))
       .with_shuttle_start(on_foot)
-      .with_shuttle_feelers(feelers);
+      .with_shuttle_feelers(feelers)
+      .with_vehicle(Vehicle::new(Some(Vehicle::bare_group())));
     let mut camera = Viewport::for_tests();
     camera.reset_orbit(CENTER.into());
     camera.set_distance(Planet::RADIUS as f64 * 2.);
@@ -275,7 +288,7 @@ mod tests {
       assert!(((turn * sun).dot(&Vector3::y()) - sun.dot(&chosen)).abs() < 1e-3, "the same time of day");
       assert!((view.up() - turn * heading).norm() < 1e-3 && (view.eye_position().coords - CENTER).angle(&Vector3::y()) < 1e-3);
       // Both stand on the ground, near the origin.
-      for (node, height) in [(Shuttle::NODE, 12.), (Player::NODE, 2.)] {
+      for (node, height) in [(Shuttle::NODE, 12.), (Vehicle::NODE, 1.2), (Player::NODE, 2.)] {
         let pose = *scene.get_body(node).unwrap().position();
         let offset = pose.translation.vector - CENTER;
         let up = offset.normalize();
@@ -285,6 +298,20 @@ mod tests {
         assert!(pose.translation.vector.norm() < 200. + planet.max_relief() as f64, "{node} near the origin");
       }
       assert!(!player.in_shuttle());
+      // The car within a few steps, clear of the player, the camera and the shuttle.
+      let car = *scene.get_body(Vehicle::NODE).unwrap().position();
+      let shape = |node: &str| {
+        let at = scene.get_body(node).unwrap().position().translation.vector;
+        scene.colliders().into_iter().min_by(|a, b| (a.1.translation.vector - at).norm().total_cmp(&(b.1.translation.vector - at).norm())).unwrap()
+      };
+      let hull = shape(Vehicle::NODE).0;
+      let from_car = |p: Vector3<f64>| hull.distance_to_point(&car, &p.into(), true);
+      let walk = from_car(scene.get_body(Player::NODE).unwrap().translation().to_owned());
+      assert!((1. ..5.).contains(&walk), "{walk} m to the car");
+      assert!(from_car(camera.eye_position().coords) > 0.5, "the camera isn't in it");
+      let (ship, at, _) = shape(Shuttle::NODE);
+      let gap = rapier3d::parry::query::distance(&car, &*hull, &at, &*ship).unwrap();
+      assert!(gap > 1., "{gap} m from the shuttle");
       // The camera behind and above the player, level, looking over them at the shuttle.
       let up = (camera.target_position().coords - CENTER).normalize();
       assert!(camera.right().dot(&up).abs() < 1e-3 && camera.up().dot(&up) > 0.7);
@@ -321,6 +348,79 @@ mod tests {
     }
     let drift = height(&scene) - altitude;
     assert!(drift.abs() < 0.01 * altitude, "still at its height a minute on: {drift:.0} m off");
+  }
+
+  #[test]
+  fn a_saved_game_faces_and_looks_the_way_it_did() {
+    let (mut scene, mut planet, mut player, camera) = launched();
+    let mut view = spawn_view(&camera, &planet);
+    hover_below_camera(&mut scene, &view, &planet);
+    let mut camera = set_down(&mut scene, &mut view, &mut planet, &mut player, SpawnPlace::Ground);
+    let turn = |scene: &mut Scene, node: &str, angle: f64| {
+      let body = scene.get_body_mut(node).unwrap();
+      let turned = body.rotation() * UnitQuaternion::from_axis_angle(&Vector3::y_axis(), angle);
+      body.set_rotation(turned, true);
+      body.set_angvel(Vector3::new(0., angle, 0.1), true);
+      turned
+    };
+    let nodes = [(Player::NODE, 1.1), (Shuttle::NODE, -0.7), (Vehicle::NODE, 2.3)];
+    let turned = nodes.map(|(node, angle)| turn(&mut scene, node, angle));
+    camera.orbit_by(400., -120.);
+    camera.set_distance(camera.distance() * 0.8);
+    let save = GameSave::capture(&scene, &player, "w", &Default::default(), CENTER, planet.rotation(), 0.).unwrap().seen_from(&camera);
+    let save = serde_json::from_str(&serde_json::to_string(&save).unwrap()).unwrap();
+
+    let (mut scene, mut planet, mut player, mut builder) = launched();
+    let loaded = restore(&mut scene, &mut builder, &mut planet, &mut player, &save);
+    for ((node, angle), turned) in nodes.into_iter().zip(turned) {
+      let body = scene.get_body(node).unwrap();
+      assert!(body.rotation().angle_to(&turned) < 1e-6, "{node}");
+      assert!(node == Player::NODE || (body.angvel().y - angle).abs() < 1e-9, "{node} turns on");
+    }
+    assert!(loaded.forward().angle(&camera.forward()) < 1e-6 && (loaded.distance() - camera.distance()).abs() < 1e-9);
+    // The player stays facing that way.
+    let mut loaded = loaded;
+    for _ in 0..30 {
+      player.update(&mut scene, &mut loaded, &InputState::default(), 1. / 60.);
+      scene.physics();
+    }
+    let nose = |q: &UnitQuaternion<f64>| q * -Vector3::z();
+    assert!(nose(scene.get_body(Player::NODE).unwrap().rotation()).angle(&nose(&turned[0])) < 0.05);
+  }
+
+  #[test]
+  fn a_saved_drive_goes_on_from_where_it_was() {
+    let (mut scene, mut planet, mut player, camera) = launched();
+    let mut view = spawn_view(&camera, &planet);
+    hover_below_camera(&mut scene, &view, &planet);
+    set_down(&mut scene, &mut view, &mut planet, &mut player, SpawnPlace::Ground);
+    player.ride(&mut scene, Some(Craft::Vehicle));
+    player.set_vehicle_battery(0.25);
+    let setup = Setup { wheels: Wheels::Rear, traction_control: false, regen: false };
+    player.set_up_vehicle(setup);
+    let body = scene.get_body_mut(Vehicle::NODE).unwrap();
+    body.set_linvel(Vector3::new(3., 0., 4.), true);
+    let pose = *body.position();
+    let save = GameSave::capture(&scene, &player, "w", &Default::default(), CENTER, planet.rotation(), 0.).unwrap();
+    assert!(save.driving && !save.in_shuttle && save.player.is_none());
+
+    let (mut scene, mut planet, mut player, mut camera) = launched();
+    restore(&mut scene, &mut camera, &mut planet, &mut player, &save);
+    assert_eq!(player.riding(), Some(Craft::Vehicle));
+    assert!((player.vehicle().battery() - 0.25).abs() < 1e-9);
+    assert_eq!(player.vehicle().setup, setup);
+    let body = scene.get_body(Vehicle::NODE).unwrap();
+    assert!((body.translation() - pose.translation.vector).norm() < 1e-6 && body.rotation().angle_to(&pose.rotation) < 1e-6);
+    assert!((body.linvel() - Vector3::new(3., 0., 4.)).norm() < 1e-9);
+    // Spawned in orbit, the car's in the shuttle, and stays there.
+    let (mut scene, mut planet, mut player, camera) = launched();
+    let mut view = spawn_view(&camera, &planet);
+    set_down(&mut scene, &mut view, &mut planet, &mut player, SpawnPlace::Orbit);
+    let save = GameSave::capture(&scene, &player, "w", &Default::default(), CENTER, planet.rotation(), 0.).unwrap();
+    assert!(save.vehicle.is_none() && save.in_shuttle && player.vehicle().stowed());
+    let (mut scene, mut planet, mut player, mut camera) = launched();
+    restore(&mut scene, &mut camera, &mut planet, &mut player, &save);
+    assert!(player.vehicle().stowed());
   }
 
   #[test]

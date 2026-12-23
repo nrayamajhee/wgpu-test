@@ -274,13 +274,13 @@ impl Rcs {
 
 impl Controls {
   /// Reads held flight keys: W/S throttle, ↑/↓ pitch, A/D yaw, ←/→ roll,
-  /// Q/E and R/V strafe, C brakes.
+  /// Q/E and Space/Shift strafe, C brakes.
   pub fn from_input(input: &InputState) -> Self {
     let axis = |plus, minus| (input.is_held(plus) as i8 - input.is_held(minus) as i8) as f64;
     Self {
       throttle: axis("KeyW", "KeyS"),
       turn: Vector3::new(axis("ArrowDown", "ArrowUp"), axis("KeyA", "KeyD"), axis("ArrowLeft", "ArrowRight")),
-      strafe: Vector2::new(axis("KeyE", "KeyQ"), axis("KeyR", "KeyV")),
+      strafe: Vector2::new(axis("KeyE", "KeyQ"), axis("Space", "ShiftLeft")),
       brake: input.is_held("KeyC"),
     }
   }

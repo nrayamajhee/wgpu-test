@@ -21,7 +21,7 @@ use crate::renderer::{blend_rotations, Mesh};
 use nalgebra::{vector, Isometry3, Point3, Similarity3, Vector3};
 use rapier3d::{
   dynamics::RigidBodyHandle,
-  geometry::{Ball, BroadPhaseMultiSap},
+  geometry::{Ball, BroadPhaseMultiSap, Collider, Shape, SharedShape},
   parry::query::ShapeCastOptions,
   prelude::{
     CCDSolver, ColliderHandle, ColliderSet, ImpulseJointSet, IntegrationParameters, IslandManager,
@@ -383,6 +383,21 @@ impl Scene {
     depth
   }
 
+  /// Every collider's shape, where it's drawn (following its node between
+  /// physics steps, as the meshes do), and whether it's on a rigid body.
+  pub fn colliders(&self) -> Vec<(SharedShape, Isometry3<f64>, bool)> {
+    self
+      .c_handles
+      .iter()
+      .filter_map(|(id, handle)| {
+        let collider = self.collider_set.get(*handle)?;
+        let on_body = collider.position_wrt_parent();
+        let local = on_body.or_else(|| self.collider_local.get(id))?;
+        Some((collider.shared_shape().clone(), self.world_transform(id)?.isometry * local, on_body.is_some()))
+      })
+      .collect()
+  }
+
   /// Copies rigid body positions back into node transforms and clears step
   /// interpolation history, e.g. after placing a body by hand.
   pub fn sync_transforms(&mut self) {
@@ -531,6 +546,12 @@ impl Scene {
     self.rigid_body_set.get_mut(*handle)
   }
 
+  /// Node `key`'s collider: its shape, and where it is.
+  pub fn shape_of(&self, key: &str) -> Option<(&dyn Shape, &Isometry3<f64>)> {
+    let collider = self.collider_set.get(*self.c_handles.get(key)?)?;
+    Some((collider.shape(), collider.position()))
+  }
+
   /// Whether node `key`'s collider currently has an active contact with any
   /// other collider (used for ground detection).
   pub fn has_contact(&self, key: &str) -> bool {
@@ -640,7 +661,7 @@ impl Scene {
   }
 
   /// Sweeps a sphere of `radius` (m) from `origin` along unit `direction` up
-  /// to `max_distance` (m), ignoring `exclude_node`'s collider. Returns the hit
+  /// to `max_distance` (m), ignoring the colliders of `exclude_nodes`. Returns the hit
   /// distance (m) along `direction`, if any.
   pub fn cast_sphere(
     &self,
@@ -648,12 +669,11 @@ impl Scene {
     direction: Vector3<f64>,
     radius: f64,
     max_distance: f64,
-    exclude_node: Option<&str>,
+    exclude_nodes: &[&str],
   ) -> Option<f64> {
-    let filter = match exclude_node.and_then(|id| self.c_handles.get(id).copied()) {
-      Some(handle) => QueryFilter::default().exclude_collider(handle),
-      None => QueryFilter::default(),
-    };
+    let excluded: Vec<ColliderHandle> = exclude_nodes.iter().filter_map(|&id| self.c_handles.get(id).copied()).collect();
+    let counts = |handle: ColliderHandle, _: &Collider| !excluded.contains(&handle);
+    let filter = QueryFilter::default().predicate(&counts);
     let shape = Ball::new(radius);
     let pos = Isometry3::translation(origin.x, origin.y, origin.z);
     self

@@ -12,7 +12,7 @@ use crate::renderer::Viewport;
 use crate::ui::components::HINT_LOOK;
 use crate::ui::{
   button, confirm, keyed_button, toggle, icon_button, icons, labeled_icon_button, link_button, more_menu, yield_frame, AppState, Confirm,
-  key_chip, GameSaves, LoadingState, MenuItem, WorldGeneratorState, HINT_CARD,
+  key_chip, GameSaves, LoadingState, MenuItem, Units, WorldGeneratorState, HINT_CARD,
 };
 
 /// Active page inside [`MainMenu`] (`Save` and `Load` only show while a world
@@ -43,8 +43,8 @@ enum View {
 ///   (asks first). Saved worlds belong to the World Builder.
 /// - **Create** — when no world is running: opens the World Builder.
 /// - **Settings** — always: the game camera's **Field of View** (degrees
-///   across, with the full-frame lens equivalent: 20 mm by default), and
-///   **Shadows**, **Grass**, and **Ambient Occlusion** toggles. With it open
+///   across, with the full-frame lens equivalent: 20 mm by default),
+///   **Units** ([`Units`], imperial by default), and **Shadows**, **Grass**, and **Ambient Occlusion** toggles. With it open
 ///   while paused, the world behind is drawn live and unblurred. Persisted in
 ///   `localStorage`.
 /// - **Main Menu** — once a world is running: leaves it for the main menu
@@ -629,8 +629,8 @@ impl MainMenu {
     }
   }
 
-  /// The **Settings** view: the game camera's **Field of View**, **Shadows**,
-  /// **Grass** and **Ambient Occlusion**, then **Back**.
+  /// The **Settings** view: the game camera's **Field of View**, **Units**,
+  /// **Shadows**, **Grass** and **Ambient Occlusion**, then **Back**.
   fn settings_view(app: &Rc<AppState>, view: &Rc<fluid::Signal<View>>) -> Element {
     let row = "flex flex-col gap-1.5 py-3";
     let caption = "flex items-baseline justify-between text-sm text-white/90";
@@ -643,6 +643,7 @@ impl MainMenu {
     let (grass_get, grass_set) = (app.clone(), app.clone());
     let (ao_get, ao_set) = (app.clone(), app.clone());
     let (shadows_get, shadows_set) = (app.clone(), app.clone());
+    let (units_get, units_set) = (app.clone(), app.clone());
     let back = view.clone();
     let (min, max) = AppState::LENS;
     html! {
@@ -672,6 +673,10 @@ impl MainMenu {
                 }
               } }
             {}
+          }
+          div class={ row } {
+            span class={ caption } { span { "Units" } }
+            { toggle("Units", &Units::ALL, move || units_get.units(), move |units| units_set.set_units(units)) }
           }
           div class={ row } {
             span class={ caption } { span { "Shadows" } }

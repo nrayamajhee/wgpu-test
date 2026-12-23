@@ -70,7 +70,7 @@
   <text x="668" y="294" class="label-sm" fill="#e6edf3">Shuttle tab default (15° above, ground-up orbit)</text>
   <circle cx="560" cy="338" r="5.5" fill="#c084fc" stroke="#0d1117" stroke-width="1.4"/>
   <text x="574" y="342" class="badge" fill="#c084fc">28 m behind</text>
-  <text x="668" y="342" class="label-sm" fill="#e6edf3">Hull visibility cutoff (hides hull moving inward)</text>
+  <text x="668" y="342" class="label-sm" fill="#e6edf3">Shuttle takes over from here when zooming out</text>
   <circle cx="560" cy="386" r="5.5" fill="#4ade80" stroke="#0d1117" stroke-width="1.4"/>
   <text x="574" y="390" class="badge" fill="#4ade80">5 m behind</text>
   <text x="668" y="390" class="label-sm" fill="#e6edf3">Player tab default (15° above, preserves orbit angle)</text>

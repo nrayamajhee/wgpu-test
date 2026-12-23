@@ -55,6 +55,10 @@ const CHEER: f64 = 8.;
 /// How long (s) a cue that isn't urgent must hold before it replaces another,
 /// so cues on an edge don't flicker.
 const SETTLE: f64 = 0.4;
+/// Step (m) the planned orbit's heights are rounded to, and how far off the
+/// last one they must be to change it: over half a step, so a height on the
+/// edge between two doesn't flicker.
+const ROUNDED: (f64, f64) = (100., 70.);
 
 /// Where to point the nose (deg above the horizon).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -172,6 +176,8 @@ pub struct OrbitGuide {
   shown: Option<Cue>,
   /// A different cue, and how long (s) it's held.
   waiting: (Option<Cue>, f64),
+  /// See [`Self::orbit`].
+  orbit: Option<(f64, f64)>,
 }
 
 impl OrbitGuide {
@@ -191,7 +197,7 @@ impl OrbitGuide {
   pub fn update(&mut self, telemetry: Option<&Telemetry>, dt: f64) -> Option<Cue> {
     let Some(t) = telemetry else {
       self.end_flight();
-      self.shown = None;
+      (self.shown, self.orbit) = (None, None);
       return None;
     };
     let next = self.read(t, dt);
@@ -206,7 +212,41 @@ impl OrbitGuide {
         self.shown = next;
       }
     }
+    self.orbit = self.planned(t).map(|(low, high)| {
+      let (step, off) = ROUNDED;
+      let rounded = |height: f64, last: Option<f64>| {
+        last.filter(|last| (height - last).abs() < off).unwrap_or((height / step).round() * step)
+      };
+      (rounded(low, self.orbit.map(|o| o.0)), rounded(high, self.orbit.map(|o| o.1)))
+    });
     self.shown
+  }
+
+  /// Lowest and highest (m, to the nearest 100) of the orbit that doing what
+  /// the guide says from here on leads to; none if it leads to none.
+  pub fn orbit(&self) -> Option<(f64, f64)> {
+    self.orbit
+  }
+
+  /// [`Self::orbit`] to the metre, as of the last [`Self::read`] of `t`.
+  ///
+  /// The burn rounds the orbit off at the path's highest point, so that's how
+  /// high it will be, whatever the flight did to get there. The climb goes on
+  /// until that point is at its target, unless it's past it already.
+  fn planned(&self, t: &Telemetry) -> Option<(f64, f64)> {
+    let target = Self::heights(t.lowest_orbit).1;
+    if t.grounded {
+      return Some((target, target));
+    }
+    if self.homeward || t.escaping || self.shown == Some(Cue::NoFuel) {
+      return None;
+    }
+    let high = t.highest.map_or(t.altitude, |h| h.0);
+    if self.safe {
+      return Some((t.lowest?.0, high));
+    }
+    let high = if self.coasting { high } else { high.max(target) };
+    Some((high, high))
   }
 
   /// Whether the pilot has made it: climbed to an orbit, and rounded it or
@@ -217,7 +257,7 @@ impl OrbitGuide {
 
   /// Forgets the flight, but not that it [`finished`](Self::finished).
   fn end_flight(&mut self) {
-    *self = Self { finished: self.finished || self.reached > 0., shown: self.shown, waiting: self.waiting, ..Self::default() };
+    *self = Self { finished: self.finished || self.reached > 0., shown: self.shown, waiting: self.waiting, orbit: self.orbit, ..Self::default() };
   }
 
   /// Nose pitch (deg, to the nearest 5) to climb with at `share` of the lowest
@@ -410,6 +450,8 @@ mod tests {
     gravity: Gravity,
     /// The cues given, each once while it lasts.
     cues: Vec<Cue>,
+    /// The orbits planned, each once while it lasts, after the cue then given.
+    orbits: Vec<(Option<Cue>, Option<(f64, f64)>)>,
     /// How long (tenths of a second) it takes to act on a cue, and those not
     /// acted on yet.
     reaction: usize,
@@ -437,6 +479,7 @@ mod tests {
         env: Environment::with_air(top, top / 8.),
         gravity: Gravity::new(Vector3::zeros(), R),
         cues: vec![],
+        orbits: vec![],
         reaction,
         coming: Default::default(),
         telemetry: Telemetry::default(),
@@ -453,6 +496,9 @@ mod tests {
       t.lowest_orbit = self.env.top;
       let cue = self.guide.update(Some(&t), self.time - self.told);
       self.told = self.time;
+      if self.orbits.last().is_none_or(|last| last.1 != self.guide.orbit()) {
+        self.orbits.push((cue, self.guide.orbit()));
+      }
       if let Some(cue) = cue {
         if self.cues.last().is_none_or(|last| discriminant(last) != discriminant(&cue)) {
           self.cues.push(cue);
@@ -531,6 +577,14 @@ mod tests {
     let steps: Vec<_> = pilot.cues.iter().filter_map(|c| c.step()).collect();
     assert!(steps.is_sorted() && steps.last() == Some(&6), "{how}");
     assert!(pilot.cues.iter().filter(|&&c| c == Cue::Burn).count() <= 2, "no flickering: {how}");
+    // The orbit goes through the height planned when the burn began.
+    // (Letting go of W late raises its far side.)
+    let orbits = &pilot.orbits;
+    assert_eq!(orbits[0].1, Some((top + MARGIN, top + MARGIN)), "the climb's target at first");
+    let burn = orbits.iter().rfind(|(cue, _)| cue.is_some_and(|c| c.step() < Some(5))).unwrap().1.unwrap().1;
+    assert!(burn > low - 200. && burn < high + 200., "{burn} planned: {how}, {orbits:?}");
+    let back = orbits.windows(3).filter(|o| o[0].1 == o[2].1).count();
+    assert!(back <= 3, "no flickering: {orbits:?}");
   }
 
   #[test]
@@ -589,6 +643,7 @@ mod tests {
       pilot.fly(&deaf);
     }
     assert!(pilot.gave(Cue::TooHigh), "{:?}", pilot.cues);
+    assert!(pilot.guide.orbit().unwrap().1 > 8_000., "the orbit planned is as much too high: {:?}", pilot.guide.orbit());
     follow(&mut pilot, 2_500.);
     assert!(pilot.guide.finished() && pilot.telemetry.safe_orbit(), "{:?}", pilot.cues);
   }
@@ -673,6 +728,29 @@ mod tests {
     assert_eq!(after(&mut OrbitGuide::default(), &climbing(5.), 8), Some(Cue::NoseUp(Pitch { target: 30, now: 5, easing: false })));
     let dry = Telemetry { delta_v: 500., ..climbing(30.) };
     assert_eq!(after(&mut OrbitGuide::default(), &dry, 1), Some(Cue::NoFuel));
+  }
+
+  #[test]
+  fn the_planned_orbit_follows_the_flight() {
+    let planned = |guide: &mut OrbitGuide, t: &Telemetry| {
+      after(guide, t, 1);
+      guide.orbit()
+    };
+    let guide = &mut OrbitGuide::default();
+    let climb = climbing(30.);
+    assert_eq!(planned(guide, &climb), Some((4_500., 4_500.)), "climbing on to the target");
+    let past = Telemetry { highest: Some((5_240., 40.)), ..climb.clone() };
+    assert_eq!(planned(guide, &past), Some((5_200., 5_200.)), "too long on the engines");
+    let edge = Telemetry { highest: Some((5_260., 40.)), ..climb.clone() };
+    assert_eq!(planned(guide, &edge), Some((5_200., 5_200.)), "no flicker on an edge");
+    let sunk = Telemetry { highest: Some((4_310., 20.)), throttle: 0., ..climb.clone() };
+    assert_eq!(planned(guide, &sunk), Some((4_300., 4_300.)), "the air took some off");
+    let orbit = Telemetry { orbit: true, lowest: Some((4_120., 80.)), highest: Some((4_690., 200.)), ..sunk.clone() };
+    assert_eq!(planned(guide, &orbit), Some((4_100., 4_700.)), "the orbit it's in");
+    assert_eq!(planned(guide, &Telemetry { escaping: true, orbit: false, ..sunk }), None, "leaving");
+    assert_eq!(planned(&mut OrbitGuide::default(), &Telemetry { delta_v: 100., ..climb }), None, "out of fuel");
+    assert_eq!(guide.update(None, 0.1), None);
+    assert_eq!(guide.orbit(), None, "not aboard");
   }
 
   #[test]

@@ -2,6 +2,7 @@
 //! camera flights ([`ViewportFlight`]).
 
 use nalgebra::{Isometry3, Matrix4, Point3, Unit, UnitQuaternion, Vector2, Vector3};
+use rapier3d::geometry::Ray;
 use std::f64::consts::PI;
 use web_sys::HtmlCanvasElement;
 
@@ -250,6 +251,11 @@ impl Viewport {
     self.clamp_distance();
   }
 
+  /// How far (m) it's zoomed out, whatever is in the way.
+  pub fn distance(&self) -> f64 {
+    self.desired_distance
+  }
+
   /// Sets the closest distance (m) terrain-collision avoidance will zoom in to.
   pub fn set_collision_min_distance(&mut self, distance: f64) {
     self.collision_min_distance = distance;
@@ -369,19 +375,21 @@ impl Viewport {
 
   /// Sweeps a sphere of [`Self::COLLISION_RADIUS`] from slightly above the
   /// target toward the desired camera position and zooms in if terrain or
-  /// another collider comes too close (skipping `exclude_node`, if any). Stops
+  /// another collider comes too close (skipping `exclude_nodes`). Stops
   /// zooming in at `collision_min_distance` so the camera doesn't crowd the
-  /// target, then lifts the eye clear of the ground under it.
-  pub fn resolve_collision(&mut self, scene: &Scene, exclude_node: Option<&str>) {
+  /// target, then lifts the eye clear of the ground under it. `low_node` is
+  /// something low enough to look over: it counts as ground, not as in the way.
+  pub fn resolve_collision(&mut self, scene: &Scene, exclude_nodes: &[&str], low_node: Option<&str>) {
     let up = self.target.rotation * Vector3::y();
     let origin = Point3::from(self.target.translation.vector + up * Self::COLLISION_ORIGIN_UP);
     let ray_dir = -self.forward();
+    let ignored: Vec<&str> = exclude_nodes.iter().copied().chain(low_node).collect();
     let effective = match scene.cast_sphere(
       origin,
       ray_dir,
       Self::COLLISION_RADIUS,
       self.desired_distance,
-      exclude_node,
+      &ignored,
     ) {
       Some(hit) => hit
         .max(self.collision_min_distance)
@@ -389,15 +397,18 @@ impl Viewport {
       None => self.desired_distance,
     };
     self.set_effective_distance(effective);
-    self.keep_off_ground(scene, up);
+    self.keep_off_ground(scene, up, low_node);
   }
 
   /// Lifts the eye along `up` to [`Self::GROUND_CLEARANCE`] over the terrain
-  /// (or anything else fixed) under it, still looking at the target.
-  fn keep_off_ground(&mut self, scene: &Scene, up: Vector3<f64>) {
+  /// (or anything else fixed, or `low_node`) under it, still looking at the target.
+  fn keep_off_ground(&mut self, scene: &Scene, up: Vector3<f64>, low_node: Option<&str>) {
     let eye = self.eye_position();
     let above = eye + up * Self::GROUND_LOOK_ABOVE;
-    let Some((hit, _)) = scene.cast_ray_to_fixed(above, -up, Self::GROUND_LOOK_ABOVE + Self::GROUND_CLEARANCE) else {
+    let reach = Self::GROUND_LOOK_ABOVE + Self::GROUND_CLEARANCE;
+    let ground = scene.cast_ray_to_fixed(above, -up, reach).map(|(hit, _)| hit);
+    let low = low_node.and_then(|id| scene.shape_of(id)).and_then(|(shape, pose)| shape.cast_ray(pose, &Ray::new(above, -up), reach, true));
+    let Some(hit) = ground.into_iter().chain(low).reduce(f64::min) else {
       return;
     };
     let height = hit - Self::GROUND_LOOK_ABOVE;
@@ -830,6 +841,53 @@ mod tests {
   }
 
   #[test]
+  fn the_camera_goes_over_something_low_rather_than_into_it() {
+    use crate::scene::Group;
+    use rapier3d::{dynamics::RigidBodyBuilder, geometry::ColliderBuilder};
+    let mut scene = Scene::new();
+    let car = ColliderBuilder::cuboid(1., 0.8, 2.5).build();
+    let body = RigidBodyBuilder::fixed().translation(Vector3::new(0., 0.8, 0.)).build();
+    scene.add_group(Group::new("car").with_body(body).with_collider(car)).unwrap();
+    scene.physics();
+    // Someone just beside it, seen from every side, near and far.
+    for around in 0..36 {
+      for distance in [1., 1.5, 3., 5.] {
+        let mut vp = test_viewport();
+        vp.set_min_distance(1.);
+        vp.follow(Vector3::new(1.5, 1.7, 0.), Vector3::y());
+        vp.set_angles(around as f64 * 10f64.to_radians(), -0.1);
+        vp.set_distance(distance);
+        vp.resolve_collision(&scene, &[], Some("car"));
+        let eye = vp.eye_position();
+        let over = eye.x.abs() < 1. && eye.z.abs() < 2.5;
+        assert!(!over || eye.y > 1.6 + 0.9 * Viewport::GROUND_CLEARANCE, "{around}, {distance} m: {eye:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn what_is_excluded_does_not_bring_the_camera_nearer() {
+    use crate::scene::Group;
+    use rapier3d::{dynamics::RigidBodyBuilder, geometry::ColliderBuilder};
+    let mut scene = Scene::new();
+    let mut vp = test_viewport();
+    vp.follow(Vector3::zeros(), Vector3::y());
+    // Two things on the way from the target to the eye.
+    for (id, share) in [("car", 0.1), ("player", 0.5)] {
+      let at = vp.eye_position().coords * share;
+      let body = RigidBodyBuilder::fixed().translation(at).build();
+      scene.add_group(Group::new(id).with_body(body).with_collider(ColliderBuilder::ball(0.3).build())).unwrap();
+    }
+    scene.physics();
+    let mut distance = |excluded: &[&str]| {
+      vp.resolve_collision(&scene, excluded, None);
+      vp.view.translation.vector.norm() / vp.desired_distance
+    };
+    assert!(distance(&["car"]) < 0.6);
+    assert!((distance(&["car", "player"]) - 1.).abs() < 1e-9);
+  }
+
+  #[test]
   fn collision_zooms_in_but_respects_min_distance_limit() {
     use crate::scene::Group;
     use nalgebra::vector;
@@ -847,7 +905,7 @@ mod tests {
     // Place target at y = 3.0 above the ground and pitch camera down so ray hits ground.
     vp.follow(Vector3::new(0., 3., 0.), Vector3::y());
     vp.orbit_by(0., -300.); // pitch down: eye goes below target toward ground
-    vp.resolve_collision(&scene, None);
+    vp.resolve_collision(&scene, &[], None);
 
     let dist = vp.view.translation.vector.norm();
     assert!(
@@ -862,7 +920,7 @@ mod tests {
     // above the ground rather than sink into it.
     vp.follow(Vector3::new(0., 0.5, 0.), Vector3::y());
     for _ in 0..3 {
-      vp.resolve_collision(&scene, None);
+      vp.resolve_collision(&scene, &[], None);
       let clamped_dist = vp.view.translation.vector.norm();
       let eye = vp.eye_position();
       // Rising may bring it a little nearer: out of the ground comes first.
@@ -890,7 +948,7 @@ mod tests {
     scene.physics();
     let mut vp = test_viewport();
     vp.follow(Vector3::new(0., 1.2, 0.), Vector3::y());
-    vp.resolve_collision(&scene, None);
+    vp.resolve_collision(&scene, &[], None);
     let eye = vp.eye_position();
     assert!(eye.z > 2., "{eye:?}");
     assert!(eye.y >= 1. + Viewport::GROUND_CLEARANCE - 1e-3, "{eye:?}");

@@ -17,7 +17,7 @@ preserving momentum in vacuum.
 |---|---|
 | Thrust / air control | 78 m/s² / 10 % |
 | Sea-level air drag / ground friction | 0.42 /s / 10 /s |
-| Top speed (walk / sprint) | 7.5 m/s / 11 m/s (`Shift`, 1.5×; [`MovementSpeed`](api/wgpu_test/game/player/enum.MovementSpeed.html)) |
+| Top speed (walk / sprint) | 2.5 m/s / 11 m/s (`Shift`; [`MovementSpeed`](api/wgpu_test/game/player/enum.MovementSpeed.html)) |
 | Stopping time / terminal fall | ~0.3 s on ground / ~60 m/s in air |
 
 ### Physics & geometry constants
@@ -25,9 +25,9 @@ preserving momentum in vacuum.
 | System | Key constants |
 |---|---|
 | **Gravity** ([`Gravity`](api/wgpu_test/game/motion/struct.Gravity.html)) | 25 m/s² at sea level, inverse-square `g·(R/r)²` |
-| **Player capsule** ([`Player`](api/wgpu_test/game/player/struct.Player.html)) | 2 m tall (collider 0.25 m above soles to crown), 12 m/s jump, 1.5× sprint, swept CCD above ¾ radius/step |
+| **Player capsule** ([`Player`](api/wgpu_test/game/player/struct.Player.html)) | 2 m tall (collider 0.25 m above soles to crown), 12 m/s jump, swept CCD above ¾ radius/step |
 | **Shuttle contact** ([`Shuttle`](api/wgpu_test/game/shuttle/struct.Shuttle.html)) | 21 convex pieces (player/camera), ~100 feeler rays (terrain), 5 m ride height, 45° settle limit |
-| **EVA disembark** | Exits 14 m right and 2 m up, inheriting shuttle velocity |
+| **EVA disembark** | Exits 14 m right, standing on the ground if there is any below, inheriting shuttle velocity |
 | **Orbit spawn** | +250 m above air top (or tallest peak), ~1.2 km/s circular speed, ~5.8 min period |
 
 ## The medium
@@ -73,13 +73,19 @@ needs √(g·R²/r) (~1.2 km/s above 4 km air, ~5.8 min per orbit). See
 |---|---|
 | `W` / `S` | Walk forward / back, relative to the camera |
 | `A` / `D` | Walk left / right |
-| `Shift` | Run (1.5×) |
+| `Shift` | Run (about 11 m/s, against 2.5 m/s walking) |
+| `C` | Crouch, or stand up again (1.9 m/s, overrides `Shift`); boarding the shuttle ends it |
 | `Space` | Jump at 12 m/s (on ground, or wedged against a steep slope or wall) |
-| `F` | Board the shuttle within 25 m, or disembark while aboard |
+| `R` | Look behind you while held |
+| `V` | Reset the camera behind you |
+| `F` | [Get in](#getting-in): the car within 4.5 m, the shuttle within 25 m; get out again |
+| `Z` | Flip the car back onto its wheels, looking at it |
+| `G` | [Customize the car](#customizing-the-car) while looking at it |
 | `[` / `]` | Turn time of day back / forward (works aboard the shuttle too) |
 
-Pressing `F` while aboard steps out 14 m right and 2 m up, inheriting the
-shuttle's velocity even in flight or orbit (EVA; handled by
+Pressing `F` while aboard puts you 14 m to the shuttle's right, standing on the
+ground as when you spawn. You face the way the shuttle does
+and keep its velocity, even in flight or orbit (EVA; handled by
 [`Player`](api/wgpu_test/game/player/struct.Player.html) from
 [`InputState`](api/wgpu_test/input/struct.InputState.html)). For flight
 controls, see [Flight](flight.md#controls).
@@ -89,29 +95,191 @@ controls, see [Flight](flight.md#controls).
 <figure><a href="screenshots/39-spacewalk.png"><img src="screenshots/39-spacewalk.png" alt="Player floating in space beside the shuttle" loading="lazy"></a><figcaption>Stepping out in orbit with <code>F</code>.</figcaption></figure>
 </div>
 
+### Getting in
+
+Near enough to get in, a prompt stands in the world by the car or the shuttle: a
+white key with what it does, **F** Enter, and at the car **G** Customize below it.
+The keys work only on what you're looking at, whose prompt is bright; turn the camera
+to choose. A dim prompt is in reach but not looked at.
+
+## Driving
+
+Landing on the ground, a car is parked a few steps to your right. `F` gets in
+from within 4.5 m, and you can see yourself at the wheel through the windows, turning it as
+you steer. `F` again
+gets out at its left door, the driver's. Spawning in orbit, the car's
+[aboard the shuttle](#taking-the-car-along).
+
+| Input | Action |
+|---|---|
+| `W` | Drive forward |
+| `S` | Brake all four wheels evenly, then once stopped, back up (to 36 km/h) |
+| `Space` | Handbrake: locks the back wheels only, to swing the tail out |
+| `A` / `D` | Steer left / right |
+| `H` | Next drive mode: FWD, RWD, AWD |
+| `T` | Traction control on / off |
+| `C` | Regen or Coast: what letting go does |
+| `R` | Look behind while held |
+| `V` | Reset the camera behind the car |
+| `F` | Get out |
+
+It reaches 100 km/h in about 2.5 s, tops out near 140 km/h, and stops from there
+in some 30 m. Let go of the keys and it slows to a stop and holds itself there,
+as it does parked, on slopes up to about 40°. Steeper ground is loose, and it slides.
+
+On the level its tyres slide before it tips over, but across a steep slope, or tripped
+by a bump, it can roll. On its side or roof it can't be entered or driven: get out with
+`F`, look at it, and once it lies still, `Z` flips it back onto its wheels.
+
+The [`Vehicle`](api/wgpu_test/game/vehicle/struct.Vehicle.html) shares only its
+way of feeling the terrain with the shuttle. Everything else comes from its four
+wheels:
+
+```mermaid
+flowchart LR
+    Ray["Ray down from each wheel"] --> Spring["Spring and damper: holds up its corner"]
+    Spring -- "load on the wheel" --> Tyre["Tyre: grips up to that load"]
+    Keys["Engine, brakes, steering"] --> Tyre
+    Spring --> Body["Car's speed and turning"]
+    Tyre --> Body
+```
+
+- **Springs** sink 13 cm under the car's weight and settle after about one bob,
+  so it leans out of turns, dives under braking and flies off crests.
+- **Tyres** push along the ground with at most the load they carry. Braking and
+  turning share that grip: ask for more and the car slides.
+- **Steering** turns the wheels less the faster you go, so holding a key takes
+  the tightest turn the tyres can hold instead of spinning you round.
+- **Air and water** slow it as they do everything else; under water it manages
+  about 50 km/h.
+
+### Drive modes and traction control
+
+| Mode | Driven wheels | How it drives |
+|---|---|---|
+| **FWD** | Front | Slowest away, as pulling off lifts the weight from them; runs wide under power |
+| **RWD** | Rear | Quick away; the tail steps out if you give it too much in a turn |
+| **AWD** | All four | Most grip, and best up hills; what it starts with |
+
+**Traction control** (**TC**) holds back the motor so the driven tyres never
+spin, and keeps their grip for steering first. Without it, asking for more than
+they can hold spins them: they pull less and hardly steer until you ease off.
+
+**Regen** and **Coast** say what letting go of `W` does. In **Regen**, which it
+starts with, the motor slows the car by up to 5 m/s² and charges the battery, so you can
+drive with `W` alone. In **Coast** it rolls on, losing little speed, and charges
+nothing. Braking with `S` charges in both: the motor takes up to 100 kW,
+and the brake pads do the rest. Slowing gently therefore puts back more than stopping hard.
+
+The handbrake is for tight corners. Steer in, then pull it with `Space`: the back tyres
+lock and slide, so the tail swings round, while the front wheels keep rolling and
+steering. Let go and press `W` to pull out of it, steering into the slide to catch it.
+It takes the motor off while it's on, and charges nothing. In a straight line it stops
+the car far more slowly than `S`.
+
+All three settings are kept in saved games. A save also keeps which way you, the car and
+the shuttle face and how they're turning, and where the camera looks.
+
+### The panel
+
+The car is electric, so there are no gears or revs to watch. While you drive, the
+card at the bottom left has power, speed, range, the drive mode, Regen / Coast and
+traction control; the
+one at the bottom right has heading and the battery:
+
+| Reading | What it shows |
+|---|---|
+| **Pwr** | Share of the motor's 300 kW in use |
+| **Speed** | In mph or km/h ([Units](world-builder.md#settings)), negative backing up |
+| **Range** | How far (miles or km) the charge goes the way you've been driving; green while the battery is charging |
+| Compass | Heading |
+| **Bat** | Charge left, amber under 20%; light runs up it while it is charging |
+| **FWD / RWD / AWD**, **Regen / Coast**, **TC** | The drive mode, what letting go does, and traction control (lit while on); click them or press `H`, `C` and `T` |
+
+Pulling away uses little power, though the pull is strongest: power is pull times
+speed, and reaches 100% at about 65 km/h. A full battery (60 kWh) lasts 12
+minutes flat out, and over an hour at 70 km/h. Slowing by the motor puts
+back up to 70% of the energy it takes out, at up to 100 kW. Nothing else
+charges it but the shuttle: within 30 m of it, or aboard, it gains 2% a second. Run out
+farther away and you walk back, or bring the shuttle to the car.
+
+### Taking the car along
+
+With the shuttle standing still on the ground and the car within 30 m of it, `X` stows
+the car: on foot within 25 m of the shuttle, where its prompt says **Stow car**, or from
+the pilot's seat, where **Stow Car** is lit on the flight panel. The car flies with you, charging,
+keeps its paint, and stays aboard in saved games.
+
+After landing somewhere else, `X` again (**Drop car**), from the seat or on foot beside
+the shuttle, puts it down ahead of the right wing. The panel's button is faint when
+neither is possible: in the air, rolling, with the car too far off, or where the ground
+beside the shuttle is too steep to park on.
+
+### Customizing the car
+
+`G`, beside the car and looking at it, takes the camera to it and frees the mouse:
+drag to look around it, and `Cmd`/`Ctrl` + scroll or pinch to zoom. The **Car** card on
+the left has buttons for Boost Blue, Red, Black, White and Orange, and a **Custom color**
+picker for anything else, as on the World Builder's **Vehicle** tab. The world
+goes on, but the driving and walking keys do nothing until `G` again goes
+back to you. The choice is kept for new games, and each saved game keeps its own.
+
 ## The body
 
 The player character stands 2 m tall from soles to crown, with the
 [camera](rendering.md#camera)
 ([`Chase`](api/wgpu_test/game/chase/struct.Chase.html)) tracking an eye-level
 point on the [`Rig`](api/wgpu_test/renderer/rig/struct.Rig.html).
-[`Gait`](api/wgpu_test/game/gait/struct.Gait.html) blends Idle, Walk, and Run
-[`Clip`](api/wgpu_test/renderer/rig/struct.Clip.html)s smoothly by speed over
-~0.1 s:
+[`Gait`](api/wgpu_test/game/gait/struct.Gait.html) blends the character's
+[`Clip`](api/wgpu_test/renderer/rig/struct.Clip.html)s smoothly, by
+what the player is doing:
 
-| Speed | Plays |
-|---|---|
-| Under 0.2 m/s | Idle |
-| 0.2 to 2 m/s | Idle fading into Walk |
-| 2 to 8 m/s | Walk |
-| 8 to 10.5 m/s | Walk fading into Run |
-| Above 10.5 m/s (with `Shift`) | Run |
+| State | When | Clip |
+|---|---|---|
+| Idle | Under 0.2 m/s, fading into Walk up to 1.5 m/s | Idle |
+| Walk | 1.5 to 3 m/s, fading into Run up to 5.5 m/s | Walk |
+| Run | Above 5.5 m/s (with `Shift`) | Run Female |
+| Crouch | After `C`, until `C` again | Crouch Idle, or Crouch Walk when moving |
+| Jump | Jumping, or falling for over 0.15 s | Jump Start when standing or walking, Run Jump when running |
+| Land | Landing with no direction key held, until you press one or crouch | Jump Land |
 
-Walk and Run share aligned strides so the same foot always leads. Legs scale up
-to 1.8× clip speed on ground and 0.2× in air; feet grip naturally at 2.0 m/s
-(walk) and 5.1 m/s (run), slipping at top speed.
+```mermaid
+stateDiagram-v2
+  state "On foot (Idle, Walk, Run)" as Foot
+  Foot --> Crouch: C
+  Crouch --> Foot: C
+  state "Run Jump" as RunJump
+  Foot --> Jump: Space or a fall, standing or walking
+  Foot --> RunJump: Space or a fall, running
+  Crouch --> Jump: Space or a fall
+  Jump --> Land: no direction key held
+  RunJump --> Land: no direction key held
+  Land --> Foot: after 0.9 s, or a direction key
+  Jump --> Foot: going on
+  RunJump --> Foot: going on
+```
 
-Raw 30 key/s retargeted clips had twitchy toes (50° jumps), so loading smooths
+Jump follows vertical speed, not a clock: it starts at take-off, is halfway
+through at the top, and ends when the character comes down as fast as it left.
+In a longer fall it holds its last pose. What you were doing at take-off picks
+the clip, whatever your speed in the air.
+
+The landing goes by what you want next, not by the jump. Hold a direction key and
+the jump blends straight into the walk or run; let go and it blends into Jump
+Land, however fast you were.
+
+Blends ease in as well as out, over about a fifth of a second.
+
+Crouching slows you to about 1.9 m/s. The collision capsule stays its full
+height, so it doesn't fit you under anything lower.
+
+Walk, Run, and Crouch Walk share aligned strides so the same foot always leads.
+Legs speed up with the ground so the feet grip it, to at most two strides a
+second. Walking stays within that; the run clip is of a slower run than 11.2 m/s,
+so at full speed the feet slide a little rather than whirl. In the air they slow
+to 0.2×.
+
+Retargeted clips can twitch from one key to the next, so loading smooths
 looping rotation tracks except thighs and calves, which anchor planted feet.
 Catmull-Rom curves plus eased speed and ground contact keep bumps from breaking
 stride (see [Rendering](rendering.md#animated-meshes)).

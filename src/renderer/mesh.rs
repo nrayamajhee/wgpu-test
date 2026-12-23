@@ -296,23 +296,27 @@ impl Mesh {
   }
 
   /// Uploads `part` of a model. If bones move it, its vertices come out in
-  /// model space once [`Skin::set_pose`] is called, so draw it without
+  /// model space once [`Mesh::set_pose`] is called, so draw it without
   /// `part.transform`.
   ///
   /// # Errors
   /// As [`Mesh::new`].
   pub async fn new_skinned(renderer: &Renderer, part: Part) -> Result<Self, JsValue> {
-    /// Room for limbs to leave the sphere around the modelled pose.
-    const REACH: f32 = 1.2;
     let mut mesh = Self::new(renderer, &part.geometry, &part.material).await?;
     if let Some(binding) = part.binding {
       let source = Self::interleave(&part.geometry, &part.material);
       mesh.skin = Some(Skin::new(renderer, binding, &source, &mesh.vertex_buffers[0]));
-      let (center, radius) = mesh.bounds;
-      let center = part.transform * nalgebra::Point3::from(center);
-      mesh.bounds = (center.coords.into(), radius * part.transform.scaling() * REACH);
     }
     Ok(mesh)
+  }
+
+  /// Puts it in the pose `bones` ([`Skin::set_pose`]), if bones move it, with
+  /// [`Self::bounds`] round it there: seated, a head is far from where it is
+  /// standing, and would be left out in a view of the seat only.
+  pub fn set_pose(&mut self, bones: &[nalgebra::Matrix4<f32>]) {
+    if let Some(skin) = &self.skin {
+      self.bounds = skin.set_pose(bones);
+    }
   }
 
   /// Synchronously uploads a PBR mesh from vertices already interleaved

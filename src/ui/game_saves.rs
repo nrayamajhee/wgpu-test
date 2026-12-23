@@ -81,6 +81,9 @@ impl GameSaves {
     };
     self.current.set(Some(name.to_owned()));
     self.last_saved.set_if_changed(None);
+    if game.vehicle.is_some() {
+      world_gen.show_paint(game.paint);
+    }
     world_gen.launch_planet(game.planet.clone(), &game.world);
     *self.restore.borrow_mut() = Some(game);
     true
@@ -187,7 +190,7 @@ mod tests {
   use crate::world::PlanetParams;
 
   fn game(saved_at: f64) -> GameSave {
-    let still = BodyState { position: [0., 1., 0.], velocity: [0.; 3], rotation: [0., 0., 0., 1.] };
+    let still = BodyState { position: [0., 1., 0.], velocity: [0.; 3], rotation: [0., 0., 0., 1.], spin: [0.; 3] };
     GameSave {
       world: "world-1".to_owned(),
       planet: PlanetParams::default(),
@@ -197,6 +200,12 @@ mod tests {
       player: None,
       shuttle: still,
       flight: FlightState::default(),
+      vehicle: None,
+      driving: false,
+      view: None,
+      paint: Default::default(),
+      battery: 1.,
+      setup: Default::default(),
     }
   }
 
@@ -234,5 +243,19 @@ mod tests {
     saves.save_as("   ");
     assert!(saves.store(game(8.)).starts_with("game-"));
     assert_eq!(saves.names().len(), 4);
+  }
+
+  #[test]
+  fn older_saves_still_load() {
+    let mut old = serde_json::to_value(game(1.)).unwrap();
+    let fields = old.as_object_mut().unwrap();
+    // From before the car, and when the walk could be chosen.
+    fields.remove("vehicle");
+    fields.remove("driving");
+    fields.remove("paint");
+    fields.remove("battery");
+    fields.remove("setup");
+    old["moveset"] = serde_json::json!({ "Walk": "Walk Formal" });
+    assert_eq!(serde_json::from_value::<GameSave>(old).unwrap(), game(1.));
   }
 }

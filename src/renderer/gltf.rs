@@ -36,7 +36,8 @@ impl Geometry {
   /// - Sampler settings are ignored (textures repeat).
   /// - `alphaMode` `MASK` and `BLEND` both set [`Material::double_sided`], so
   ///   with `baseColorFactor` alpha `1.0` both render as alpha-cutout at a fixed
-  ///   `0.4` cutoff (ignoring glTF `alphaCutoff` and `doubleSided`). Alpha
+  ///   `0.4` cutoff (ignoring glTF `alphaCutoff` and `doubleSided`, so opaque ones are
+  ///   one-sided unless the caller sets it). Alpha
   ///   blending only triggers when `baseColorFactor` alpha `< 1.0`.
   /// - Non-uniform node scales are approximated as uniform (average of the
   ///   three axis scales).
@@ -210,7 +211,8 @@ fn collect_node(
     for primitive in mesh.primitives() {
       if let Some((geometry, material)) = load_primitive(&primitive, sources) {
         let binding = node.skin().and_then(|skin| load_binding(&primitive, &skin, sources));
-        out.push(Part { geometry, material, transform: similarity, binding });
+        let (name, material_name) = (node.name().unwrap_or_default().to_owned(), primitive.material().name().unwrap_or_default().to_owned());
+        out.push(Part { geometry, material, name, material_name, transform: similarity, binding });
       }
     }
   }
@@ -222,6 +224,7 @@ fn collect_node(
 
 /// Reads one primitive's vertex data and material. `None` if it has no positions.
 fn load_primitive(primitive: &gltf::Primitive<'_>, sources: &Sources) -> Option<(Geometry, Material)> {
+  let gltf_material = primitive.material();
   let reader = primitive.reader(|buf| sources.buffers.get(buf.index()).map(|v| v.as_slice()));
   let vertices: Vec<[f32; 3]> = reader.read_positions()?.collect();
   let count = vertices.len();
@@ -233,7 +236,6 @@ fn load_primitive(primitive: &gltf::Primitive<'_>, sources: &Sources) -> Option<
     None => (0..count as u32).collect(),
   };
 
-  let gltf_material = primitive.material();
   let pbr = gltf_material.pbr_metallic_roughness();
   let normal_info = gltf_material.normal_texture();
   let texture = |index: usize| TextureSource::Bytes(sources.images[index].clone());

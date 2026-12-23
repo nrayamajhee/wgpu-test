@@ -16,11 +16,16 @@ def main [] {
   # 1. Build the mdBook from docs/ into <staging>/docs.
   ^mdbook build docs --dest-dir $out
 
-  # 2. Build rustdoc into <staging>/docs/api.
-  ^cargo doc --document-private-items --no-deps --target $target
-
+  # 2. Build rustdoc into <staging>/docs/api, from a folder of its own. Cargo's
+  # target folder can be shared between projects, and rustdoc merges its search
+  # index with that of every crate ever documented there, which takes a minute.
+  # The build folder stays the shared one, so nothing is compiled twice.
   let target_dir = (^cargo metadata --format-version 1 --no-deps | from json).target_directory
-  let doc_dir = $target_dir | path join $target "doc"
+  let docs_dir = $target_dir | path join "moksha-docs"
+  with-env { CARGO_TARGET_DIR: $docs_dir, CARGO_BUILD_BUILD_DIR: $target_dir } {
+    ^cargo doc --document-private-items --no-deps --target $target
+  }
+  let doc_dir = $docs_dir | path join $target "doc"
 
   mkdir $api_out
   ls $doc_dir | each {|entry| cp -r $entry.name $api_out }

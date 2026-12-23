@@ -10,7 +10,7 @@ use web_sys::Element;
 
 use crate::game::{Cue, OrbitGuide, Pitch, Telemetry};
 use crate::ui::components::HINT_LOOK;
-use crate::ui::key_chip;
+use crate::ui::{key_chip, Units};
 
 /// Where whether the note is open is remembered in the browser.
 const NOTE_KEY: &str = "moksha.flight.note";
@@ -40,24 +40,22 @@ fn say(text: impl Into<String>) -> Part {
   Part::Text(text.into())
 }
 
-/// A height (m) in km.
-fn km(height: f64) -> String {
-  format!("{} km", (height / 100.).round() / 10.)
-}
-
 /// The note's lines where the lowest orbit is `lowest_orbit` m up, in the
 /// order of [`Cue::step`].
 fn note_lines(lowest_orbit: f64) -> [Vec<Part>; 7] {
   use Part::Key;
+  /// Speed (m/s) to pitch up at.
+  const LIFT_OFF: f64 = 125.;
+  let units = Units::now();
   let (steep, flat) = OrbitGuide::CLIMB;
   let (ease, highest) = OrbitGuide::heights(lowest_orbit);
   [
-    vec![say("Hold"), Key("W"), say("to 450 km/h, then pitch up"), Key("↓")],
+    vec![say("Hold"), Key("W"), say(format!("to {}, then pitch up", units.speed_text(LIFT_OFF))), Key("↓")],
     vec![say("Gear up"), Key("G"), say(format!("then climb at {steep:.0}°"))],
-    vec![say(format!("From {}, ease the nose down to {flat:.0}°", km(ease)))],
-    vec![say(format!("Highest at {}: release", km(highest))), Key("W"), say("and tap"), Key("S")],
+    vec![say(format!("From {}, ease the nose down to {flat:.0}°", units.target(ease)))],
+    vec![say(format!("Highest at {}: release", units.target(highest))), Key("W"), say("and tap"), Key("S")],
     vec![Key("H"), say("to Pro, coast to the top")],
-    vec![say("Burn"), Key("W"), say(format!("until Lowest is above {}", km(lowest_orbit)))],
+    vec![say("Burn"), Key("W"), say(format!("until Lowest is above {}", units.target(lowest_orbit)))],
     vec![say("Trim:"), Key("W"), say("at Highest,"), Key("S"), say("at Lowest")],
   ]
 }
@@ -134,13 +132,17 @@ impl Switch {
 /// at first; and a popup with what to do right now ([`Self::popup`], `B`), from
 /// [`OrbitGuide`], on until the pilot has made it once.
 ///
-/// The note marks the step the flight is at, with the popup on or off.
+/// The note marks the step the flight is at, with the popup on or off. Both
+/// show how high the orbit will be if the pilot goes on as told
+/// ([`OrbitGuide::orbit`]).
 #[derive(Clone)]
 pub struct OrbitCoach {
   guide: Rc<RefCell<OrbitGuide>>,
   note: Switch,
   popup: Switch,
   cue: Rc<Signal<Option<Cue>>>,
+  /// Lowest and highest (m) of the orbit the flight is heading for.
+  orbit: Rc<Signal<Option<(f64, f64)>>>,
   /// Height (m) of the lowest orbit here, which the note's heights follow.
   lowest_orbit: Rc<Signal<f64>>,
 }
@@ -152,6 +154,7 @@ impl OrbitCoach {
       note: Switch::new(ctx, NOTE_KEY, false),
       popup: Switch::new(ctx, GUIDE_KEY, true),
       cue: ctx.create_signal(None),
+      orbit: ctx.create_signal(None),
       lowest_orbit: ctx.create_signal(0.),
     }
   }
@@ -167,7 +170,9 @@ impl OrbitCoach {
     if guide.finished() && self.popup.on.value() {
       self.popup.set(false);
     }
+    let orbit = guide.orbit();
     drop(guide);
+    self.orbit.set_if_changed(orbit);
     self.cue.set_if_changed(cue);
   }
 
@@ -216,8 +221,9 @@ impl OrbitCoach {
     let lines = list.clone();
     let lowest_orbit = self.lowest_orbit.clone();
     fluid::create_effect(move || {
-      // Written afresh above when the heights change.
+      // Written afresh above when the heights or units change.
       lowest_orbit.value();
+      Units::now();
       let at = cue.value().and_then(Cue::step);
       let items = std::iter::successors(lines.first_element_child(), Element::next_element_sibling);
       for (i, item) in items.enumerate() {
@@ -225,6 +231,7 @@ impl OrbitCoach {
       }
     });
     let (show, hide) = (self.clone(), self.clone());
+    let orbit = self.orbit.clone();
     html! {
       div
         aria-label="How to reach orbit"
@@ -232,7 +239,13 @@ impl OrbitCoach {
         class:flex={ move || show.note_open() }
         class:hidden={ move || !hide.note_open() }
       {
-        span class="px-1.5 text-[11px] font-semibold uppercase tracking-wide text-white/55" { "Reach orbit" }
+        div class="flex items-baseline justify-between gap-4 px-1.5" {
+          span class="text-[11px] font-semibold uppercase tracking-wide text-white/55" { "Reach orbit" }
+          span class="tabular-nums text-sky-300" {
+            "Orbit at "
+            { move || orbit.value().map_or("—".to_owned(), |orbit| Units::now().orbit(orbit)) }
+          }
+        }
         { list }
       }
     }
@@ -269,6 +282,14 @@ impl OrbitCoach {
       }
       for part in parts {
         let _ = into.append_child(&part.element());
+      }
+      if let Some(orbit) = coach.orbit.value() {
+        let height = html! {
+          span class="ml-3 border-l border-white/25 pl-3 tabular-nums text-sky-300" aria-hidden="true" {
+            { format!("Orbit at {}", Units::now().orbit(orbit)) }
+          }
+        };
+        let _ = into.append_child(&height);
       }
     });
     line

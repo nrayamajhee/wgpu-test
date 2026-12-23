@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use nalgebra::Matrix4;
+use nalgebra::{Matrix4, Point3};
 use web_sys::{
   gpu_buffer_usage, GpuBindGroup, GpuBindGroupEntry, GpuBuffer, GpuBufferBinding,
   GpuBufferDescriptor, GpuComputePassEncoder, GpuComputePipeline, GpuComputePipelineDescriptor,
@@ -11,7 +11,7 @@ use web_sys::{
 
 use super::as_bytes;
 use crate::renderer::rig::Binding;
-use crate::renderer::Renderer;
+use crate::renderer::{bounding_sphere, Renderer, PBR_VERTEX_FLOATS};
 
 /// Vertices per workgroup; must match `skin.wgsl`.
 const WORKGROUP: u32 = 64;
@@ -25,6 +25,8 @@ pub struct Skin {
   joints: Vec<usize>,
   /// Mesh-to-bone inverse bind matrix per joint (same order as `joints`).
   inverse_bind: Vec<Matrix4<f32>>,
+  /// What each joint moves; see [`spheres`].
+  spheres: Vec<Option<Sphere>>,
   /// Storage buffer holding one `mat4x4<f32>` (`bone * inverse_bind`) per joint.
   buffer: GpuBuffer,
   /// Bind group wiring joints, vertex influences, source vertices, and target buffer.
@@ -62,6 +64,7 @@ impl Skin {
       .flat_map(|(j, w)| j.map(|j| f32::from_bits(j as u32)).into_iter().chain(*w))
       .collect();
     let influences = renderer.create_buffer(&influences);
+    let spheres = spheres(&binding, source.chunks_exact(PBR_VERTEX_FLOATS).map(|v| [v[0], v[1], v[2]]));
     let source = renderer.create_buffer(source);
     let entries = [&buffer, &influences, &source, target];
     let bind_group = renderer.create_bind_group(
@@ -76,6 +79,7 @@ impl Skin {
       workgroups: (binding.vertex_joints.len() as u32).div_ceil(WORKGROUP),
       joints: binding.joints,
       inverse_bind: binding.inverse_bind,
+      spheres,
       buffer,
       bind_group,
       pending: RefCell::new(None),
@@ -83,15 +87,12 @@ impl Skin {
   }
 
   /// Takes the pose `bones` (a model-space matrix per bone of the
-  /// [`Rig`](crate::renderer::Rig)) from the next frame on.
-  pub fn set_pose(&self, bones: &[Matrix4<f32>]) {
-    let matrices = self
-      .joints
-      .iter()
-      .zip(&self.inverse_bind)
-      .flat_map(|(joint, inverse)| <[f32; 16]>::try_from((bones[*joint] * inverse).as_slice()).unwrap_or([0.; 16]))
-      .collect();
-    *self.pending.borrow_mut() = Some(matrices);
+  /// [`Rig`](crate::renderer::Rig)) from the next frame on, and returns a sphere
+  /// round the mesh in it.
+  pub fn set_pose(&self, bones: &[Matrix4<f32>]) -> Sphere {
+    let matrices: Vec<_> = self.joints.iter().zip(&self.inverse_bind).map(|(joint, inverse)| bones[*joint] * inverse).collect();
+    *self.pending.borrow_mut() = Some(matrices.iter().flat_map(|m| m.as_slice()).copied().collect());
+    posed(&self.spheres, &matrices)
   }
 
   /// Whether a new pose waits for [`Self::dispatch`].
@@ -106,6 +107,67 @@ impl Skin {
       queue.write_buffer_with_u32_and_u8_array(&self.buffer, 0, as_bytes(&matrices));
       pass.set_bind_group(0, Some(&self.bind_group));
       pass.dispatch_workgroups(self.workgroups);
+    }
+  }
+}
+
+/// Centre and radius.
+type Sphere = ([f32; 3], f32);
+
+/// For each joint of `binding`, a sphere round those of the mesh's `vertices` it
+/// moves, if any.
+fn spheres(binding: &Binding, vertices: impl Iterator<Item = [f32; 3]>) -> Vec<Option<Sphere>> {
+  let mut moved = vec![Vec::new(); binding.joints.len()];
+  for ((v, joints), weights) in vertices.zip(&binding.vertex_joints).zip(&binding.vertex_weights) {
+    for (joint, _) in joints.iter().zip(weights).filter(|(_, weight)| **weight > 0.) {
+      moved[*joint as usize].push(v);
+    }
+  }
+  moved.iter().map(|vertices| (!vertices.is_empty()).then(|| bounding_sphere(vertices))).collect()
+}
+
+/// A sphere round the mesh with each joint's sphere moved by its matrix. A
+/// vertex is a weighted mean of where its joints take it, so it's among theirs.
+fn posed(spheres: &[Option<Sphere>], matrices: &[Matrix4<f32>]) -> Sphere {
+  let moved: Vec<(Point3<f32>, f32)> = spheres
+    .iter()
+    .zip(matrices)
+    .filter_map(|(sphere, m)| {
+      let (center, radius) = (*sphere)?;
+      let scale = (0..3).map(|i| m.fixed_view::<3, 1>(0, i).norm()).fold(0., f32::max);
+      Some((m.transform_point(&center.into()), radius * scale))
+    })
+    .collect();
+  let (center, _) = bounding_sphere(&moved.iter().map(|(c, _)| (*c).into()).collect::<Vec<_>>());
+  let radius = moved.iter().map(|(c, r)| (c - Point3::from(center)).norm() + r).fold(0., f32::max);
+  (center, radius)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::renderer::{Layer, Model};
+
+  #[test]
+  fn the_sphere_goes_with_the_pose() {
+    let Model { parts, rig } = Model::from_gltf(&std::fs::read("gltf/Character.glb").unwrap()).unwrap();
+    for clip in 0..rig.clips.len() {
+      let bones = rig.pose(&[Layer { clip, time: 0.4, weight: 1. }]);
+      for part in &parts {
+        let binding = part.binding.as_ref().unwrap();
+        let matrices: Vec<_> = binding.joints.iter().zip(&binding.inverse_bind).map(|(joint, inverse)| bones[*joint] * inverse).collect();
+        let (center, radius) = posed(&spheres(binding, part.geometry.vertices.iter().copied()), &matrices);
+        let mut farthest = 0f32;
+        for (i, v) in part.geometry.vertices.iter().enumerate() {
+          let at = binding.vertex_joints[i]
+            .iter()
+            .zip(binding.vertex_weights[i])
+            .map(|(joint, weight)| matrices[*joint as usize].transform_point(&Point3::from(*v)).coords * weight)
+            .sum::<nalgebra::Vector3<f32>>();
+          farthest = farthest.max((at - Point3::from(center).coords).norm());
+        }
+        assert!(farthest <= radius * 1.001 && radius < farthest * 2.5, "{}: {farthest} of {radius}", part.name);
+      }
     }
   }
 }

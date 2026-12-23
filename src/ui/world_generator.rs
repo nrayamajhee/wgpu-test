@@ -21,11 +21,12 @@ use web_sys::{
   Element, Event, HtmlCanvasElement, HtmlInputElement, KeyboardEvent, PointerEvent, WheelEvent,
 };
 
+use crate::game::{Motion, Paint};
 use crate::ui::{
-  accordion, breadcrumb, button, card_stack, keyed_button, confirm, icon_button, icons, more_menu, noise_group, section, toggle,
+  accordion, breadcrumb, button, card, card_stack, key_chip, keyed_button, confirm, icon_button, icons, more_menu, noise_group, section, toggle,
   Confirm, MenuItem, HINT_CARD,
   toggle_buttons, toggle_icon_button, ToggleButton,
-  AppState, BuilderTab,
+  AppState, BuilderTab, Units,
 };
 use crate::world::{Biomes, ClimateBiome, Finish, TectonicParams, TerrainParams, LodOutlook, LodParams, BumpParams, NoiseParams, Planet, PlanetParams, SkyParams, WaterParams};
 use crate::world::{CloudParams, GroundView};
@@ -48,6 +49,9 @@ const LOD_STORAGE_KEY: &str = "world.lod.v2";
 
 /// `localStorage` key for the air and sun settings, shared by every world.
 const SKY_STORAGE_KEY: &str = "world.sky.v2";
+
+/// `localStorage` key for the car's paint in new games.
+const PAINT_STORAGE_KEY: &str = "vehicle.paint";
 
 /// Legacy `localStorage` key for [`LOD_STORAGE_KEY`] from when the planet had
 /// radius [`Planet::LEGACY_RADIUS`]; migrated when the v2 key is absent.
@@ -162,6 +166,12 @@ pub struct WorldGeneratorState {
   show_occlusion: Rc<Signal<bool>>,
   /// Whether grass is colored by its LOD layer (debug view).
   show_grass_lod: Rc<Signal<bool>>,
+  /// Whether the physics shapes are drawn over the scene (debug view).
+  show_collision: Rc<Signal<bool>>,
+  /// What the player is doing on the Player tab.
+  motion: Rc<Signal<Motion>>,
+  /// The car's paint, on the Vehicle tab and in the game.
+  paint: Rc<Signal<Paint>>,
   /// Pending launch request, consumed by the frame loop.
   launch_requested: Cell<bool>,
   /// Linear congruential generator state for [`Self::random_seed`].
@@ -234,6 +244,9 @@ impl WorldGeneratorState {
       show_lod_wireframe: ctx.create_signal(true),
       show_occlusion: ctx.create_signal(false),
       show_grass_lod: ctx.create_signal(false),
+      show_collision: ctx.create_signal(false),
+      motion: ctx.create_signal(Motion::Idle),
+      paint: ctx.create_signal(read_json(PAINT_STORAGE_KEY).unwrap_or_default()),
       launch_requested: Cell::new(false),
       seed_nonce: Cell::new(1),
       id_nonce: Cell::new(0),
@@ -622,6 +635,38 @@ impl WorldGeneratorState {
     self.show_grass_lod.update(|shown| *shown = !*shown);
   }
 
+  /// Whether the physics shapes of the player, shuttle and terrain are drawn
+  /// over the scene (a debug view, in any mode).
+  pub fn show_collision(&self) -> bool {
+    self.show_collision.value()
+  }
+
+  /// What the player is doing on the Player tab.
+  pub fn motion(&self) -> Motion {
+    self.motion.value()
+  }
+
+  pub fn paint(&self) -> Paint {
+    self.paint.value()
+  }
+
+  /// Paints the car in `paint`, and in new games from now on.
+  pub fn choose_paint(&self, paint: Paint) {
+    write_json(PAINT_STORAGE_KEY, &paint);
+    self.show_paint(paint);
+  }
+
+  /// Paints the car in `paint` (a saved game's), without remembering it for new
+  /// games.
+  pub fn show_paint(&self, paint: Paint) {
+    self.paint.set_if_changed(paint);
+  }
+
+  /// Toggles the collision view.
+  pub fn toggle_collision(&self) {
+    self.show_collision.update(|shown| *shown = !*shown);
+  }
+
   /// Restores the settings on `tab` to their defaults, leaving other tabs untouched.
   pub fn reset(&self, tab: BuilderTab) {
     match tab {
@@ -629,7 +674,7 @@ impl WorldGeneratorState {
       BuilderTab::Biomes => self.update(|p| *p = with_biomes_of(p.clone(), &PlanetParams::default())),
       BuilderTab::Lod => self.update_lod(|l| *l = LodParams::default()),
       BuilderTab::Atmosphere => self.update_sky(|s| *s = SkyParams::default()),
-      BuilderTab::Moon | BuilderTab::Shuttle | BuilderTab::Player => {}
+      BuilderTab::Moon | BuilderTab::Shuttle | BuilderTab::Vehicle | BuilderTab::Player => {}
     }
   }
 
@@ -745,9 +790,9 @@ impl WorldGeneratorUI {
   ///
   /// - `top_bar`: [`breadcrumb()`] (left), [`BuilderTab`] switcher (center, while
   ///   in the World Builder), [`FpsCounter`](crate::ui::FpsCounter) and Wireframe /
-  ///   Ambient Occlusion / Grass LOD / Fullscreen toggles (right, hidden while
-  ///   launching), plus the grass-LOD legend.
-  /// - `ui`: World Builder overlay (shown while [`AppState::show_settings`] is
+  ///   Ambient Occlusion / Grass LOD / Collision / Fullscreen toggles (right,
+  ///   hidden while launching), plus the grass-LOD legend.
+  /// - `ui`: the Player tab's animation bar, and the World Builder overlay (shown while [`AppState::show_settings`] is
   ///   true) with per-tab left/right scrollable card stacks, saved-worlds card
   ///   (bottom-left), active ground-view legend, and bottom action bar.
   pub fn new(
@@ -797,10 +842,20 @@ impl WorldGeneratorUI {
         move || grass_lod_state.show_grass_lod(),
         move |_| on_grass_lod.toggle_grass_lod(),
       );
+      // Debug: the shapes the physics uses, in any mode.
+      let (collision_state, on_collision) = (state.clone(), state.clone());
+      let collision_button = toggle_icon_button(
+        icons::COLLISION,
+        icons::COLLISION_ON,
+        "Collision Shapes",
+        move || collision_state.show_collision(),
+        move |_| on_collision.toggle_collision(),
+      );
       let launching = app_state.clone();
       let launching_wire = app_state.clone();
       let launching_occlusion = app_state.clone();
       let launching_grass_lod = app_state.clone();
+      let launching_collision = app_state.clone();
       let (tabs_show, tabs_hide) = (app_state.clone(), app_state.clone());
       let (tab_state, on_tab, on_tab_views) = (app_state.clone(), app_state.clone(), state.clone());
       let top_bar = html! {
@@ -827,6 +882,7 @@ impl WorldGeneratorUI {
             span class="pointer-events-auto" class:hidden={ move || launching_wire.launching() } { { wireframe_button } }
             span class="pointer-events-auto" class:hidden={ move || launching_occlusion.launching() } { { occlusion_button } }
             span class="pointer-events-auto" class:hidden={ move || launching_grass_lod.launching() } { { grass_lod_button } }
+            span class="pointer-events-auto" class:hidden={ move || launching_collision.launching() } { { collision_button } }
             span class="pointer-events-auto" class:hidden={ move || launching.launching() } { { fullscreen_button } }
           }
           { Self::grass_lod_key(state, app_state) }
@@ -1086,7 +1142,7 @@ impl WorldGeneratorUI {
             TerrainParams::STRENGTH,
             |p| p.terrain.displacement_amp * Planet::RADIUS as f64,
             |p, v| p.terrain.displacement_amp = v / Planet::RADIUS as f64,
-            |_, m| format_distance(m),
+            |_, m| Units::now().length(m),
           ),
           Self::slider(
             state,
@@ -1324,7 +1380,7 @@ impl WorldGeneratorUI {
         ]),
       ];
 
-      let ui = html! {
+      let settings = html! {
         div
           class="pointer-events-none fixed inset-0 z-20"
           class:block={ move || overlay_show.show_settings() }
@@ -1381,8 +1437,134 @@ impl WorldGeneratorUI {
         }
       };
 
+      let ui = html! {
+        div class="contents" {
+          { settings }
+          { Self::motion_card(state, app_state) }
+          { Self::paint_card(state, app_state) }
+        }
+      };
+
       (top_bar, ui)
     })
+  }
+
+  /// A row of a card: `name`, and the `toggle` choosing it, all of them in line.
+  fn choice(name: &str, toggle: Element) -> Element {
+    html! {
+      div class="grid grid-cols-[3.5rem_1fr] items-center gap-2 text-sm" {
+        span class="text-white/90" { { name.to_owned() } }
+        { toggle }
+      }
+    }
+  }
+
+  /// The car's card, on the Vehicle tab and in the game while customizing it
+  /// ([`AppState::car_view`]): a button for each ready-made
+  /// paint, and a picker for any other color.
+  fn paint_card(state: &Rc<WorldGeneratorState>, app_state: &Rc<AppState>) -> Element {
+    let swatches: Vec<Element> = Paint::ALL
+      .into_iter()
+      .map(|(name, paint)| {
+        let (lit, unlit, pressed, set) = (state.clone(), state.clone(), state.clone(), state.clone());
+        html! {
+          button
+            type="button"
+            title={ name }
+            aria-label={ name }
+            style={ format!("background:{}", rgb_to_hex(paint.0)) }
+            class="h-9 rounded-[var(--radius-ui)] border-2 p-0 backdrop-blur-none transition-colors"
+            class:"border-white ring-2 ring-white/35"={ move || lit.paint() == paint }
+            class:"border-white/20 hover:border-white/60"={ move || unlit.paint() != paint }
+            aria-pressed={ move || if pressed.paint() == paint { "true" } else { "false" } }
+            @click={ move |_| set.choose_paint(paint) }
+          {}
+        }
+      })
+      .collect();
+    let (named, shown, set) = (state.clone(), state.clone(), state.clone());
+    let name = move || Paint::ALL.iter().find(|(_, paint)| *paint == named.paint()).map_or("Custom", |(name, _)| *name).to_owned();
+    let (hint_show, hint_hide) = (app_state.clone(), app_state.clone());
+    let rows = html! {
+      div class="flex flex-col gap-2.5 py-3 text-sm" {
+        div class="flex items-center justify-between" {
+          span class="text-white/90" { "Paint" }
+          span class="text-white/60" { { move || name() } }
+        }
+        div role="group" aria-label="Paint" class="grid grid-cols-5 gap-1.5" { { swatches } }
+        label class="flex items-center justify-between" {
+          span class="text-white/90" { "Custom color" }
+          input
+            type="color"
+            prop:value={ move || rgb_to_hex(shown.paint().0) }
+            @input={ move |e: Event| {
+              let input = e.target().and_then(|target| target.dyn_into::<HtmlInputElement>().ok());
+              if let Some(color) = input.and_then(|input| hex_to_rgb(&input.value())) {
+                set.choose_paint(Paint(color));
+              }
+            } }
+          {}
+        }
+      }
+    };
+    let (show, hide) = (app_state.clone(), app_state.clone());
+    html! {
+      div
+        class="pointer-events-none fixed left-5 top-[72px] bottom-5 z-20 w-[280px] flex-col"
+        class:flex={ move || show.viewing(BuilderTab::Vehicle) || show.car_view() }
+        class:hidden={ move || !hide.viewing(BuilderTab::Vehicle) && !hide.car_view() }
+      {
+        { card("Car", rows) }
+        // In the game only: what to do, at the top as while choosing where to
+        // spawn.
+        p
+          class={ format!("{HINT_CARD} select-none items-center whitespace-nowrap px-4 py-2 text-sm font-medium text-white") }
+          class:flex={ move || hint_show.car_view() }
+          class:hidden={ move || !hint_hide.car_view() }
+        {
+          span { "Drag to look around the car" }
+          span class="mx-3 h-4 w-px bg-white/25" aria-hidden="true" {}
+          span { "Press" }
+          { key_chip("G") }
+          span { "again to exit" }
+        }
+      }
+    }
+  }
+
+  /// The Player tab's card: a row for each thing the player does, with the
+  /// animations of it. Clicking one shows it.
+  fn motion_card(state: &Rc<WorldGeneratorState>, app_state: &Rc<AppState>) -> Element {
+    /// Each row's label, and its motions with the short labels of their buttons.
+    const ROWS: [(&str, &[(&str, Motion)]); 6] = [
+      ("Idle", &[("Std", Motion::Idle)]),
+      ("Walk", &[("Std", Motion::Walk)]),
+      ("Run", &[("Std", Motion::RunFemale)]),
+      ("Jump", &[("Std", Motion::JumpStart), ("Run", Motion::RunJump), ("Land", Motion::JumpLand)]),
+      ("Crouch", &[("Idle", Motion::CrouchIdle), ("Walk", Motion::CrouchWalk)]),
+      ("Drive", &[("Std", Motion::Driving)]),
+    ];
+    let rows: Vec<Element> = ROWS
+      .into_iter()
+      .map(|(name, motions)| {
+        let (get, set) = (state.clone(), state.clone());
+        Self::choice(name, toggle(name, motions, move || get.motion(), move |motion| {
+          set.motion.set_if_changed(motion);
+        }))
+      })
+      .collect();
+    let rows = html! { div class="flex flex-col gap-2 py-3" { { rows } } };
+
+    let (show, hide) = (app_state.clone(), app_state.clone());
+    html! {
+      div
+        class="pointer-events-none fixed left-5 top-[72px] bottom-5 z-20 w-[280px] flex-col"
+        class:flex={ move || show.viewing(BuilderTab::Player) }
+        class:hidden={ move || !hide.viewing(BuilderTab::Player) }
+      {
+        { card("Animations", rows) }
+      }
+    }
   }
 
   /// One side's `cards` on `tab`, shown while it's open.
@@ -1480,12 +1662,12 @@ impl WorldGeneratorUI {
   /// layer, none blended (`LAYER_COLORS` in `grass_cull.wgsl` as the screen
   /// shows them).
   fn grass_lod_key(state: &Rc<WorldGeneratorState>, app_state: &Rc<AppState>) -> Element {
-    /// Each layer, nearest first: where it ends, how it's drawn, its color.
-    const LAYERS: [(&str, &str, &str); 4] = [
-      ("to 50 m", "Full clumps", "#ff0000"),
-      ("to 100 m", "Simple clumps", "#0059ff"),
-      ("to 200 m", "Crossed cards", "#ffff00"),
-      ("to 500 m", "One card", "#b400ff"),
+    /// Each layer, nearest first: where it ends (m), how it's drawn, its color.
+    const LAYERS: [(f64, &str, &str); 4] = [
+      (50., "Full clumps", "#ff0000"),
+      (100., "Simple clumps", "#0059ff"),
+      (200., "Crossed cards", "#ffff00"),
+      (500., "One card", "#b400ff"),
     ];
     // Hard stops: each block its own color, from edge to edge.
     let share = 100. / LAYERS.len() as f32;
@@ -1502,12 +1684,11 @@ impl WorldGeneratorUI {
       let class = format!("pointer-events-none fixed left-1/2 {place} z-20 w-[420px] -translate-x-1/2 flex-col gap-1 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/55 px-4 pb-2 pt-2 backdrop-blur-[10px]");
       let names: Vec<Element> = LAYERS
         .iter()
-        .map(|(reach, look, _)| {
-          let (reach, look) = (reach.to_string(), look.to_string());
+        .map(|&(reach, look, _)| {
           html! {
             span class="flex flex-1 flex-col items-center text-[10px] leading-tight text-white/80" {
               span { { look } }
-              span class="text-white/55" { { reach } }
+              span class="text-white/55" { { move || format!("to {}", Units::now().length(reach)) } }
             }
           }
         })
@@ -1536,8 +1717,11 @@ impl WorldGeneratorUI {
   /// along them.
   fn climate_map_key(map: GroundView) -> Element {
     let (title, stops, label): (&str, &[(f32, u32)], fn(f32) -> String) = match map {
-      GroundView::Temperature => ("Temperature", &GroundView::TEMPERATURE_STOPS, |t| format!("{t:.0} °C")),
-      GroundView::Rain => ("Rain and snow a year", &GroundView::RAIN_STOPS, |r| format!("{r:.0} mm")),
+      GroundView::Temperature => ("Temperature", &GroundView::TEMPERATURE_STOPS, |t| {
+        let units = Units::now();
+        format!("{:.0} {}", units.temperature(t as f64), units.degrees())
+      }),
+      GroundView::Rain => ("Rain and snow a year", &GroundView::RAIN_STOPS, |r| Units::now().rain(r as f64)),
       _ => ("Usually cloudy", &GroundView::CLOUD_STOPS, |c| format!("{:.0} %", c * 100.)),
     };
     let (first, last) = (stops[0].0, stops[stops.len() - 1].0);
@@ -1545,11 +1729,10 @@ impl WorldGeneratorUI {
     let gradient = stops.iter().map(|(x, c)| format!("#{c:06x} {:.1}%", at(*x))).collect::<Vec<_>>().join(", ");
     let ticks: Vec<Element> = stops
       .iter()
-      .map(|(x, _)| {
-        let style = format!("left: {:.1}%", at(*x));
-        let text = label(*x);
+      .map(|&(x, _)| {
+        let style = format!("left: {:.1}%", at(x));
         html! {
-          span class="absolute -translate-x-1/2 whitespace-nowrap text-[10px] text-white/80" style={ style } { { text } }
+          span class="absolute -translate-x-1/2 whitespace-nowrap text-[10px] text-white/80" style={ style } { { move || label(x) } }
         }
       })
       .collect();
@@ -1737,26 +1920,54 @@ impl WorldGeneratorUI {
     let heading = html! {
       div class="mt-2 flex items-center gap-1.5 text-xs text-white/50" {
         span class="flex-1" { "At home at" }
-        span class="w-14" { "°C" }
-        span class="w-16" { "mm/year" }
+        span class="w-16" { { || Units::now().degrees() } }
+        span class="w-16" { { || format!("{}/year", Units::now().rain_unit()) } }
         span class="w-11" {}
       }
     };
     let row = |(idx, name): (usize, &'static str)| {
-      let place = |class, range, hint, get: fn(&ClimateBiome) -> f32, get_mut: fn(&mut ClimateBiome) -> &mut f32| {
-        Self::place_input_sized(
-          state,
-          class,
-          range,
-          hint,
-          move |p| get(p.terrain.biomes.by_climate()[idx]),
-          move |p, v| *get_mut(p.terrain.biomes.by_climate_mut()[idx]) = v,
-        )
+      // A field in each of the units, of which the chosen one's shows.
+      type Convert = fn(Units, f64) -> f64;
+      let place = |class: &str, (min, max): (f64, f64), hint, get: fn(&ClimateBiome) -> f32, get_mut: fn(&mut ClimateBiome) -> &mut f32, (to, from): (Convert, Convert)| {
+        let fields: Vec<Element> = Units::ALL
+          .into_iter()
+          .map(|(_, units)| {
+            let field = Self::place_input_sized(
+              state,
+              class,
+              (to(units, min).round() as f32, to(units, max).round() as f32),
+              hint,
+              // To a tenth, as much as fits: the digits after come from converting.
+              move |p| ((to(units, get(p.terrain.biomes.by_climate()[idx]) as f64) * 10.).round() / 10.) as f32,
+              move |p, v| *get_mut(p.terrain.biomes.by_climate_mut()[idx]) = from(units, v as f64).clamp(min, max) as f32,
+            );
+            let _ = field.class_list().remove_1("px-2");
+            let _ = field.class_list().add_1("px-1.5");
+            let shown = field.clone();
+            create_effect(move || {
+              let _ = shown.class_list().toggle_with_force("hidden", Units::now() != units);
+            });
+            field
+          })
+          .collect();
+        html! { div class="contents" { { fields } } }
       };
-      let temperature =
-        place("w-14", (-60., 60.), "Yearly mean temperature it's most at home in", |b| b.temperature, |b| &mut b.temperature);
-      let rain =
-        place("w-16", (0., 5_000.), "Rain and snow it's most at home in", |b| b.precipitation, |b| &mut b.precipitation);
+      let temperature = place(
+        "w-16",
+        (-60., 60.),
+        "Yearly mean temperature it's most at home in",
+        |b| b.temperature,
+        |b| &mut b.temperature,
+        (Units::temperature, Units::celsius),
+      );
+      let rain = place(
+        "w-16",
+        (0., 5_000.),
+        "Rain and snow it's most at home in",
+        |b| b.precipitation,
+        |b| &mut b.precipitation,
+        (|units, mm| mm / units.rain_mm(), |units, rain| rain * units.rain_mm()),
+      );
       let color = Self::color_input(state, move |p| p.terrain.biomes.by_climate()[idx].finish.color, move |p, rgb| {
         p.terrain.biomes.by_climate_mut()[idx].finish.color = rgb;
       });
@@ -1830,29 +2041,43 @@ impl WorldGeneratorUI {
     let slider = |label, (min, max): (f64, f64), step, decimals, get, set| {
       Self::slider(state, SliderSpec { label, min, max, step, decimals, get, set })
     };
+    // Metric underneath, whatever their label says.
+    let shown = |label: &'static str, (min, max): (f64, f64), step, get: fn(&PlanetParams) -> f64, set: fn(&mut PlanetParams, f64), show: fn(f64) -> String| {
+      let (on_label, on_get, on_set) = (state.clone(), state.clone(), state.clone());
+      Self::range_row(
+        NumberSpec { label, min, max, step },
+        move || format!("{label}: {}", show(get(&on_label.params()))),
+        move || get(&on_get.params()),
+        move |v| on_set.update(|p| set(p, v)),
+      )
+    };
+    let degrees: fn(f64) -> String = |t| format!("{:.0} {}", Units::now().temperature(t), Units::now().degrees());
+    let apart: fn(f64) -> String = |t| format!("{:.0} {}", Units::now().warmer(t), Units::now().degrees());
+    let give: fn(f64) -> String = |t| format!("±{:.1} {}", Units::now().warmer(t), Units::now().degrees());
+    let depth: fn(f64) -> String = |r| Units::now().rain(r);
     let temperature = vec![
       slider("Sun Strength", (0.5, 1.5), 0.01, 2, |p| p.climate.sun_strength as f64, |p, v| p.climate.sun_strength = v as f32),
       slider("Axial Tilt °", (0., 90.), 0.5, 1, |p| p.climate.axial_tilt as f64, |p, v| p.climate.axial_tilt = v as f32),
-      slider("Peaks Colder °C", (0., 100.), 1., 0, |p| p.climate.peak_cooling as f64, |p, v| p.climate.peak_cooling = v as f32),
-      slider("Sea Freezes °C", (-40., 5.), 0.5, 1, |p| p.climate.sea_freezes as f64, |p, v| p.climate.sea_freezes = v as f32),
+      shown("Peaks Colder", (0., 100.), 1., |p| p.climate.peak_cooling as f64, |p, v| p.climate.peak_cooling = v as f32, apart),
+      shown("Sea Freezes", (-40., 5.), 0.5, |p| p.climate.sea_freezes as f64, |p, v| p.climate.sea_freezes = v as f32, degrees),
     ];
     let rain = vec![
-      slider("Equator mm", (0., 5_000.), 50., 0, |p| p.climate.equator_rain as f64, |p, v| p.climate.equator_rain = v as f32),
-      slider("Desert Belts mm", (0., 2_000.), 10., 0, |p| p.climate.desert_rain as f64, |p, v| p.climate.desert_rain = v as f32),
+      shown("Equator", (0., 5_000.), 50., |p| p.climate.equator_rain as f64, |p, v| p.climate.equator_rain = v as f32, depth),
+      shown("Desert Belts", (0., 2_000.), 10., |p| p.climate.desert_rain as f64, |p, v| p.climate.desert_rain = v as f32, depth),
       slider("Desert Latitude °", (5., 80.), 1., 0, |p| p.climate.desert_latitude as f64, |p, v| p.climate.desert_latitude = v as f32),
       slider("Recovers Within °", (1., 60.), 1., 0, |p| p.climate.recovery as f64, |p, v| p.climate.recovery = v as f32),
-      slider("Beyond mm", (0., 3_000.), 50., 0, |p| p.climate.temperate_rain as f64, |p, v| p.climate.temperate_rain = v as f32),
+      shown("Beyond", (0., 3_000.), 50., |p| p.climate.temperate_rain as f64, |p, v| p.climate.temperate_rain = v as f32, depth),
     ];
     let mut variation = vec![
-      slider(
-        "Temperature ±°C",
+      shown(
+        "Temperature",
         (0., 20.),
         0.5,
-        1,
         |p| p.climate.temperature_variation as f64,
         |p, v| p.climate.temperature_variation = v as f32,
+        give,
       ),
-      slider("Rain ±mm", (0., 1_500.), 25., 0, |p| p.climate.rain_variation as f64, |p, v| p.climate.rain_variation = v as f32),
+      shown("Rain", (0., 1_500.), 25., |p| p.climate.rain_variation as f64, |p, v| p.climate.rain_variation = v as f32, |r| format!("±{}", Units::now().rain(r))),
     ];
     variation.push(noise_group(
       "Variation Noise",
@@ -2002,16 +2227,16 @@ impl WorldGeneratorUI {
       match domain {
         NoiseDomain::Planet => (
           (1.0, NoiseParams::MAX_PLANET_SIZE),
-          Box::new(|_, size| format_distance(NoiseParams::planet_feature_m(size))),
+          Box::new(|_, size| Units::now().length(NoiseParams::planet_feature_m(size))),
         ),
         NoiseDomain::Bump => (
           (BumpParams::MIN_SIZE, NoiseParams::MAX_PLANET_SIZE),
-          Box::new(|_, size| format_distance(NoiseParams::planet_feature_m(size))),
+          Box::new(|_, size| Units::now().length(NoiseParams::planet_feature_m(size))),
         ),
         NoiseDomain::Texture(tile_m) => (
           (1.0, Planet::NORMAL_MAP_SIZE as f64),
           Box::new(move |p, size| {
-            format_distance(size / Planet::NORMAL_MAP_SIZE as f64 * tile_m(p))
+            Units::now().length(size / Planet::NORMAL_MAP_SIZE as f64 * tile_m(p))
           }),
         ),
       };
@@ -2250,12 +2475,13 @@ impl WorldGeneratorUI {
       Self::lod_slider(
         state,
         range("Subdivisions", (coarse as f32, fine as f32), 1.),
-        |l| format!("{} ({})", l.finest as usize + Planet::LEAF_SUBDIVISIONS, format_distance(Planet::triangle_at(l.finest) as f64)),
+        |l| format!("{} ({})", l.finest as usize + Planet::LEAF_SUBDIVISIONS, Units::now().length(Planet::triangle_at(l.finest) as f64)),
         |l| l.finest as f64,
         |l, v| l.finest = v.round() as u8,
       ),
     ];
-    let row = |name: &'static str, height: f32| {
+    let row = |height: f32| {
+      let name = move || if height < 10. { "On foot".to_owned() } else { format!("{} up", Units::now().length(height as f64)) };
       let cell = |show: fn([LodOutlook; 2]) -> String| {
         let state = state.clone();
         html! {
@@ -2269,9 +2495,9 @@ impl WorldGeneratorUI {
       };
       html! {
         div class="contents" {
-          span { { name } }
-          { cell(|[land, _]| format_distance(land.nearest as f64)) }
-          { cell(|[land, _]| format_distance(land.horizon as f64)) }
+          span { { move || name() } }
+          { cell(|[land, _]| Units::now().length(land.nearest as f64)) }
+          { cell(|[land, _]| Units::now().length(land.horizon as f64)) }
           // Land and water together.
           { cell(|layers| {
             let max = Planet::MAX_PATCHES as u32;
@@ -2288,7 +2514,7 @@ impl WorldGeneratorUI {
         span class="text-right text-white/60" { "Below" }
         span class="text-right text-white/60" { "Horizon" }
         span class="text-right text-white/60" { "Patches" }
-        { vec![row("On foot", 6.), row("100 m up", 100.), row("1 km up", 1_000.), row("10 km up", 10_000.)] }
+        { vec![row(6.), row(100.), row(1_000.), row(10_000.)] }
       }
     };
     accordion("Level of Detail", vec![section("Spread", spread), section("Triangle Size", vec![outlook])])
@@ -2323,7 +2549,7 @@ impl WorldGeneratorUI {
       |s, v| s.moon_days = v.min(SkyParams::MONTH as f64 - 0.01) as f32,
     );
     let amount = vec![
-      Self::sky_slider(state, range("Height", SkyParams::HEIGHT, 50.), |s| format_distance(s.height as f64), |s| s.height as f64, |s, v| s.height = v as f32),
+      Self::sky_slider(state, range("Height", SkyParams::HEIGHT, 50.), |s| Units::now().length(s.height as f64), |s| s.height as f64, |s, v| s.height = v as f32),
       Self::sky_slider(state, range("Air", SkyParams::DENSITY, 0.1), |s| format!("{:.1} × Earth", s.density), |s| s.density as f64, |s, v| s.density = v as f32),
     ];
     let color = vec![
@@ -2348,7 +2574,7 @@ impl WorldGeneratorUI {
     // The weather: gradient noise (`weather_pattern` in `clouds.wgsl`),
     // swirled, carried by the wind.
     let weather = noise_group("Weather", "Gradient fBm (Perlin), swirled · per texel", vec![
-      Self::sky_slider(state, range("Weather Size", CloudParams::SIZE, 50.), |s| format_distance(s.clouds.size as f64), |s| s.clouds.size as f64, |s, v| s.clouds.size = v as f32),
+      Self::sky_slider(state, range("Weather Size", CloudParams::SIZE, 50.), |s| Units::now().length(s.clouds.size as f64), |s| s.clouds.size as f64, |s, v| s.clouds.size = v as f32),
       Self::sky_slider(
         state,
         range("Swirl", CloudParams::SWIRL, 0.05),
@@ -2358,14 +2584,17 @@ impl WorldGeneratorUI {
       ),
     ]);
     let shape = vec![
-      Self::sky_slider(state, range("Height", CloudParams::HEIGHT, 10.), |s| format_distance(s.clouds.height as f64), |s| s.clouds.height as f64, |s, v| s.clouds.height = v as f32),
-      Self::sky_slider(state, range("Thickness", CloudParams::THICKNESS, 10.), |s| format_distance(s.clouds.thickness as f64), |s| s.clouds.thickness as f64, |s, v| s.clouds.thickness = v as f32),
+      Self::sky_slider(state, range("Height", CloudParams::HEIGHT, 10.), |s| Units::now().length(s.clouds.height as f64), |s| s.clouds.height as f64, |s, v| s.clouds.height = v as f32),
+      Self::sky_slider(state, range("Thickness", CloudParams::THICKNESS, 10.), |s| Units::now().length(s.clouds.thickness as f64), |s| s.clouds.thickness as f64, |s, v| s.clouds.thickness = v as f32),
       weather,
     ];
     let wind = vec![Self::sky_slider(
       state,
       range("Wind Speed", CloudParams::WIND, 0.5),
-      |s| if s.clouds.wind > 0. { format!("{:.1} m/s", s.clouds.wind) } else { "calm".to_owned() },
+      |s| if s.clouds.wind > 0. { {
+        let (wind, unit) = Units::now().speed(s.clouds.wind as f64);
+        format!("{wind:.0} {unit}")
+      } } else { "calm".to_owned() },
       |s| s.clouds.wind as f64,
       |s, v| s.clouds.wind = v as f32,
     )];
@@ -2529,19 +2758,6 @@ fn terrain_tile_m(p: &PlanetParams) -> f64 {
 fn format_time(hours: f32) -> String {
   let minutes = (hours * 60.).round() as i32 % (24 * 60);
   format!("{:02}:{:02}", minutes / 60, minutes % 60)
-}
-
-/// Formats a surface distance in metres as `4.5 cm`, `3.2 m`, `850 m` or `12.3 km`.
-fn format_distance(m: f64) -> String {
-  if m >= 1000.0 {
-    format!("{:.1} km", m / 1000.0)
-  } else if m >= 10.0 {
-    format!("{:.0} m", m)
-  } else if m >= 1.0 {
-    format!("{:.1} m", m)
-  } else {
-    format!("{:.1} cm", m * 100.0)
-  }
 }
 
 /// Formats an sRGB `[r, g, b]` triple as a `#rrggbb` hex string for `<input type="color">`.
@@ -2717,6 +2933,7 @@ mod tests {
       (BuilderTab::Atmosphere, all.clone()),
       (BuilderTab::Moon, all.clone()),
       (BuilderTab::Shuttle, all.clone()),
+      (BuilderTab::Vehicle, all.clone()),
       (BuilderTab::Player, all.clone()),
     ] {
       state.update(|p| *p = all.clone());

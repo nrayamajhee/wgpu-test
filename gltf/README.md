@@ -34,10 +34,28 @@ the planet's moon (1.7 km in radius) and darkens its map when it loads.
 by [hammer.gamedev](https://sketchfab.com/hammer.gamedev) on Sketchfab, licensed under
 [Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/).
 
-**Changes:** animations added (`Idle`, `Walk` and `Run`); the rest of the file is
-as downloaded. The game scales it to 2 m when it loads.
+**Changes:** animations added; the rest of the file is as downloaded. The game
+scales it to 2 m when it loads.
 
-**Animations:** the three clips are from `Soldier.glb` in the
-[three.js examples](https://threejs.org/examples/#webgl_animation_skinning_blending),
-which credit it to [mixamo.com](https://www.mixamo.com), refitted to this
-character's skeleton. Adobe's Mixamo terms apply to them.
+**Animations:** from [Mesh2Motion](https://mesh2motion.org) (CC0), fitted to
+this character's skeleton there, then smoothed; the driving one's arms and legs
+are moved to fit the car.
+
+## Honda Civic Type R
+
+**File:** `Civic.glb`
+
+"[2023 Honda civic type r](https://sketchfab.com/3d-models/2023-honda-civic-type-r-84a92c8e57344dfc8ac175438267f51c)"
+by [DRIVER-FIRE](https://sketchfab.com/DRIVER-FIRE) on Sketchfab, licensed under
+[Creative Commons Attribution 4.0 International (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/).
+It's based on "[2023 Honda Civic Type R](https://sketchfab.com/3d-models/2023-honda-civic-type-r-fe669d5461cd400a83c1393a9e1eef59)"
+by [tonielpro520](https://sketchfab.com/tonielpro520), under the same license.
+
+**Changes:** from the GLB with 2k textures: turned nose forward and scaled to
+metres, its pieces merged by material and simplified (562,000 triangles to
+208,000; the painted body is as it was), its specular-glossiness materials
+converted to metallic-roughness and some adjusted, its lettering,
+logos and plate numbers removed, some inside-out faces turned round, a floor
+added under it, the cabin mirrored for left-hand drive, its steering wheel made a part of its own, and each wheel and
+brake placed at its hub. The game colors its white paint, and enlarges it by a fifth
+when it loads, to suit its 2 m player.

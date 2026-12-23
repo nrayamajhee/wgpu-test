@@ -25,10 +25,11 @@ flowchart TD
 | `↓` / `↑` | Pitch nose up / down (flight stick) |
 | `←` / `→` | Roll left / right |
 | `H` (or panel) | Cycle [`AttitudeMode`](api/wgpu_test/game/flight/enum.AttitudeMode.html): Off → Hold → Prograde → Retrograde → Inertial → Off |
-| `Q` / `E`, `R` / `V` | RCS strafe off the ground: left / right, up / down |
+| `Q` / `E`, `Space` / `Shift` | RCS strafe off the ground: left / right, up / down |
 | `G` | Landing gear down / up (locked while standing on it) |
+| `X` | [Stow the car, or put it down](movement.md#taking-the-car-along) (standing on the ground) |
 | `T` (or panel) | Toggle Auto / Hold [`ThrottleMode`](api/wgpu_test/game/flight/enum.ThrottleMode.html) |
-| `L` (or panel) | Show / hide predicted path |
+| `L` (or panel) | Show / hide predicted path (hidden at first) |
 | `N` (or panel) | Open / close the [note on reaching orbit](#reaching-orbit) |
 | `B` (or panel) | Turn the [orbit guide](#the-guide) on / off |
 | `F` | Disembark beside the shuttle |
@@ -65,7 +66,7 @@ and boosts acceleration until dry tanks cut the engines. Low orbit needs
 ### Reaching orbit
 
 Press `N` for a short note of the whole way up. Its heights follow the world's
-atmosphere; these are for the default 4 km air:
+atmosphere, in the [units](world-builder.md#settings) you've chosen; these are for the default 4 km air, in metric:
 
 1. Hold `W` to 450 km/h, then pitch up (`↓`) to ~12°. Any steeper than 18° and the wings stall.
 2. Gear up (`G`), then raise the nose to 30° as the speed builds.
@@ -79,6 +80,19 @@ An orbit is a sideways speed, not a height. The climb only gets the shuttle out
 of the air; the burn at the top is what keeps it from coming back down. Burn too
 little and **Lowest** stays in the air: the panel reads **Decaying**, since each
 lap loses speed until the shuttle falls. Burn too much and it escapes.
+
+### How high you'll orbit
+
+The note and the guide both show **Orbit at**: how high you'll orbit if you do
+what the guide says from now on. It follows how you fly, whether or not the
+guide is on:
+
+| Phase | Orbit at |
+|---|---|
+| On the ground, and climbing | The climb's target, 500 m above the lowest orbit (4.5 km by default), or **Highest** once that's higher |
+| Coasting and burning | **Highest**, where the burn rounds the orbit: every second too long on `W` in the climb raises it, and air on the way up lowers it |
+| In orbit | The orbit's own lowest and highest, such as 4.3–4.6 km |
+| Not enough fuel, escaping, or coming home | None: a dash in the note |
 
 ### The guide
 
@@ -182,7 +196,7 @@ space, leaving gentle RCS thrusters. The **RCS** row
 amber (**Pitch · Yaw · Roll**) when torque exceeds 10 % authority and thrusters
 supply at least 50 %.
 
-Off the ground, `Q`/`E` and `R`/`V` strafe along shuttle axes at ~0.6 m/s² full
+Off the ground, `Q`/`E` and `Space`/`Shift` strafe along shuttle axes at ~0.6 m/s² full
 (~1.3 m/s² dry), burning fuel and showing **Strafe**. Air also damps rotation
 with speed and weathervanes the nose into the airflow in pitch and yaw.
 
@@ -250,7 +264,7 @@ Altitude / Orbit; the right holds Path / Attitude / Status, heading, and fuel.
 |---|---|
 | **Thr** | Throttle level; red below the line during reverse thrust |
 | **Fuel** | Remaining propellant; amber below 20 % |
-| **Speed** | Airspeed (equals ground-relative speed), sea-level ground speed (km/h), and climb rate (m/s) |
+| **Speed** | Airspeed (equals ground-relative speed), sea-level ground speed (mph or km/h), and climb rate (ft/s or m/s) |
 | **Altitude** | Height above sea level and above terrain directly underneath |
 | **Attitude** | Angle of attack and amber **RCS** axes (> 10 % authority and ≥ 50 % thruster share, plus **Strafe**) |
 | **Path** | Coasting highest/lowest heights and times, plus outcome: impact time, **In orbit** (green), **Decaying** (amber: goes round, but **Lowest** is below the lowest safe orbit), or **Escaping** (fixed row count) |
@@ -280,6 +294,7 @@ Both dials follow Cessna 172 conventions:
 | **Off \| Hold \| Pro \| Retro \| Inert** | `H` | Clickable segmented bar (top of left card); active lit blue (**Off** dim); hover tooltips |
 | **Auto Thr** / **Hold Thr** | `T` | Clickable button; blue on **Hold**, gray on **Auto** (remembered in browser under [`MODE_KEY`](api/wgpu_test/ui/flight_panel/constant.MODE_KEY.html)) |
 | **Path** | `L` | Clickable button; toggles path lines and legend (remembered between flights under [`PATH_KEY`](api/wgpu_test/ui/flight_panel/constant.PATH_KEY.html)) |
+| **Stow Car** / **Drop Car** | `X` | Read-only: what `X` does with [the car](movement.md#taking-the-car-along), lit when it can |
 | **Gear** | `G` | Read-only status indicator; lit while gear is down |
 | **Brakes** | `C` | Read-only status indicator; lit while wheel brakes engage (ground only) |
 

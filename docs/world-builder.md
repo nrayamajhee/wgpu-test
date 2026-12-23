@@ -7,8 +7,10 @@ toggle updates the live globe as you work.
 ```mermaid
 flowchart TD
     Globe["Planet Globe (Planet, Biomes, LOD, Atmosphere)"] <--> Moon["Moon (4-8 s flight)"]
-    Globe <--> Shuttle["Shuttle (35 m behind)"]
-    Shuttle <--> Player["Player (5 m behind)"]
+    Globe <--> Shuttle["Shuttle (50 m behind)"]
+    Shuttle <--> Vehicle["Vehicle (8.5 m behind)"]
+    Vehicle <--> Player["Player (5 m behind)"]
+    Shuttle <--> Player
     Globe -- "Launch (Enter)" --> Spawn["Spawn Select (Ground or Orbit)"]
     Spawn -- "Back (Esc)" --> Globe
     Spawn -- "Spawn (1.5 s flight)" --> Playing["Playing (quadtree + physics)"]
@@ -16,7 +18,7 @@ flowchart TD
 
 ## Tabs
 
-Seven top-bar tabs ([`BuilderTab`](api/wgpu_test/ui/app_state/enum.BuilderTab.html)) choose what to view and edit. **Planet** ([`PlanetParams`](api/wgpu_test/world/planet/struct.PlanetParams.html)) and **Biomes**
+Eight top-bar tabs ([`BuilderTab`](api/wgpu_test/ui/app_state/enum.BuilderTab.html)) choose what to view and edit. **Planet** ([`PlanetParams`](api/wgpu_test/world/planet/struct.PlanetParams.html)) and **Biomes**
 ([`ClimateParams`](api/wgpu_test/world/climate/struct.ClimateParams.html), [`Biomes`](api/wgpu_test/world/planet/struct.Biomes.html)) settings save with the world, while **LOD** ([`LodParams`](api/wgpu_test/world/planet/lod/struct.LodParams.html)) and **Atmosphere** ([`SkyParams`](api/wgpu_test/world/sky/struct.SkyParams.html), [`CloudParams`](api/wgpu_test/world/sky/struct.CloudParams.html)) apply globally across all worlds and gameplay.
 
 | Tab | Left cards | Right cards |
@@ -27,11 +29,12 @@ Seven top-bar tabs ([`BuilderTab`](api/wgpu_test/ui/app_state/enum.BuilderTab.ht
 | **Biomes** | Climate: Temperature (sun strength, axial tilt, peak lapse rate, sea-freeze point), Rain & Snow by latitude, Variation (see [Climate](climate.md)) | Biomes by Climate (temperature/rain ranges, color), Biomes by Shape (start threshold, color, drainage), Biome Borders (wander, blend, noise), Albedo Texture (Enabled, noise, Lighten/Darken) |
 | **Moon** | — | — |
 | **Shuttle** | — | — |
-| **Player** | — | — |
+| **Vehicle** | Car: five ready-made paints, or any color | — |
+| **Player** | Animations | — |
 
 The **LOD** tab automatically enables wireframe, hides clouds, and shows biomes
 using tab-local switches that leave other tabs untouched. Only **Moon**,
-**Shuttle**, and **Player** move the camera.
+**Shuttle**, **Vehicle**, and **Player** move the camera.
 
 The globe stays north-up with icy poles at top and bottom, and vertical
 dragging stops at the poles (configured by [`configure_builder_camera`](api/wgpu_test/fn.configure_builder_camera.html)). Cards fold as [`accordion`](api/wgpu_test/ui/components/fn.accordion.html)s, each side scrolls as one
@@ -66,15 +69,16 @@ and warp derive their seeds from it.
 
 ### Top-bar debug & view toggles
 
-Beside the [`FpsCounter`](api/wgpu_test/ui/fps_counter/struct.FpsCounter.html), four global [`AppState`](api/wgpu_test/ui/app_state/struct.AppState.html) buttons work in every mode and hide only
+Beside the [`FpsCounter`](api/wgpu_test/ui/fps_counter/struct.FpsCounter.html), five global [`AppState`](api/wgpu_test/ui/app_state/struct.AppState.html) buttons work in every mode and hide only
 while a world is launching:
 
 | Control | What it shows | What it hides / notes |
 |---|---|---|
-| **FPS** | Live frame rate readout | Always shown to the left of the four toggle buttons |
+| **FPS** | Live frame rate readout | Always shown to the left of the toggle buttons |
 | **Wireframe** | White triangle edges on land and water (detail gradient + patch-seam skirts) | Player, shuttle, and moon stay shaded; clouds stay visible |
 | **Ambient Occlusion** | Grayscale [ambient occlusion](rendering.md#ambient-occlusion-view) on all meshes | Water and grass render white so shade beneath shows through; clouds stay visible |
 | **Grass Level of Detail** | Colors grass clumps by LOD tier with a top key: red full (≤ 50 m), blue simple (≤ 100 m), yellow crossed cards (≤ 200 m), purple single cards (≤ 500 m) | See [Grass](grass.md#level-of-detail-view) |
+| **Collision Shapes** | Edges of the shapes the physics uses: player and shuttle in orange, terrain in green ([details](rendering.md#collision-view)) | Empty over the globe, which has no colliders; shows in the **Player** and **Shuttle** tabs |
 | **Fullscreen** | Toggles browser fullscreen mode | — |
 
 ### Bottom bar & Ground View modes
@@ -82,8 +86,11 @@ while a world is launching:
 On the four planet-settings tabs, the bottom bar groups persistence, layer
 visibility, diagnostic [`GroundView`](api/wgpu_test/world/planet/enum.GroundView.html) modes, and launch (see
 [Terrain Generation](terrain.md) for land parameters). On **Moon**,
-**Shuttle**, and **Player**, the entire builder overlay—cards, saved worlds,
-and bottom bar—hides until you return.
+**Shuttle**, **Vehicle**, and **Player**, the entire builder overlay—cards, saved worlds,
+and bottom bar—hides until you return. The **Player** tab has a card of its own,
+**Animations**: it plays any of the character's in place, a row for each action
+(see [Movement](movement.md#the-body) for when each plays). Hover a button for
+its full name.
 
 | Control / Mode | Group | Behavior |
 |---|---|---|
@@ -110,22 +117,24 @@ Selecting **Moon** flies the camera via [`TargetFlight`](api/wgpu_test/renderer/
 at least half is illuminated in any phase. You can orbit and zoom freely around
 it; returning to a planet-settings tab flies back to your previous planet view.
 
-## The shuttle and the player
+## The shuttle, the car and the player
 
 ![Showcase camera flights and zoom ladder](diagrams/wb-camera-flights.svg)
 
-**Shuttle** and **Player** use [`Showcase`](api/wgpu_test/struct.Showcase.html) to preview the [`Shuttle`](api/wgpu_test/game/shuttle/struct.Shuttle.html) (with the [`Player`](api/wgpu_test/game/player/struct.Player.html) seated inside)
+**Shuttle**, **Vehicle** and **Player** use [`Showcase`](api/wgpu_test/struct.Showcase.html) to preview the [`Shuttle`](api/wgpu_test/game/shuttle/struct.Shuttle.html), the car ([`Vehicle`](api/wgpu_test/game/vehicle/struct.Vehicle.html)) or the [`Player`](api/wgpu_test/game/player/struct.Player.html), one at a time,
 hovering motionless at the default spawn point above the highest mountains—no
-physics runs in the builder. Both models load on first visit and stay cached,
-and launching from either tab still spawns below the prior planet view rather
+physics runs in the builder. Switching tabs swaps one for the other in the same
+place and zooms to fit. Each loads on first visit and stays cached,
+and launching from any of these tabs still spawns below the prior planet view rather
 than the close-up.
 
 | Tab | Target & default framing | Zoom range & orbit rules | Overlay / visibility | Camera flight behavior |
 |---|---|---|---|---|
 | **Planet Globe** (`Planet`, `LOD`, `Atmosphere`, `Biomes`) | Whole globe or surface spot | 96 km (2.5× radius) down to 180 m above shuttle hover height (~510 m ASL at default Strength; higher Strength raises floor); height-scaled steps; north-up drag stops at poles | Full builder overlay visible | Smooth orbit/zoom; returning from Moon flies back to saved view |
 | **Moon** | Moon surface, between planet-facing and sunlit sides | Free orbit and zoom around moon | Builder overlay hidden | 4–8 s inter-body flight; switching directly to Shuttle/Player arcs through Planet Globe without stopping |
-| **Shuttle** | Behind shuttle, 15° above, 35 m away | Orbit around local ground-up axis (like chase camera); free zoom | Builder overlay hidden; player visible inside | From Planet Globe, swings behind shuttle while zooming in; from Player, zooms out and unhides hull at ~28 m |
-| **Player** | Behind player's head, 15° above, 5 m away | Same ground-up orbit; preserves angle when switching from Shuttle | Builder overlay hidden; shuttle hides as camera passes inside hull | From Shuttle, zooms straight in while keeping orbit angle |
+| **Shuttle** | Behind shuttle, 15° above, 50 m away | Orbit around local ground-up axis (like chase camera); free zoom | Builder overlay hidden | From Planet Globe, swings behind shuttle while zooming in; from Vehicle or Player, zooms out, the shuttle taking over at ~28 m, once the camera is clear of its hull |
+| **Vehicle** | Behind the car, 15° above, 8.5 m away | Same as Player | Builder overlay hidden but for the car's **Paint**, which the game uses too | Takes over at once, then zooms in or out keeping orbit angle |
+| **Player** | Behind player's head, 15° above, 5 m away | Same ground-up orbit | Builder overlay hidden but for the **Animations** card | As Vehicle |
 
 Every tab switch is a single continuous [`Visit`](api/wgpu_test/struct.Visit.html) flight ([`Leg`](api/wgpu_test/enum.Leg.html)), and clicking another tab
 mid-flight redirects immediately. Flights **between bodies** (Planet ↔ Moon) use [`TargetFlight`](api/wgpu_test/renderer/target_flight/struct.TargetFlight.html) to
@@ -181,7 +190,7 @@ flowchart TD
     SW -- "Launch → Play → Save" --> SG["Saved Games (world snapshot + spawn turn + shuttle & player state)"]
     SG -- "Main Menu: Load" --> Play["Resume exact play session (skips Spawn Select)"]
     SG -- "Main Menu: Edit" --> WB
-    Set["Browser Settings (FOV, Shadows, Grass, AO, LOD, Atmosphere)"] -. "Global across all worlds & games" .-> Play
+    Set["Browser Settings (FOV, Units, Shadows, Grass, AO, LOD, Atmosphere)"] -. "Global across all worlds & games" .-> Play
     Set -. "Global" .-> WB
 ```
 
@@ -206,7 +215,8 @@ Saved games live separately from worlds in browser local storage via [`GameSaves
 like `game-3f9a1c0b`). Each [`GameSave`](api/wgpu_test/game/save/struct.GameSave.html) snapshots the world's settings and name (so
 editing or deleting the world later never breaks the save), the planet's spawn
 rotation, the shuttle's pose, velocity, fuel, throttle, gear, and attitude
-hold, plus whether the player is aboard or their on-foot position and velocity.
+hold, where the car is, its paint, charge and drive mode, plus whether the player is in either or
+their on-foot position and velocity.
 
 Games launched from the builder remain unsaved until you save them. When no
 game is running, [`MainMenu`](api/wgpu_test/ui/menu/struct.MainMenu.html) lists saved games (newest first) with their
@@ -244,6 +254,7 @@ clear behind it so changes preview immediately:
 | Setting | Default | What it does |
 |---|---|---|
 | **Field of View** | `84° · 20 mm` | Sets [`Viewport`](api/wgpu_test/renderer/viewport/struct.Viewport.html) lens on a 35 mm full-frame (36 × 24 mm, 3:2) sensor from 10–100 mm (122°–20° horizontal on ≥ 3:2 windows). Wider windows keep horizontal FOV (`84° × 54°` at 20 mm, `54.4° × 32.3°` at 35 mm on 16:9); narrower keep vertical (`37.8°` at 35 mm). 20 mm is wide, 35 mm natural-wide, 50 mm eye-like; saving the lens makes window resizes behave like a camera crop. Builder/menu keep a fixed 72° vertical view. In-game `Cmd`/`Ctrl` + scroll adjusts lens ~14% per step (up = longer) and shows it at bottom center for 1.5 s (shifting the path key up). |
+| **Units** | Imperial | What readings are in: mph, feet, miles, pounds, °F and inches of rain, or **Metric**: km/h, metres, km, tonnes, °C and mm. What the USA measures in metric too stays so (a lens's mm, the motor's kW, g). Only what's shown changes, not worlds or saves. This book is in metric. |
 | **Shadows** | On | Sun and night-moon [cascaded shadow maps](rendering.md) ([`Shadows`](api/wgpu_test/renderer/shadows/struct.Shadows.html)). Off skips shadow passes; mountains still shade land and clouds still shade ground. |
 | **Grass** | On | Scatters and draws [grass](grass.md) ([`Grass`](api/wgpu_test/renderer/grass/struct.Grass.html)). Off saves frame time on slower machines. |
 | **Ambient Occlusion** | On | [Contact shading](rendering.md#contact-shading) ([`ContactShading`](api/wgpu_test/renderer/contact/struct.ContactShading.html)) where surfaces meet. Off skips two compute passes and the pre-frame depth pass. |
@@ -269,7 +280,7 @@ Pressing **Launch** runs [`launch_world`](api/wgpu_test/fn.launch_world.html), k
    confirming captures the mouse.
 4. **Handoff to gameplay:**
    - **On the ground:** the shuttle rests on the chosen spot, the player stands
-     beside facing it, and the camera flies behind the player (`F` boards; see
+     beside facing it with the car to their right, and the camera flies behind the player (`F` boards; see
      [Movement](movement.md)).
    - **In orbit:** the shuttle starts in circular orbit at [`orbit_altitude`](api/wgpu_test/spawn/fn.orbit_altitude.html)—250 m above the lowest
      safe altitude—the top of the air (4 km default) or highest mountains,

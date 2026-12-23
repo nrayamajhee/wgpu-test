@@ -248,6 +248,19 @@ camera to stop flicker, and draw last so water hides seabed wireframes.
 <figure><a href="screenshots/20-wireframe.png"><img src="screenshots/20-wireframe.png" alt="White triangle edges showing through grass and on distant hills" loading="lazy"></a><figcaption>Wireframe on the ground: edges show between the grass and on the distant hills.</figcaption></figure>
 </div>
 
+## Key prompts
+
+The prompts by the car and the shuttle ([`Signs`](api/wgpu_test/renderer/signs/struct.Signs.html))
+stand in the world, facing the camera, and are drawn over what is in front of
+them. They grow with distance past about 6 m, to stay readable from the far side of the shuttle's wing.
+
+Their text comes from a [`Font`](api/wgpu_test/renderer/font/struct.Font.html): at
+start-up the browser draws every printable ASCII character once, and each pixel is
+turned into its distance from the letter's outline. The shader draws an edge where
+that distance is zero, so letters stay sharp at any size, and gets their shadow
+from the same distances. A key is a rounded square worked out in the shader, less
+its letter.
+
 ## Trajectory overlay
 
 Pressing `L` while flying toggles the **trajectory overlay**
@@ -255,6 +268,21 @@ Pressing `L` while flying toggles the **trajectory overlay**
 shuttle's predicted flight path as 3 px screen-space
 lines with round impact and escape markers, depth-tested and alpha-blended just
 before the wireframe.
+
+## Collision view
+
+The top bar's box button draws the edges of the shapes the physics really uses,
+taken from the physics engine itself:
+
+| Shape | Color | What to expect |
+|---|---|---|
+| Player | Orange | A capsule that starts 25 cm above the soles. Gone while aboard the shuttle |
+| Player's legs | Blue | A post from the capsule to the soles. Not a collider: the ground is felt with a ray there, and the feet follow it, so the capsule never catches on the edges between the ground's triangles or lifts the feet off a slope |
+| Shuttle | Orange | The convex pieces that approximate the hull. They stop the player, but the ground is felt at separate points on the hull, not by these |
+| Terrain | Green | The ground's triangles, only within 300 m of the player and shuttle, where colliders exist |
+
+Orange lines show faintly through whatever is in front of them, as most lie just
+inside the model. The view works alongside the wireframe.
 
 ## Ambient occlusion view
 
@@ -314,7 +342,7 @@ toward it, and the scroll wheel zooms within target-specific bounds:
 | Following | Closest | Default | Farthest |
 |---|---:|---:|---:|
 | Player | 1 m | 5 m | 15 m |
-| Shuttle | 25 m | 35 m | 180 m |
+| Shuttle | 25 m | 50 m | 180 m |
 | World Builder globe | ~510 m up (at default Strength) | ~95.6 km up | ~95.6 km up |
 | Spawn point view | 25 m above shuttle | 180 m above shuttle | 19 km up |
 
@@ -331,7 +359,7 @@ toward it, and the scroll wheel zooms within target-specific bounds:
   selection uses an unconstrained trackball so drags behave identically over
   poles.
 - **Chase auto-center:** in gameplay, [`Chase`](api/wgpu_test/game/chase/struct.Chase.html) rests the camera behind the player or
-  shuttle at 18° elevation. After 5 s without mouse input (resetting on
+  shuttle at 18° elevation. After 3 s without mouse input (resetting on
   movement key press/release on foot), it glides back behind you while held
   walk keys keep their heading so you never walk in circles.
 - **Drag & collision:** drags turn 0.002 rad/px (scaled down near globes so
@@ -355,6 +383,7 @@ menu's **Settings** screen (stored by [`AppState`](api/wgpu_test/ui/app_state/st
 | Wireframe | Top bar | On / Off | White triangle edges on land and water |
 | Ambient Occlusion view | Top bar | On / Off | Grayscale combined occlusion on all PBR meshes |
 | Grass LOD | Top bar | On / Off | Colors grass clumps by LOD tier ([Grass](grass.md#level-of-detail-view)) |
+| Collision Shapes | Top bar | On / Off | Edges of the player, shuttle and nearby terrain colliders ([Collision view](#collision-view)) |
 | Trajectory | Gameplay (`L`) | On / Off | 3 px predicted flight path and markers |
 | Field of View | Settings / `Cmd`/`Ctrl` + scroll | 10–100 mm (default 20 mm) | Full-frame gameplay camera lens |
 | Shadows | Settings | On / Off | Toggles cascaded directional shadow maps |

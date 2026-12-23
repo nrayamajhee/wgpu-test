@@ -34,6 +34,10 @@ pub mod icons {
   pub const GRASS_LOD: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M6 20.5c0-6 -1.5-9 -3-12c3 2 4.5 6 5 12M12 20.5c0-7 0-11 0-16c1.5 4 1.5 10 1 16M18 20.5c0-6 1.5-9 3-12c-3 2-4.5 6-5 12"/><path d="M3 20.5h18"/></svg>"#;
   /// Three grass blades (filled) for grass level-of-detail view on.
   pub const GRASS_LOD_ON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M6 20.5c0-6 -1.5-9 -3-12c3 2 4.5 6 5 12z" fill="currentColor" fill-opacity="0.6"/><path d="M12 20.5c0-7 0-11 0-16c1.5 4 1.5 10 1 16z" fill="currentColor" fill-opacity="0.6"/><path d="M18 20.5c0-6 1.5-9 3-12c-3 2-4.5 6-5 12z" fill="currentColor" fill-opacity="0.6"/><path d="M3 20.5h18"/></svg>"#;
+  /// Box outline for the collision view off.
+  pub const COLLISION: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5L12 12l8-4.5M12 12v9"/></svg>"#;
+  /// Filled box for the collision view on.
+  pub const COLLISION_ON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z" fill="currentColor" fill-opacity="0.35"/><path d="M4 7.5L12 12l8-4.5M12 12v9"/></svg>"#;
   /// Ball shaded toward the ground for ambient occlusion view on.
   pub const OCCLUSION_ON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" class="h-4 w-4" aria-hidden="true"><circle cx="12" cy="10.5" r="7"/><path d="M5 10.5a7 7 0 0 0 14 0z" fill="currentColor" fill-opacity="0.6" stroke="none"/><path d="M3 20.5h18"/></svg>"#;
   /// Filled triangle-mesh icon for wireframe view on.
@@ -231,29 +235,21 @@ pub fn compact_toggle<T: Copy + PartialEq + 'static>(
     .iter()
     .map(|&(label, value)| {
       let lit = tone(value);
-      let is = |want: Option<Tone>| {
-        let selected = selected.clone();
-        move || (selected() == value).then_some(lit) == want
-      };
-      let (off, on, warn, unlit) = (is(Some(Tone::Off)), is(Some(Tone::On)), is(Some(Tone::Warn)), is(None));
-      let unpressed = is(None);
+      let selected = selected.clone();
       let on_change = on_change.clone();
-      html! {
-        button
-          type="button"
-          class="flex h-full items-center rounded-[3px] border px-1.5 py-0 text-[12px] font-semibold leading-none tracking-normal backdrop-blur-none active:translate-y-0"
-          class:"border-white/20 bg-white/15 text-white/75 hover:bg-white/20 focus:bg-white/20"={ move || off() }
-          class:"border-sky-300/60 bg-sky-400/30 text-white hover:bg-sky-400/40 focus:bg-sky-400/40"={ move || on() }
-          class:"border-rose-400/70 bg-rose-500/45 text-white hover:bg-rose-500/55 focus:bg-rose-500/55"={ move || warn() }
-          class:"border-transparent bg-transparent text-white/40 hover:bg-white/10 hover:text-white/80 focus:bg-transparent"={ move || unlit() }
-          aria-pressed={ move || if unpressed() { "false" } else { "true" } }
-          @click={ move |_| on_change(value) }
-        {
-          { label }
-        }
-      }
+      compact_segment(label, "", move || (selected() == value).then_some(lit), move |_| on_change(value))
     })
     .collect();
+  let group = compact_group(aria_label, segments);
+  let chip = html! {
+    span class="mx-1 self-center rounded-[3px] bg-white/15 px-1 py-0.5 font-sans text-[10px] leading-none text-white/70" { { key.to_owned() } }
+  };
+  let _ = group.append_child(&chip);
+  group
+}
+
+/// The frame of a [`compact_toggle`]: its `segments` side by side.
+fn compact_group(aria_label: &str, segments: Vec<Element>) -> Element {
   html! {
     div
       role="group"
@@ -261,9 +257,45 @@ pub fn compact_toggle<T: Copy + PartialEq + 'static>(
       class="pointer-events-auto flex h-[22px] items-stretch gap-px rounded-[4px] border border-white/10 bg-white/5 p-px"
     {
       { segments }
-      span class="mx-1 self-center rounded-[3px] bg-white/15 px-1 py-0.5 font-sans text-[10px] leading-none text-white/70" { { key.to_owned() } }
     }
   }
+}
+
+/// One button of a [`compact_group`], lit and `aria-pressed` by `tone()`, unlit
+/// at `None`. `name` says in full, in a hover [`popup`], what a short `label`
+/// can't; empty for none.
+fn compact_segment(
+  label: &str,
+  name: &str,
+  tone: impl Fn() -> Option<Tone> + 'static,
+  on_click: impl FnMut(Event) + 'static,
+) -> Element {
+  let tone = Rc::new(tone);
+  let is = |want: Option<Tone>| {
+    let tone = tone.clone();
+    move || tone() == want
+  };
+  let (off, on, warn, unlit) = (is(Some(Tone::Off)), is(Some(Tone::On)), is(Some(Tone::Warn)), is(None));
+  let unpressed = is(None);
+  let el = html! {
+    button
+      type="button"
+      class="flex h-full items-center rounded-[3px] border px-1.5 py-0 text-[12px] font-semibold leading-none tracking-normal backdrop-blur-none active:translate-y-0"
+      class:"border-white/20 bg-white/15 text-white/75 hover:bg-white/20 focus:bg-white/20"={ move || off() }
+      class:"border-sky-300/60 bg-sky-400/30 text-white hover:bg-sky-400/40 focus:bg-sky-400/40"={ move || on() }
+      class:"border-rose-400/70 bg-rose-500/45 text-white hover:bg-rose-500/55 focus:bg-rose-500/55"={ move || warn() }
+      class:"border-transparent bg-transparent text-white/40 hover:bg-white/10 hover:text-white/80 focus:bg-transparent"={ move || unlit() }
+      aria-pressed={ move || if unpressed() { "false" } else { "true" } }
+    {
+      { label.to_owned() }
+    }
+  };
+  if !name.is_empty() {
+    let _ = el.set_attribute("aria-label", name);
+    popup(&el, name);
+  }
+  listen::<Event>(&el, "click", ListenerOptions::new(), on_click).owned();
+  el
 }
 
 /// Where [`HINT_CARD`] floats, as a literal (for `concat!`).
@@ -488,6 +520,17 @@ fn segment(label: Element, is_on: impl Fn() -> bool + 'static, on_click: impl Fn
       @click={ on_click }
     {
       { label }
+    }
+  }
+}
+
+/// Frosted-glass card headed by `title` with `content` always showing, in the
+/// look of an [`accordion`]: for a side with just the one.
+pub fn card(title: &str, content: Element) -> Element {
+  html! {
+    div class="pointer-events-auto shrink-0 divide-y-2 divide-white/10 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]" {
+      div class="select-none py-3 text-sm font-bold tracking-wide text-white" { { title.to_owned() } }
+      { content }
     }
   }
 }

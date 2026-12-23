@@ -8,21 +8,21 @@ use fluid::{Context, Signal};
 use fluid_macro::html;
 use web_sys::Element;
 
-use crate::game::{AttitudeMode, Telemetry, ThrottleMode};
+use crate::game::{Hold, AttitudeMode, Craft, Telemetry, ThrottleMode};
 use crate::ui::components::{HINT_LOOK, HINT_SPOT};
-use crate::ui::{attitude_indicator, compact_button, compact_toggle, heading_indicator, key_chip, AppMode, AppState, OrbitCoach, Tone};
+use crate::ui::{attitude_indicator, compact_button, compact_toggle, heading_indicator, key_chip, AppMode, AppState, OrbitCoach, Tone, Units};
 
 /// Where the throttle mode is remembered in the browser.
 const MODE_KEY: &str = "moksha.flight.throttle_mode";
 /// Where whether the predicted path is drawn is remembered.
 const PATH_KEY: &str = "moksha.flight.path";
 
-/// Shown telemetry: none while not piloting.
-type Reading = Rc<Signal<Option<Telemetry>>>;
+/// Shown telemetry: none while not piloting (or driving, on the car's panel).
+pub(super) type Reading<T = Telemetry> = Rc<Signal<Option<T>>>;
 
-/// Each of the panel's two cards: one 12 px spacing (`p-3`, `gap-3`) round
+/// A card of a panel (the shuttle has two, the car one): one 12 px spacing (`p-3`, `gap-3`) round
 /// and between the gauges, dials and key/value columns.
-const CARD: &str = "flex select-none gap-3 whitespace-nowrap rounded-[10px] bg-black/55 p-3 text-[13px] leading-tight text-white tabular-nums shadow-lg backdrop-blur-[10px]";
+pub(super) const CARD: &str = "flex select-none gap-3 whitespace-nowrap rounded-[10px] bg-black/55 p-3 text-[13px] leading-tight text-white tabular-nums shadow-lg backdrop-blur-[10px]";
 
 /// Instruments for the shuttle, shown while piloting it, in two cards in the
 /// bottom corners, the middle left clear for the shuttle. On the left, flying
@@ -41,6 +41,8 @@ pub struct FlightPanel {
   root: Element,
   /// Latest shuttle telemetry, or `None` while not piloting.
   reading: Reading,
+  /// The shuttle's hold, for the car.
+  hold: Rc<Signal<Hold>>,
   /// The throttle mode button asked for this mode.
   asked_mode: Rc<Cell<Option<ThrottleMode>>>,
   /// The attitude hold control asked for this mode.
@@ -92,23 +94,23 @@ impl Escape {
 }
 
 /// Reads `f` of the shown telemetry, reactively; its default with none.
-fn watch<R: Default + 'static>(reading: &Reading, f: impl Fn(&Telemetry) -> R + 'static) -> impl Fn() -> R + 'static {
+pub(super) fn watch<T: 'static, R: Default + 'static>(reading: &Reading<T>, f: impl Fn(&T) -> R + 'static) -> impl Fn() -> R + 'static {
   let reading = reading.clone();
   move || reading.with(|t| t.as_ref().map(&f).unwrap_or_default())
 }
 
 /// A reactive line of text: `f` of the shown telemetry.
-fn text(reading: &Reading, f: impl Fn(&Telemetry) -> String + 'static) -> Element {
+pub(super) fn text<T: 'static>(reading: &Reading<T>, f: impl Fn(&T) -> String + 'static) -> Element {
   let line = watch(reading, f);
   html! { span { { move || line() } } }
 }
 
 /// A section's caption, as the menus' cards have.
-const CAPTION: &str = "text-[11px] font-semibold uppercase tracking-wide text-white/55";
+pub(super) const CAPTION: &str = "text-[11px] font-semibold uppercase tracking-wide text-white/55";
 
 /// A section of key/value rows under `caption`: each row a gray name and a
 /// white value, all one size.
-fn section(caption: &str, rows: Vec<Element>) -> Element {
+pub(super) fn section(caption: &str, rows: Vec<Element>) -> Element {
   html! {
     div class="grid grid-cols-[auto_1fr] content-start gap-x-3 gap-y-0.5" {
       span class={ format!("col-span-2 {CAPTION}") } { { caption.to_owned() } }
@@ -118,7 +120,7 @@ fn section(caption: &str, rows: Vec<Element>) -> Element {
 }
 
 /// A key/value row of a [`section`]: `name`, and `value` right-aligned.
-fn row(name: &str, value: Element) -> Element {
+pub(super) fn row(name: &str, value: Element) -> Element {
   html! {
     div class="contents" {
       span class="text-white/55" { { name.to_owned() } }
@@ -179,21 +181,32 @@ fn path_key(on: impl Fn() -> bool + 'static) -> Element {
   }
 }
 
-/// A vertical gauge filled to `fill()` (a CSS height), green while `ok()` and
-/// amber (its `value` too) when not, under `caption`, over `value`.
-fn gauge(caption: &str, fill: impl Fn() -> String + 'static, ok: impl Fn() -> bool + 'static, value: Element) -> Element {
+/// A vertical gauge filled to `fill()` (a CSS height) in the class `color`, or in
+/// amber (its `value` too) while not `ok()`, under `caption`, over `value`. While
+/// `rising()`, light runs up it.
+pub(super) fn gauge(
+  caption: &str,
+  color: &'static str,
+  fill: impl Fn() -> String + 'static,
+  ok: impl Fn() -> bool + 'static,
+  rising: impl Fn() -> bool + 'static,
+  value: Element,
+) -> Element {
   let ok = Rc::new(ok);
-  let (good, low, good_text, low_text) = (ok.clone(), ok.clone(), ok.clone(), ok);
+  let (good, good_text, low_text) = (ok.clone(), ok.clone(), ok);
   html! {
     div class="flex w-9 flex-col items-center gap-1" {
       span class={ CAPTION } { { caption.to_owned() } }
       div class="relative w-2.5 flex-1 overflow-hidden rounded-full bg-white/15" {
         div
-          class="absolute inset-x-0 bottom-0"
-          class:bg-emerald-400={ move || good() }
-          class:bg-amber-400={ move || !low() }
+          class={ move || format!("absolute inset-x-0 bottom-0 overflow-hidden {}", if good() { color } else { "bg-amber-400" }) }
           style={ move || fill() }
-        {}
+        {
+          div
+            class="absolute inset-0 animate-charge bg-linear-to-t from-transparent via-white/90 to-transparent"
+            class:invisible={ move || !rising() }
+          {}
+        }
       }
       span
         class:text-amber-300={ move || !low_text() }
@@ -205,26 +218,24 @@ fn gauge(caption: &str, fill: impl Fn() -> String + 'static, ok: impl Fn() -> bo
   }
 }
 
-/// `m/s` in km/h, with thousands separated.
-pub fn kmh(speed: f64) -> String {
-  let whole = (speed * 3.6).round() as i64;
-  let digits = whole.abs().to_string();
-  let mut out = String::new();
-  for (i, c) in digits.chars().enumerate() {
-    if i > 0 && (digits.len() - i).is_multiple_of(3) {
-      out.push(',');
+/// A vertical gauge as tall as its card, filled upward by `up()` (`0..=1`) over
+/// a line three quarters down, and by `down()` in red under it.
+fn two_way_gauge(
+  caption: &str,
+  up: impl Fn() -> f64 + 'static,
+  down: impl Fn() -> f64 + 'static,
+  value: Element,
+) -> Element {
+  html! {
+    div class="flex w-9 flex-col items-center gap-1" {
+      span class={ CAPTION } { { caption.to_owned() } }
+      div class="relative w-2.5 flex-1 overflow-hidden rounded-full bg-white/15" {
+        div class="absolute inset-x-0 bottom-1/4 bg-sky-400" style={ move || format!("height: {:.1}%", 75. * up()) } {}
+        div class="absolute inset-x-0 top-3/4 bg-rose-500" style={ move || format!("height: {:.1}%", 25. * down()) } {}
+        div class="absolute inset-x-0 top-3/4 h-px bg-white/80" {}
+      }
+      span { { value } }
     }
-    out.push(c);
-  }
-  format!("{}{out} km/h", if whole < 0 { "-" } else { "" })
-}
-
-/// A distance (m): metres below 10 km, else km.
-pub fn distance(m: f64) -> String {
-  if m.abs() < 10_000. {
-    format!("{m:.0} m")
-  } else {
-    format!("{:.1} km", m / 1000.)
   }
 }
 
@@ -245,6 +256,7 @@ impl FlightPanel {
   pub fn new(ctx: &Context, app_state: &Rc<AppState>) -> Self {
     let reading: Reading = ctx.create_signal(None);
     let asked_mode = Rc::new(Cell::new(None));
+    let hold = ctx.create_signal(Hold::default());
     let asked_attitude = Rc::new(Cell::new(None));
     let draw_path = ctx.create_signal(Self::stored_path());
     let guide = ctx.create_signal(false);
@@ -259,8 +271,8 @@ impl FlightPanel {
       };
       let (show, hide) = (playing.clone(), playing);
       let (guide_show, guide_hide) = (guide.clone(), guide.clone());
-      let thrust_bar = watch(t, |t| format!("height: {:.1}%", 75. * t.throttle));
-      let reverse_bar = watch(t, |t| format!("height: {:.1}%", 25. * t.reverse));
+      let thrust_bar = watch(t, |t| t.throttle);
+      let reverse_bar = watch(t, |t| t.reverse);
       let stalled = watch(t, |t| t.stalled);
       let impact = watch(t, |t| t.impact.is_some());
       // Round, but through the air: it won't last.
@@ -274,13 +286,16 @@ impl FlightPanel {
           format!("{:.0}%", 100. * t.throttle)
         }
       });
+      let throttle = two_way_gauge("Thr", thrust_bar, reverse_bar, throttle);
       let fuel = gauge(
         "Fuel",
+        "bg-emerald-400",
         watch(t, |t| format!("height: {:.1}%", 100. * t.fuel)),
         watch(t, |t| t.fuel >= 0.2),
+        || false,
         text(t, |t| format!("{:.0}%", 100. * t.fuel)),
       );
-      let when = |at: Option<(f64, f64)>| at.map_or_else(|| "—".to_owned(), |(h, s)| format!("{} in {}", distance(h), clock(s)));
+      let when = |at: Option<(f64, f64)>| at.map_or_else(|| "—".to_owned(), |(h, s)| format!("{} in {}", Units::now().altitude(h), clock(s)));
       let attack = text(t, |t| format!("{:+.1}°", t.attack));
       {
         let attack = attack.clone();
@@ -303,13 +318,16 @@ impl FlightPanel {
         });
       }
       let speed = section("Speed", vec![
-        row("Air", text(t, |t| kmh(t.speed))),
-        row("Ground", text(t, |t| kmh(t.ground_speed))),
-        row("Climb", text(t, |t| format!("{:+.0} m/s", if t.climb.abs() < 0.5 { 0. } else { t.climb }))),
+        row("Air", text(t, |t| Units::now().speed_text(t.speed))),
+        row("Ground", text(t, |t| Units::now().speed_text(t.ground_speed))),
+        row("Climb", text(t, |t| {
+          let (climb, unit) = Units::now().slow_speed(t.climb);
+          format!("{:+.0} {unit}", if climb.abs() < 0.5 { 0. } else { climb })
+        })),
       ]);
       let altitude = section("Altitude", vec![
-        row("Sea", text(t, |t| distance(t.altitude))),
-        row("Ground", text(t, |t| distance(t.above_ground))),
+        row("Sea", text(t, |t| Units::now().altitude(t.altitude))),
+        row("Ground", text(t, |t| Units::now().altitude(t.above_ground))),
       ]);
       // Pitch and bank show on the attitude indicator beside the throttle,
       // and heading on the compass beside the fuel gauge.
@@ -324,7 +342,7 @@ impl FlightPanel {
       }
       let attitude = section("Attitude", vec![row("AoA", attack), row("RCS", rcs)]);
       let horizon = attitude_indicator(watch(t, |t| t.pitch), watch(t, |t| t.bank));
-      let compass = heading_indicator(watch(t, |t| t.heading));
+      let compass = heading_indicator(Craft::Shuttle, watch(t, |t| t.heading));
       // Where the path ends, one row that's always there (the panel keeps its
       // height): impact, in orbit, an orbit low enough to decay, escaping, or
       // nothing yet.
@@ -358,7 +376,7 @@ impl FlightPanel {
         fate,
       ]);
       let status = section("Status", vec![
-        row("Mass", text(t, |t| format!("{:.0} t", t.mass / 1000.))),
+        row("Mass", text(t, |t| Units::now().weight(t.mass))),
         row("G", text(t, |t| format!("{:.1}", t.g))),
         stall_row,
       ]);
@@ -366,8 +384,8 @@ impl FlightPanel {
       // the speed a circular one needs at this height, and the lowest one can
       // go round at.
       let orbit = section("Orbit", vec![
-        row("Speed", text(t, |t| kmh(t.orbit_speed))),
-        row("Lowest", text(t, |t| format!("{:.1} km", t.lowest_orbit / 1000.))),
+        row("Speed", text(t, |t| Units::now().speed_text(t.orbit_speed))),
+        row("Lowest", text(t, |t| Units::now().target(t.lowest_orbit))),
       ]);
       let lit = |on: fn(&Telemetry) -> bool, warns: bool| {
         let on = watch(t, on);
@@ -431,6 +449,19 @@ impl FlightPanel {
         // the brakes while on (on the ground only).
         compact_button(named("Gear"), "G", lit(|t| t.gear, false), || true, None),
         compact_button(named("Brakes"), "C", lit(|t| t.braking, false), || true, None),
+        {
+          // Says what X does; lit when it can.
+          let (label, lit) = (hold.clone(), hold.clone());
+          let car = compact_button(
+            move || if label.value().stowed { "Drop Car" } else { "Stow Car" }.to_owned(),
+            "X",
+            move || if lit.value().ready { Tone::On } else { Tone::Off },
+            || true,
+            None,
+          );
+          let _ = car.set_attribute("title", "X stows the car in the shuttle, or puts it down. Lit when it can: standing still on the ground, near the car");
+          car
+        },
       ];
       let help = vec![
         {
@@ -513,17 +544,7 @@ impl FlightPanel {
           // Left: flying it. Throttle, speed and altitude, attitude, and
           // every switch.
           div class={ format!("{CARD} items-stretch") } {
-            // Throttle, the card's full height as the fuel gauge:
-            // forward above the line, reverse below it.
-            div class="flex w-9 flex-col items-center gap-1" {
-              span class={ CAPTION } { "Thr" }
-              div class="relative w-2.5 flex-1 overflow-hidden rounded-full bg-white/15" {
-                div class="absolute inset-x-0 bottom-1/4 bg-sky-400" style={ move || thrust_bar() } {}
-                div class="absolute inset-x-0 top-3/4 bg-rose-500" style={ move || reverse_bar() } {}
-                div class="absolute inset-x-0 top-3/4 h-px bg-white/80" {}
-              }
-              span { { throttle } }
-            }
+            { throttle }
             div class="flex flex-col gap-2" {
               // Lined up with the card's right edge.
               div class="flex justify-end" { { attitude_hold } }
@@ -561,7 +582,7 @@ impl FlightPanel {
         }
       }
     });
-    Self { root, reading, asked_mode, asked_attitude, path: draw_path, guide, guide_turn: Rc::new(Cell::new(0)), escape, coach }
+    Self { root, reading, hold, asked_mode, asked_attitude, path: draw_path, guide, guide_turn: Rc::new(Cell::new(0)), escape, coach }
   }
 
   /// Root element; append it to the DOM.
@@ -593,6 +614,11 @@ impl FlightPanel {
     self.reading.set_if_changed(reading);
   }
 
+  /// Shows whether the car's in the shuttle's `hold`.
+  pub fn show_hold(&self, hold: Hold) {
+    self.hold.set_if_changed(hold);
+  }
+
   /// The note and guide on reaching orbit.
   pub fn coach(&self) -> &OrbitCoach {
     &self.coach
@@ -618,17 +644,17 @@ impl FlightPanel {
     }
   }
 
-  /// Whether the path's lines were last drawn: yes the first time.
+  /// Whether the path's lines were last drawn: not until asked for.
   fn stored_path() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
       let stored = gloo_utils::window().local_storage().ok().flatten().and_then(|s| s.get_item(PATH_KEY).ok().flatten());
-      stored.as_deref() != Some("false")
+      stored.as_deref() == Some("true")
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
       let _ = PATH_KEY;
-      true
+      false
     }
   }
 

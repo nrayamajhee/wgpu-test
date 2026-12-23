@@ -141,9 +141,7 @@ pub struct Layer {
   pub clip: usize,
   /// Playing position (s).
   pub time: f32,
-  /// Relative weight in the blend. Layers with `weight <= 0` are ignored;
-  /// active layers animating the same bone channel are normalized by their
-  /// total weight on that channel.
+  /// Relative weight in the blend. Layers with `weight <= 0` are ignored.
   pub weight: f32,
 }
 
@@ -164,6 +162,10 @@ pub struct Binding {
 pub struct Part {
   pub geometry: Geometry,
   pub material: Material,
+  /// Name of the node it's on; empty if it has none.
+  pub name: String,
+  /// Name of its material; empty if it has none.
+  pub material_name: String,
   /// Places `geometry` in the model, in its rest pose.
   pub transform: Similarity3<f32>,
   /// How bones move it; `None` if the part is rigid.
@@ -207,8 +209,9 @@ impl Rig {
 
   /// Computes each bone's model-space transform while `layers` play together.
   ///
-  /// Channels untouched by any active layer (`weight > 0`) keep their rest
-  /// pose; active layers on a channel are averaged by relative weight.
+  /// Active layers (`weight > 0`) are averaged by relative weight. A clip that
+  /// leaves a channel alone has it at rest, and counts as that: else a bone only
+  /// one clip moves would jump into its pose as soon as it starts to fade in.
   pub fn pose(&self, layers: &[Layer]) -> Vec<Matrix4<f32>> {
     let mut local: Vec<BonePose> = self.bones.iter().map(|b| b.rest).collect();
     // Weight blended into each bone's translation, rotation and scale so far.
@@ -237,6 +240,14 @@ impl Rig {
           Keys::Scale(v) => pose.scale = pose.scale.lerp(&mix(v), share(2)),
         }
       }
+    }
+    let all: f32 = layers.iter().map(|l| l.weight.max(0.)).sum();
+    for ((pose, total), bone) in local.iter_mut().zip(&blended).zip(&self.bones) {
+      // How much of the channel is at rest.
+      let still = |channel: usize| if total[channel] > 0. { (1. - total[channel] / all).max(0.) } else { 0. };
+      pose.translation = pose.translation.lerp(&bone.rest.translation, still(0));
+      pose.rotation = blend_rotations(&pose.rotation, &bone.rest.rotation, still(1));
+      pose.scale = pose.scale.lerp(&bone.rest.scale, still(2));
     }
     let mut world = vec![Matrix4::identity(); self.bones.len()];
     for &i in &self.order {
@@ -281,7 +292,7 @@ mod tests {
   }
 
   #[test]
-  fn the_character_has_a_skeleton_and_the_three_gaits() {
+  fn the_character_has_a_skeleton_and_its_clips() {
     let model = character();
     assert_eq!(model.parts.len(), 28);
     for part in &model.parts {
@@ -292,7 +303,7 @@ mod tests {
       assert!(binding.vertex_joints.iter().flatten().all(|j| (*j as usize) < binding.joints.len()));
       assert!(binding.vertex_weights.iter().all(|w| (w.iter().sum::<f32>() - 1.).abs() < 1e-2));
     }
-    for name in ["Idle", "Walk", "Run"] {
+    for (name, _) in crate::game::Motion::ALL {
       let clip = &model.rig.clips[model.rig.clip(name).unwrap()];
       assert!(clip.duration > 0.5 && !clip.tracks.is_empty(), "{name}");
     }
@@ -306,9 +317,9 @@ mod tests {
     let blends = [
       vec![layer("Idle", 0.5, 1.)],
       vec![layer("Walk", 0.3, 1.)],
-      vec![layer("Run", 0.6, 1.)],
+      vec![layer("Run Female", 0.6, 1.)],
       vec![layer("Idle", 1.2, 0.5), layer("Walk", 0.7, 0.5)],
-      vec![layer("Walk", 0.2, 0.4), layer("Run", 0.14, 0.6)],
+      vec![layer("Walk", 0.2, 0.4), layer("Run Female", 0.14, 0.6)],
     ];
     for layers in blends {
       let pose = model.rig.pose(&layers);
@@ -346,7 +357,7 @@ mod tests {
       (0..pose.len()).map(|i| rig.bones[i].parent.map_or(0., |p| (place(pose, i) - place(pose, p)).norm())).collect()
     };
     let rest = lengths(&rig.pose(&[]));
-    for name in ["Idle", "Walk", "Run"] {
+    for name in ["Idle", "Walk", "Run Female"] {
       let clip = rig.clip(name).unwrap();
       let mut lowest = vec![];
       for step in 0..40 {
@@ -358,10 +369,11 @@ mod tests {
         lowest.push(model.parts.iter().flat_map(|p| skinned(p, &pose)).fold(f32::MAX, |low, p| low.min(p.y)));
       }
       // A foot is down all the time, except mid-stride when running.
+      let flies = name == "Run Female";
       lowest.sort_by(f32::total_cmp);
-      let (least, most, down) = (lowest[0], lowest[39], lowest[24]);
+      let (least, most, down) = (lowest[0], lowest[39], lowest[if flies { 5 } else { 24 }]);
       assert!(least > -0.01 && down < 0.02, "{name}: {least}, {down}");
-      assert!(most < if name == "Run" { 0.1 } else { 0.02 }, "{name}: {most}");
+      assert!(most < if flies { 0.35 } else { 0.02 }, "{name}: {most}");
     }
   }
 

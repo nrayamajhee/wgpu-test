@@ -2,7 +2,7 @@
 
 Moksha is a browser-based planetary sandbox. You design a planet in the
 **World Builder**, launch it, and explore a 63.7 km-radius world (Earth at
-1:100) on foot or by space shuttle. Everything runs in Rust compiled to
+1:100) on foot, by car or by space shuttle. Everything runs in Rust compiled to
 WebAssembly, rendered with WebGPU and simulated with Rapier.
 
 ```mermaid
@@ -41,7 +41,7 @@ types, fields and functions, see the [API reference](api/wgpu_test/index.html)
 | [Atmosphere](atmosphere.md) | Physically based sky scattering, sunsets, time of day and the moon | [`Atmosphere`](api/wgpu_test/renderer/atmosphere/struct.Atmosphere.html), [`SkyParams`](api/wgpu_test/world/sky/struct.SkyParams.html), [`Moon`](api/wgpu_test/world/moon/struct.Moon.html) |
 | [Clouds](clouds.md) | Climate-driven volumetric cloud layers, wind advection and level of detail | [`Clouds`](api/wgpu_test/renderer/clouds/struct.Clouds.html), [`CloudParams`](api/wgpu_test/world/sky/struct.CloudParams.html) |
 | [Grass](grass.md) | Biome-driven instanced grass tiles, four-layer LOD and ground shading | [`Grass`](api/wgpu_test/renderer/grass/struct.Grass.html), [`GrassField`](api/wgpu_test/world/planet/grass/struct.GrassField.html) |
-| [Movement](movement.md) | Walking, gravity, air and water, and terrain collisions | [`Player`](api/wgpu_test/game/player/struct.Player.html), [`Shuttle`](api/wgpu_test/game/shuttle/struct.Shuttle.html) |
+| [Movement](movement.md) | Walking, driving, gravity, air and water, and terrain collisions | [`Player`](api/wgpu_test/game/player/struct.Player.html), [`Shuttle`](api/wgpu_test/game/shuttle/struct.Shuttle.html) |
 | [Flight](flight.md) | The shuttle's engines, fuel, wings, controls, predicted path and instruments | [`Flight`](api/wgpu_test/game/flight/struct.Flight.html), [`FlightPanel`](api/wgpu_test/ui/flight_panel/struct.FlightPanel.html) |
 | [Performance](performance.md) | The performance overlay, native measurements and off-thread work budgets | [`PerfOverlay`](api/wgpu_test/ui/perf/struct.PerfOverlay.html), [`LeafWorkers`](api/wgpu_test/world/planet/jobs/wasm/struct.LeafWorkers.html) |
 
@@ -50,24 +50,30 @@ types, fields and functions, see the [API reference](api/wgpu_test/index.html)
 | Input | On foot | In the shuttle |
 |---|---|---|
 | `W` `S` | Move forward / back, relative to camera | Throttle up / down; at zero throttle, `S` fires reverse thrust (backs up on ground) |
-| `C` | — | Wheel brakes (on ground) |
+| `C` | Crouch / stand up | Wheel brakes (on ground) |
 | `A` `D` | Move left / right, relative to camera | Yaw nose left / right |
 | `↑` `↓` | — | Pitch nose down / up (flight-stick convention) |
 | `←` `→` | — | Roll / bank left / right |
-| `Q` `E` / `R` `V` | — | Off-ground thrusters: strafe left / right, up / down |
+| `Q` `E` / `Space` `Shift` | — | Off-ground thrusters: strafe left / right, up / down |
 | `H` / `G` / `T` / `L` | — | Attitude hold (Off, Hold, Prograde, Retrograde, Inertial) / gear / Auto or Hold throttle / predicted path |
 | `N` / `B` | — | Note on reaching orbit / orbit guide |
 | `Shift` | Sprint | — |
 | `Space` | Jump | — |
-| `F` | Board nearby shuttle | Exit beside shuttle |
-| Mouse / wheel | Orbit / zoom upright camera (returns behind you 5 s after release) | Same; rolling the shuttle does not roll the camera |
+| `Z` | Flip the overturned car you're looking at | — |
+| `F` | Get into the car or shuttle you're looking at | Exit beside shuttle |
+| `G` | [Customize the car](movement.md#customizing-the-car) while looking at it | Landing gear |
+| `X` | Same, beside the shuttle | [Stow the car, or put it down](movement.md#taking-the-car-along) |
+| Mouse / wheel | Orbit / zoom upright camera (returns behind you 3 s after release) | Same; rolling the shuttle does not roll the camera |
+| `R` | Look behind you while held | Same |
+| `V` | Reset the camera behind you | Same |
 | `Cmd` / `Ctrl` + wheel, touchpad pinch | Adjust field of view (Settings lens), shown briefly at bottom | Same |
 | `P` | Pause (opens menu); while paused, resume | Same |
 | `Esc` | Pause; while paused, back from a menu page or **Click to play** | Same |
 | `` ` `` | Toggle performance overlay (anywhere) | Same |
 | `[` / `]` | Turn back / advance time of day | Same |
 
-See [Flight](flight.md) for how the shuttle flies.
+See [Flight](flight.md) for how the shuttle flies, and
+[Movement](movement.md#driving) for the car's keys.
 
 In the World Builder and during spawn selection:
 

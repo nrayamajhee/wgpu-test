@@ -113,6 +113,8 @@ pub struct InputState {
   held: HashSet<String>,
   /// Keys that went down this frame (even if already released again).
   pressed: HashSet<String>,
+  /// Keys pressed in frames no simulation step has followed yet.
+  waiting: HashSet<String>,
   /// Keys that went up this frame.
   released: HashSet<String>,
   /// Summed mouse movement this frame, in pixels.
@@ -134,6 +136,17 @@ impl InputState {
     self.mouse_delta = (0, 0);
     self.wheel = 0.;
     self.lens = 0.;
+  }
+
+  /// Call each frame before the simulation's steps, with whether there are any:
+  /// what was pressed in frames without one counts in the next that has. A
+  /// screen faster than the simulation would lose every other press otherwise.
+  pub fn keep_for_steps(&mut self, stepping: bool) {
+    if stepping {
+      self.pressed.extend(self.waiting.drain());
+    } else {
+      self.waiting.extend(self.pressed.iter().cloned());
+    }
   }
 
   /// Starts a new frame by clearing edge events, then folds `events` in order.
@@ -220,6 +233,21 @@ mod tests {
     assert!(input.is_active("KeyA"));
     input.apply([]);
     assert!(!input.is_active("KeyA"));
+  }
+
+  #[test]
+  fn a_press_waits_for_the_next_step_and_counts_once() {
+    let mut input = InputState::default();
+    input.apply([Event::KeyDown(key("KeyA"))]);
+    input.keep_for_steps(false);
+    input.apply([Event::KeyUp(key("KeyA"))]);
+    assert!(!input.just_pressed("KeyA"), "once a frame to everything else");
+    input.keep_for_steps(true);
+    assert!(input.just_pressed("KeyA"));
+    input.clear_edge_events();
+    input.apply([]);
+    input.keep_for_steps(true);
+    assert!(!input.just_pressed("KeyA"));
   }
 
   #[test]

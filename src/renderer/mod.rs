@@ -18,8 +18,9 @@
 //!   culls instanced clumps into indirect draws; see [`grass`].
 //! - **Skinning** (`skin.wgsl`): compute, poses animated meshes' vertices; see
 //!   [`skin`].
-//! - **Overlays** (`wireframe.wgsl`, `trajectory.wgsl`): triangle wireframe and
-//!   predicted flight path.
+//! - **Overlays** (`wireframe.wgsl`, `trajectory.wgsl`, `collision.wgsl`,
+//!   `signs.wgsl`): triangle wireframe, predicted flight path, collision shapes and
+//!   key prompts; see [`collision`].
 //! - **Mipmap** (`mipmap.wgsl`): internal, downsamples texture mip levels.
 //!
 //! The canvas is rendered through an `-srgb` view, so shaders output linear
@@ -27,7 +28,9 @@
 
 mod atmosphere;
 mod clouds;
+mod collision;
 mod contact;
+mod font;
 mod geometry;
 mod gltf;
 mod grass;
@@ -35,6 +38,7 @@ mod material;
 mod mesh;
 mod rig;
 mod shadows;
+mod signs;
 mod skin;
 mod target_flight;
 mod textures;
@@ -51,6 +55,7 @@ pub use material::{Material, MaterialType, ProceduralBump, TextureSource};
 #[allow(unused_imports)]
 pub use mesh::{bounding_sphere, interleave_pbr, Floats, Indices, Mesh, CUBEMAP_UNIFORM_SIZE, PBR_UNIFORM_SIZE, PBR_VERTEX_FLOATS};
 pub use rig::{blend_rotations, Layer, Model, Part, Rig};
+pub use signs::Sign;
 pub use target_flight::TargetFlight;
 pub use trajectory::TrajectoryLines;
 pub use textures::{Mipmapper, TextureCache, GROUND_MAP_SIZE};
@@ -167,6 +172,13 @@ pub struct Renderer {
   wireframe: bool,
   /// The shuttle's predicted path; see [`Renderer::set_trajectory`].
   trajectory: trajectory::Trajectory,
+  signs: signs::Signs,
+  /// The physics shapes; see [`Renderer::set_collision_view`].
+  collision: collision::CollisionView,
+  /// Whether [`Self::collision`] is drawn.
+  collision_view: bool,
+  /// What the next frame's collision view draws besides the colliders.
+  collision_support: Option<collision::Support>,
   /// See [`Renderer::set_occlusion_view`].
   occlusion_view: bool,
   /// Opaque ball `(centre, radius)` that hides what's behind it, e.g. the
@@ -561,6 +573,8 @@ impl Renderer {
     let pipeline_wireframe = Self::create_wireframe_pipeline(&device, surface_format);
     let mut trajectory = trajectory::Trajectory::new(&device, surface_format);
     trajectory.bind(&device, &frame_buffer);
+    let signs = signs::Signs::new(&device, &mipmapper, surface_format, &frame_buffer)?;
+    let collision = collision::CollisionView::new(&device, surface_format, &frame_buffer);
     let frame_bind_group_wireframe = device.create_bind_group(&GpuBindGroupDescriptor::new(
       &iter_to_array([JsValue::from(&GpuBindGroupEntry::new(
         0,
@@ -618,6 +632,10 @@ impl Renderer {
       frame_bind_group_wireframe,
       wireframe: false,
       trajectory,
+      signs,
+      collision,
+      collision_view: false,
+      collision_support: None,
       occlusion_view: false,
       occluder: None,
       air: Atmosphere::default(),
@@ -874,6 +892,11 @@ impl Renderer {
     self.trajectory.set(lines);
   }
 
+  /// Stands `signs` in the world from the next frame.
+  pub fn set_signs(&mut self, signs: Vec<Sign>) {
+    self.signs.set(signs);
+  }
+
   /// Skips drawing meshes wholly hidden behind an opaque ball `(centre,
   /// radius)` from the camera, such as the planet's lowest possible ground.
   pub fn set_occluder(&mut self, occluder: Option<(Point3<f64>, f64)>) {
@@ -891,6 +914,15 @@ impl Renderer {
   /// first use.
   pub fn set_wireframe(&mut self, on: bool) {
     self.wireframe = on;
+  }
+
+  /// Draws the edges of every collider over the scene: the player's, the
+  /// shuttle's and the terrain's.
+  /// `support` is drawn with them in blue: what holds the player up below its
+  /// collider ([`Player::legs`](crate::game::Player::legs)).
+  pub fn set_collision_view(&mut self, on: bool, support: Option<collision::Support>) {
+    self.collision_view = on;
+    self.collision_support = support;
   }
 
   /// Shows ambient occlusion (terrain openness, contact shading and material
@@ -917,7 +949,7 @@ impl Renderer {
   /// per-mesh uniforms, then runs compute passes (atmosphere LUTs, clouds,
   /// grass culling, skinning), shadow cascades, optional near-depth and contact
   /// shading, the main pass (opaque, skybox, grass, transparent back/front with
-  /// depth pre-passes, trajectory, wireframe) and the cloud composite.
+  /// depth pre-passes, trajectory, wireframe, collision view) and the cloud composite.
   pub fn render(&mut self, scene: &Scene, viewport: &Viewport) {
     let started = now_ms();
     let mut stats = RenderStats::default();
@@ -1046,6 +1078,8 @@ impl Renderer {
       self.grass.get_mut().prepare(&queue, &command_encoder, &view, now_ms() / 1000., 1.);
     }
     self.trajectory.prepare(&queue, &view, size);
+    self.signs.prepare(&queue, &view);
+    self.collision.prepare(&self.device, &view, self.collision_view.then_some(scene), self.collision_support.take());
     // Pose animated meshes before anything draws them.
     if meshes.iter().any(|(m, _)| m.skin.as_ref().is_some_and(Skin::is_stale)) {
       let pass = command_encoder.begin_compute_pass();
@@ -1206,6 +1240,7 @@ impl Renderer {
 
     // The shuttle's predicted path, over the water's surface.
     self.trajectory.draw(&pass);
+    self.signs.draw(&pass);
 
     // Wireframe overlay of the meshes that opt in (land and water). Last, so
     // the water's depth hides the seabed's lines and only the surface on top
@@ -1229,6 +1264,8 @@ impl Renderer {
         pass.draw_with_instance_count_and_first_vertex(count * 2, 1, first * 2);
       }
     }
+
+    self.collision.draw(&pass);
 
     pass.end();
     // Clouds stay drawn in debug views.

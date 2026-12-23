@@ -6,6 +6,8 @@ use std::cell::Cell;
 use fluid_macro::html;
 use web_sys::Element;
 
+use crate::game::Craft;
+
 /// Radius of the card's edge, where its ticks start (the dial is 100
 /// across, centred on 0).
 const CARD: f64 = 44.;
@@ -67,11 +69,21 @@ fn polar(radius: f64, degrees: f64) -> (f64, f64) {
 /// north, clockwise, as [`Telemetry`](crate::game::Telemetry)'s), so
 /// the heading flown is under the fixed index at the top, with a tick every
 /// 5°, a longer one every 10°, and N, 3, 6, E, 12 … 33 every 30°; and a fixed
-/// amber airplane in the middle, pointing at the index.
+/// amber airplane, or car for that `craft`, in the middle, pointing at the
+/// index.
 ///
 /// Each change sets the card's `transform`, only when it changes; nothing is
 /// rebuilt.
-pub fn heading_indicator(heading: impl Fn() -> f64 + 'static) -> Element {
+pub fn heading_indicator(craft: Craft, heading: impl Fn() -> f64 + 'static) -> Element {
+  let symbol = match craft {
+    Craft::Shuttle => {
+      "M0 -14 L1.6 -9 L1.6 -3 L13 3 L13 6 L1.6 3 L1.2 10 L5 13 L5 15 L0 14 L-5 15 L-5 13 L-1.2 10 L-1.6 3 L-13 6 L-13 3 L-1.6 -3 L-1.6 -9 Z"
+    }
+    // Its windscreen and rear window cut out.
+    Craft::Vehicle => {
+      "M-3.5 -13 H3.5 Q6 -13 6 -10 V11 Q6 13 4 13 H-4 Q-6 13 -6 11 V-10 Q-6 -13 -3.5 -13 Z M-4.5 -5 L-3.5 -1.5 H3.5 L4.5 -5 Q0 -6.5 -4.5 -5 Z M-3.5 6 L-4.3 8.8 H4.3 L3.5 6 Z"
+    }
+  };
   let marks: Vec<Element> = ticks()
     .into_iter()
     .map(|tick| {
@@ -120,9 +132,10 @@ pub fn heading_indicator(heading: impl Fn() -> f64 + 'static) -> Element {
       circle r="47" fill={ FACE } {}
       { card.clone() }
       path d={ index } fill={ AMBER } {}
-      // Fixed airplane, from above, nose to the index.
+      // Fixed, from above, nose to the index.
       path
-        d="M0 -14 L1.6 -9 L1.6 -3 L13 3 L13 6 L1.6 3 L1.2 10 L5 13 L5 15 L0 14 L-5 15 L-5 13 L-1.2 10 L-1.6 3 L-13 6 L-13 3 L-1.6 -3 L-1.6 -9 Z"
+        d={ symbol }
+        fill-rule="evenodd"
         fill={ AMBER }
       {}
       // Thin bezel.

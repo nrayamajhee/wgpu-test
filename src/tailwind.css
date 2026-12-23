@@ -11,6 +11,17 @@
 
   --radius-ui: 5px;
 
+  /* Light running up a gauge that's filling. */
+  --animate-charge: charge 1.1s linear infinite;
+  @keyframes charge {
+    from {
+      transform: translateY(100%);
+    }
+    to {
+      transform: translateY(-100%);
+    }
+  }
+
   /* Dark glass: stays legible over bright snow and sand as well as sea. */
   --color-glass: rgba(0, 0, 0, 0.35);
   --color-glass-hover: rgba(0, 0, 0, 0.45);

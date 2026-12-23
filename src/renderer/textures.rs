@@ -99,6 +99,22 @@ fn write_cube(device: &GpuDevice, mipmapper: &Mipmapper, texture: &GpuTexture, p
   mipmapper.generate(device, texture);
 }
 
+/// A texture of RGBA `pixels` with a full mip chain.
+pub(super) fn plain(device: &GpuDevice, mipmapper: &Mipmapper, width: u32, height: u32, pixels: &[u8], srgb: bool) -> GpuTexture {
+  let rect = Rect { width, height };
+  let texture = create_texture(device, rect, 1, format(srgb), mip_levels(rect));
+  let mut layout = GpuImageDataLayout::new();
+  layout.bytes_per_row(width * 4).rows_per_image(height);
+  device.queue().write_texture_with_u8_array_and_u32_sequence(
+    &GpuImageCopyTexture::new(&texture),
+    pixels,
+    &layout,
+    &iter_to_array([width, height, 1]),
+  );
+  mipmapper.generate(device, &texture);
+  texture
+}
+
 /// Full mip chain length for `rect`.
 fn mip_levels(rect: Rect) -> u32 {
   32 - rect.width.max(rect.height).max(1).leading_zeros()
@@ -264,21 +280,7 @@ impl Renderer {
     if let Some((_, texture)) = self.texture_cache().borrow().entries.get(&key) {
       return texture.clone();
     }
-    let rect = Rect { width, height };
-    let texture = create_texture(self.device(), rect, 1, format(srgb), mip_levels(rect));
-    let mut layout = GpuImageDataLayout::new();
-    layout.bytes_per_row(width * 4).rows_per_image(height);
-    let destination = GpuImageCopyTexture::new(&texture);
-    self
-      .device()
-      .queue()
-      .write_texture_with_u8_array_and_u32_sequence(
-        &destination,
-        pixels,
-        &layout,
-        &iter_to_array([width, height, 1]),
-      );
-    self.mipmapper().generate(self.device(), &texture);
+    let texture = plain(self.device(), self.mipmapper(), width, height, pixels, srgb);
     self
       .texture_cache()
       .borrow_mut()

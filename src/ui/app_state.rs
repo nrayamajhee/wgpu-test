@@ -8,6 +8,7 @@ use gloo_utils::window;
 use web_sys::{Event, HtmlCanvasElement, KeyboardEvent};
 
 use crate::renderer::get_window_dimension;
+use crate::ui::Units;
 
 /// Where the shuttle spawns: on the ground below the chosen place, or in orbit
 /// over it.
@@ -49,6 +50,8 @@ const GRASS_KEY: &str = "moksha.settings.grass";
 const OCCLUSION_KEY: &str = "moksha.settings.occlusion";
 /// `localStorage` key for the **Shadows** setting (`"on"` or `"off"`).
 const SHADOWS_KEY: &str = "moksha.settings.shadows";
+/// `localStorage` key for the **Units** setting (`"metric"`, else imperial).
+const UNITS_KEY: &str = "moksha.settings.units";
 
 /// Active application flow stage (`Menu -> Create -> Game`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -76,26 +79,29 @@ pub enum BuilderTab {
   Moon,
   /// Showcase view of the shuttle hovering at launch height (no settings).
   Shuttle,
+  /// Showcase view of the car at launch height (no settings).
+  Vehicle,
   /// Showcase view of the player at launch height (no settings).
   Player,
 }
 
 impl BuilderTab {
   /// Every tab with its display label, in tab-bar order.
-  pub const ALL: [(&'static str, Self); 7] = [
+  pub const ALL: [(&'static str, Self); 8] = [
     ("Planet", Self::Planet),
     ("LOD", Self::Lod),
     ("Atmosphere", Self::Atmosphere),
     ("Biomes", Self::Biomes),
     ("Moon", Self::Moon),
     ("Shuttle", Self::Shuttle),
+    ("Vehicle", Self::Vehicle),
     ("Player", Self::Player),
   ];
 
   /// Whether this tab moves the camera away from the planet to a showcase
-  /// subject with no settings (`Moon`, `Shuttle`, or `Player`).
+  /// subject with no settings (`Moon`, `Shuttle`, `Vehicle`, or `Player`).
   pub fn visits(self) -> bool {
-    matches!(self, Self::Moon | Self::Shuttle | Self::Player)
+    matches!(self, Self::Moon | Self::Shuttle | Self::Vehicle | Self::Player)
   }
 }
 
@@ -143,6 +149,8 @@ pub struct AppState {
   /// Set by [`Self::pause`] before exiting pointer lock so cooldown only tracks
   /// user-initiated unlocks (e.g. Escape).
   releasing: Rc<Cell<bool>>,
+  /// Whether the player's customizing the car in the game ([`Self::set_car_view`]).
+  car_view: Rc<Signal<bool>>,
   /// Current flow mode (`Menu -> Create -> Game`). Starts in [`AppMode::Menu`].
   mode: Rc<Signal<AppMode>>,
   /// Active World Builder tab.
@@ -176,6 +184,8 @@ pub struct AppState {
   /// Whether directional shadows are enabled (**Settings -> Shadows**),
   /// persisted in `localStorage`.
   shadows: Rc<Signal<bool>>,
+  /// What readings are shown in (**Settings -> Units**), persisted in `localStorage`.
+  units: Rc<Signal<Units>>,
   /// Pending **Main Menu** leave request from a paused game, consumed by the frame loop.
   leave_requested: Cell<bool>,
   /// Target canvas size `(width, height)` in pixels (window inner dimensions).
@@ -200,6 +210,7 @@ impl AppState {
     let grab_ready_at = Rc::new(Cell::new(f64::NEG_INFINITY));
     let releasing = Rc::new(Cell::new(false));
     let released_at = Rc::new(Cell::new(f64::NEG_INFINITY));
+    let car_view = context.create_signal(false);
     let mode = context.create_signal(AppMode::Menu);
     let tab = context.create_signal(BuilderTab::Planet);
     let camera_away = context.create_signal(false);
@@ -213,6 +224,8 @@ impl AppState {
     let settings_open = context.create_signal(false);
     let occlusion = context.create_signal(Self::stored_switch(OCCLUSION_KEY));
     let shadows = context.create_signal(Self::stored_switch(SHADOWS_KEY));
+    let units = context.create_signal(Self::stored_units());
+    Units::follow(units.clone());
     let size = context.create_signal(get_window_dimension());
 
     context.run(|| {
@@ -220,8 +233,15 @@ impl AppState {
         let (paused, paused_at, awaiting) = (paused.clone(), paused_at.clone(), awaiting_click.clone());
         let (released_at, releasing) = (released_at.clone(), releasing.clone());
         let doc = document.clone();
+        let car_view = car_view.clone();
         listen::<Event>(&document, "pointerlockchange", ListenerOptions::new(), move |_| {
           let now = doc.pointer_lock_element().is_none();
+          // Let go to look at the car, which goes on playing.
+          if now && car_view.value() {
+            releasing.set(false);
+            return;
+          }
+          car_view.set_if_changed(false);
           if now && !paused.value() {
             paused_at.set(fluid::now());
           }
@@ -263,12 +283,14 @@ impl AppState {
         let document = document.clone();
         let (paused, paused_at, mode, ready, launching) =
           (paused.clone(), paused_at.clone(), mode.clone(), world_ready.clone(), launching.clone());
+        let car_view = car_view.clone();
         listen::<Event>(&window, "fullscreenchange", ListenerOptions::new(), move |_| {
           fullscreen.set_if_changed(document.fullscreen());
           // Leaving fullscreen while playing pauses: it's Esc, which the
           // browser kept, or the window going.
           let playing = mode.value() == AppMode::Game && ready.value() && !launching.value() && !paused.value();
           if !document.fullscreen() && playing {
+            car_view.set_if_changed(false);
             paused_at.set(fluid::now());
             paused.set(true);
           }
@@ -297,10 +319,11 @@ impl AppState {
           let (paused, mode, launching, doc, target, awaiting) =
             (paused.clone(), mode.clone(), launching.clone(), document.clone(), canvas.clone(), awaiting_click.clone());
           let ready_at = grab_ready_at.clone();
+          let car_view = car_view.clone();
           listen::<Event>(&canvas, "pointerdown", ListenerOptions::new(), move |_| {
             let playing = mode.value() == AppMode::Game && (!paused.value() || awaiting.value()) && !launching.value();
             // Not while the browser would still refuse: the countdown says when.
-            if playing && doc.pointer_lock_element().is_none() && fluid::now() >= ready_at.get() {
+            if playing && !car_view.value() && doc.pointer_lock_element().is_none() && fluid::now() >= ready_at.get() {
               target.request_pointer_lock();
             }
           })
@@ -339,6 +362,7 @@ impl AppState {
       fov_showing,
       grab_wait,
       releasing,
+      car_view,
       mode,
       tab,
       camera_away,
@@ -352,6 +376,7 @@ impl AppState {
       settings_open,
       occlusion,
       shadows,
+      units,
       leave_requested: Cell::new(false),
       size,
       canvas,
@@ -618,6 +643,25 @@ impl AppState {
     Self::store_switch(SHADOWS_KEY, on);
   }
 
+  /// What readings are shown in.
+  pub fn units(&self) -> Units {
+    self.units.value()
+  }
+
+  /// Shows readings in `units` from now on, remembered in local storage.
+  pub fn set_units(&self, units: Units) {
+    self.units.set_if_changed(units);
+    if let Some(storage) = window().local_storage().ok().flatten() {
+      let _ = storage.set_item(UNITS_KEY, if units == Units::Metric { "metric" } else { "imperial" });
+    }
+  }
+
+  /// The units last chosen.
+  fn stored_units() -> Units {
+    let stored = window().local_storage().ok().flatten().and_then(|s| s.get_item(UNITS_KEY).ok().flatten());
+    if stored.as_deref() == Some("metric") { Units::Metric } else { Units::default() }
+  }
+
   /// Writes a boolean setting (`"on"` or `"off"`) to `localStorage` under `key`.
   fn store_switch(key: &str, on: bool) {
     if let Some(storage) = window().local_storage().ok().flatten() {
@@ -706,9 +750,33 @@ impl AppState {
     self.canvas.request_pointer_lock();
   }
 
+  /// Whether the player's customizing the car, the camera going round it, with the
+  /// pointer free to drag it round and to click the car's card.
+  pub fn car_view(&self) -> bool {
+    self.car_view.value()
+  }
+
+  /// Starts customizing the car, or goes back to playing. Going back captures
+  /// the pointer again, so call it soon after a key press; if the browser
+  /// refuses, the game waits at "Click to play".
+  pub fn set_car_view(&self, on: bool) {
+    if on == self.car_view.value() {
+      return;
+    }
+    self.car_view.set(on);
+    let document = window().document().expect("should have a document");
+    if !on {
+      self.canvas.request_pointer_lock();
+    } else if document.pointer_lock_element().is_some() {
+      self.releasing.set(true);
+      document.exit_pointer_lock();
+    }
+  }
+
   /// Pauses the running world and lets the pointer go (`P`, or Escape playing
   /// without it).
   pub fn pause(&self) {
+    self.car_view.set_if_changed(false);
     self.awaiting_click.set_if_changed(false);
     if !self.paused.value() {
       self.paused_at.set(fluid::now());
