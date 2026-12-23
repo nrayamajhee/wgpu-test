@@ -34,6 +34,16 @@
         startOnLoad: false,
         theme: dark ? "dark" : "default",
         securityLevel: "loose",
+        themeVariables: {
+          fontSize: "16px",
+        },
+        flowchart: {
+          useMaxWidth: true,
+          htmlLabels: true,
+          nodeSpacing: 36,
+          rankSpacing: 40,
+          padding: 14,
+        },
       });
       const nodes = document.querySelectorAll(".mermaid");
       nodes.forEach((node) => {

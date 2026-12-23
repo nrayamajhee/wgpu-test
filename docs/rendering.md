@@ -15,34 +15,36 @@ terrain to flicker (z-fighting). The renderer uses **reversed-Z** instead:
 - **No far plane:** the skybox draws at depth `0` (infinity), filling only
   uncovered pixels.
 
+![Standard depth vs reversed-Z float precision](diagrams/rendering-reversed-z.svg)
+
 ## Draw order and transparency
 
 Each frame runs in three stages: pre-pass compute and depth work, one main
 render pass, and a post-pass cloud composite.
 
 ```mermaid
-flowchart TD
-  subgraph Pre["Pre-pass"]
-    direction LR
+flowchart LR
+  subgraph Pre["1. Pre-pass"]
+    direction TB
     P1["Atmosphere LUTs"] --> P2["Cloud weather & shade"]
     P2 --> P3["Grass cull"]
     P3 --> P4["Skinning"]
-    P4 --> P5["Shadow cascades (2–4 passes)"]
-    P5 --> P6["Near depth (opaque + near grass) & Contact shading"]
+    P4 --> P5["Shadow cascades (2–4)"]
+    P5 --> P6["Near depth & Contact AO"]
   end
 
-  subgraph Main["Main render pass"]
-    direction LR
+  subgraph Main["2. Main render pass"]
+    direction TB
     M1["Skybox"] --> M2["Opaque PBR"]
     M2 --> M3["Alpha-cutout PBR"]
     M3 --> M4["Grass (4 indirect draws)"]
-    M4 --> M5["Transparent back/front (with depth pre-pass)"]
+    M4 --> M5["Transparent water"]
     M5 --> M6["Trajectory overlay"]
     M6 --> M7["Wireframe"]
   end
 
-  subgraph Post["Post-pass"]
-    direction LR
+  subgraph Post["3. Post-pass"]
+    direction TB
     C1["Cloud ray-march"] --> C2["Temporal resolve"]
     C2 --> C3["Composite"]
   end
@@ -84,6 +86,8 @@ above water prevents a second sun glint off the far side of the ocean.
 Its depth pre-pass shades only the nearest surface so hanging seam skirts stay
 hidden unless plugging a real crack. Upward skirts handle the underwater view,
 and opaque seabed draws first so it shows through.
+
+![Double-sided water depth pre-pass above and underwater](diagrams/rendering-water-depth.svg)
 
 ## Lighting
 
@@ -202,6 +206,8 @@ orbit), pushing the near bound out as terrain recedes below.
 
 ### Soft shadows: PCSS
 
+![PCSS contact hardening and soft penumbra](diagrams/rendering-pcss-penumbra.svg)
+
 Because the sun is a disc, shadows stay crisp near contact and soften with
 distance. The two near cascades run per-pixel percentage-closer soft shadows
 (PCSS):
@@ -263,6 +269,8 @@ change.
 
 ## Planet surfaces
 
+![Triplanar projection and origin-wrapped sampling](diagrams/rendering-triplanar-wrap.svg)
+
 Spherical quadtree terrain cannot use ordinary UVs without pole pinching or
 seams, so planet patches use a dedicated path through the same PBR shader:
 
@@ -314,6 +322,8 @@ toward it, and the scroll wheel zooms within target-specific bounds:
   ground tracks the cursor). A sphere cast from the target pulls the camera in
   front of blocking terrain, and a downward ray from 5 m above lifts the camera
   at least 0.6 m off slopes even if that temporarily overrides the min zoom.
+
+![Chase camera terrain sphere cast and slope clearance](diagrams/rendering-camera-collision.svg)
 
 ## Graphics settings
 

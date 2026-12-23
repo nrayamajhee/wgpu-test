@@ -4,10 +4,8 @@ The World Builder is where you design a planet, shown in the breadcrumb as
 `Main Menu / Create` (**Main Menu** returns to the menu). Every slider or
 toggle updates the live globe as you work.
 
-![World Builder interface layout](diagrams/world-builder-layout.svg)
-
 ```mermaid
-flowchart LR
+flowchart TD
     Globe["Planet Globe (Planet, Biomes, LOD, Atmosphere)"] <--> Moon["Moon (4-8 s flight)"]
     Globe <--> Shuttle["Shuttle (35 m behind)"]
     Shuttle <--> Player["Player (5 m behind)"]
@@ -111,6 +109,8 @@ it; returning to a planet-settings tab flies back to your previous planet view.
 
 ## The shuttle and the player
 
+![Showcase camera flights and zoom ladder](diagrams/wb-camera-flights.svg)
+
 **Shuttle** and **Player** preview the shuttle (with the player seated inside)
 hovering motionless at the default spawn point above the highest mountains—no
 physics runs in the builder. Both models load on first visit and stay cached,
@@ -134,6 +134,8 @@ moon lies behind the planet.
 
 ## The same planet as the game
 
+![Startup loading stages and 2-second opening sweep](diagrams/wb-startup-sequence.svg)
+
 The builder renders the exact land and water quadtrees and LOD rules used in
 gameplay (see [Planet LOD](planet-lod.md)), just without colliders—every patch
 is preserved on launch (see [Launch and return](#launch-and-return)). Startup
@@ -153,6 +155,8 @@ inward without pulling back first.
 
 ## Smooth frames first
 
+![250 ms slider throttle and in-place patch rebuild timeline](diagrams/wb-slider-throttle.svg)
+
 Edits never stall a frame. Changing land or water swaps in a new terrain
 function and marks visible patches stale; workers rebuild them in place within
 a few milliseconds per frame while the previous surface stays on screen.
@@ -163,6 +167,16 @@ Changing albedo noise regenerates the albedo texture on a worker first (or a
 few rows per frame without workers) before swapping the land over.
 
 ## Saving worlds
+
+```mermaid
+flowchart TD
+    WB["World Builder edits (land, water, climate)"] -- "Save / Launch auto-save" --> SW["Saved Worlds (named presets in localStorage)"]
+    SW -- "Launch → Play → Save" --> SG["Saved Games (world snapshot + spawn turn + shuttle & player state)"]
+    SG -- "Main Menu: Load" --> Play["Resume exact play session (skips Spawn Select)"]
+    SG -- "Main Menu: Edit" --> WB
+    Set["Browser Settings (FOV, Shadows, Grass, AO, LOD, Atmosphere)"] -. "Global across all worlds & games" .-> Play
+    Set -. "Global" .-> WB
+```
 
 Worlds (land, water, and climate settings) are stored by name in browser local
 storage and listed in the builder's saves card (**Load** and **⋮ → Delete**,
@@ -208,6 +222,8 @@ world name and timestamp.
 visual preferences in the browser. While open, the paused game renders live and
 clear behind it so changes preview immediately:
 
+![Full-frame camera lens and aspect-ratio crop](diagrams/wb-fov-lens.svg)
+
 | Setting | Default | What it does |
 |---|---|---|
 | **Field of View** | `84° · 20 mm` | Sets camera lens on a 35 mm full-frame (36 × 24 mm, 3:2) sensor from 10–100 mm (122°–20° horizontal on ≥ 3:2 windows). Wider windows keep horizontal FOV (`84° × 54°` at 20 mm, `54.4° × 32.3°` at 35 mm on 16:9); narrower keep vertical (`37.8°` at 35 mm). 20 mm is wide, 35 mm natural-wide, 50 mm eye-like; saving the lens makes window resizes behave like a camera crop. Builder/menu keep a fixed 72° vertical view. In-game `Shift` + scroll adjusts lens ~14% per step (up = longer) and shows it at bottom center for 1.5 s (shifting the path key up). |
@@ -216,6 +232,8 @@ clear behind it so changes preview immediately:
 | **Ambient Occlusion** | On | [Contact shading](rendering.md#contact-shading) where surfaces meet. Off skips two compute passes and the pre-frame depth pass. |
 
 ## Launch and return
+
+![Launch handoff and whole-world spawn rotation](diagrams/wb-launch-and-rotation.svg)
 
 Pressing **Launch** keeps the existing planet, hides the builder UI, and runs
 four steps with status lines over the globe:

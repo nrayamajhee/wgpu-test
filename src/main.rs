@@ -1,4 +1,4 @@
-//! # Untethered
+//! # Moksha
 //!
 //! A WebGPU + Rapier 3D space-time simulator compiled to WebAssembly. See the
 //! book's *Architecture* chapter for an overview.

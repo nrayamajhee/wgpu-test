@@ -1,4 +1,4 @@
-# Untethered
+# Moksha
 
 A space-time simulator. Vibe coded successor to <https://github.com/nrayamajhee/moksha>
 

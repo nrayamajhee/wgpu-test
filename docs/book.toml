@@ -1,7 +1,7 @@
 [book]
-title = "Untethered"
+title = "Moksha"
 authors = ["nrayamajhee"]
-description = "How Untethered works: architecture, tectonic terrain generation, climate, geodesic quadtree planet LOD, the World Builder, rendering, atmosphere, clouds, grass, movement, flight, and performance."
+description = "How Moksha works: architecture, tectonic terrain generation, climate, geodesic quadtree planet LOD, the World Builder, rendering, atmosphere, clouds, grass, movement, flight, and performance."
 language = "en"
 src = "."
 

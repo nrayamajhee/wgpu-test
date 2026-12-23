@@ -16,17 +16,24 @@ trenches, and coastlines follow coherent geology.
 
 ```mermaid
 flowchart TD
-    D["Direction on the sphere"] --> W["Twist: warp the lookup point"]
-    D --> Cli["Climate: temperature and rain"]
-    W --> P["Plates: which plates are near, and how strongly"]
-    P --> T["Tilt: slope each plate by what its edges do"]
-    P --> B["Boundaries: mountains, rifts, and trenches from relative plate motion"]
-    T --> H["Height"]
-    B --> R["Ridged noise for mountains, terraced billow noise for rifts"] --> H
-    H --> C["Soft clamp, then × Strength (metres)"]
-    C --> Bio["Biome color and roughness"]
+    D["Direction on the sphere"] --> W["Plate twist (2-oct SuperSimplex warp)"]
+    D --> Cli["Climate (temperature & rain)"]
+    W --> P["Plates (Voronoi weights & crust type)"]
+    P --> T["Plate base + Tilt"]
+    P --> B["Boundaries (uplift, rift, shoulder, transform)"]
+    B --> RW["Ridge warp (2-oct SuperSimplex)"]
+    RW --> M["Mountains: 8-oct weighted ridged + 5-oct fBm roughness + Contrast"]
+    RW --> CYN["Rifts & trenches: 8-oct billow + Terraces"]
+    M --> H["Sum height + Transform scarp"]
+    CYN --> H
+    T --> H
+    H --> SC["Soft clamp, then × Strength (metres)"]
+    SC --> Bio["Biomes, cliffs, snowline & drainage"]
     Cli --> Bio
+    Bio --> GPU["GPU procedural bump (10 m → 8 cm) & albedo noise"]
 ```
+
+![Four-stage terrain layer composition](diagrams/terrain-composition-stack.svg)
 
 ## 1. Plates
 
@@ -54,6 +61,8 @@ edges meander naturally.
 
 **Edge Twist** controls warp distance. Bend width scales with average plate
 spacing so a given twist reads identically with 8 plates or 40.
+
+![Tectonic plates untwisted vs twisted](diagrams/terrain-plates-twist.svg)
 
 ## 3. Soft plate membership
 
@@ -107,6 +116,8 @@ The noise also emits a **ridge map** (+1 on crests, −1 on canyon floors, 0
 elsewhere) that packs snow on crests and sand in canyons (see
 [Surface](#8-surface-biomes-and-finish)). Pre-noise erosion saves ignore legacy
 erosion settings and upgrade old smooth-hill defaults to the current noise.
+
+![Tier-2 noise layers comparison](diagrams/terrain-noise-layers.svg)
 
 ### Mountain defaults
 
@@ -199,6 +210,8 @@ tails), verified by a band-comparison test:
 | **Edge Twist / Tilt** | 0.54 / 0.75 | Natural meandering margins and continental shelves. |
 | **Biomes** | Default ([Climate](climate.md)) | Latitude/altitude climate bands unchanged. |
 
+![Default planet vs Earth-like preset globes](diagrams/terrain-presets-globe.svg)
+
 Only the *shape* matches Earth, not scale: at 1:100 (63.71 km radius; 1 unit ≈
 1.1 km), true-scale Strength (~110 m) is too flat.
 
@@ -249,6 +262,8 @@ Shape overrides, border variation, and GPU detail layers complete the surface:
 | **Drainage** | Pale sand/gravel traces ridge-map creases to the snow line, widening across ~3–10 m tris so distant lines stay unbroken. |
 | **Albedo noise (GPU)** | Seamless 4D-torus noise lightening and darkening patches ([Rendering](rendering.md)). |
 | **Normal map (GPU)** | Procedural micro-relief below mesh scale ([Rendering](rendering.md)). |
+
+![Surface painting mountain and coastline close-ups](diagrams/terrain-biomes-closeup.svg)
 
 Pre-climate saves (formerly a single Green plus elevation rock/snow) load with
 the default climate; custom Green tints all vegetation while custom rock,
@@ -395,7 +410,7 @@ to the ocean, workers build a coarse connectivity map (~0.1 s per terrain-shape
 change):
 
 ```mermaid
-flowchart LR
+flowchart TD
     G["Sample ~1.6 km globe grid (below sea level)"] --> J["Flood-fill neighboring wet cells"]
     J --> C{"Body covers ≥ 1% of globe?"}
     C -- "Yes" --> Sea["Sea (full swell + shore mask)"]

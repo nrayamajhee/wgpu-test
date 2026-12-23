@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 448" width="960" height="448" role="img" aria-label="Launch Handoff and Whole-World Spawn Rotation">
+  <defs>
+    <style>
+      .title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 18px; font-weight: 700; fill: #e6edf3; }
+      .subtitle { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12.5px; fill: #8b949e; }
+      .heading { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 700; fill: #e6edf3; }
+      .label { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; fill: #e6edf3; }
+      .label-sm { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; fill: #8b949e; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11.5px; fill: #e6edf3; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 10.5px; fill: #8b949e; }
+      .badge { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; }
+    </style>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+    </marker>
+    <marker id="arrow-yellow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#facc15" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80" />
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f97316" />
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="960" height="448" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+<text x="28" y="36" class="title">Launch Handoff — Ground vs. Orbit Spawn &amp; Whole-World Rotation</text>
+<text x="28" y="56" class="subtitle">Confirming any spawn spot rotates the entire universe around the planet’s center so play begins at the north pole with zero visual jump</text>
+  <rect x="28" y="76" width="444" height="352" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="44" y="100" class="heading" fill="#38bdf8">1. Spawn Select → Ground vs. Orbit Start</text>
+  <text x="44" y="117" class="label-sm">Approach flies 1.5 s to 180 m above shuttle; zoom 25 m – 19 km</text>
+  <clipPath id="sp-clip"><rect x="36" y="128" width="428" height="292" rx="4"/></clipPath>
+  <g clip-path="url(#sp-clip)">
+    <circle cx="250" cy="640" r="380" fill="rgba(56,189,248,0.10)" stroke="#38bdf8" stroke-width="1.4" stroke-dasharray="5 3"/>
+    <circle cx="250" cy="640" r="286" fill="#1f2937" stroke="#4ade80" stroke-width="2.2"/>
+    <text x="454" y="294" text-anchor="end" class="mono-sm" fill="#38bdf8">4 km air top</text>
+    <text x="250" y="396" text-anchor="middle" class="mono-sm" fill="#4ade80">Planet surface</text>
+    <path d="M 80,224 Q 250,188 420,224" fill="none" stroke="#c084fc" stroke-width="2.4" stroke-dasharray="7 4" marker-end="url(#arrow-purple)"/>
+    <circle cx="250" cy="206" r="6" fill="#c084fc" stroke="#fff" stroke-width="1.4"/>
+    <text x="250" y="160" text-anchor="middle" class="badge" fill="#c084fc">Spawn in Orbit (Shift + Enter)</text>
+    <text x="250" y="176" text-anchor="middle" class="mono-sm" fill="#e6edf3">4.25 km ASL (+250 m above air / peaks)</text>
+    <text x="250" y="191" text-anchor="middle" class="label-sm">~4,400 km/h · ~5.8 min lap · gear up · aboard</text>
+    <circle cx="152" cy="322" r="5" fill="#facc15" stroke="#0d1117" stroke-width="1.3"/>
+    <line x1="152" y1="328" x2="152" y2="358" stroke="#facc15" stroke-width="1.5" stroke-dasharray="3 2" marker-end="url(#arrow-yellow)"/>
+    <text x="140" y="314" text-anchor="end" class="mono-sm" fill="#facc15">Hover (Spawn Select)</text>
+    <circle cx="250" cy="354" r="6" fill="#4ade80" stroke="#fff" stroke-width="1.4"/>
+    <text x="348" y="332" text-anchor="middle" class="badge" fill="#4ade80">Spawn on Ground (Enter)</text>
+    <text x="348" y="348" text-anchor="middle" class="label-sm">Shuttle set down + player beside it</text>
+  </g>
+  <rect x="488" y="76" width="444" height="352" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="504" y="100" class="heading" fill="#4ade80">2. Whole-World Spawn Rotation (Zero Visual Jump)</text>
+  <text x="504" y="117" class="label-sm">Planet, sun, moon, stars, shuttle &amp; camera turn as one rigid frame</text>
+  <circle cx="594" cy="248" r="66" fill="rgba(56,189,248,0.14)" stroke="#38bdf8" stroke-width="1.8"/>
+  <circle cx="656.0" cy="270.6" r="5.5" fill="#f97316" stroke="#fff" stroke-width="1.3"/>
+  <line x1="594" y1="248" x2="656.0" y2="270.6" stroke="#f97316" stroke-width="1.5" stroke-dasharray="3 2"/>
+  <circle cx="638" cy="180" r="8" fill="#facc15"/>
+  <text x="650" y="184" class="mono-sm" fill="#facc15">Sun</text>
+  <text x="594" y="336" text-anchor="middle" class="badge" fill="#f97316">Before confirm</text>
+  <text x="594" y="351" text-anchor="middle" class="label-sm">Spot anywhere on globe</text>
+  <line x1="680" y1="248" x2="736" y2="248" stroke="#4ade80" stroke-width="2.4" marker-end="url(#arrow-green)"/>
+  <text x="708" y="238" text-anchor="middle" class="mono-sm" fill="#4ade80">rotate all</text>
+  <circle cx="824" cy="248" r="66" fill="rgba(56,189,248,0.14)" stroke="#4ade80" stroke-width="1.8"/>
+  <circle cx="824" cy="182" r="5.5" fill="#4ade80" stroke="#fff" stroke-width="1.3"/>
+  <line x1="824" y1="248" x2="824" y2="182" stroke="#4ade80" stroke-width="1.5" stroke-dasharray="3 2"/>
+  <circle cx="762" cy="196" r="8" fill="#facc15"/>
+  <text x="762" y="182" text-anchor="middle" class="mono-sm" fill="#facc15">Sun (turned)</text>
+  <text x="824" y="170" text-anchor="middle" class="badge" fill="#4ade80">At (0, 0, 0)</text>
+  <text x="824" y="336" text-anchor="middle" class="badge" fill="#4ade80">After confirm</text>
+  <text x="824" y="351" text-anchor="middle" class="label-sm">Same view &amp; time of day</text>
+  <rect x="504" y="370" width="412" height="44" rx="6" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <text x="710" y="389" text-anchor="middle" class="label-sm" fill="#e6edf3">All patches hang under one rotated scene node; static colliders</text>
+  <text x="710" y="405" text-anchor="middle" class="label-sm" fill="#e6edf3">align automatically as new patches stream after rotation.</text>
+</svg>

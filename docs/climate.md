@@ -25,7 +25,11 @@ directly onto the globe.
 
 ![Global climate bands and sea-level curves](diagrams/climate-bands.svg)
 
+![Global climate maps: Temperature, Rain, and Usual Clouds](diagrams/climate-maps-globe.svg)
+
 ## Temperature
+
+![Temperature curves by axial tilt, sun strength, and altitude](diagrams/climate-temperature.svg)
 
 Five terms combine to produce local air temperature:
 
@@ -38,6 +42,8 @@ Five terms combine to produce local air temperature:
 | **Altitude** | **45 °C** cooler at maximum peak | Replaces Earth's 6.5 °C/km lapse (which would be <1 °C over ~100 m relief) regardless of Strength. Less than Everest's 57 °C because more of the planet's land sits high. |
 
 ## Rain and snow
+
+![Annual rainfall curve and cold-air moisture cap](diagrams/climate-rain-snow.svg)
 
 Precipitation follows a latitude curve adjusted by regional noise and cold-air
 capacity:
@@ -52,11 +58,15 @@ capacity:
 
 ## Sea ice
 
+![Sea ice freezing threshold and high-latitude curve](diagrams/climate-sea-ice.svg)
+
 The ocean freezes where yearly mean sea-level air temperature falls below
 **−8 °C**. That threshold sits well below 0 °C because summer melts marginal
 ice. By default, sea ice covers 9 % of the ocean around both poles.
 
 ## Usual clouds
+
+![Usual clouds humidity, polar highs, towers, and water content](diagrams/climate-usual-clouds.svg)
 
 Moving [clouds](clouds.md) vary around a static climate baseline so weather
 never alters climate. Workers evaluate four quantities across the globe:

@@ -78,7 +78,7 @@ as terrain patches, seeded deterministically by tile key:
 ## Drawing
 
 ```mermaid
-flowchart LR
+flowchart TD
   Q["Quadtree tile selection"] --> W["Worker scatter & shuffle (16 B/clump)"]
   W --> P["42 MB GPU pool (2,048 slots)"]
   P --> C["Compute cull, thin & clamp"]

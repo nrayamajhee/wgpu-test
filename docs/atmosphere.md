@@ -28,7 +28,7 @@ Ray-marching scattering per pixel would be too slow. Instead, compute passes
 cache small lookup tables that only refresh when their inputs change:
 
 ```mermaid
-flowchart LR
+flowchart TD
   Air["Air settings (Height, Air, Haze, Sunset)"] --> Static["Static LUTs: Transmittance, Multiscatter, Irradiance"]
   SunView["Sun, View & Ground Color"] --> Dynamic["Per-frame LUTs: Sky-view, Aerial, Environment cube"]
   Static --> Dynamic

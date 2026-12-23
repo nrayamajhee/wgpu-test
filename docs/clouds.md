@@ -44,12 +44,12 @@ Cloud passes split around the main render pass so terrain and water can read
 cloud shadows while clouds composite cleanly over the finished depth buffer:
 
 ```mermaid
-flowchart LR
-  U["Usual clouds cube"] --> WS["Pre-pass: Weather & Shade"]
+flowchart TD
+  U["Usual clouds cube (64² worker)"] --> WS["Pre-pass: Weather (256²) & Shade (512²)"]
   WS --> M["Main render pass (reads cloud shade)"]
-  M --> MR["Post-pass: March"]
-  MR --> TR["Temporal resolve"]
-  TR --> C["Composite"]
+  M --> MR["Post-pass: Quarter-res Ray-March"]
+  MR --> TR["Full-res Temporal Resolve"]
+  TR --> C["Composite onto frame"]
 ```
 
 ![Cloud deck profile, ray-marching, and ground shadows](diagrams/cloud-layers-profile.svg)

@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 296" width="960" height="296" role="img" aria-label="Double-Sided Water Depth Pre-Pass Above and Underwater">
+  <defs>
+    <style>
+      .title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 16.5px; font-weight: 700; fill: #e6edf3; }
+      .subtitle { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; fill: #8b949e; }
+      .heading { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 700; fill: #e6edf3; }
+      .label { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; fill: #e6edf3; }
+      .label-sm { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; fill: #8b949e; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11px; fill: #e6edf3; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 10.5px; fill: #8b949e; }
+      .badge { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; }
+    </style>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+    </marker>
+    <marker id="arrow-yellow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#facc15" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80" />
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f97316" />
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="960" height="296" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+<text x="26" y="34" class="title">Double-Sided Water &amp; Depth Pre-Pass (Above vs. Underwater)</text>
+<text x="26" y="52" class="subtitle">Depth pre-passes ensure only the nearest water surface shades, hiding seam skirts and far wave backs</text>
+  <rect x="24" y="68" width="448" height="208" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="40" y="90" class="heading" fill="#38bdf8">1. Viewed from Above Water</text>
+  <text x="40" y="106" class="label-sm">Back faces skipped → no double sun glint off far ocean</text>
+  <polyline points="44,244 190,232 340,240 452,226" fill="none" stroke="#4ade80" stroke-width="2.2"/>
+  <text x="448" y="256" text-anchor="end" class="mono-sm" fill="#4ade80">1. Opaque seabed drawn first</text>
+  <path d="M 44,174 Q 140,158 240,174 Q 340,190 452,172" fill="none" stroke="#38bdf8" stroke-width="2.8"/>
+  <line x1="240" y1="174" x2="240" y2="218" stroke="#f87171" stroke-width="2" stroke-dasharray="4 3"/>
+  <text x="248" y="206" class="mono-sm" fill="#f87171">Downward skirt (blocked by</text>
+  <text x="248" y="219" class="mono-sm" fill="#f87171">front depth pre-pass)</text>
+  <circle cx="96" cy="128" r="5" fill="#facc15" stroke="#0d1117" stroke-width="1.3"/>
+  <line x1="102" y1="132" x2="188" y2="166" stroke="#facc15" stroke-width="1.8" marker-end="url(#arrow-yellow)"/>
+  <text x="112" y="128" class="badge" fill="#facc15">Eye above</text>
+  <text x="44" y="160" class="mono-sm" fill="#38bdf8">Front depth → front shade</text>
+  <rect x="488" y="68" width="448" height="208" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="504" y="90" class="heading" fill="#2dd4bf">2. Viewed from Underwater</text>
+  <text x="504" y="106" class="label-sm">Back faces run their own depth pre-pass; upward skirts seal seams</text>
+  <polyline points="508,244 654,232 804,240 916,226" fill="none" stroke="#4ade80" stroke-width="2.2"/>
+  <path d="M 508,174 Q 604,158 704,174 Q 804,190 916,172" fill="none" stroke="#2dd4bf" stroke-width="2.8"/>
+  <line x1="704" y1="174" x2="704" y2="132" stroke="#c084fc" stroke-width="2" stroke-dasharray="4 3"/>
+  <text x="712" y="144" class="mono-sm" fill="#c084fc">Upward skirt seals cracks</text>
+  <text x="712" y="157" class="mono-sm" fill="#c084fc">seen from below</text>
+  <circle cx="576" cy="220" r="5" fill="#facc15" stroke="#0d1117" stroke-width="1.3"/>
+  <line x1="582" y1="216" x2="652" y2="176" stroke="#facc15" stroke-width="1.8" marker-end="url(#arrow-yellow)"/>
+  <text x="590" y="226" class="badge" fill="#facc15">Eye underwater</text>
+  <text x="912" y="256" text-anchor="end" class="mono-sm" fill="#2dd4bf">Back depth → back shade (nearest wave only)</text>
+</svg>

@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 494" width="960" height="494" role="img" aria-label="Climate Rain, Snow, and Cold-Air Moisture Cap">
+  <defs>
+    <style>
+      .title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 18px; font-weight: 700; fill: #e6edf3; }
+      .subtitle { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12.5px; fill: #8b949e; }
+      .heading { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 700; fill: #e6edf3; }
+      .label { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; fill: #e6edf3; }
+      .label-sm { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; fill: #8b949e; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11.5px; fill: #e6edf3; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 10.5px; fill: #8b949e; }
+      .badge { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; }
+    </style>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f97316" />
+    </marker>
+    <marker id="arrow-yellow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#facc15" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="960" height="494" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+<text x="28" y="36" class="title">Rain &amp; Snow — Latitude Bands, Noise &amp; Cold-Air Moisture Cap</text>
+<text x="28" y="56" class="subtitle">Tropical rain drops into 25° desert belts, rebounds in temperate latitudes, and is capped by cold air below 10 °C</text>
+  <rect x="28" y="76" width="548" height="398" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="44" y="100" class="heading">1. Annual Precipitation by Latitude (0° → 90°)</text>
+  <text x="44" y="117" class="label-sm">Shaded envelope shows ±600 mm/yr regional noise before cold-air capping</text>
+  <line x1="94.0" y1="144.0" x2="94.0" y2="392.0" stroke="#21262d" stroke-width="1"/>
+  <text x="94.0" y="408.0" text-anchor="middle" class="mono-sm">0°</text>
+  <line x1="169.7" y1="144.0" x2="169.7" y2="392.0" stroke="#21262d" stroke-width="1"/>
+  <text x="169.7" y="408.0" text-anchor="middle" class="mono-sm">15°</text>
+  <line x1="245.3" y1="144.0" x2="245.3" y2="392.0" stroke="#21262d" stroke-width="1"/>
+  <text x="245.3" y="408.0" text-anchor="middle" class="mono-sm">30°</text>
+  <line x1="321.0" y1="144.0" x2="321.0" y2="392.0" stroke="#21262d" stroke-width="1"/>
+  <text x="321.0" y="408.0" text-anchor="middle" class="mono-sm">45°</text>
+  <line x1="396.7" y1="144.0" x2="396.7" y2="392.0" stroke="#21262d" stroke-width="1"/>
+  <text x="396.7" y="408.0" text-anchor="middle" class="mono-sm">60°</text>
+  <line x1="472.3" y1="144.0" x2="472.3" y2="392.0" stroke="#21262d" stroke-width="1"/>
+  <text x="472.3" y="408.0" text-anchor="middle" class="mono-sm">75°</text>
+  <line x1="548.0" y1="144.0" x2="548.0" y2="392.0" stroke="#21262d" stroke-width="1"/>
+  <text x="548.0" y="408.0" text-anchor="middle" class="mono-sm">90°</text>
+  <line x1="94.0" y1="392.0" x2="548.0" y2="392.0" stroke="#21262d" stroke-width="1"/>
+  <text x="86.0" y="396.0" text-anchor="end" class="mono-sm">0</text>
+  <line x1="94.0" y1="352.0" x2="548.0" y2="352.0" stroke="#21262d" stroke-width="1"/>
+  <text x="86.0" y="356.0" text-anchor="end" class="mono-sm">500</text>
+  <line x1="94.0" y1="312.0" x2="548.0" y2="312.0" stroke="#21262d" stroke-width="1"/>
+  <text x="86.0" y="316.0" text-anchor="end" class="mono-sm">1000</text>
+  <line x1="94.0" y1="272.0" x2="548.0" y2="272.0" stroke="#21262d" stroke-width="1"/>
+  <text x="86.0" y="276.0" text-anchor="end" class="mono-sm">1500</text>
+  <line x1="94.0" y1="232.0" x2="548.0" y2="232.0" stroke="#21262d" stroke-width="1"/>
+  <text x="86.0" y="236.0" text-anchor="end" class="mono-sm">2000</text>
+  <line x1="94.0" y1="192.0" x2="548.0" y2="192.0" stroke="#21262d" stroke-width="1"/>
+  <text x="86.0" y="196.0" text-anchor="end" class="mono-sm">2500</text>
+  <line x1="94.0" y1="152.0" x2="548.0" y2="152.0" stroke="#21262d" stroke-width="1"/>
+  <text x="86.0" y="156.0" text-anchor="end" class="mono-sm">3000</text>
+  <polygon points="94.0,144.0 99.0,144.9 104.1,147.5 109.1,151.7 114.2,157.3 119.2,164.1 124.3,172.1 129.3,181.0 134.4,190.8 139.4,201.2 144.4,212.1 149.5,223.5 154.5,235.0 159.6,246.6 164.6,258.1 169.7,269.5 174.7,280.4 179.8,290.8 184.8,300.6 189.8,309.5 194.9,317.5 199.9,324.3 205.0,329.9 210.0,334.1 215.1,336.7 220.1,337.6 225.2,337.1 230.2,335.5 235.2,333.1 240.3,329.9 245.3,326.1 250.4,321.7 255.4,316.9 260.5,311.7 265.5,306.3 270.6,300.8 275.6,295.3 280.6,289.9 285.7,284.7 290.7,279.9 295.8,275.5 300.8,271.7 305.9,268.5 310.9,266.1 316.0,264.5 321.0,264.0 326.0,264.6 331.1,266.0 336.1,268.1 341.2,271.0 346.2,274.6 351.3,278.7 356.3,283.4 361.4,288.6 366.4,294.1 371.4,299.9 376.5,306.0 381.5,312.1 386.6,318.2 391.6,324.3 396.7,330.2 401.7,335.9 406.8,341.2 411.8,346.2 416.8,350.6 421.9,354.6 426.9,358.1 432.0,360.9 437.0,363.2 442.1,364.9 447.1,365.9 452.2,366.4 457.2,366.4 462.2,366.4 467.3,366.4 472.3,366.4 477.4,366.4 482.4,366.4 487.5,366.4 492.5,366.4 497.6,366.4 502.6,366.4 507.6,366.4 512.7,366.4 517.7,366.4 522.8,366.4 527.8,366.4 532.9,366.4 537.9,366.4 543.0,366.4 548.0,366.4 548.0,385.6 543.0,385.6 537.9,385.6 532.9,385.6 527.8,385.6 522.8,385.6 517.7,385.6 512.7,385.6 507.6,385.6 502.6,385.6 497.6,385.6 492.5,385.6 487.5,385.6 482.4,385.6 477.4,385.6 472.3,385.6 467.3,385.6 462.2,385.6 457.2,385.6 452.2,385.6 447.1,385.5 442.1,385.2 437.0,384.8 432.0,384.2 426.9,383.5 421.9,382.7 416.8,381.7 411.8,380.5 406.8,379.3 401.7,378.0 396.7,376.6 391.6,375.1 386.6,373.6 381.5,372.0 376.5,370.5 371.4,369.0 366.4,367.5 361.4,366.1 356.3,364.9 351.3,363.7 346.2,362.6 341.2,361.8 336.1,361.0 331.1,360.5 326.0,360.1 321.0,360.0 316.0,360.5 310.9,362.1 305.9,364.5 300.8,367.7 295.8,371.5 290.7,375.9 285.7,380.7 280.6,385.9 275.6,391.3 270.6,392.0 265.5,392.0 260.5,392.0 255.4,392.0 250.4,392.0 245.3,392.0 240.3,392.0 235.2,392.0 230.2,392.0 225.2,392.0 220.1,392.0 215.1,392.0 210.0,392.0 205.0,392.0 199.9,392.0 194.9,392.0 189.8,392.0 184.8,392.0 179.8,386.8 174.7,376.4 169.7,365.5 164.6,354.1 159.6,342.6 154.5,331.0 149.5,319.5 144.4,308.1 139.4,297.2 134.4,286.8 129.3,277.0 124.3,268.1 119.2,260.1 114.2,253.3 109.1,247.7 104.1,243.5 99.0,240.9 94.0,240.0" fill="rgba(56,189,248,0.16)"/>
+  <polyline points="94.0,192.0 99.0,192.9 104.1,195.5 109.1,199.7 114.2,205.3 119.2,212.1 124.3,220.1 129.3,229.0 134.4,238.8 139.4,249.2 144.4,260.1 149.5,271.5 154.5,283.0 159.6,294.6 164.6,306.1 169.7,317.5 174.7,328.4 179.8,338.8 184.8,348.6 189.8,357.5 194.9,365.5 199.9,372.3 205.0,377.9 210.0,382.1 215.1,384.7 220.1,385.6 225.2,385.1 230.2,383.5 235.2,381.1 240.3,377.9 245.3,374.1 250.4,369.7 255.4,364.9 260.5,359.7 265.5,354.3 270.6,348.8 275.6,343.3 280.6,337.9 285.7,332.7 290.7,327.9 295.8,323.5 300.8,319.7 305.9,316.5 310.9,314.1 316.0,312.5 321.0,312.0 326.0,312.0 331.1,312.0 336.1,312.0 341.2,312.0 346.2,312.0 351.3,312.0 356.3,312.0 361.4,312.0 366.4,312.0 371.4,312.0 376.5,312.0 381.5,312.0 386.6,312.0 391.6,312.0 396.7,312.0 401.7,312.0 406.8,312.0 411.8,312.0 416.8,312.0 421.9,312.0 426.9,312.0 432.0,312.0 437.0,312.0 442.1,312.0 447.1,312.0 452.2,312.0 457.2,312.0 462.2,312.0 467.3,312.0 472.3,312.0 477.4,312.0 482.4,312.0 487.5,312.0 492.5,312.0 497.6,312.0 502.6,312.0 507.6,312.0 512.7,312.0 517.7,312.0 522.8,312.0 527.8,312.0 532.9,312.0 537.9,312.0 543.0,312.0 548.0,312.0" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-dasharray="5 3"/>
+  <polyline points="94.0,192.0 99.0,192.9 104.1,195.5 109.1,199.7 114.2,205.3 119.2,212.1 124.3,220.1 129.3,229.0 134.4,238.8 139.4,249.2 144.4,260.1 149.5,271.5 154.5,283.0 159.6,294.6 164.6,306.1 169.7,317.5 174.7,328.4 179.8,338.8 184.8,348.6 189.8,357.5 194.9,365.5 199.9,372.3 205.0,377.9 210.0,382.1 215.1,384.7 220.1,385.6 225.2,385.1 230.2,383.5 235.2,381.1 240.3,377.9 245.3,374.1 250.4,369.7 255.4,364.9 260.5,359.7 265.5,354.3 270.6,348.8 275.6,343.3 280.6,337.9 285.7,332.7 290.7,327.9 295.8,323.5 300.8,319.7 305.9,316.5 310.9,314.1 316.0,312.5 321.0,312.0 326.0,312.4 331.1,313.2 336.1,314.6 341.2,316.4 346.2,318.6 351.3,321.2 356.3,324.1 361.4,327.4 366.4,330.8 371.4,334.5 376.5,338.2 381.5,342.1 386.6,345.9 391.6,349.7 396.7,353.4 401.7,356.9 406.8,360.3 411.8,363.3 416.8,366.2 421.9,368.6 426.9,370.8 432.0,372.6 437.0,374.0 442.1,375.0 447.1,375.7 452.2,376.0 457.2,376.0 462.2,376.0 467.3,376.0 472.3,376.0 477.4,376.0 482.4,376.0 487.5,376.0 492.5,376.0 497.6,376.0 502.6,376.0 507.6,376.0 512.7,376.0 517.7,376.0 522.8,376.0 527.8,376.0 532.9,376.0 537.9,376.0 543.0,376.0 548.0,376.0" fill="none" stroke="#38bdf8" stroke-width="2.6"/>
+  <circle cx="94.0" cy="192.0" r="4.5" fill="#4ade80" stroke="#0d1117" stroke-width="1.3"/>
+  <text x="102.0" y="182.0" text-anchor="start" class="badge" fill="#4ade80">Equator: 2,500 mm</text>
+  <circle cx="220.1" cy="385.6" r="4.5" fill="#facc15" stroke="#0d1117" stroke-width="1.3"/>
+  <text x="220.1" y="371.6" text-anchor="middle" class="badge" fill="#facc15">25° Desert: 80 mm</text>
+  <circle cx="321.0" cy="312.0" r="4.5" fill="#38bdf8" stroke="#0d1117" stroke-width="1.3"/>
+  <text x="321.0" y="300.0" text-anchor="middle" class="badge" fill="#38bdf8">45° Recovery: 1,000 mm</text>
+  <line x1="94.0" y1="144.0" x2="94.0" y2="392.0" stroke="#8b949e" stroke-width="1.3"/>
+  <line x1="94.0" y1="392.0" x2="548.0" y2="392.0" stroke="#8b949e" stroke-width="1.3"/>
+  <text x="321.0" y="426.0" text-anchor="middle" class="label-sm">Latitude (mm / year)</text>
+  <line x1="48" y1="446" x2="72" y2="446" stroke="#38bdf8" stroke-width="2.6"/>
+  <text x="78" y="450" class="label-sm" fill="#e6edf3">Final precipitation (±600 mm band)</text>
+  <line x1="296" y1="446" x2="320" y2="446" stroke="#94a3b8" stroke-width="1.8" stroke-dasharray="5 3"/>
+  <text x="326" y="450" class="label-sm" fill="#e6edf3">Raw latitude curve (before cold cap)</text>
+  <rect x="592" y="76" width="340" height="398" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="608" y="100" class="heading">2. Cold-Air Moisture Cap</text>
+  <text x="608" y="117" class="label-sm">Cold air holds little vapor: 100% ≥ 10 °C → 20% ≤ −15 °C</text>
+  <line x1="674.0" y1="152.0" x2="674.0" y2="384.0" stroke="#21262d" stroke-width="1"/>
+  <text x="674.0" y="400.0" text-anchor="middle" class="mono-sm">-20°</text>
+  <line x1="700.0" y1="152.0" x2="700.0" y2="384.0" stroke="#21262d" stroke-width="1"/>
+  <text x="700.0" y="400.0" text-anchor="middle" class="mono-sm">-15°</text>
+  <line x1="726.0" y1="152.0" x2="726.0" y2="384.0" stroke="#21262d" stroke-width="1"/>
+  <text x="726.0" y="400.0" text-anchor="middle" class="mono-sm">-10°</text>
+  <line x1="778.0" y1="152.0" x2="778.0" y2="384.0" stroke="#21262d" stroke-width="1"/>
+  <text x="778.0" y="400.0" text-anchor="middle" class="mono-sm">0°</text>
+  <line x1="830.0" y1="152.0" x2="830.0" y2="384.0" stroke="#21262d" stroke-width="1"/>
+  <text x="830.0" y="400.0" text-anchor="middle" class="mono-sm">10°</text>
+  <line x1="882.0" y1="152.0" x2="882.0" y2="384.0" stroke="#21262d" stroke-width="1"/>
+  <text x="882.0" y="400.0" text-anchor="middle" class="mono-sm">20°</text>
+  <line x1="648.0" y1="384.0" x2="908.0" y2="384.0" stroke="#21262d" stroke-width="1"/>
+  <text x="642.0" y="388.0" text-anchor="end" class="mono-sm">0%</text>
+  <line x1="648.0" y1="337.6" x2="908.0" y2="337.6" stroke="#21262d" stroke-width="1"/>
+  <text x="642.0" y="341.6" text-anchor="end" class="mono-sm">20%</text>
+  <line x1="648.0" y1="268.0" x2="908.0" y2="268.0" stroke="#21262d" stroke-width="1"/>
+  <text x="642.0" y="272.0" text-anchor="end" class="mono-sm">50%</text>
+  <line x1="648.0" y1="198.4" x2="908.0" y2="198.4" stroke="#21262d" stroke-width="1"/>
+  <text x="642.0" y="202.4" text-anchor="end" class="mono-sm">80%</text>
+  <line x1="648.0" y1="152.0" x2="908.0" y2="152.0" stroke="#21262d" stroke-width="1"/>
+  <text x="642.0" y="156.0" text-anchor="end" class="mono-sm">100%</text>
+  <rect x="700.0" y="152.0" width="130.0" height="232.0" fill="rgba(56,189,248,0.10)"/>
+  <polyline points="648.0,337.6 653.2,337.6 658.4,337.6 663.6,337.6 668.8,337.6 674.0,337.6 679.2,337.6 684.4,337.6 689.6,337.6 694.8,337.6 700.0,337.6 705.2,336.7 710.4,334.2 715.6,330.2 720.8,324.9 726.0,318.3 731.2,310.7 736.4,302.1 741.6,292.7 746.8,282.8 752.0,272.3 757.2,261.4 762.4,250.4 767.6,239.2 772.8,228.2 778.0,217.3 783.2,206.8 788.4,196.9 793.6,187.5 798.8,178.9 804.0,171.3 809.2,164.7 814.4,159.4 819.6,155.4 824.8,152.9 830.0,152.0 835.2,152.0 840.4,152.0 845.6,152.0 850.8,152.0 856.0,152.0 861.2,152.0 866.4,152.0 871.6,152.0 876.8,152.0 882.0,152.0 887.2,152.0 892.4,152.0 897.6,152.0 902.8,152.0 908.0,152.0" fill="none" stroke="#2dd4bf" stroke-width="2.6"/>
+  <circle cx="700.0" cy="337.6" r="4.5" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.3"/>
+  <circle cx="830.0" cy="152.0" r="4.5" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.3"/>
+  <text x="706.0" y="329.6" class="badge" fill="#2dd4bf">−15 °C: 20% floor</text>
+  <text x="824.0" y="170.0" text-anchor="end" class="badge" fill="#2dd4bf">+10 °C: 100%</text>
+  <line x1="648.0" y1="152.0" x2="648.0" y2="384.0" stroke="#8b949e" stroke-width="1.3"/>
+  <line x1="648.0" y1="384.0" x2="908.0" y2="384.0" stroke="#8b949e" stroke-width="1.3"/>
+  <text x="778.0" y="418.0" text-anchor="middle" class="label-sm">Sea-level air temperature (°C)</text>
+  <text x="608" y="450" class="label-sm">Polar caps drop from 1,000 mm to ~200 mm/yr snowfall.</text>
+</svg>

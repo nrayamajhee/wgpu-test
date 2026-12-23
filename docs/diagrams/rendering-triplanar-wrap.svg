@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 276" width="880" height="276" role="img" aria-label="Triplanar Projection and Origin-Wrapped Sampling">
+  <defs>
+    <style>
+      .title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 16.5px; font-weight: 700; fill: #e6edf3; }
+      .subtitle { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; fill: #8b949e; }
+      .heading { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 700; fill: #e6edf3; }
+      .label { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; fill: #e6edf3; }
+      .label-sm { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; fill: #8b949e; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11px; fill: #e6edf3; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 10.5px; fill: #8b949e; }
+      .badge { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; }
+    </style>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+    </marker>
+    <marker id="arrow-yellow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#facc15" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80" />
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f97316" />
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="880" height="276" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+<text x="26" y="34" class="title">Planet Surfaces — Triplanar Projection &amp; Origin-Wrapped Sampling</text>
+<text x="26" y="52" class="subtitle">No spherical UVs or pole pinching; modulo repeat wrapping keeps shader coordinates small (~0.1 mm precision)</text>
+  <rect x="24" y="68" width="408" height="188" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="40" y="90" class="heading" fill="#38bdf8">1. Triplanar Blend (No UVs / No Pole Seams)</text>
+  <circle cx="170" cy="178" r="56" fill="rgba(56,189,248,0.16)" stroke="#38bdf8" stroke-width="2"/>
+  <line x1="170" y1="100" x2="170" y2="118" stroke="#4ade80" stroke-width="2.2" marker-end="url(#arrow-green)"/>
+  <text x="180" y="112" class="badge" fill="#4ade80">Y (top/bottom)</text>
+  <line x1="76" y1="178" x2="110" y2="178" stroke="#f97316" stroke-width="2.2" marker-end="url(#arrow-orange)"/>
+  <text x="72" y="170" text-anchor="end" class="badge" fill="#f97316">X</text>
+  <line x1="264" y1="204" x2="228" y2="190" stroke="#facc15" stroke-width="2.2" marker-end="url(#arrow-yellow)"/>
+  <text x="268" y="210" class="badge" fill="#facc15">Z</text>
+  <text x="278" y="148" class="label-sm" fill="#e6edf3">Blends X, Y, Z tiles by</text>
+  <text x="278" y="163" class="label-sm" fill="#e6edf3">surface normal weight.</text>
+  <text x="278" y="185" class="mono-sm" fill="#4ade80">637 m tiles → mean mip</text>
+  <text x="278" y="200" class="mono-sm" fill="#4ade80">between 64 px &amp; 16 px</text>
+  <rect x="448" y="68" width="408" height="188" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="464" y="90" class="heading" fill="#4ade80">2. Origin-Wrapped Tile Coordinates</text>
+  <rect x="466" y="106" width="372" height="50" rx="6" fill="#0d1117" stroke="#f87171" stroke-width="1.2"/>
+  <text x="480" y="126" class="badge" fill="#f87171">Raw planet coord: ~63,710 m</text>
+  <text x="480" y="144" class="label-sm">In f32, ~4 mm steps ruin cm-scale procedural bump</text>
+  <line x1="652" y1="158" x2="652" y2="178" stroke="#4ade80" stroke-width="2" marker-end="url(#arrow-green)"/>
+  <text x="664" y="172" class="mono-sm" fill="#4ade80">mod ~2 km tile repeat</text>
+  <rect x="466" y="182" width="372" height="56" rx="6" fill="#0d1117" stroke="#4ade80" stroke-width="1.3"/>
+  <text x="480" y="202" class="badge" fill="#4ade80">Wrapped coord: local_pos + (origin mod repeat)</text>
+  <text x="480" y="220" class="mono-sm" fill="#e6edf3">Stays ≤ 2 km → ~0.1 mm f32 precision; fades &lt; 2 px / 2 cm</text>
+</svg>

@@ -145,7 +145,7 @@ Key streaming details that keep frames seamless:
   descends.
 
 ```mermaid
-flowchart LR
+flowchart TD
     Walk["Quadtree walk (nearest first)"] --> Q["Worker queue (priority + 8/worker cap)"]
     Q --> W["Web Worker builds packed GPU buffers"]
     W --> B["Main-thread upload (2 ms/layer budget)"]

@@ -50,25 +50,7 @@ In vacuum, sideways speed prevents landing: a circular orbit at radius *r*
 needs √(g·R²/r) (~1.2 km/s above 4 km air, ~5.8 min per orbit). See
 [Flight](flight.md) for engines, fuel, wings, attitude hold, and telemetry.
 
-```mermaid
-stateDiagram-v2
-    state "On Foot (Ground / Air / EVA)" as Foot {
-        [*] --> GroundWalk: Spawn on Ground (Enter)
-        GroundWalk --> AirWalk: Jump (Space) or fall
-        AirWalk --> GroundWalk: Land on terrain
-        AirWalk --> EVA: Above atmosphere
-        EVA --> AirWalk: Re-enter air
-    }
-    state "Boarded Shuttle (Ground / Air / Orbit)" as Shuttle {
-        [*] --> OrbitFlight: Spawn in Orbit (Shift+Enter)
-        GroundRoll --> AirFlight: Liftoff
-        AirFlight --> GroundRoll: Touchdown
-        AirFlight --> OrbitFlight: Reach orbital speed in vacuum
-        OrbitFlight --> AirFlight: Re-entry burn
-    }
-    Foot --> Shuttle: Press F within 25 m
-    Shuttle --> Foot: Press F (14 m right, 2 m up; inherits velocity)
-```
+![Circular orbit, suborbital arc, and escape velocity around the planet](diagrams/movement-orbit.svg)
 
 ## Controls on foot
 

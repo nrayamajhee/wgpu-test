@@ -4,7 +4,7 @@ The app is organized into cooperating layers, with data flowing mostly in one
 direction:
 
 ```mermaid
-flowchart LR
+flowchart TD
     DOM["Browser events"] --> UI["UI state (reactive signals)"]
     DOM --> Input["Input queue"]
     UI --> Loop["Frame loop"]
@@ -26,25 +26,7 @@ flowchart LR
 
 Under the hood the world is always in either **Builder** (live planet, no
 physics) or **Playing** (planet with colliders, player, and shuttle), moving
-through four user-facing states:
-
-```mermaid
-stateDiagram-v2
-    state "Main Menu (live preview)" as Menu
-    state "World Builder (planet, Moon, Shuttle, Player)" as Builder
-    state "Spawn Select (ground or orbit)" as Spawn
-    state "Playing (quadtree planet + physics)" as Playing
-
-    [*] --> Menu: Startup load + 2 s sweep
-    Menu --> Builder: Create / Edit
-    Builder --> Menu: Main Menu
-    Builder --> Spawn: Launch (async)
-    Spawn --> Builder: Back / Esc
-    Spawn --> Playing: Spawn on Ground / Orbit (1.5 s flight)
-    Menu --> Playing: Load saved game
-    Playing --> Menu: P, then Main Menu
-    Playing --> Playing: P, then Load saved game
-```
+through the four states shown on the [overview](introduction.md):
 
 | State | Active systems | Physics & colliders | Transitions |
 |---|---|---|---|
@@ -91,16 +73,15 @@ thrusters act freely in 3D ([Flight](flight.md)).
 
 ## Precision: 64 bits in the world, 32 on the GPU
 
-At a 63.7 km radius (Earth at 1:100), a 32-bit float has ~4 mm step spacing—coarse
-enough to make walking visibly jitter. Untethered solves this with four
-layered coordinate spaces:
-
-![64-bit world precision and eye-relative 32-bit rendering](diagrams/eye-relative-precision.svg)
+At a 63.7 km radius (Earth at 1:100), raw 32-bit world coordinates degrade to
+~4–8 mm steps—coarse enough to make walking and terrain seams visibly jitter.
+Moksha avoids this by keeping simulation in 64-bit space and subtracting the
+camera position before converting to 32-bit floats for the GPU:
 
 | Layer | Precision & origin | Why it matters |
 |---|---|---|
-| **World & physics** | 64-bit floats (64-bit Rapier) from world origin | Sub-micrometre accuracy everywhere on the planet and moon |
-| **Eye-relative GPU** | `f32(world_64 − eye_64)` computed each frame; view matrix holds rotation only | Sub-millimetre precision near the camera; coarse steps occur only far away where invisible |
+| **World & physics** | 64-bit floats (64-bit Rapier) from world origin (`< 10⁻⁹ m` step) | Sub-nanometre accuracy everywhere on the planet and moon |
+| **Eye-relative GPU** | `f32(world_64 − eye_64)` computed each frame; camera at `(0, 0, 0)`, view matrix holds rotation only | `< 0.0001 mm` at 1 m, `~0.01 mm` at 100 m, `~1 mm` at 10 km; coarse steps stay far away where invisible |
 | **Patch-local geometry** | Vertices stored relative to patch midpoint rounded to whole metres; textures/bumps offset modulo repeats | Keeps shader coordinates small so no shader sees values near 64 km ([Rendering](rendering.md)) |
 | **Shadow cascades** | Fitted around the eye, snapped to texels in world space | Prevents shadow edges from swimming as the camera moves |
 

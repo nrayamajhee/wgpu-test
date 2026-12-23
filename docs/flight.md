@@ -5,7 +5,7 @@ motion is pure rigid-body physics—force over mass and torque over inertia—wi
 nothing faked or set directly.
 
 ```mermaid
-flowchart LR
+flowchart TD
     In["Pilot input & Attitude Hold"] --> Forces["Engines + Wings + Drag + RCS + Wheels"]
     Forces --> Accel["Force / Mass (80–180 t)"]
     Accel --> Body["Rigid body motion (60 Hz)"]
@@ -146,8 +146,6 @@ updates together cost ~0.2 ms per frame.
 | **Legend** | Shown at bottom center when **Path** (`L`) is on (shifts up when `Shift + scroll` FOV readout appears) |
 
 ## The panel
-
-![Flight instrument panel layout](diagrams/flight-hud-layout.svg)
 
 Two equal-height bottom-corner cards keep the center clear for the shuttle and
 stay visible with their last readings while paused. The left card holds flight

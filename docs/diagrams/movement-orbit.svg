@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 392" width="880" height="392" role="img" aria-label="Circular Orbit, Suborbital Arc, and Escape Velocity Around the Planet">
+  <defs>
+    <style>
+      .title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 17.5px; font-weight: 700; fill: #e6edf3; }
+      .subtitle { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; fill: #8b949e; }
+      .heading { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 700; fill: #e6edf3; }
+      .label-sm { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; fill: #8b949e; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11.5px; fill: #e6edf3; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 10.5px; fill: #8b949e; }
+      .badge { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; }
+    </style>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80" />
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171" />
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc" />
+    </marker>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="880" height="392" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+  <text x="26" y="34" class="title">How Orbit Works — Falling Around the Curved Planet</text>
+  <text x="26" y="52" class="subtitle">Above the 4 km atmosphere there is no drag; horizontal speed determines whether gravity pulls you down, holds a circle, or lets you escape</text>
+
+  <!-- Left panel: Orbital trajectory comparison -->
+  <rect x="24" y="68" width="520" height="260" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <clipPath id="orb-clip"><rect x="30" y="74" width="508" height="248" rx="6"/></clipPath>
+  <g clip-path="url(#orb-clip)">
+    <!-- Planet center at (240, 212) -->
+    <!-- Escape arc (purple dashed) leaving top of orbit to right-upper -->
+    <path d="M 240,104 C 316,104 388,108 492,84" fill="none" stroke="#c084fc" stroke-width="2.2" stroke-dasharray="7 4" marker-end="url(#arrow-purple)"/>
+    <!-- Circular orbit ring (green solid, r=108 around 240,212) -->
+    <circle cx="240" cy="212" r="108" fill="none" stroke="#4ade80" stroke-width="2.4"/>
+    <!-- Direction arrow along right side of circular orbit -->
+    <path d="M 347,196 A 108,108 0 0 1 345,234" fill="none" stroke="#4ade80" stroke-width="2.4" marker-end="url(#arrow-green)"/>
+    <!-- Suborbital arc (red dashed) starting at (240,104) falling into atmosphere & surface -->
+    <path d="M 240,104 Q 314,106 312,188" fill="none" stroke="#f87171" stroke-width="2.2" stroke-dasharray="5 3" marker-end="url(#arrow-red)"/>
+
+    <!-- 4 km Atmosphere shell (r=92) -->
+    <circle cx="240" cy="212" r="92" fill="rgba(56,189,248,0.12)" stroke="#38bdf8" stroke-width="1.3" stroke-dasharray="4 3"/>
+    <!-- Planet body (r=74) -->
+    <circle cx="240" cy="212" r="74" fill="#1e293b" stroke="#4ade80" stroke-width="1.8"/>
+    <text x="240" y="208" text-anchor="middle" class="badge" fill="#e6edf3">Planet</text>
+    <text x="240" y="223" text-anchor="middle" class="mono-sm">R = 63.7 km</text>
+    <text x="240" y="237" text-anchor="middle" class="mono-sm">g = 25 m/s²</text>
+
+    <!-- Gravity arrow pointing inward from craft at top (240,104) -->
+    <line x1="240" y1="109" x2="240" y2="146" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow-cyan)"/>
+    <text x="228" y="132" text-anchor="end" class="mono-sm" fill="#38bdf8">Gravity</text>
+
+    <!-- Craft dot at top of orbit (4.25 km spawn point) -->
+    <circle cx="240" cy="104" r="5.5" fill="#facc15" stroke="#0d1117" stroke-width="1.4"/>
+    <text x="228" y="96" text-anchor="end" class="badge" fill="#facc15">Start (4.25 km ASL)</text>
+
+    <!-- Labels on right side of arcs -->
+    <text x="390" y="96" class="badge" fill="#c084fc">Escape (≥ 1.73 km/s)</text>
+    <text x="360" y="218" class="badge" fill="#4ade80">Circular orbit</text>
+    <text x="360" y="233" class="mono-sm" fill="#e6edf3">~1.22 km/s · ~5.8 min</text>
+    <text x="322" y="156" class="badge" fill="#f87171">Too slow</text>
+    <text x="322" y="170" class="label-sm">(re-enters air)</text>
+    <text x="128" y="286" text-anchor="end" class="mono-sm" fill="#38bdf8">4 km air</text>
+  </g>
+
+  <!-- Right panel: Key numbers & EVA note -->
+  <rect x="560" y="68" width="296" height="260" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <text x="576" y="92" class="heading">Orbital Numbers (Default World)</text>
+
+  <rect x="576" y="106" width="264" height="50" rx="6" fill="#0d1117" stroke="#4ade80" stroke-width="1.2"/>
+  <text x="588" y="126" class="badge" fill="#4ade80">Circular speed: v = √(g · R² / r)</text>
+  <text x="588" y="144" class="mono-sm" fill="#e6edf3">~1,224 m/s (~4,400 km/h) at 4.25 km</text>
+
+  <rect x="576" y="166" width="264" height="44" rx="6" fill="#0d1117" stroke="#38bdf8" stroke-width="1.2"/>
+  <text x="588" y="185" class="badge" fill="#38bdf8">Orbit period: T = 2πr / v</text>
+  <text x="588" y="201" class="mono-sm" fill="#e6edf3">~5.8 minutes per lap around globe</text>
+
+  <rect x="576" y="220" width="264" height="44" rx="6" fill="#0d1117" stroke="#c084fc" stroke-width="1.2"/>
+  <text x="588" y="239" class="badge" fill="#c084fc">Escape speed: √2 × circular</text>
+  <text x="588" y="255" class="mono-sm" fill="#e6edf3">~1.73 km/s at 4.25 km (~1.78 at sea)</text>
+
+  <rect x="576" y="274" width="264" height="42" rx="6" fill="#0d1117" stroke="#facc15" stroke-width="1.2"/>
+  <text x="588" y="292" class="badge" fill="#facc15">EVA in orbit (press F)</text>
+  <text x="588" y="308" class="label-sm" fill="#e6edf3">Inherits shuttle velocity → floats alongside</text>
+
+  <!-- Bottom Legend Bar -->
+  <rect x="24" y="340" width="832" height="38" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
+  <line x1="42" y1="359" x2="66" y2="359" stroke="#f87171" stroke-width="2.2" stroke-dasharray="5 3"/>
+  <text x="74" y="363" class="label-sm" fill="#e6edf3">Suborbital (&lt; 1.2 km/s)</text>
+
+  <line x1="236" y1="359" x2="260" y2="359" stroke="#4ade80" stroke-width="2.6"/>
+  <text x="268" y="363" class="label-sm" fill="#e6edf3">Circular orbit (~1.22 km/s)</text>
+
+  <line x1="454" y1="359" x2="478" y2="359" stroke="#c084fc" stroke-width="2.2" stroke-dasharray="7 4"/>
+  <text x="486" y="363" class="label-sm" fill="#e6edf3">Escape (≥ 1.73 km/s)</text>
+
+  <line x1="646" y1="359" x2="670" y2="359" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <text x="678" y="363" class="label-sm" fill="#e6edf3">4 km atmosphere boundary</text>
+</svg>

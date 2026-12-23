@@ -54,8 +54,9 @@ that once slowed the shuttle's ~100 feeler rays from < 1 ms to 10–80 ms.
 ## Who does what
 
 ```mermaid
-flowchart LR
+flowchart TD
     subgraph Main["Main Thread"]
+        direction TB
         Input["Input, UI and Camera"]
         LOD["Quadtree Walk and Dispatch"]
         Upload["GPU Upload and Colliders"]
@@ -64,7 +65,8 @@ flowchart LR
         Input --> LOD --> Upload --> Sim --> Render
     end
 
-    subgraph Pool["Worker Pool (cores - 2 up to 8 cores, cores - 1 above; 1 to 10)"]
+    subgraph Pool["Worker Pool (1–10 threads)"]
+        direction TB
         Albedo["1. World Builder Albedo (urgent)"]
         Clouds["2. Usual-Clouds Cube Map (urgent)"]
         Leaves["3. Leaf Patch Geometry (by distance, cancellable)"]
@@ -72,7 +74,7 @@ flowchart LR
         Colors["5. Ground Color Strips (background)"]
     end
 
-    LOD -->|"Prioritized jobs and leaf cancels"| Pool
+    LOD -->|"Prioritized jobs & leaf cancels"| Pool
     Pool -->|"Transferred typed arrays"| Upload
 ```
 
