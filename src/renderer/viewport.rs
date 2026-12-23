@@ -269,8 +269,7 @@ impl Viewport {
     self.clamp_distance();
   }
 
-  /// Applies this frame's mouse input: movement orbits, wheel zooms (not with
-  /// Shift held, which changes the lens instead). Ignored while `paused`.
+  /// Applies this frame's mouse input: movement orbits, wheel zooms. Ignored while `paused`.
   pub fn update(&mut self, input: &InputState, paused: bool) {
     if paused {
       return;
@@ -280,7 +279,7 @@ impl Viewport {
       self.orbit_by(dx as f64, dy as f64);
     }
     let wheel = input.wheel() as f64;
-    if wheel != 0. && !input.shift() {
+    if wheel != 0. {
       self.zoom(wheel);
     }
   }

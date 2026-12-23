@@ -252,7 +252,7 @@ camera to stop flicker, and draw last so water hides seabed wireframes.
 
 Pressing `L` while flying toggles the **trajectory overlay**
 ([`TrajectoryLines`](api/wgpu_test/renderer/trajectory/struct.TrajectoryLines.html) / [`Trajectory`](api/wgpu_test/renderer/trajectory/struct.Trajectory.html)). It renders the
-shuttle's predicted coasting and powered flight paths as 3 px screen-space
+shuttle's predicted flight path as 3 px screen-space
 lines with round impact and escape markers, depth-tested and alpha-blended just
 before the wireframe.
 
@@ -319,7 +319,7 @@ toward it, and the scroll wheel zooms within target-specific bounds:
 | Spawn point view | 25 m above shuttle | 180 m above shuttle | 19 km up |
 
 - **Lens & showcase flights:** gameplay uses a 10–100 mm full-frame lens
-  (default 20 mm; `Shift + scroll` or **Settings → Field of View**), while the
+  (default 20 mm; `Cmd`/`Ctrl` + scroll or **Settings → Field of View**), while the
   World Builder fixes a wide 72° vertical FOV. Selecting **Moon**, **Shuttle**,
   or **Player** tabs smoothly flies the camera between the globe and that
   target ([`TargetFlight`](api/wgpu_test/renderer/target_flight/struct.TargetFlight.html) / [`ViewportFlight`](api/wgpu_test/renderer/viewport/struct.ViewportFlight.html)).
@@ -342,7 +342,7 @@ toward it, and the scroll wheel zooms within target-specific bounds:
 ![Chase camera terrain sphere cast and slope clearance](diagrams/rendering-camera-collision.svg)
 
 <div class="shots">
-<figure><a href="screenshots/37-field-of-view.png"><img src="screenshots/37-field-of-view.png" alt="Shuttle in orbit through a longer lens with a field of view readout" loading="lazy"></a><figcaption><code>Shift</code> + scroll zooms the lens, with the readout at the bottom.</figcaption></figure>
+<figure><a href="screenshots/37-field-of-view.png"><img src="screenshots/37-field-of-view.png" alt="Shuttle in orbit through a longer lens with a field of view readout" loading="lazy"></a><figcaption><code>Cmd</code>/<code>Ctrl</code> + scroll zooms the lens, with the readout at the bottom.</figcaption></figure>
 </div>
 
 ## Graphics settings
@@ -355,8 +355,8 @@ menu's **Settings** screen (stored by [`AppState`](api/wgpu_test/ui/app_state/st
 | Wireframe | Top bar | On / Off | White triangle edges on land and water |
 | Ambient Occlusion view | Top bar | On / Off | Grayscale combined occlusion on all PBR meshes |
 | Grass LOD | Top bar | On / Off | Colors grass clumps by LOD tier ([Grass](grass.md#level-of-detail-view)) |
-| Trajectory | Gameplay (`L`) | On / Off | 3 px coasting/powered flight paths and markers |
-| Field of View | Settings / `Shift + scroll` | 10–100 mm (default 20 mm) | Full-frame gameplay camera lens |
+| Trajectory | Gameplay (`L`) | On / Off | 3 px predicted flight path and markers |
+| Field of View | Settings / `Cmd`/`Ctrl` + scroll | 10–100 mm (default 20 mm) | Full-frame gameplay camera lens |
 | Shadows | Settings | On / Off | Toggles cascaded directional shadow maps |
 | Grass | Settings | On / Off | Toggles instanced grass scattering and rendering |
 | Ambient Occlusion | Settings | On / Off | Toggles screen-space GTAO contact shading |

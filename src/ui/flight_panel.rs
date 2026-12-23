@@ -10,7 +10,7 @@ use web_sys::Element;
 
 use crate::game::{AttitudeMode, Telemetry, ThrottleMode};
 use crate::ui::components::{HINT_LOOK, HINT_SPOT};
-use crate::ui::{attitude_indicator, compact_button, compact_toggle, heading_indicator, key_chip, AppMode, AppState, Tone};
+use crate::ui::{attitude_indicator, compact_button, compact_toggle, heading_indicator, key_chip, AppMode, AppState, OrbitCoach, Tone};
 
 /// Where the throttle mode is remembered in the browser.
 const MODE_KEY: &str = "moksha.flight.throttle_mode";
@@ -33,7 +33,8 @@ const CARD: &str = "flex select-none gap-3 whitespace-nowrap rounded-[10px] bg-b
 /// clickable; predicted path lines, `L`, clickable; landing gear, `G`;
 /// brakes, `C`). On the right, as tall: predicted path, attitude (angle of
 /// attack and firing RCS thrusters), status (mass, G, and stall in red), the
-/// [`heading_indicator()`], and the fuel gauge. While the path is drawn, a key
+/// [`heading_indicator()`], the fuel gauge, and the buttons of the
+/// [`OrbitCoach`]'s note (`N`) and guide (`B`). While the path is drawn, a key
 /// to its lines and markers sits at the bottom centre between the cards.
 pub struct FlightPanel {
   /// Root container element mounted to the DOM.
@@ -53,6 +54,8 @@ pub struct FlightPanel {
   guide_turn: Rc<Cell<u32>>,
   /// The escape note showing.
   escape: Rc<Signal<Escape>>,
+  /// The note and guide on reaching orbit.
+  coach: OrbitCoach,
 }
 
 /// How long (ms) the stall guide shows once a stall starts.
@@ -126,11 +129,10 @@ fn row(name: &str, value: Element) -> Element {
 
 /// Predicted path colors encoded for the sRGB canvas, matching the linear
 /// colors drawn by [`FlightWatch`](crate::game::FlightWatch)
-/// (`src/game/flight_watch.rs`): coasting and powered lines, plus highest,
-/// lowest, impact, and escape markers.
-const PATH_COLORS: [(&str, &str, bool); 6] = [
-  ("Coasting", "#a0e7ff", false),
-  ("Powered", "#ffc46c", false),
+/// (`src/game/flight_watch.rs`): the line, plus highest, lowest, impact, and
+/// escape markers.
+const PATH_COLORS: [(&str, &str, bool); 5] = [
+  ("Path", "#00e7ff", false),
   ("Highest", "#aaf3ff", true),
   ("Lowest", "#f9f9f9", true),
   ("Impact", "#ff7c7c", true),
@@ -247,6 +249,7 @@ impl FlightPanel {
     let draw_path = ctx.create_signal(Self::stored_path());
     let guide = ctx.create_signal(false);
     let escape = ctx.create_signal(Escape::None);
+    let coach = OrbitCoach::new(ctx);
     let (escape_show, escape_hide, escape_near, escape_far) = (escape.clone(), escape.clone(), escape.clone(), escape.clone());
     let t = &reading;
     let root = ctx.run(|| {
@@ -260,7 +263,9 @@ impl FlightPanel {
       let reverse_bar = watch(t, |t| format!("height: {:.1}%", 25. * t.reverse));
       let stalled = watch(t, |t| t.stalled);
       let impact = watch(t, |t| t.impact.is_some());
-      let orbit = watch(t, |t| t.orbit);
+      // Round, but through the air: it won't last.
+      let orbit = watch(t, Telemetry::safe_orbit);
+      let decaying = watch(t, |t| t.orbit && !t.safe_orbit());
       let escaping = watch(t, |t| t.escaping);
       let throttle = text(t, |t| {
         if t.reverse > 0. {
@@ -321,11 +326,13 @@ impl FlightPanel {
       let horizon = attitude_indicator(watch(t, |t| t.pitch), watch(t, |t| t.bank));
       let compass = heading_indicator(watch(t, |t| t.heading));
       // Where the path ends, one row that's always there (the panel keeps its
-      // height): impact, in orbit, escaping, or nothing yet.
+      // height): impact, in orbit, an orbit low enough to decay, escaping, or
+      // nothing yet.
       let fate_name = text(t, |t| if t.orbit || t.escaping { "Path".to_owned() } else { "Impact".to_owned() });
       let fate_value = text(t, |t| match (t.impact, t.orbit, t.escaping) {
         (Some(at), _, _) => clock(at),
-        (None, true, _) => "In orbit".to_owned(),
+        (None, true, _) if t.safe_orbit() => "In orbit".to_owned(),
+        (None, true, _) => "Decaying".to_owned(),
         (None, _, true) => "Escaping".to_owned(),
         _ => "—".to_owned(),
       });
@@ -333,10 +340,10 @@ impl FlightPanel {
         let (value, impact, orbit, escaping) = (fate_value.clone(), impact, orbit, escaping);
         fluid::create_effect(move || {
           let list = value.class_list();
-          let _ = list.toggle_with_force("font-semibold", impact() || orbit() || escaping());
+          let _ = list.toggle_with_force("font-semibold", impact() || orbit() || decaying() || escaping());
           let _ = list.toggle_with_force("text-rose-400", impact());
           let _ = list.toggle_with_force("text-emerald-400", !impact() && orbit());
-          let _ = list.toggle_with_force("text-amber-300", !impact() && !orbit() && escaping());
+          let _ = list.toggle_with_force("text-amber-300", !impact() && !orbit() && (decaying() || escaping()));
         });
       }
       let fate = html! {
@@ -425,10 +432,37 @@ impl FlightPanel {
         compact_button(named("Gear"), "G", lit(|t| t.gear, false), || true, None),
         compact_button(named("Brakes"), "C", lit(|t| t.braking, false), || true, None),
       ];
+      let help = vec![
+        {
+          let (lit, flip) = (coach.clone(), coach.clone());
+          compact_button(
+            named("Note"),
+            "N",
+            move || if lit.note_open() { Tone::On } else { Tone::Off },
+            || true,
+            Some(Box::new(move |_| flip.toggle_note())),
+          )
+        },
+        {
+          let (lit, flip) = (coach.clone(), coach.clone());
+          compact_button(
+            named("Guide"),
+            "B",
+            move || if lit.guiding() { Tone::On } else { Tone::Off },
+            || true,
+            Some(Box::new(move |_| flip.toggle_guide())),
+          )
+        },
+      ];
       let (fov_low, fov_high) = (app_state.clone(), app_state.clone());
       let key = {
         let path = draw_path.clone();
         path_key(move || path.value())
+      };
+      let note = coach.note();
+      let popup = {
+        let (stall, escape) = (guide.clone(), escape.clone());
+        coach.popup(move || stall.value() || escape.value() != Escape::None)
       };
       html! {
         div
@@ -444,8 +478,9 @@ impl FlightPanel {
             class:bottom-4={ move || !fov_low.fov_shown() }
             class:bottom-14={ move || fov_high.fov_shown() }
           { { key } }
-          // Notes at the top, stacked so they don't overlap: the stall note
-          // and the escape note.
+          { note }
+          // Notes at the top, stacked so they don't overlap: the stall note,
+          // the escape note, and with neither, the way to orbit.
           div class={ format!("{HINT_SPOT} flex flex-col items-center gap-2") } {
             // What to do about a stall, for a moment once it starts: a
             // note in the spawn point prompt's look.
@@ -473,6 +508,7 @@ impl FlightPanel {
               span class="mr-1 uppercase tracking-wide text-red-500" class:hidden={ move || escape_far.value() != Escape::Escaping } { "Escaping" }
               { key_chip("H") }
             }
+            { popup }
           }
           // Left: flying it. Throttle, speed and altitude, attitude, and
           // every switch.
@@ -520,11 +556,12 @@ impl FlightPanel {
               { compass }
               { fuel }
             }
+            div class="flex justify-end gap-1" { { help } }
           }
         }
       }
     });
-    Self { root, reading, asked_mode, asked_attitude, path: draw_path, guide, guide_turn: Rc::new(Cell::new(0)), escape }
+    Self { root, reading, asked_mode, asked_attitude, path: draw_path, guide, guide_turn: Rc::new(Cell::new(0)), escape, coach }
   }
 
   /// Root element; append it to the DOM.
@@ -554,6 +591,11 @@ impl FlightPanel {
       .forget();
     }
     self.reading.set_if_changed(reading);
+  }
+
+  /// The note and guide on reaching orbit.
+  pub fn coach(&self) -> &OrbitCoach {
+    &self.coach
   }
 
   /// Whether the predicted path's lines are drawn.

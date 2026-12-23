@@ -55,7 +55,7 @@ enum View {
 /// **Save**, **Load**, and **Settings** open in place of the main stack, with
 /// **Back**. The same overlay doubles as the pause screen with a centered top
 /// breadcrumb (**Paused** or `Pause / …`). Its root also renders the brief
-/// bottom-center **FOV** toast after `Shift` + scroll and the **"Click to
+/// bottom-center **FOV** toast after `Cmd`/`Ctrl` + scroll and the **"Click to
 /// play"** prompt ([`AppState::await_click`]), and registers the global `P`
 /// and `Escape` pause-menu shortcuts.
 ///
@@ -212,7 +212,7 @@ impl MainMenu {
     ctx.run(|| {
       html! {
       div class="contents" {
-        // The field of view, for a moment after Shift + scroll changed it.
+        // The field of view, for a moment after Cmd or Ctrl + scroll changed it.
         p
           role="status"
           class={ format!("{HINT_LOOK} pointer-events-none fixed bottom-4 left-1/2 z-20 -translate-x-1/2 select-none items-center gap-2 whitespace-nowrap px-3 py-1.5 text-sm font-medium tabular-nums text-white") }

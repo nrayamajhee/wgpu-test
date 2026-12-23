@@ -29,6 +29,8 @@ flowchart TD
 | `G` | Landing gear down / up (locked while standing on it) |
 | `T` (or panel) | Toggle Auto / Hold [`ThrottleMode`](api/wgpu_test/game/flight/enum.ThrottleMode.html) |
 | `L` (or panel) | Show / hide predicted path |
+| `N` (or panel) | Open / close the [note on reaching orbit](#reaching-orbit) |
+| `B` (or panel) | Turn the [orbit guide](#the-guide) on / off |
 | `F` | Disembark beside the shuttle |
 
 ### Throttle modes
@@ -60,10 +62,69 @@ and boosts acceleration until dry tanks cut the engines. Low orbit needs
 ~1.2 km/s (4,300 km/h, ~71 % of escape) and escape needs 1.8 km/s (or press
 `Shift + Enter` to [Spawn in Orbit](movement.md#orbit)).
 
-1. Accelerate at full throttle along the ground; at ~450 km/h pitch up (`↓`).
-2. Retract gear (`G`) and climb at ~40°, pitching down smoothly as altitude builds.
-3. Once **Highest** clears Orbit **Lowest** (default 4 km) by a few km, cut throttle, level out, and coast.
-4. Near the top, burn along the horizon until the panel reads **In orbit**.
+### Reaching orbit
+
+Press `N` for a short note of the whole way up. Its heights follow the world's
+atmosphere; these are for the default 4 km air:
+
+1. Hold `W` to 450 km/h, then pitch up (`↓`) to ~12°. Any steeper than 18° and the wings stall.
+2. Gear up (`G`), then raise the nose to 30° as the speed builds.
+3. From 1.2 km, ease the nose down to 10°.
+4. When **Highest** reads 4.5 km, release `W` and tap `S`.
+5. `H` to **Pro**, and coast to the top.
+6. Burn (`W`) until **Lowest** is above 4 km. The panel reads **In orbit**.
+7. Optional trim: `W` at **Highest** raises Lowest, `S` at **Lowest** lowers Highest.
+
+An orbit is a sideways speed, not a height. The climb only gets the shuttle out
+of the air; the burn at the top is what keeps it from coming back down. Burn too
+little and **Lowest** stays in the air: the panel reads **Decaying**, since each
+lap loses speed until the shuttle falls. Burn too much and it escapes.
+
+### The guide
+
+The guide (`B`) watches the flight and shows one instruction at a time at the
+top of the screen, with the key to press. The note highlights the same step. It
+works out the step from the flight itself, so it can pick up from a loaded game
+or a failed attempt. It's on at first, and turns itself off once you have made
+an orbit and rounded it or ended the flight. Both switches are saved in the
+browser.
+
+```mermaid
+flowchart LR
+    Roll["Run & pitch up"] --> Climb["Climb<br/>30° → 10°"]
+    Climb -->|"Highest 500 m above the air"| Coast["Cut engines, Pro, coast"]
+    Coast -->|"countdown"| Burn["Burn at the top"]
+    Burn -->|"Lowest above the air"| Orbit["Orbit reached"]
+    Orbit --> Trim["Round it off<br/>(optional)"]
+    Climb -.->|"Highest too low"| Climb
+    Burn -.->|"Will fall back"| Coast
+    Coast -.->|"Sank too deep"| Climb
+```
+
+The countdown starts the burn early by half the time it takes, so half of it
+falls on each side of the top. That time comes from the speed still missing and
+the shuttle's current thrust and mass. **Release** comes before orbital speed is
+reached, because the engines keep pushing while the throttle closes.
+
+When something is going wrong, a warning takes the instruction's place until
+it's fixed:
+
+| Guide warning | Trigger | What to do |
+|---|---|---|
+| **TOO STEEP** / **TOO FLAT** | Nose over 10° off the climb pitch for 5 s | Pitch to the angle shown |
+| **TOO HIGH** | Engines on with **Highest** more than twice the lowest orbit's height (when climbing) | Release `W`, tap `S` |
+| **WILL FALL BACK** | Goes round, but **Lowest** is in the air | Burn (`W`) when the countdown to **Highest** ends |
+| **FALLING** (red) | Past the top and sinking, short of an orbit | Burn (`W`) at once |
+| **NOT ENOUGH FUEL** (red) | The fuel left can't add the speed still missing | Land, and stop to refuel |
+
+<div class="shots">
+<figure><a href="screenshots/49-orbit-guide-climb.png"><img src="screenshots/49-orbit-guide-climb.png" alt="The note open at the top left and the guide giving the nose angle" loading="lazy"></a><figcaption>The note (N) at the top left, its current step lit, and the guide (B) at the top.</figcaption></figure>
+<figure><a href="screenshots/50-orbit-guide-warning.png"><img src="screenshots/50-orbit-guide-warning.png" alt="The guide warning Will fall back while the panel reads Decaying" loading="lazy"></a><figcaption>Lowest is still in the air: the panel reads Decaying, and the guide counts down to the burn that fixes it.</figcaption></figure>
+</div>
+
+The guide says nothing about a predicted impact during the climb, which is
+normal, or once you turn **Retro** to come home. The cards below show whether
+or not the guide is on, and hide it while they're up.
 
 <div class="shots grid">
 <figure><a href="screenshots/29-takeoff-roll.png"><img src="screenshots/29-takeoff-roll.png" alt="Shuttle rolling through grass at 452 km/h" loading="lazy"></a><figcaption>1. Rolling at full throttle, about to pitch up.</figcaption></figure>
@@ -166,10 +227,11 @@ Prediction and panel updates together cost ~0.2 ms per frame.
 | Prediction rule | Detail |
 |---|---|
 | **Activation & horizon** | Runs airborne or rolling > 40 m/s; stops after 1 full orbit, ground impact, or 1 hour. Fixed screen width, terrain-occluded |
-| **Blue line (Coasting)** | Engines cut; assumes instant Attitude Hold orientation (follows airflow in **Off**). Exact in vacuum; within ~10 % low in thick air for **Hold** / **Pro** (unreliable for **Inertial** re-entry) |
-| **Orange line (Powered)** | Shown when throttle or reverse > 2 % with fuel left; holds current burn for 30 s ([`POWERED_BURN`](api/wgpu_test/game/flight/constant.POWERED_BURN.html), or until dry), then coasts |
-| **Path markers (blue line)** | **Highest** (blue), **Lowest** (white, hidden on impact), **Impact** (red), **Escape** (violet at 1 h end, replacing Highest). Highest and Lowest within 1 s ahead are skipped |
-| **Legend** | Shown at bottom center when **Path** (`L`) is on (shifts up when `Shift + scroll` FOV readout appears) |
+| **Cyan line** | Where the shuttle goes at the current throttle: holds the burn for 30 s ([`POWERED_BURN`](api/wgpu_test/game/flight/constant.POWERED_BURN.html), or until dry), then coasts. With throttle and reverse under 2 %, it coasts all the way |
+| **Coasting accuracy** | Assumes instant Attitude Hold orientation (follows airflow in **Off**). Exact in vacuum; within ~10 % low in thick air for **Hold** / **Pro** (unreliable for **Inertial** re-entry) |
+| **Panel readings** | The **Path** section and the orbit guide always assume the engines are cut now, to show when to stop burning. While burning, they differ from the markers on the line |
+| **Path markers** | **Highest** (blue), **Lowest** (white, hidden on impact), **Impact** (red), **Escape** (violet at 1 h end, replacing Highest). Highest and Lowest within 1 s ahead are skipped |
+| **Legend** | Shown at bottom center when **Path** (`L`) is on (shifts up when `Cmd`/`Ctrl` + scroll FOV readout appears) |
 
 <div class="shots">
 <figure><a href="screenshots/36-orbit-other-side.png"><img src="screenshots/36-orbit-other-side.png" alt="Predicted path curving behind the shuttle with a white marker" loading="lazy"></a><figcaption>The coasting path in orbit, with the white Lowest marker behind the shuttle.</figcaption></figure>
@@ -191,7 +253,7 @@ Altitude / Orbit; the right holds Path / Attitude / Status, heading, and fuel.
 | **Speed** | Airspeed (equals ground-relative speed), sea-level ground speed (km/h), and climb rate (m/s) |
 | **Altitude** | Height above sea level and above terrain directly underneath |
 | **Attitude** | Angle of attack and amber **RCS** axes (> 10 % authority and ≥ 50 % thruster share, plus **Strafe**) |
-| **Path** | Coasting highest/lowest heights and times, plus outcome: impact time, **In orbit**, or **Escaping** (fixed row count) |
+| **Path** | Coasting highest/lowest heights and times, plus outcome: impact time, **In orbit** (green), **Decaying** (amber: goes round, but **Lowest** is below the lowest safe orbit), or **Escaping** (fixed row count) |
 | **Orbit** | Circular orbital speed at current altitude and **Lowest** safe orbital altitude (higher of air top or tallest mountain) |
 | **Status** | Current mass, up-axis g-load (1 g parked), and red **Stall** (airborne, > 18° AoA, > 50 Pa dynamic pressure) |
 

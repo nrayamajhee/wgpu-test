@@ -23,6 +23,8 @@ pub enum Event {
   MouseMove(i32, i32),
   /// Wheel scroll; positive = scroll down / zoom out.
   Wheel(f32),
+  /// Wheel scroll with Cmd or Ctrl; positive = scroll down / wider lens.
+  Lens(f32),
   /// Window lost focus; every held key is released.
   Blur,
 }
@@ -53,9 +55,9 @@ impl EventQueue {
   /// Installs window listeners that feed this queue: `keydown` (ignoring
   /// auto-repeats), `keyup`, `blur`, `mousemove` (only while pointer lock is
   /// active), and `wheel` (falling back to `deltaX` on Shift+scroll for
-  /// macOS). Call once.
+  /// macOS; with Cmd or Ctrl it's [`Event::Lens`]). Call once.
   pub fn register(&self) {
-    use fluid::add_event_and_forget;
+    use fluid::{add_event_and_forget, listen as listen_with, ListenerOptions};
     use gloo_utils::window;
     use wasm_bindgen::JsCast;
     use web_sys::{KeyboardEvent, MouseEvent, WheelEvent};
@@ -83,18 +85,27 @@ impl EventQueue {
       let e = e.dyn_into::<MouseEvent>().ok()?;
       Some(Event::MouseMove(e.movement_x(), e.movement_y()))
     });
-    // With Shift, macOS turns a mouse wheel's scroll sideways.
-    listen("wheel", |e| {
-      let e = e.dyn_into::<WheelEvent>().ok()?;
-      let delta = if e.shift_key() && e.delta_y() == 0. { e.delta_x() } else { e.delta_y() };
-      Some(Event::Wheel(delta as f32))
-    });
+    let queue = self.clone();
+    // Not passive, so Ctrl or Cmd + scroll doesn't zoom the page too. The
+    // modifier is the event's own: a touchpad pinch arrives as Ctrl + scroll
+    // with no key down.
+    let options = ListenerOptions::new().passive(false);
+    std::mem::forget(listen_with::<WheelEvent>(&window(), "wheel", options, move |e| {
+      // With Shift, macOS turns a mouse wheel's scroll sideways.
+      let delta = if e.shift_key() && e.delta_y() == 0. { e.delta_x() } else { e.delta_y() } as f32;
+      queue.push(if e.ctrl_key() || e.meta_key() {
+        e.prevent_default();
+        Event::Lens(delta)
+      } else {
+        Event::Wheel(delta)
+      });
+    }));
   }
 }
 
 /// Input as of the current frame, built by [`InputState::apply`].
 ///
-/// Per-frame fields (`pressed`, `released`, `mouse_delta`, `wheel`) are
+/// Per-frame fields (`pressed`, `released`, `mouse_delta`, `wheel`, `lens`) are
 /// reset at the start of each `apply`; `held` persists across frames.
 #[derive(Default, Debug)]
 pub struct InputState {
@@ -108,11 +119,13 @@ pub struct InputState {
   mouse_delta: (i32, i32),
   /// Summed wheel scroll this frame.
   wheel: f32,
+  /// Summed Cmd or Ctrl + wheel scroll this frame.
+  lens: f32,
 }
 
 impl InputState {
   /// Clears per-frame edge events (`pressed`, `released`, `mouse_delta`,
-  /// `wheel`) while keeping `held` keys intact. Used between fixed-timestep
+  /// `wheel`, `lens`) while keeping `held` keys intact. Used between fixed-timestep
   /// physics sub-steps within the same render frame so edge triggers like jump
   /// or board/exit fire at most once per frame.
   pub fn clear_edge_events(&mut self) {
@@ -120,6 +133,7 @@ impl InputState {
     self.released.clear();
     self.mouse_delta = (0, 0);
     self.wheel = 0.;
+    self.lens = 0.;
   }
 
   /// Starts a new frame by clearing edge events, then folds `events` in order.
@@ -141,6 +155,7 @@ impl InputState {
           self.mouse_delta.1 += dy;
         }
         Event::Wheel(delta) => self.wheel += delta,
+        Event::Lens(delta) => self.lens += delta,
         Event::Blur => self.released.extend(self.held.drain()),
       }
     }
@@ -181,6 +196,11 @@ impl InputState {
   pub fn wheel(&self) -> f32 {
     self.wheel
   }
+
+  /// Summed Cmd or Ctrl + wheel scroll this frame; positive = wider lens.
+  pub fn lens(&self) -> f32 {
+    self.lens
+  }
 }
 
 #[cfg(test)]
@@ -217,11 +237,11 @@ mod tests {
   #[test]
   fn mouse_and_wheel_sum_per_frame() {
     let mut input = InputState::default();
-    input.apply([Event::MouseMove(1, 2), Event::MouseMove(3, -1), Event::Wheel(5.)]);
+    input.apply([Event::MouseMove(1, 2), Event::MouseMove(3, -1), Event::Wheel(5.), Event::Lens(2.), Event::Lens(1.)]);
     assert_eq!(input.mouse_delta(), (4, 1));
-    assert_eq!(input.wheel(), 5.);
+    assert_eq!((input.wheel(), input.lens()), (5., 3.), "the lens doesn't zoom the camera");
     input.apply([]);
     assert_eq!(input.mouse_delta(), (0, 0));
-    assert_eq!(input.wheel(), 0.);
+    assert_eq!((input.wheel(), input.lens()), (0., 0.));
   }
 }

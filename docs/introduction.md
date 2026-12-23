@@ -56,11 +56,12 @@ types, fields and functions, see the [API reference](api/wgpu_test/index.html)
 | `←` `→` | — | Roll / bank left / right |
 | `Q` `E` / `R` `V` | — | Off-ground thrusters: strafe left / right, up / down |
 | `H` / `G` / `T` / `L` | — | Attitude hold (Off, Hold, Prograde, Retrograde, Inertial) / gear / Auto or Hold throttle / predicted path |
+| `N` / `B` | — | Note on reaching orbit / orbit guide |
 | `Shift` | Sprint | — |
 | `Space` | Jump | — |
 | `F` | Board nearby shuttle | Exit beside shuttle |
 | Mouse / wheel | Orbit / zoom upright camera (returns behind you 5 s after release) | Same; rolling the shuttle does not roll the camera |
-| `Shift` + wheel | Adjust field of view (Settings lens), shown briefly at bottom | Same |
+| `Cmd` / `Ctrl` + wheel, touchpad pinch | Adjust field of view (Settings lens), shown briefly at bottom | Same |
 | `P` | Pause (opens menu); while paused, resume | Same |
 | `Esc` | Pause; while paused, back from a menu page or **Click to play** | Same |
 | `` ` `` | Toggle performance overlay (anywhere) | Same |

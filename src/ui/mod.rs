@@ -1,6 +1,6 @@
 //! DOM user interface built with `fluid`, Tailwind CSS v4, composable
 //! [`components`], overlays ([`MainMenu`], [`WorldGeneratorUI`],
-//! [`FlightPanel`], [`PerfOverlay`], [`ConfirmDialog`], [`SpawnPrompt`],
+//! [`FlightPanel`], [`OrbitCoach`], [`PerfOverlay`], [`ConfirmDialog`], [`SpawnPrompt`],
 //! [`LoadingScreen`], [`FpsCounter`]), and shared reactive stores
 //! ([`AppState`], [`LoadingState`], [`WorldGeneratorState`], [`GameSaves`]).
 
@@ -15,6 +15,7 @@ mod fps_counter;
 mod game_saves;
 mod loading;
 mod menu;
+mod orbit_guide;
 mod perf;
 mod spawn_prompt;
 mod world_generator;
@@ -33,6 +34,7 @@ pub use fps_counter::FpsCounter;
 pub use game_saves::GameSaves;
 pub use loading::{yield_frame, LoadingScreen, LoadingState};
 pub use menu::MainMenu;
+pub use orbit_guide::OrbitCoach;
 pub use perf::{FrameSample, PerfOverlay};
 pub use spawn_prompt::SpawnPrompt;
 pub use world_generator::{WorldGeneratorState, WorldGeneratorUI};

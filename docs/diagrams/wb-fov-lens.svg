@@ -27,11 +27,11 @@
     </marker>
   </defs>
   <rect x="0" y="0" width="960" height="430" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
-<text x="28" y="36" class="title">Full-Frame Camera Lens &amp; Field of View (Settings / Shift + Scroll)</text>
+<text x="28" y="36" class="title">Full-Frame Camera Lens &amp; Field of View (Settings / Cmd or Ctrl + Scroll)</text>
 <text x="28" y="56" class="subtitle">Focal length on a 36 × 24 mm (3:2) sensor keeps window resizes behaving like a camera crop instead of stretching perspective</text>
   <rect x="28" y="76" width="516" height="334" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
   <text x="44" y="100" class="heading">1. Horizontal Field of View by Focal Length (Top-Down)</text>
-  <text x="44" y="117" class="label-sm">Shift + scroll adjusts focal length by ~14% per step in gameplay</text>
+  <text x="44" y="117" class="label-sm">Cmd/Ctrl + scroll adjusts focal length by ~14% per step in gameplay</text>
   <clipPath id="fov-clip"><rect x="40" y="128" width="492" height="270" rx="4"/></clipPath>
   <g clip-path="url(#fov-clip)">
     <polygon points="86.0,260.0 263.2,-59.1 263.2,579.1" fill="rgba(192,132,252,0.08)" stroke="#c084fc" stroke-width="1.6"/>

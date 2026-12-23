@@ -22,7 +22,7 @@ pub enum SpawnPlace {
 
 /// Exponential focal-length factor per wheel delta unit (~14% per 100-unit step).
 const LENS_PER_WHEEL: f64 = 0.0013;
-/// How long (ms) the FOV readout stays visible after Shift + scroll adjusts the lens.
+/// How long (ms) the FOV readout stays visible after Cmd or Ctrl + scroll adjusts the lens.
 const FOV_SHOWN_MS: u32 = 1_500;
 
 /// Cooldown (ms) after the user releases pointer lock before re-capturing is
@@ -558,8 +558,8 @@ impl AppState {
     .forget();
   }
 
-  /// Whether the field of view shows at the bottom (just changed by Shift +
-  /// scroll).
+  /// Whether the field of view shows at the bottom (just changed by Cmd or
+  /// Ctrl + scroll).
   pub fn fov_shown(&self) -> bool {
     self.fov_shown.value()
   }

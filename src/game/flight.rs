@@ -738,6 +738,7 @@ impl Flight {
     let start = pose.position - gravity.center;
     let mut path = Path::default();
     let (mut time, mut swept, mut last) = (0., 0., start);
+    let mut climbing = pose.velocity.dot(&gravity.up(pose.position)) > 0.;
     path.points.push((pose.position, true));
     let (mut highest, mut lowest) = ((start.norm(), 0., pose.position), (start.norm(), 0., pose.position));
     while time < Path::LONGEST {
@@ -784,6 +785,11 @@ impl Flight {
       let up = r.normalize();
       swept += last.angle(&r);
       last = r;
+      let climbs = pose.velocity.dot(&up) > 0.;
+      if climbing && !climbs && path.next_top.is_none() {
+        path.next_top = Some(time);
+      }
+      climbing = climbs;
       if r.norm() > highest.0 {
         highest = (r.norm(), time, pose.position);
       }
@@ -805,6 +811,7 @@ impl Flight {
     path.lowest = (lowest.0 - gravity.surface_radius, lowest.1, lowest.2);
     let pull = gravity.surface_g * gravity.surface_radius.powi(2);
     let r = (pose.position - gravity.center).norm();
+    path.duration = time;
     path.escapes = path.impact.is_none() && !path.round && pose.velocity.norm_squared() / 2. >= pull / r;
     path
   }
@@ -894,6 +901,11 @@ pub struct Path {
   /// Whether the shuttle escapes: ends with neither impact nor full orbit and
   /// non-negative orbital energy at the final point.
   pub escapes: bool,
+  /// How far ahead (s) the path was predicted: one lap when [`Self::orbits`].
+  pub duration: f64,
+  /// Time (s) from now it next stops climbing and starts down. Unlike
+  /// [`Self::highest`], never just where it already is.
+  pub next_top: Option<f64>,
 }
 
 impl Path {
@@ -970,8 +982,21 @@ pub struct Telemetry {
   pub lowest: Option<(f64, f64)>,
   /// Seconds until coasting ground impact, if the coasting path hits terrain.
   pub impact: Option<f64>,
-  /// Whether the coasting path completes an orbit without impacting.
+  /// Whether the coasting path completes an orbit without impacting. It may
+  /// still dip into the air and come down on a later lap: see
+  /// [`Self::safe_orbit`].
   pub orbit: bool,
+  /// Time (s) one lap takes, if [`Self::orbit`].
+  pub lap: Option<f64>,
+  /// Time (s) until the coasting path next goes over a top.
+  pub next_top: Option<f64>,
+  /// Acceleration (m/s²) the engines would give at full throttle; `0` when
+  /// out of fuel.
+  pub push: f64,
+  /// Speed (m/s) the remaining fuel can still add.
+  pub delta_v: f64,
+  /// Speed (m/s) still gained while S closes the throttle from where it is.
+  pub wind_down: f64,
   /// Whether current speed is at least local escape speed.
   pub escaping: bool,
   /// RCS thrusters firing on the last step.
@@ -982,6 +1007,12 @@ pub struct Telemetry {
 }
 
 impl Telemetry {
+  /// Whether the coasting path goes round clear of the air and the mountains
+  /// ([`Self::lowest_orbit`]), so it stays up.
+  pub fn safe_orbit(&self) -> bool {
+    self.orbit && self.lowest.is_some_and(|(height, _)| height >= self.lowest_orbit)
+  }
+
   /// Reads a telemetry snapshot from `flight` at `pose`.
   ///
   /// `north` is the planet's world-space north-pole direction, `ground` is the
@@ -1003,6 +1034,11 @@ impl Telemetry {
     let degrees = |x: f64| x.clamp(-1., 1.).asin().to_degrees();
     let body_up = pose.attitude * Vector3::y();
     let path = path.filter(|p| p.points.len() > 1);
+    let push = if flight.fuel > 0. { THRUST / flight.mass() } else { 0. };
+    let closing = match flight.mode {
+      ThrottleMode::Auto => AUTO.2,
+      ThrottleMode::Hold => HOLD_RATE,
+    };
     Self {
       speed: v.norm(),
       ground_speed: level(v).norm() * gravity.surface_radius / r.norm(),
@@ -1031,6 +1067,11 @@ impl Telemetry {
       lowest: path.filter(|p| p.impact.is_none()).map(|p| (p.lowest.0, p.lowest.1)),
       impact: path.and_then(|p| p.impact.map(|(_, t)| t)),
       orbit: path.is_some_and(Path::orbits),
+      lap: path.filter(|p| p.orbits()).map(|p| p.duration),
+      next_top: path.and_then(|p| p.next_top),
+      push,
+      delta_v: EXHAUST_SPEED * (flight.mass() / DRY_MASS).ln(),
+      wind_down: push * flight.throttle.powi(2) / (2. * closing),
       escaping: v.norm_squared() / 2. >= gravity.surface_g * gravity.surface_radius.powi(2) / r.norm(),
       escape_share: v.norm() / (2. * gravity.surface_g * gravity.surface_radius.powi(2) / r.norm()).sqrt(),
       rcs: flight.rcs,
@@ -1039,7 +1080,7 @@ impl Telemetry {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
   use super::*;
 
   const R: f64 = 63_700.;
@@ -1049,7 +1090,7 @@ mod tests {
   }
 
   /// Level on the ground at the top of the planet, nose along −Z.
-  fn on_ground() -> Pose {
+  pub fn on_ground() -> Pose {
     Pose {
       position: Vector3::new(0., R + 5., 0.),
       velocity: Vector3::zeros(),
@@ -1060,7 +1101,7 @@ mod tests {
 
   /// One step on the ground: the ground holds it up and its friction acts,
   /// as `keep_above` does in the game.
-  fn roll(flight: &mut Flight, pose: &mut Pose, controls: &Controls, dt: f64) {
+  pub fn roll(flight: &mut Flight, pose: &mut Pose, controls: &Controls, dt: f64) {
     let (gravity, env) = planet();
     let (mut v, attitude) = flight.step(pose, controls, &gravity, &env, dt);
     let up = Vector3::y();

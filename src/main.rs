@@ -1225,9 +1225,9 @@ fn run_loop(
           // The menu (main or paused) halts simulation while the world stays rendered behind it.
           let paused = app_state.paused() || app_state.mode() != AppMode::Game;
           viewport.update(&input, paused);
-          // Shift + scroll changes the lens, as the Settings' Field of View does.
-          if !paused && input.shift() && input.wheel() != 0. {
-            app_state.zoom_lens(input.wheel() as f64);
+          // Cmd or Ctrl + scroll changes the lens, as the Settings' Field of View does.
+          if !paused && input.lens() != 0. {
+            app_state.zoom_lens(input.lens() as f64);
           }
           let camera_moved = input.mouse_delta() != (0, 0);
           // Detail keeps settling while paused: otherwise pausing right after
@@ -1248,6 +1248,13 @@ fn run_loop(
               // L draws the predicted path, or stops.
               if input.just_pressed("KeyL") {
                 flight_panel.toggle_path();
+              }
+              // N opens the note on reaching orbit, B the guide there.
+              if player.in_shuttle() && input.just_pressed("KeyN") {
+                flight_panel.coach().toggle_note();
+              }
+              if player.in_shuttle() && input.just_pressed("KeyB") {
+                flight_panel.coach().toggle_guide();
               }
               player.update(scene, viewport, &input, FIXED_DT);
               // Nothing on foot (or parked) falls through ground still loading.
@@ -1292,6 +1299,9 @@ fn run_loop(
           let watched = (!paused).then_some(frame_dt.clamp(0., MAX_FRAME_DT));
           let (reading, lines) =
             flight_watch.update(player, scene, planet.rotation() * Vector3::y(), planet.max_relief() as f64, ground, watched.unwrap_or(0.));
+          if let Some(dt) = watched {
+            flight_panel.coach().update(reading.as_ref(), dt);
+          }
           flight_panel.show(reading.filter(|_| app_state.mode() == AppMode::Game));
           r.set_trajectory(if flight_panel.shows_path() { lines } else { Default::default() });
           sample.sim_ms += fluid::now() - watch_started;
@@ -1301,6 +1311,7 @@ fn run_loop(
       // Instruments only while flying.
       if !matches!(&*phase, WorldPhase::Playing { launch: None, .. }) {
         flight_panel.show(None);
+        flight_panel.coach().update(None, 0.);
         r.set_trajectory(Default::default());
       }
       // Below the waves, the water is drawn from its underside.
