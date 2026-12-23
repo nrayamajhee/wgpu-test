@@ -1,6 +1,6 @@
 # Atmosphere
 
-The planet's air produces blue daytime skies, red sunsets, distant hill haze,
+The planet's air ([`Atmosphere`](api/wgpu_test/renderer/atmosphere/struct.Atmosphere.html)) produces blue daytime skies, red sunsets, distant hill haze,
 and a thin blue rim from orbit. Rather than separate hacks, all of these emerge
 from one scattering model based on Sébastien Hillaire's
 [*A Scalable and Production Ready Sky and Atmosphere Rendering Technique*](https://diglib.eg.org/handle/10.1111/cgf14050)
@@ -17,14 +17,15 @@ from one scattering model based on Sébastien Hillaire's
 Default air height is 4 km (scale height 500 m) — four times taller than strict
 1:100 Earth scale (1 km / 85 m). That gives the 1:1 shuttle room to fly on
 wings without pushing orbits too high, and [flight physics](flight.md#wings)
-shares this air profile.
+([`Air`](api/wgpu_test/game/flight/struct.Air.html)) shares this air profile.
 
 Because sky color depends on total air traversed, each constituent keeps
 Earth's total column density regardless of shell height.
 
 ## Tables instead of rays
 
-Ray-marching scattering per pixel would be too slow. Instead, compute passes
+Ray-marching scattering per pixel would be too slow. Instead,
+[`AtmosphereTables`](api/wgpu_test/renderer/atmosphere/struct.AtmosphereTables.html) compute passes
 cache small lookup tables that only refresh when their inputs change:
 
 ```mermaid
@@ -38,12 +39,12 @@ flowchart TD
 
 | Table | Size | Holds | Rebuilt when |
 |---|---|---|---|
-| Transmittance | 256 × 64 | Light surviving to space, by height and angle | Air settings change |
-| Multiscatter | 32 × 32 | Light scattered twice or more, by height and sun angle | Air settings change |
-| Irradiance | 128 × 16 | Whole-sky light on ground, by height and sun angle | Air settings change |
-| Sky view | 192 × 144 | Sky around camera, densest at horizon | View or sun changes (inside air) |
-| Aerial | 48 × 32 × 64 (two) | In-scattered light and transmittance vs. distance | View or sun changes (inside air) |
-| Environment | 128² cube | Surrounding sky, ground, and stars for reflections | View, sun, or ground color map changes |
+| Transmittance | 256 × 64 ([`TRANSMITTANCE_SIZE`](api/wgpu_test/renderer/atmosphere/constant.TRANSMITTANCE_SIZE.html)) | Light surviving to space, by height and angle | Air settings change |
+| Multiscatter | 32 × 32 ([`MULTISCATTER_SIZE`](api/wgpu_test/renderer/atmosphere/constant.MULTISCATTER_SIZE.html)) | Light scattered twice or more, by height and sun angle | Air settings change |
+| Irradiance | 128 × 16 ([`IRRADIANCE_SIZE`](api/wgpu_test/renderer/atmosphere/constant.IRRADIANCE_SIZE.html)) | Whole-sky light on ground, by height and sun angle | Air settings change |
+| Sky view | 192 × 144 ([`SKY_VIEW_SIZE`](api/wgpu_test/renderer/atmosphere/constant.SKY_VIEW_SIZE.html)) | Sky around camera, densest at horizon | View or sun changes (inside air) |
+| Aerial | 48 × 32 × 64 (two, [`AERIAL_SIZE`](api/wgpu_test/renderer/atmosphere/constant.AERIAL_SIZE.html)) | In-scattered light and transmittance vs. distance | View or sun changes (inside air) |
+| Environment | 128² cube ([`ENVIRONMENT_SIZE`](api/wgpu_test/renderer/atmosphere/constant.ENVIRONMENT_SIZE.html)) | Surrounding sky, ground, and stars for reflections | View, sun, or ground color map changes |
 
 Multiple scattering keeps the sky bright away from the sun. Following Hillaire,
 each bounce is treated isotropically with return factor *f*, summing all higher
@@ -51,25 +52,30 @@ orders analytically as `1 / (1 − f)` times the second bounce.
 
 ### From space
 
-Sky-view and aerial tables apply only inside the air shell. Above it, sky
+Sky-view and aerial tables apply only inside the air shell
+([`camera_in_air`](api/wgpu_test/renderer/atmosphere/fn.camera_in_air.html)). Above it, sky
 pixels intersecting air march directly in 32 steps, while terrain evaluates
 aerial haze per vertex in 16 steps and interpolates across triangles (per-pixel
 cost a third of the frame rate). Both paths sum the same physics, making the
 handover invisible.
 
+<div class="shots">
+<figure><a href="screenshots/35-orbit-planet-view.png"><img src="screenshots/35-orbit-planet-view.png" alt="Shuttle above the blue rim of the atmosphere" loading="lazy"></a><figcaption>Above the air, the atmosphere is a thin blue rim along the horizon.</figcaption></figure>
+</div>
+
 ## What it lights
 
-- **Sun:** white above air, reddened per surface by air along the sun ray and
+- **Sun:** white above air ([`Sunlight`](api/wgpu_test/renderer/atmosphere/struct.Sunlight.html)), reddened per surface by air along the sun ray and
   blocked by the planet's shadow for natural dawn and dusk.
 - **Sky & ground bounce:** upward normals take sky irradiance; downward normals
   take local ground color ([Indirect light](rendering.md#indirect-light)),
   replacing skybox lighting.
 - **Reflections:** sampled from the environment cube, blending to the local
   average sky over 0.8–4 km from the camera.
-- **Stars:** Milky Way skybox dimmed by air and faded out as foreground sky
+- **Stars:** Milky Way skybox ([`Backdrop`](api/wgpu_test/world/backdrop/struct.Backdrop.html)) dimmed by air and faded out as foreground sky
   brightens.
 - **Moon & ambient:** moonlight passes through the same air ([The moon](#the-moon));
-  a faint ambient floor (one-fifth of the World Builder's fill) keeps shapes
+  a faint ambient floor ([`STARLIGHT`](api/wgpu_test/renderer/atmosphere/constant.STARLIGHT.html), one-fifth of the World Builder's fill) keeps shapes
   readable on moonless nights.
 - **Night vision:** on the ground only, exposure boosts up to 6× after sunset so
   sunsets never wash out.
@@ -82,19 +88,28 @@ Earth's horizon crosses ~35× more air than straight up, whereas this smaller
 planet curves away so quickly that a 4 km shell crosses only ~14× — producing
 pale yellow sunsets.
 
-As the one non-physical tweak, low-sun paths are stretched toward Earth-like
+As the one non-physical tweak, [`Atmosphere`](api/wgpu_test/renderer/atmosphere/struct.Atmosphere.html) stretches low-sun paths toward Earth-like
 optical depth: ~2.5× at the horizon for **Sunset Color** `1.0`, and ~3.25× at
 the default `1.5`, with zero boost overhead (`0` gives the planet's true pale
 sunset).
 
+<div class="shots grid">
+<figure><a href="screenshots/24-golden-hour.png"><img src="screenshots/24-golden-hour.png" alt="Yellow sunset glow behind clouds" loading="lazy"></a><figcaption>The sun drops to the horizon.</figcaption></figure>
+<figure><a href="screenshots/25-sunset.png"><img src="screenshots/25-sunset.png" alt="Orange and red clouds after sunset" loading="lazy"></a><figcaption>Moments later, the clouds turn orange and red.</figcaption></figure>
+</div>
+
 ## Time of day
 
-The sun orbits the planet once per day. Local time follows longitude under the
+The sun orbits the planet once per day (driven by [`SkyParams`](api/wgpu_test/world/sky/struct.SkyParams.html) and pushed to the scene by [`apply_sky`](api/wgpu_test/fn.apply_sky.html)). Local time follows longitude under the
 camera: 12:00 at solar noon, 18:00 at sunset, and night on the far side.
+
+<div class="shots">
+<figure><a href="screenshots/26-night.png"><img src="screenshots/26-night.png" alt="Starry night sky above moonlit grass" loading="lazy"></a><figcaption>Night in the same spot, a few hours later.</figcaption></figure>
+</div>
 
 ## The moon
 
-The moon is NASA's 3D lunar model placed directly in the scene and lit by the
+The moon ([`Moon`](api/wgpu_test/world/moon/struct.Moon.html)) is NASA's 3D lunar model placed directly in the scene and lit by the
 sun, so lunar phases emerge naturally.
 
 | Property | Real moon | 1:100 planet scale | In game |
@@ -119,10 +134,14 @@ and 2 % smaller at moonrise.
   globe and dimming the sky inside it; a full moon rides 5° off the sun's plane,
   clearing the planet's shadow.
 
+<div class="shots">
+<figure><a href="screenshots/10-moon.png"><img src="screenshots/10-moon.png" alt="The moon filling the view" loading="lazy"></a><figcaption>The moon, seen from the World Builder’s Moon tab.</figcaption></figure>
+</div>
+
 ## The settings
 
-Found on the World Builder's **Atmosphere** tab, these apply globally across
-worlds and persist in the browser:
+Found on the World Builder's **Atmosphere** tab, these [`SkyParams`](api/wgpu_test/world/sky/struct.SkyParams.html) apply globally across
+worlds and persist in the browser ([`SKY_STORAGE_KEY`](api/wgpu_test/ui/world_generator/constant.SKY_STORAGE_KEY.html)):
 
 | Setting | Default | Range | Effect |
 |---|---:|---:|---|
@@ -135,9 +154,13 @@ worlds and persist in the browser:
 | Sunset Color | 1.5 × Earth | 0–3 | Low-sun reddening factor |
 
 During gameplay, hold `[` or `]` to scrub time backward or forward at 1.5 hours
-per second (the moon moves in sync). [Clouds](clouds.md) share the
+per second (the moon moves in sync). [Clouds](clouds.md) ([`CloudParams`](api/wgpu_test/world/sky/struct.CloudParams.html)) share the
 **Atmosphere** tab (**Clouds** and **Cloud Look** cards) and reuse these same
 lighting and haze tables.
+
+<div class="shots">
+<figure><a href="screenshots/08-builder-atmosphere.png"><img src="screenshots/08-builder-atmosphere.png" alt="World Builder Atmosphere tab" loading="lazy"></a><figcaption>The Atmosphere tab: sun, moon and clouds on the left, air and cloud look on the right.</figcaption></figure>
+</div>
 
 ## Not yet implemented
 

@@ -28,3 +28,32 @@ html.light .mermaid,
 html.rust .mermaid {
   background: rgba(15, 23, 42, 0.04);
 }
+
+/* Game screenshots: captioned, and linked to the full-size image */
+.shots {
+  margin: 1.5rem 0;
+}
+
+.shots.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 1rem;
+}
+
+.shots figure {
+  margin: 0;
+}
+
+.shots img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 10px;
+}
+
+.shots figcaption {
+  margin-top: 0.5rem;
+  font-size: 0.85em;
+  text-align: center;
+  opacity: 0.8;
+}

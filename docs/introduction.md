@@ -22,6 +22,10 @@ flowchart TD
     click Game "api/wgpu_test/struct.WorldRuntime.html" "WorldRuntime API"
 ```
 
+<div class="shots">
+<figure><a href="screenshots/19-shuttle-from-afar.png"><img src="screenshots/19-shuttle-from-afar.png" alt="Player in tall grass with the shuttle parked ahead and hills behind" loading="lazy"></a><figcaption>On foot in a freshly launched world, with the shuttle waiting to be boarded.</figcaption></figure>
+</div>
+
 This book explains how the systems work and why they are designed this way. For
 types, fields and functions, see the [API reference](api/wgpu_test/index.html)
 (click any diagram box or struct link below to jump straight to its page).

@@ -1,6 +1,6 @@
 # World Builder
 
-The World Builder is where you design a planet, shown in the breadcrumb as
+The World Builder ([`WorldGeneratorUI`](api/wgpu_test/ui/world_generator/struct.WorldGeneratorUI.html) backed by [`WorldGeneratorState`](api/wgpu_test/ui/world_generator/struct.WorldGeneratorState.html)) is where you design a planet, shown in the [`breadcrumb`](api/wgpu_test/ui/breadcrumb/fn.breadcrumb.html) as
 `Main Menu / Create` (**Main Menu** returns to the menu). Every slider or
 toggle updates the live globe as you work.
 
@@ -16,9 +16,8 @@ flowchart TD
 
 ## Tabs
 
-Seven top-bar tabs choose what to view and edit. **Planet** and **Biomes**
-settings save with the world, while **LOD** and **Atmosphere** (including
-clouds) apply globally across all worlds and gameplay.
+Seven top-bar tabs ([`BuilderTab`](api/wgpu_test/ui/app_state/enum.BuilderTab.html)) choose what to view and edit. **Planet** ([`PlanetParams`](api/wgpu_test/world/planet/struct.PlanetParams.html)) and **Biomes**
+([`ClimateParams`](api/wgpu_test/world/climate/struct.ClimateParams.html), [`Biomes`](api/wgpu_test/world/planet/struct.Biomes.html)) settings save with the world, while **LOD** ([`LodParams`](api/wgpu_test/world/planet/lod/struct.LodParams.html)) and **Atmosphere** ([`SkyParams`](api/wgpu_test/world/sky/struct.SkyParams.html), [`CloudParams`](api/wgpu_test/world/sky/struct.CloudParams.html)) apply globally across all worlds and gameplay.
 
 | Tab | Left cards | Right cards |
 |---|---|---|
@@ -35,13 +34,17 @@ using tab-local switches that leave other tabs untouched. Only **Moon**,
 **Shuttle**, and **Player** move the camera.
 
 The globe stays north-up with icy poles at top and bottom, and vertical
-dragging stops at the poles. Cards fold as accordions, each side scrolls as one
+dragging stops at the poles (configured by [`configure_builder_camera`](api/wgpu_test/fn.configure_builder_camera.html)). Cards fold as [`accordion`](api/wgpu_test/ui/components/fn.accordion.html)s, each side scrolls as one
 column, and every seed field (Plate Seed plus each noise group's Random Seed)
 has a die button to roll a fresh seed.
 
+<div class="shots">
+<figure><a href="screenshots/02-builder-planet.png"><img src="screenshots/02-builder-planet.png" alt="World Builder Planet tab with land settings around the globe" loading="lazy"></a><figcaption>The Planet tab: every slider updates the globe in the middle.</figcaption></figure>
+</div>
+
 ### Noise settings
 
-Noise parameters fold inside collapsible groups (closed by default) labeled by
+Noise parameters ([`NoiseParams`](api/wgpu_test/world/planet/struct.NoiseParams.html), [`Ridges`](api/wgpu_test/world/planet/struct.Ridges.html), [`BumpParams`](api/wgpu_test/world/planet/struct.BumpParams.html)) fold inside collapsible [`noise_group`](api/wgpu_test/ui/components/fn.noise_group.html) cards (closed by default) labeled by
 purpose and algorithm, keeping non-noise sliders like heights and colors
 outside.
 
@@ -63,7 +66,7 @@ and warp derive their seeds from it.
 
 ### Top-bar debug & view toggles
 
-Beside the FPS counter, four global buttons work in every mode and hide only
+Beside the [`FpsCounter`](api/wgpu_test/ui/fps_counter/struct.FpsCounter.html), four global [`AppState`](api/wgpu_test/ui/app_state/struct.AppState.html) buttons work in every mode and hide only
 while a world is launching:
 
 | Control | What it shows | What it hides / notes |
@@ -77,7 +80,7 @@ while a world is launching:
 ### Bottom bar & Ground View modes
 
 On the four planet-settings tabs, the bottom bar groups persistence, layer
-visibility, diagnostic ground views, and launch (see
+visibility, diagnostic [`GroundView`](api/wgpu_test/world/planet/enum.GroundView.html) modes, and launch (see
 [Terrain Generation](terrain.md) for land parameters). On **Moon**,
 **Shuttle**, and **Player**, the entire builder overlay—cards, saved worlds,
 and bottom bar—hides until you return.
@@ -102,7 +105,7 @@ triggers workers to repaint the land.
 
 ## The moon
 
-Selecting **Moon** flies the camera to the [moon](atmosphere.md#the-moon) over
+Selecting **Moon** flies the camera via [`TargetFlight`](api/wgpu_test/renderer/target_flight/struct.TargetFlight.html) to the [`Moon`](api/wgpu_test/world/moon/struct.Moon.html) ([atmosphere](atmosphere.md#the-moon)) over
 4–8 seconds, positioning it between the planet-facing and sunlit hemispheres so
 at least half is illuminated in any phase. You can orbit and zoom freely around
 it; returning to a planet-settings tab flies back to your previous planet view.
@@ -111,7 +114,7 @@ it; returning to a planet-settings tab flies back to your previous planet view.
 
 ![Showcase camera flights and zoom ladder](diagrams/wb-camera-flights.svg)
 
-**Shuttle** and **Player** preview the shuttle (with the player seated inside)
+**Shuttle** and **Player** use [`Showcase`](api/wgpu_test/struct.Showcase.html) to preview the [`Shuttle`](api/wgpu_test/game/shuttle/struct.Shuttle.html) (with the [`Player`](api/wgpu_test/game/player/struct.Player.html) seated inside)
 hovering motionless at the default spawn point above the highest mountains—no
 physics runs in the builder. Both models load on first visit and stay cached,
 and launching from either tab still spawns below the prior planet view rather
@@ -124,31 +127,36 @@ than the close-up.
 | **Shuttle** | Behind shuttle, 15° above, 35 m away | Orbit around local ground-up axis (like chase camera); free zoom | Builder overlay hidden; player visible inside | From Planet Globe, swings behind shuttle while zooming in; from Player, zooms out and unhides hull at ~28 m |
 | **Player** | Behind player's head, 15° above, 5 m away | Same ground-up orbit; preserves angle when switching from Shuttle | Builder overlay hidden; shuttle hides as camera passes inside hull | From Shuttle, zooms straight in while keeping orbit angle |
 
-Every tab switch is a single continuous flight, and clicking another tab
-mid-flight redirects immediately. Flights **between bodies** (Planet ↔ Moon)
+Every tab switch is a single continuous [`Visit`](api/wgpu_test/struct.Visit.html) flight ([`Leg`](api/wgpu_test/enum.Leg.html)), and clicking another tab
+mid-flight redirects immediately. Flights **between bodies** (Planet ↔ Moon) use [`TargetFlight`](api/wgpu_test/renderer/target_flight/struct.TargetFlight.html) to
 turn toward the destination (keeping the horizon level near the ground), swing
 around the starting body, cross over, swing around the target body, and tip
-from body center to the final framing at the end. Eased quaternion turns and
-log-scale distance ensure the camera never clips either body, even when the
+from body center to the final framing at the end. Near the planet, [`OrbitFlight`](api/wgpu_test/struct.OrbitFlight.html) uses eased quaternion turns and
+log-scale distance so the camera never clips either body, even when the
 moon lies behind the planet.
+
+<div class="shots grid">
+<figure><a href="screenshots/11-shuttle-showcase.png"><img src="screenshots/11-shuttle-showcase.png" alt="Shuttle tab showing the shuttle hovering above land" loading="lazy"></a><figcaption>Shuttle: hovering at the default spawn point.</figcaption></figure>
+<figure><a href="screenshots/12-player-showcase.png"><img src="screenshots/12-player-showcase.png" alt="Player tab showing the player above land" loading="lazy"></a><figcaption>Player: the same spot, with the shuttle hidden.</figcaption></figure>
+</div>
 
 ## The same planet as the game
 
 ![Startup loading stages and 2-second opening sweep](diagrams/wb-startup-sequence.svg)
 
-The builder renders the exact land and water quadtrees and LOD rules used in
+The builder's [`PlanetPreview`](api/wgpu_test/world/planet/struct.PlanetPreview.html) renders the exact land and water [`QuadtreeLayer`](api/wgpu_test/world/planet/struct.QuadtreeLayer.html)s and [`LodRule`](api/wgpu_test/world/planet/lod/struct.LodRule.html) used in
 gameplay (see [Planet LOD](planet-lod.md)), just without colliders—every patch
 is preserved on launch (see [Launch and return](#launch-and-return)). Startup
-begins on a black screen and reveals pieces as they finish: **Loading Skybox**,
-**Loading Water**, **Loading Terrain**, **Loading Clouds** (up to 8 s for
+([`async_main`](api/wgpu_test/fn.async_main.html) with [`LoadingScreen`](api/wgpu_test/ui/loading/struct.LoadingScreen.html)) begins on a black screen and reveals pieces as they finish: **Loading Skybox**,
+**Loading Water**, **Loading Terrain**, **Loading Clouds** (up to [`CLOUDS_WAIT_MS`](api/wgpu_test/constant.CLOUDS_WAIT_MS.html) / 8 s for
 climate clouds), and **Loading Moon**.
 
 During loading, the camera sits behind the backlit planet (a dark disc with a
-glowing rim) while detail builds for the destination angle. Once ready, it
+glowing rim) while detail builds for the destination angle. Once ready, [`OpeningShot`](api/wgpu_test/struct.OpeningShot.html)
 sweeps to the builder view at constant distance over 2 seconds: 1 second for
 the turn alone, then 1 second fading in the menu and top bar.
 
-Because the builder's closest zoom (180 m above the shuttle's hover altitude,
+Because the builder's closest zoom ([`builder_closest`](api/wgpu_test/spawn/fn.builder_closest.html), 180 m above the shuttle's hover altitude,
 ~330 m at default Strength) matches the farthest chase-camera zoom behind the
 shuttle in gameplay, launching or opening **Shuttle**/**Player** always flies
 inward without pulling back first.
@@ -157,14 +165,13 @@ inward without pulling back first.
 
 ![250 ms slider throttle and in-place patch rebuild timeline](diagrams/wb-slider-throttle.svg)
 
-Edits never stall a frame. Changing land or water swaps in a new terrain
-function and marks visible patches stale; workers rebuild them in place within
+Edits never stall a frame. Changing land or water swaps in a new [`TerrainSampler`](api/wgpu_test/world/planet/struct.TerrainSampler.html) or [`WaterSampler`](api/wgpu_test/world/planet/struct.WaterSampler.html) and marks visible patches stale; workers rebuild them in place within
 a few milliseconds per frame while the previous surface stays on screen.
 
 While dragging a slider, resampling is throttled to at most once every 250 ms
 so in-flight patch builds finish instead of being discarded every frame.
-Changing albedo noise regenerates the albedo texture on a worker first (or a
-few rows per frame without workers) before swapping the land over.
+Changing albedo noise regenerates the albedo texture via [`AlbedoBuild`](api/wgpu_test/world/planet/enum.AlbedoBuild.html) on a worker first (or a
+few rows per frame via [`AlbedoJob`](api/wgpu_test/world/planet/struct.AlbedoJob.html) without workers) before swapping the land over.
 
 ## Saving worlds
 
@@ -179,8 +186,8 @@ flowchart TD
 ```
 
 Worlds (land, water, and climate settings) are stored by name in browser local
-storage and listed in the builder's saves card (**Load** and **⋮ → Delete**,
-which asks first). The most recently launched world appears behind the main
+storage by [`WorldGeneratorState`](api/wgpu_test/ui/world_generator/struct.WorldGeneratorState.html) ([`WORLDS_STORAGE_KEY`](api/wgpu_test/ui/world_generator/constant.WORLDS_STORAGE_KEY.html)) and listed in the builder's saves card (**Load** and **⋮ → Delete**,
+which asks first via [`ConfirmDialog`](api/wgpu_test/ui/dialog/struct.ConfirmDialog.html)). The most recently launched world appears behind the main
 menu (or defaults when none exists).
 
 - **Save** pre-fills the current world's name so saving again updates it in
@@ -195,15 +202,20 @@ scheme appears as **Last World**.
 
 ## Saving games
 
-Saved games live separately from worlds in browser local storage (default names
-like `game-3f9a1c0b`). Each save snapshots the world's settings and name (so
+Saved games live separately from worlds in browser local storage via [`GameSaves`](api/wgpu_test/ui/game_saves/struct.GameSaves.html) (default names
+like `game-3f9a1c0b`). Each [`GameSave`](api/wgpu_test/game/save/struct.GameSave.html) snapshots the world's settings and name (so
 editing or deleting the world later never breaks the save), the planet's spawn
 rotation, the shuttle's pose, velocity, fuel, throttle, gear, and attitude
 hold, plus whether the player is aboard or their on-foot position and velocity.
 
 Games launched from the builder remain unsaved until you save them. When no
-game is running, the main menu lists saved games (newest first) with their
+game is running, [`MainMenu`](api/wgpu_test/ui/menu/struct.MainMenu.html) lists saved games (newest first) with their
 world name and timestamp.
+
+<div class="shots grid">
+<figure><a href="screenshots/43-game-saved.png"><img src="screenshots/43-game-saved.png" alt="Save Game page with a Saved as message" loading="lazy"></a><figcaption>Saving from the pause menu; the running game is marked Current.</figcaption></figure>
+<figure><a href="screenshots/46-main-menu-saved-games.png"><img src="screenshots/46-main-menu-saved-games.png" alt="Main menu listing one saved game with a Load button" loading="lazy"></a><figcaption>The saved game listed on the main menu.</figcaption></figure>
+</div>
 
 ### Menu & pause shortcuts
 
@@ -213,7 +225,7 @@ world name and timestamp.
 | **`Esc` (playing)** | Pauses (browser consumes `Esc` to exit pointer lock or fullscreen, both of which trigger pause; tab/window switches pause too) |
 | **`Esc` (paused)** | Steps back from Save/Load/Settings to Pause menu; on Pause menu closes to **Click to play** (`Esc` reopens menu). In fullscreen, the first `Esc` leaves fullscreen unseen by the page, requiring a second press |
 | **`Esc` (main menu / overlays)** | Backs out of **Settings** on the main menu; closes dialogs, **⋮** menus, and name cards with no other effect |
-| **Chrome pointer cooldown** | Chrome blocks pointer capture for ~1 s after `Esc`; resuming early shows a **Click to play in 0.8 s** countdown (Firefox never counts down) |
+| **Chrome pointer cooldown** | Chrome blocks pointer capture for ~1 s after `Esc` ([`GRAB_COOLDOWN_MS`](api/wgpu_test/ui/app_state/constant.GRAB_COOLDOWN_MS.html)); resuming early shows a **Click to play in 0.8 s** countdown (Firefox never counts down) |
 | **Pause Menu** (`Pause / …`) | **Resume**, **Save** (overwrites **Current** immediately, asks for others; **New** opens an inline `game-…` card with `Enter`/Save and `Esc`/✕; shows **Saved as** toast for 2.5 s), **Load** (no **⋮** menu; confirms before discarding unsaved state), **Settings**, **Main Menu** (confirms); clicking **Pause** in the breadcrumb also goes back |
 | **Main Menu** | **Create**, **Settings**, and saved game list: **Load** skips Spawn Select and flies straight to the saved player/shuttle (lands paused if pointer capture is refused); **⋮ → Edit** opens the game's world in the builder (as its original world if unchanged, else unsaved) without touching the game; **⋮ → Delete** confirms and deletes only the game, leaving its world intact |
 | **Saved Worlds vs Saved Games** | **Worlds** store reusable planet presets (edited in World Builder); **Games** store full play sessions with an independent world snapshot |
@@ -222,55 +234,66 @@ world name and timestamp.
 visual preferences in the browser. While open, the paused game renders live and
 clear behind it so changes preview immediately:
 
+<div class="shots grid">
+<figure><a href="screenshots/40-pause-menu.png"><img src="screenshots/40-pause-menu.png" alt="Pause menu over a blurred orbit view" loading="lazy"></a><figcaption>The pause menu.</figcaption></figure>
+<figure><a href="screenshots/41-settings.png"><img src="screenshots/41-settings.png" alt="Settings page with the game clear behind it" loading="lazy"></a><figcaption>Settings, with the game clear behind it.</figcaption></figure>
+</div>
+
 ![Full-frame camera lens and aspect-ratio crop](diagrams/wb-fov-lens.svg)
 
 | Setting | Default | What it does |
 |---|---|---|
-| **Field of View** | `84° · 20 mm` | Sets camera lens on a 35 mm full-frame (36 × 24 mm, 3:2) sensor from 10–100 mm (122°–20° horizontal on ≥ 3:2 windows). Wider windows keep horizontal FOV (`84° × 54°` at 20 mm, `54.4° × 32.3°` at 35 mm on 16:9); narrower keep vertical (`37.8°` at 35 mm). 20 mm is wide, 35 mm natural-wide, 50 mm eye-like; saving the lens makes window resizes behave like a camera crop. Builder/menu keep a fixed 72° vertical view. In-game `Shift` + scroll adjusts lens ~14% per step (up = longer) and shows it at bottom center for 1.5 s (shifting the path key up). |
-| **Shadows** | On | Sun and night-moon [cascaded shadow maps](rendering.md). Off skips shadow passes; mountains still shade land and clouds still shade ground. |
-| **Grass** | On | Scatters and draws [grass](grass.md). Off saves frame time on slower machines. |
-| **Ambient Occlusion** | On | [Contact shading](rendering.md#contact-shading) where surfaces meet. Off skips two compute passes and the pre-frame depth pass. |
+| **Field of View** | `84° · 20 mm` | Sets [`Viewport`](api/wgpu_test/renderer/viewport/struct.Viewport.html) lens on a 35 mm full-frame (36 × 24 mm, 3:2) sensor from 10–100 mm (122°–20° horizontal on ≥ 3:2 windows). Wider windows keep horizontal FOV (`84° × 54°` at 20 mm, `54.4° × 32.3°` at 35 mm on 16:9); narrower keep vertical (`37.8°` at 35 mm). 20 mm is wide, 35 mm natural-wide, 50 mm eye-like; saving the lens makes window resizes behave like a camera crop. Builder/menu keep a fixed 72° vertical view. In-game `Shift` + scroll adjusts lens ~14% per step (up = longer) and shows it at bottom center for 1.5 s (shifting the path key up). |
+| **Shadows** | On | Sun and night-moon [cascaded shadow maps](rendering.md) ([`Shadows`](api/wgpu_test/renderer/shadows/struct.Shadows.html)). Off skips shadow passes; mountains still shade land and clouds still shade ground. |
+| **Grass** | On | Scatters and draws [grass](grass.md) ([`Grass`](api/wgpu_test/renderer/grass/struct.Grass.html)). Off saves frame time on slower machines. |
+| **Ambient Occlusion** | On | [Contact shading](rendering.md#contact-shading) ([`ContactShading`](api/wgpu_test/renderer/contact/struct.ContactShading.html)) where surfaces meet. Off skips two compute passes and the pre-frame depth pass. |
 
 ## Launch and return
 
 ![Launch handoff and whole-world spawn rotation](diagrams/wb-launch-and-rotation.svg)
 
-Pressing **Launch** keeps the existing planet, hides the builder UI, and runs
-four steps with status lines over the globe:
+Pressing **Launch** runs [`launch_world`](api/wgpu_test/fn.launch_world.html), keeping the existing planet, hiding the builder UI, and stepping through
+[`LaunchStage`](api/wgpu_test/enum.LaunchStage.html) with status lines over the globe:
 
-1. **Loading Player & Shuttle:** spawns the shuttle along the camera-to-center
+1. **Loading Player & Shuttle:** [`hover_below_camera`](api/wgpu_test/spawn/fn.hover_below_camera.html) spawns the shuttle along the camera-to-center
    line, clear of the highest terrain allowed by Strength.
-2. **Approach (1.5 s):** flies the camera straight in to the spawn view 180 m
+2. **Approach (1.5 s):** flies the camera via [`ViewportFlight`](api/wgpu_test/renderer/viewport/struct.ViewportFlight.html) straight in to the [`spawn_view`](api/wgpu_test/spawn/fn.spawn_view.html) 180 m
    above the shuttle, keeping it centered.
-3. **Spawn Select:** a top hint guides you while the planet stays fixed in
+3. **Spawn Select:** a top [`SpawnPrompt`](api/wgpu_test/ui/spawn_prompt/struct.SpawnPrompt.html) guides you while the planet stays fixed in
    sunlight and the shuttle tracks beneath the centered camera. Orbit goes
    freely over poles and upside down (so you can land on the night side), and
    `Cmd`/`Ctrl` + scroll or pinch zooms from 25 m above the shuttle (matching
    gameplay close-up) out to 19 km (inside the builder's 96 km limit). Choose
-   **Back** (`Esc`, returns to the builder at the same view), **Spawn on
+   **Back** (`Esc`, returns to the builder at the same view) or a [`SpawnPlace`](api/wgpu_test/ui/app_state/enum.SpawnPlace.html): **Spawn on
    Ground** (`↵ Enter`), or **Spawn in Orbit** (`⇧ Shift` + `↵ Enter`);
    confirming captures the mouse.
 4. **Handoff to gameplay:**
    - **On the ground:** the shuttle rests on the chosen spot, the player stands
      beside facing it, and the camera flies behind the player (`F` boards; see
      [Movement](movement.md)).
-   - **In orbit:** the shuttle starts in circular orbit 250 m above the lowest
+   - **In orbit:** the shuttle starts in circular orbit at [`orbit_altitude`](api/wgpu_test/spawn/fn.orbit_altitude.html)—250 m above the lowest
      safe altitude—the top of the air (4 km default) or highest mountains,
      whichever is higher (4.25 km on the default world, ~4,400 km/h, ~5.8 min
      lap)—flying level along its nose with gear up, engines off, and the player
      aboard. Hands off, it stays in orbit.
 
+<div class="shots grid">
+<figure><a href="screenshots/13-spawn-select-region.png"><img src="screenshots/13-spawn-select-region.png" alt="Spawn Select zoomed out over mountains, desert and coast" loading="lazy"></a><figcaption>Spawn Select zoomed out to choose a region.</figcaption></figure>
+<figure><a href="screenshots/14-spawn-select.png"><img src="screenshots/14-spawn-select.png" alt="Spawn Select close above the shuttle" loading="lazy"></a><figcaption>Zoomed back in above the shuttle.</figcaption></figure>
+<figure><a href="screenshots/15-spawned-on-ground.png"><img src="screenshots/15-spawned-on-ground.png" alt="Player standing in grass beside the shuttle" loading="lazy"></a><figcaption>Spawn on Ground: standing beside the shuttle, facing it.</figcaption></figure>
+</div>
+
 Although positions are 64-bit everywhere (see
 [Precision](architecture.md#precision-64-bits-in-the-world-32-on-the-gpu)),
 play always begins at the north pole just below the world origin. Confirming a
-spawn point rotates the entire world—planet, sun, moon, stars, shuttle, and
+spawn point calls [`set_down`](api/wgpu_test/spawn/fn.set_down.html) (or [`restore`](api/wgpu_test/spawn/fn.restore.html) for saved games), rotating the entire world—planet, sun, moon, stars, shuttle, and
 camera—once around the planet's center so that spot sits on top with no visual
 change and the same time of day. All patches hang under one rotated scene node
 (detail, ground height, and local time transform into the planet's frame), and
 patch colliders have no rigid body of their own so patches streamed after the
 rotation align with the turned planet rather than pinning in world space.
 
-From gameplay, **`P` → Main Menu** (after confirmation) discards the running
-world and rebuilds the builder preview from the same settings behind the main
+From gameplay, **`P` → Main Menu** (after confirmation) calls [`return_to_builder`](api/wgpu_test/fn.return_to_builder.html), discarding the running
+world and rebuilding the builder preview from the same settings behind the main
 menu, where **Create** opens it for editing. Loading a saved game while playing
 discards the running world the same way.

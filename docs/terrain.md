@@ -1,15 +1,17 @@
 # Terrain Generation
 
-The entire planet comes from one stateless function: give it a direction from
-the planet's center and it returns ground height, color, and surface finish.
-Having no stored heightmap or mesh dependency drives the whole architecture:
+The entire planet comes from one stateless evaluator ([`SurfaceSampler`](api/wgpu_test/world/planet/trait.SurfaceSampler.html),
+implemented for land by [`TerrainSampler`](api/wgpu_test/world/planet/struct.TerrainSampler.html)):
+give it a direction from the planet's center and it returns ground height,
+color, and surface finish. Having no stored heightmap or mesh dependency drives
+the whole architecture:
 
-- **Preview and game agree:** both call the same function at different
-  resolutions.
+- **Preview and game agree:** both [`PlanetPreview`](api/wgpu_test/world/planet/struct.PlanetPreview.html)
+  and gameplay call the same function at different resolutions.
 - **Independent patches:** the quadtree builds any patch at any detail level
   without consulting neighbors (see [Planet LOD](planet-lod.md)).
 - **Deterministic worlds:** saving a planet stores only a few kilobytes of
-  parameters.
+  [`PlanetParams`](api/wgpu_test/world/planet/struct.PlanetParams.html).
 
 Landforms grow from plate tectonics rather than plain noise, so mountain belts,
 trenches, and coastlines follow coherent geology.
@@ -39,7 +41,7 @@ flowchart TD
 
 Plate centers begin on an evenly spaced Fibonacci sphere, then receive per-point
 jitter and a global random rotation so no seed produces visible patterns or
-fixed poles. Each plate gets two properties:
+fixed poles. Each [`Plate`](api/wgpu_test/world/planet/struct.Plate.html) gets two properties:
 
 - **Spin axis (Euler pole):** surface velocity comes from rotation around this
   axis, varying smoothly across the plate just like real tectonics.
@@ -48,14 +50,14 @@ fixed poles. Each plate gets two properties:
   **Land Ratio** only converts additional plates without reshuffling existing
   ones.
 
-**Plate Count** ranges from 4 to 64 (default 32; detailed Earth models count ~52
+**Plate Count** in [`TectonicParams`](api/wgpu_test/world/planet/struct.TectonicParams.html) ranges from 4 to 64 (default 32; detailed Earth models count ~52
 including minor plates). Plates average ~40 km across at 32 and ~28 km at 64.
 Every height query scans all plates, so more plates cost more CPU time.
 
 ## 2. Twisted edges
 
 Pure Voronoi cells have straight borders. Before finding nearby plates, a smooth
-two-octave SuperSimplex *domain warp* nudges the lookup point sideways in the
+two-octave SuperSimplex *domain warp* ([`WarpField`](api/wgpu_test/world/planet/struct.WarpField.html)) nudges the lookup point sideways in the
 surface tangent plane. Real geometry never moves—only plate assignment bends so
 edges meander naturally.
 
@@ -67,7 +69,7 @@ spacing so a given twist reads identically with 8 plates or 40.
 ## 3. Soft plate membership
 
 A point blends smoothly across nearby plates using distance-falloff weights that
-sum to one. Seamless height blending avoids sharp steps for both lighting and
+sum to one inside a [`TectonicField`](api/wgpu_test/world/planet/struct.TectonicField.html). Seamless height blending avoids sharp steps for both lighting and
 physics colliders.
 
 ## 4. Boundaries: relative motion decides the landform
@@ -84,6 +86,7 @@ determine the resulting landform:
 
 Each belt follows a smooth cross-section scaled by **Boundary Size** (0.16),
 **Mountain Height** (0.25), and **Rift Depth** (0.6; see
+[`TectonicParams`](api/wgpu_test/world/planet/struct.TectonicParams.html) and
 [Earth-like proportions](#earth-like-proportions)), then modulated by the next
 stage's noise (**Mountains & Rifts** panel).
 
@@ -96,23 +99,24 @@ floored at the belt's foot (constant mean above 1). Pre-Contrast saves load at 0
 ## 5. Mountains and canyons: ridged and billow noise
 
 Mountains form sharp branching ridges over smooth valleys, whereas rifts and
-trenches form flat canyon floors with stepped walls. Both evaluate per point
-with a continuous OpenSimplex implementation that sums all 26 kernel-reachable
-lattice points (avoiding the cell-boundary steps produced by corner-only
-approximations).
+trenches form flat canyon floors with stepped walls. Both evaluate per point in
+[`Ridges`](api/wgpu_test/world/planet/struct.Ridges.html) using
+[`ContinuousOpenSimplex`](api/wgpu_test/world/planet/struct.ContinuousOpenSimplex.html),
+which sums all 26 kernel-reachable lattice points (avoiding the cell-boundary
+steps produced by corner-only approximations).
 
 | Component | Default / Formula | Role |
 |---|---|---|
 | **Ridged multifractal** | `(1 − |n|)²` per octave (Musgrave) | Zero-lines form crests; each octave weights by the prior one so fine ridges branch along crests over smooth valleys. |
 | **Billow & Rift Terraces** | `|n|` per octave; **Rift Terraces** 4 (0 = off) | Cuts canyons along zero-lines and steps walls into flat treads and steep drops. |
-| **Roughness** | 0.8 (OpenSimplex fBm from 1/3 ridge spacing down) | Breaks overly clean slopes and crests like rockfall and weathering. |
+| **Roughness** | 0.8 ([`SimplexFbm`](api/wgpu_test/world/planet/struct.SimplexFbm.html) from 1/3 ridge spacing down) | Breaks overly clean slopes and crests like rockfall and weathering. |
 | **Sharpness** | 0.8 (`√(n² + k²) − k`) | Softens `|n|`: 1 = knife edges, 0 = rounded hills. |
-| **Warp** | 0.5 (shared low-frequency warp) | Shifts lookups up to ~1 ridge spacing (at Warp 1) so ridges curve and fork. |
+| **Warp** | 0.5 (shared low-frequency [`WarpField`](api/wgpu_test/world/planet/struct.WarpField.html)) | Shifts lookups up to ~1 ridge spacing (at Warp 1) so ridges curve and fork. |
 | **Size / Details / Persistence** | ~860 m (863 m) / 8 octaves (~7 m) / 0.5 | Largest ridge spacing, finest octave scale, and octave decay. |
 | **Mesh-aware octave fade** | Fades < 4 vertices/cell, gone at 1.5 | Blends sub-mesh octaves to their mean so coarse patches don't jump on split or lump up from afar. |
 | **Percentile normalization** | 5th–95th pct over 1,500 samples → 0..1 | Keeps **Contrast** consistent regardless of sharpness or octave count. |
 
-The noise also emits a **ridge map** (+1 on crests, −1 on canyon floors, 0
+The noise also emits a **ridge map** inside [`Landform`](api/wgpu_test/world/planet/struct.Landform.html) (+1 on crests, −1 on canyon floors, 0
 elsewhere) that packs snow on crests and sand in canyons (see
 [Surface](#8-surface-biomes-and-finish)). Pre-noise erosion saves ignore legacy
 erosion settings and upgrade old smooth-hill defaults to the current noise.
@@ -164,14 +168,14 @@ there:
 | **Ocean next to land** | Deepens | Rises to a shelf | Rises to a shelf |
 | **Ocean next to ocean** | Deepens | Flat | Rises toward the ridge |
 
-Edge offsets blend by proximity across each plate, producing mountains on active
-margins and drowned coastlines across quiet interiors. **Tilt** scales the
+Edge offsets blend by proximity across each [`Plate`](api/wgpu_test/world/planet/struct.Plate.html), producing mountains on active
+margins and drowned coastlines across quiet interiors. **Tilt** (in [`TectonicParams`](api/wgpu_test/world/planet/struct.TectonicParams.html)) scales the
 effect (0 leaves plates flat).
 
 ## 7. Height to metres
 
-Combined height passes through a soft clamp (`tanh`) so stacked features never
-shear off, then multiplies by **Strength** (maximum relief in metres). Because
+Combined height in [`TerrainSampler`](api/wgpu_test/world/planet/struct.TerrainSampler.html) passes through a soft clamp (`tanh`) so stacked features never
+shear off, then multiplies by **Strength** in [`TerrainParams`](api/wgpu_test/world/planet/struct.TerrainParams.html) (maximum relief in metres). Because
 Mountain Height and Rift Depth are fractions of Strength, one slider rescales
 planet relief without altering shape.
 
@@ -197,7 +201,7 @@ Defaults preserve two Earth proportions at roughly **3× relief at 1:100**:
 
 ## Earth-like settings
 
-Default settings (32 plates, 50 % continental, wide belts) favor a varied,
+Default [`TerrainParams`](api/wgpu_test/world/planet/struct.TerrainParams.html) (32 plates, 50 % continental, wide belts) favor a varied,
 explorable world. An Earth-like preset instead fits Earth's bimodal *hypsometric
 curve* (low continents under 1 km, deep 4–5 km ocean floors, thin peak/trench
 tails), verified by a band-comparison test:
@@ -225,13 +229,13 @@ Default **319 m** (0.005 R) exaggerates relief ~3× (~290 m peaks vs old 1.27 km
 
 ## 8. Surface: biomes and finish
 
-Thirteen vertex **biomes** define color, roughness, and per-biome grass density
+Thirteen vertex **biomes** in [`Biomes`](api/wgpu_test/world/planet/struct.Biomes.html) (each a [`Biome`](api/wgpu_test/world/planet/struct.Biome.html) with a [`Finish`](api/wgpu_test/world/planet/struct.Finish.html)) define color, roughness, and per-biome grass density
 (see [Grass](grass.md)): **five by land shape** and **eight by
 [climate](climate.md)**.
 
 ![Whittaker climate biome chart and shape overrides](diagrams/biome-matrix.svg)
 
-Each climate biome sits at a point on a temperature–rain chart, and ground takes
+Each [`ClimateBiome`](api/wgpu_test/world/planet/struct.ClimateBiome.html) sits at a point on a temperature–rain chart ([`BiomeMap`](api/wgpu_test/world/planet/struct.BiomeMap.html)), and ground resolves to a [`Surface`](api/wgpu_test/world/planet/struct.Surface.html) taking
 the nearest one (blended via **Blend** where distances tie so coarse triangles
 avoid hard edges):
 
@@ -260,8 +264,8 @@ Shape overrides, border variation, and GPU detail layers complete the surface:
 | **Elevation & ridge shift** | Uphill cooling layers equatorial mountains (forest → rock → snow). Crests count higher (wind-packed snow), canyons lower (snow slides off); snow also lies on beaches. |
 | **Wander** | OpenSimplex noise (~2 km to ~62 m) perturbs climate, elevation borders, and cliff angles while keeping the waterline fixed. |
 | **Drainage** | Pale sand/gravel traces ridge-map creases to the snow line, widening across ~3–10 m tris so distant lines stay unbroken. |
-| **Albedo noise (GPU)** | Seamless 4D-torus noise lightening and darkening patches ([Rendering](rendering.md)). |
-| **Normal map (GPU)** | Procedural micro-relief below mesh scale ([Rendering](rendering.md)). |
+| **Albedo noise (GPU)** | Seamless 4D-torus noise from [`generate_albedo_map`](api/wgpu_test/world/planet/fn.generate_albedo_map.html) lightening and darkening patches ([Rendering](rendering.md)). |
+| **Normal map (GPU)** | Procedural micro-relief below mesh scale via [`ProceduralBump`](api/wgpu_test/renderer/material/struct.ProceduralBump.html) ([Rendering](rendering.md)). |
 
 ![Surface painting mountain and coastline close-ups](diagrams/terrain-biomes-closeup.svg)
 
@@ -269,9 +273,13 @@ Pre-climate saves (formerly a single Green plus elevation rock/snow) load with
 the default climate; custom Green tints all vegetation while custom rock,
 cliffs, snow, and seabed carry over, with snow line now driven by temperature.
 
+<div class="shots">
+<figure><a href="screenshots/09-builder-biomes.png"><img src="screenshots/09-builder-biomes.png" alt="World Builder Biomes tab with climate and biome settings" loading="lazy"></a><figcaption>The Biomes tab, where climate and biome colors are set.</figcaption></figure>
+</div>
+
 ## Water
 
-The ocean is a second shell with long-swell displacement and a dark open-water
+The ocean is a second shell sampled by [`WaterSampler`](api/wgpu_test/world/planet/struct.WaterSampler.html) from [`WaterParams`](api/wgpu_test/world/planet/struct.WaterParams.html), with long-swell displacement and a dark open-water
 blue color whose brightness comes mostly from reflected sky. Translucency shows
 darkened sand on shallow shelves while deep basins match the water color to
 blend seamlessly.
@@ -304,7 +312,7 @@ Starting the land normal map at 10 m avoids re-shading mesh relief (the old
 
 ### Bump slopes
 
-Shader noise has a measured RMS slope of 0.35 per octave at unit strength. With
+Shader noise (configured via [`BumpParams`](api/wgpu_test/world/planet/struct.BumpParams.html) and rendered by [`ProceduralBump`](api/wgpu_test/renderer/material/struct.ProceduralBump.html)) has a measured RMS slope of 0.35 per octave at unit strength. With
 persistence 0.5 and lacunarity 2, every octave carries equal slope, giving
 `0.35·√n / (2 − 2^(1−n))` = 0.494 across 8 octaves:
 
@@ -400,13 +408,13 @@ is shallower than ~20 m where full troughs would bare the floor.
 
 Masking adds 1 land lookup per vertex (+3 coarse under 64 m), totaling ~500 µs
 per water patch on workers. Swell 0 skips per-vertex damping, though terrain
-edits still rebuild water for culling, lakes, and the color map.
+edits still rebuild water for culling, lakes, and the [`ColorMap`](api/wgpu_test/world/planet/color_map/struct.ColorMap.html).
 
 #### Lakes
 
 Open-water swell cannot build inside enclosed basins, so lakes stay flat at sea
 level with 10 % fine ripples. Because no single point knows whether it connects
-to the ocean, workers build a coarse connectivity map (~0.1 s per terrain-shape
+to the ocean, workers build a coarse connectivity map ([`OpenSea`](api/wgpu_test/world/planet/open_sea/struct.OpenSea.html), ~0.1 s per terrain-shape
 change):
 
 ```mermaid
@@ -438,7 +446,7 @@ octaves are skipped automatically.
 
 ## Noise controls
 
-Every noise layer shares five controls (plus **Plate Seed** on **Plate
+Every noise layer shares five controls in [`NoiseParams`](api/wgpu_test/world/planet/struct.NoiseParams.html) (plus **Plate Seed** on **Plate
 Boundaries** for tectonic layout):
 
 | Control | Meaning |
@@ -451,7 +459,7 @@ Boundaries** for tectonic layout):
 
 ## Plate debug view
 
-The World Builder's bottom bar offers five Ground Views: **Biomes**, **Plates**,
+The World Builder's bottom bar offers five [`GroundView`](api/wgpu_test/world/planet/enum.GroundView.html) modes: **Biomes**, **Plates**,
 **Temperature**, **Rain**, and **Clouds**. Diagnostic views hide the albedo
 texture and normal map so data colors read cleanly.
 
@@ -464,3 +472,7 @@ texture and normal map so data colors read cleanly.
 | **White** | Converging boundaries |
 | **Teal** | Diverging boundaries |
 | **Red** | Sliding boundaries |
+
+<div class="shots">
+<figure><a href="screenshots/03-ground-view-plates.png"><img src="screenshots/03-ground-view-plates.png" alt="Globe colored by tectonic plates with a color key" loading="lazy"></a><figcaption>The Plates view: white mountain-building boundaries cross the green continent.</figcaption></figure>
+</div>
