@@ -8,6 +8,7 @@ use rapier3d::{
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
 
+use super::flight::SEA_AIR;
 use crate::game::{Environment, Gravity};
 use crate::input::InputState;
 use crate::renderer::{Color, Mesh, Model, Part, Renderer};
@@ -310,26 +311,32 @@ impl Vehicle {
 
   /// Pull (m/s²) from standing: enough for a 30° slope.
   const PULL: f64 = 14.;
-  /// Motor power (W/kg), which limits the pull above 18 m/s. Against
-  /// [`Self::DRAG`] it gives the top speed.
+  /// Motor power (W/kg), which limits the pull above 18 m/s: 300 kW, about as
+  /// fast as a battery of 20 kWh can be emptied. There's no top speed but where
+  /// [`Self::DRAG`] and [`Self::ROLLING`] take all of it.
   const POWER: f64 = 250.;
-  /// Speed (m/s) at which the motor gives up, in air too thin to hold it back.
-  const TOP_SPEED: f64 = 42.;
   /// Top speed (m/s) in reverse.
   const REVERSE_SPEED: f64 = 10.;
   /// Slowing (m/s²) by the brakes, if the tyres hold.
   const BRAKES: f64 = 22.;
-  /// Slowing (m/s²) with nothing pressed, rolling freely.
-  const COASTING: f64 = 0.4;
-  /// The same by the motor, up to [`Self::RECOVERY_POWER`]: felt, but gentle.
+  /// Rolling resistance for the weight on the wheels: that of tyres on grass and
+  /// earth, several times a road's.
+  const ROLLING: f64 = 0.05;
+  /// Slowing (m/s²) by it, with nothing pressed.
+  const COASTING: f64 = Self::ROLLING * Gravity::SURFACE_G;
+  /// The same with the motor's help, up to [`Self::RECOVERY_POWER`]: felt, but gentle.
   const REGEN: f64 = 2.5;
-  /// Air drag (1/m) in sea-level air: 5.6 m/s² at 40 m/s.
-  const DRAG: f64 = 0.0035;
+  /// Air drag (1/m) in sea-level air, the same as the shuttle's in: a drag
+  /// coefficient of 0.28 on 2.2 m² of front, before [`Self::SCALE`].
+  const DRAG: f64 = 0.5 * SEA_AIR * 0.28 * 2.2 * Self::SCALE * Self::SCALE / Self::KERB_MASS;
+  /// The same in water, for what [`Environment`] makes of its density: a car isn't
+  /// slippery there, and manages about 50 km/h.
+  const WATER_DRAG: f64 = 0.0035;
 
   /// Mass (kg) the battery's size goes by: a small electric car's.
   const KERB_MASS: f64 = 1200.;
   /// Energy (J/kg) in a full battery: 20 kWh, small so that the shuttle's never
-  /// far from mind. Flat out it lasts 4 minutes; at 70 km/h, about 37 km.
+  /// far from mind. Flat out it lasts under 3 minutes; at 70 km/h, about 37 km.
   const BATTERY: f64 = 20. * 3.6e6 / Self::KERB_MASS;
   /// Share of the battery's energy that reaches the wheels.
   const EFFICIENCY: f64 = 0.9;
@@ -352,6 +359,10 @@ impl Vehicle {
   /// half turn in about two seconds, and the rate (1/s) at which it does.
   const SPIN: f64 = 1.3;
   const SPIN_RATE: f64 = 10.;
+  /// How fast (rad/s) a front wheel steered into the ground rolls it off its
+  /// side, and the rate (1/s) at which it gets there: enough to lift its weight.
+  const TIP: f64 = 1.6;
+  const TIP_RATE: f64 = 25.;
   /// Rate (1/s) at which the wheels turn to where they're steered.
   const STEER_RATE: f64 = 7.;
 
@@ -598,6 +609,17 @@ impl Vehicle {
     scene.get_body(Self::NODE).is_some_and(|body| (body.rotation() * Vector3::y()).dot(&gravity.up(*body.translation())) <= 0.5)
   }
 
+  /// The way to steer to push it back onto its wheels when it's lying on its
+  /// side, `1.` for right: toward the ground. `None` on its wheels, and on
+  /// its roof, where they face the sky.
+  pub fn tips_back(scene: &Scene, gravity: &Gravity) -> Option<f64> {
+    let body = scene.get_body(Self::NODE)?;
+    let up = gravity.up(*body.translation());
+    let [right, roof] = [Vector3::x(), Vector3::y()].map(|way| (body.rotation() * way).dot(&up));
+    // Up to where its own weight takes over.
+    ((-0.35..0.65).contains(&roof) && right.abs() > 0.6).then(|| -right.signum())
+  }
+
   /// Whether it's come to rest, neither sliding nor rolling over.
   pub fn at_rest(scene: &Scene) -> bool {
     scene.get_body(Self::NODE).is_some_and(|body| body.linvel().norm() < 0.5 && body.angvel().norm() < 0.5)
@@ -617,18 +639,19 @@ impl Vehicle {
     body.set_angvel(Vector3::zeros(), true);
   }
 
-  /// Pull (m/s²) of the motor at `speed` (m/s) the way it's driving.
-  fn pull(speed: f64, top: f64) -> f64 {
+  /// Pull (m/s²) of the motor at `speed` (m/s) the way it's driving, `back` for
+  /// in reverse.
+  fn pull(speed: f64, back: bool) -> f64 {
     // Fading out over the last tenth.
-    let left = ((top - speed) / (0.1 * top)).clamp(0., 1.);
+    let left = if back { (10. * (1. - speed / Self::REVERSE_SPEED)).clamp(0., 1.) } else { 1. };
     Self::PULL.min(Self::POWER / speed.max(1.)) * left
   }
 
   /// Finds the ground under each wheel, and where the body touches it (or will
   /// within `dt` at `speed`).
   fn feel(scene: &Scene, pose: &Isometry3<f64>, up: Vector3<f64>, speed: f64, dt: f64) -> ([Option<Contact>; 4], Vec<Contact>) {
-    /// How far above to look from (m): more than a step of the fastest fall.
-    const ABOVE: f64 = 2.;
+    // How far above to look from (m): more than the ground can rise in a step.
+    let above = 2. + speed * dt;
     let center = pose.translation.vector;
     let from_ground = |p: &[f64; 3]| pose.rotation * (Vector3::from(*p) - Vector3::y() * Self::HEIGHT);
     let axis = pose.rotation * Vector3::y();
@@ -637,15 +660,15 @@ impl Vehicle {
       let hub = from_ground(&hub);
       // As far down as its spring still pushes.
       let droop = Gravity::SURFACE_G / Self::BOB.powi(2);
-      let reach = ABOVE + Self::WHEEL_RADIUS + droop;
-      let (distance, normal) = scene.cast_ray_to_fixed(Point3::from(center + hub + axis * ABOVE), -axis, reach).filter(|_| upright)?;
-      let below = distance - ABOVE;
+      let reach = above + Self::WHEEL_RADIUS + droop;
+      let (distance, normal) = scene.cast_ray_to_fixed(Point3::from(center + hub + axis * above), -axis, reach).filter(|_| upright)?;
+      let below = distance - above;
       Some(Contact { arm: hub - axis * below, normal, depth: Self::WHEEL_RADIUS - below })
     });
     let body = Self::CORNERS.iter().filter_map(|corner| {
       let arm = from_ground(corner);
-      let (distance, normal) = scene.cast_ray_to_fixed(Point3::from(center + arm + up * ABOVE), -up, ABOVE + speed * dt + 0.1)?;
-      Some(Contact { arm, normal, depth: (ABOVE - distance) * normal.dot(&up) })
+      let (distance, normal) = scene.cast_ray_to_fixed(Point3::from(center + arm + up * above), -up, above + speed * dt + 0.1)?;
+      Some(Contact { arm, normal, depth: (above - distance) * normal.dot(&up) })
     });
     (wheels, body.collect())
   }
@@ -690,14 +713,13 @@ impl Vehicle {
     self.adrift &= input.is_some() || forward.abs() >= STANDING;
     let braking = input.is_none() && !self.adrift || against || go == 0. && forward.abs() < STANDING;
     let charged = if self.used < Self::BATTERY { 1. } else { 0. };
-    let top = if go < 0. { Self::REVERSE_SPEED } else { Self::TOP_SPEED };
     let coasting = !braking && go == 0. && (handbrake || !self.setup.regen || input.is_none());
     let slowing = if braking {
       Self::BRAKES
     } else if coasting {
       Self::COASTING
     } else if go == 0. {
-      Self::REGEN.min(Self::RECOVERY_POWER / forward.abs().max(1.)).max(Self::COASTING)
+      Self::REGEN.min(Self::COASTING + Self::RECOVERY_POWER / forward.abs().max(1.))
     } else {
       0.
     };
@@ -712,7 +734,8 @@ impl Vehicle {
     self.steer += (steer - self.steer) * (1. - (-Self::STEER_RATE * dt).exp());
 
     let density = environment.density(gravity, center);
-    motion.linear += (gravity.accel(center) - motion.linear * (Self::DRAG * density * motion.linear.norm())) * dt;
+    let drag = if density > environment.air_density { Self::WATER_DRAG } else { Self::DRAG };
+    motion.linear += (gravity.accel(center) - motion.linear * (drag * density * motion.linear.norm())) * dt;
     // The same air stops it spinning for ever.
     motion.angular *= (-0.3 * density * dt).exp();
     if handbrake {
@@ -720,6 +743,14 @@ impl Vehicle {
       let yaw = motion.angular.dot(&axis);
       let over = yaw - yaw.clamp(-Self::SPIN, Self::SPIN);
       motion.angular -= axis * (over * (1. - (-Self::SPIN_RATE * dt).exp()));
+    }
+
+    // On its side, the front wheel down there levers it up as it's steered into
+    // the ground.
+    let lying = scrapes.iter().any(|c| c.depth > -0.05) && Self::tips_back(scene, gravity) == Some(side);
+    if lying {
+      let over = Self::TIP * nose.dot(&axis.cross(&up)).signum();
+      motion.angular += nose * ((over - motion.angular.dot(&nose)) * (1. - (-Self::TIP_RATE * dt).exp()));
     }
 
     // Springs first: the tyres' grip follows from the load on them.
@@ -742,6 +773,10 @@ impl Vehicle {
       if let Some(Contact { arm, normal, .. }) = contact {
         motion.push(arm, normal * load);
       }
+    }
+    // Coasting and braking, it's in how fast they slow.
+    if slowing == 0. && forward.abs() > STANDING {
+      motion.linear -= nose * (forward.signum() * Self::ROLLING * loads.iter().sum::<f64>());
     }
     // Then what mustn't go into the ground: the body, and wheels at the end of
     // their travel. Each can push another in: a few rounds settle it.
@@ -770,7 +805,7 @@ impl Vehicle {
     // A spinning wheel turns faster than the car goes, so the motor's power gives
     // it less pull.
     let pulls: [f64; 4] =
-      std::array::from_fn(|i| if driven[i] { charged * Self::pull(forward * go + self.wheels[i].spin, top) * dt / driving } else { 0. });
+      std::array::from_fn(|i| if driven[i] { charged * Self::pull(forward * go + self.wheels[i].spin, go < 0.) * dt / driving } else { 0. });
     let steered = UnitQuaternion::from_axis_angle(&nalgebra::Unit::new_normalize(axis), -self.steer) * nose;
     let tyres: Vec<_> = wheels
       .iter()
@@ -876,7 +911,8 @@ mod tests {
   use crate::input::Event;
 
   const DT: f64 = 1. / 60.;
-  const PLANET: f64 = 1e6;
+  /// Big enough for flat ground to stay level under a car that goes kilometres.
+  const PLANET: f64 = 1e8;
 
   /// A car on ground sloping up ahead of it by `slope` (rad), with how to step it.
   struct Rig {
@@ -884,18 +920,19 @@ mod tests {
     car: Vehicle,
     gravity: Gravity,
     input: InputState,
+    air: Environment,
   }
 
   impl Rig {
     fn new(slope: f64) -> Self {
       let mut scene = Scene::new();
       let tilt = UnitQuaternion::from_axis_angle(&Vector3::x_axis(), slope);
-      let ground = ColliderBuilder::cuboid(3000., 1., 3000.).position(Isometry3::from_parts((tilt * -Vector3::y()).into(), tilt)).build();
+      let ground = ColliderBuilder::cuboid(9000., 1., 9000.).collision_groups(InteractionGroups::new(Planet::COLLISION_GROUP, CollisionGroup::ALL)).position(Isometry3::from_parts((tilt * -Vector3::y()).into(), tilt)).build();
       scene.add_group(Group::new("ground").with_collider(ground)).unwrap();
       let mut car = Vehicle::new(Some(Vehicle::bare_group()));
       car.place(&mut scene, Isometry3::from_parts((tilt * Vector3::y() * (Vehicle::HEIGHT + 0.1)).into(), tilt));
       scene.refresh_queries();
-      Self { scene, car, gravity: Gravity::new(-Vector3::y() * PLANET, PLANET), input: InputState::default() }
+      Self { scene, car, gravity: Gravity::new(-Vector3::y() * PLANET, PLANET), input: InputState::default(), air: Environment::default() }
     }
 
     fn hold(&mut self, keys: &[&str]) -> &mut Self {
@@ -907,7 +944,7 @@ mod tests {
     /// Steps `seconds` on, calling `each` after every step.
     fn run(&mut self, seconds: f64, mut each: impl FnMut(&Self)) -> &mut Self {
       for _ in 0..(seconds / DT) as usize {
-        self.car.step(&mut self.scene, &self.gravity, &Environment::default(), Some(&self.input), DT).unwrap();
+        self.car.step(&mut self.scene, &self.gravity, &self.air, Some(&self.input), DT).unwrap();
         self.scene.physics();
         each(self);
       }
@@ -917,7 +954,7 @@ mod tests {
     /// Holds `keys` until it's all but stopped, then lets go for a moment.
     fn brake(&mut self, keys: &[&str], mut each: impl FnMut(&Self)) {
       self.hold(keys);
-      for _ in 0..(5. / DT) as usize {
+      for _ in 0..(10. / DT) as usize {
         if self.speed() < 0.6 {
           break;
         }
@@ -964,15 +1001,22 @@ mod tests {
     let mut drive = Rig::new(0.);
     drive.run(1., |_| {});
     let mut to_100 = 0.;
-    drive.hold(&["KeyW"]).run(25., |d| to_100 += if d.speed() < 27.8 { DT } else { 0. });
+    drive.hold(&["KeyW"]).run(50., |d| to_100 += if d.speed() < 27.8 { DT } else { 0. });
+    // Nothing holds it back but the air and the ground, which take all its power.
+    let taken = |v: f64, air: f64| (Vehicle::DRAG * air * v * v + Vehicle::ROLLING * Gravity::SURFACE_G) * v / Vehicle::POWER;
     let top = drive.speed();
-    println!("0-100 km/h in {to_100:.1} s, top {top:.1} m/s");
-    assert!((1.5..5.).contains(&to_100) && (36. ..43.).contains(&top), "{to_100} s, {top} m/s");
+    println!("0-100 km/h in {to_100:.1} s, top {:.0} km/h, battery {:.2}", 3.6 * top, drive.car.battery());
+    assert!((1.5..5.).contains(&to_100) && (0.97..1.01).contains(&taken(top, 1.)), "{to_100} s, {top} m/s");
+    let mut high = Rig::new(0.);
+    high.air.air_density = 0.5;
+    let fast = high.run(1., |_| {}).hold(&["KeyW"]).run(50., |_| {}).speed();
+    println!("in half the air {:.0} km/h", 3.6 * fast);
+    assert!(fast > 1.1 * top && (0.95..1.01).contains(&taken(fast, 0.5)), "{fast} m/s");
     let start = drive.pose().translation.vector;
     drive.brake(&["KeyS"], |d| assert!(d.lean() < 12., "nose down {}°", d.lean()));
     let stopped = (drive.pose().translation.vector - start).norm();
     println!("stops in {stopped:.0} m");
-    assert!(drive.velocity().norm() < 0.05 && stopped < 60., "{stopped} m, {:?}", drive.velocity());
+    assert!(drive.velocity().norm() < 0.05 && stopped < 170., "{stopped} m, {:?}", drive.velocity());
     drive.hold(&["KeyS"]).run(5., |_| {});
     assert!((-10. ..-8.).contains(&drive.speed()), "back at {} m/s", drive.speed());
   }
@@ -999,8 +1043,8 @@ mod tests {
       assert!(d.car.power > -0.02 || d.car.read(&d.scene, &gravity, north).unwrap().charging);
     });
     let back = drive.car.battery() - left;
-    // What it was moving with is 750 J/kg of 60 kJ/kg.
-    assert!((-0.21..-0.1).contains(&least) && back > 0. && back < 0.4 * 750. / 60e3, "{least}, {back}");
+    // What it was moving with is 3 kJ/kg of 60.
+    assert!((-0.21..-0.1).contains(&least) && back > 0. && back < 0.4 * 3. / 60., "{least}, {back}");
     drive.car.set_battery(0.5);
     drive.hold(&[]).run(5., |_| {});
     assert_eq!(drive.car.battery(), 0.5, "not by standing about");
@@ -1070,7 +1114,7 @@ mod tests {
     };
     let (regen, coast) = (slow(true, &[]), slow(false, &[]));
     assert!(regen.1 > 5e-4 && coast.1 == 0., "{regen:?}, {coast:?}");
-    assert!(coast.0 > 2. * regen.0, "{regen:?}, {coast:?}");
+    assert!(coast.0 > 1.7 * regen.0, "{regen:?}, {coast:?}");
     let brakes = [true, false].map(|regen| slow(regen, &["KeyS"]));
     assert_eq!(brakes[0], brakes[1], "the brakes are the same in both");
     // The harder it stops, the more goes to the brake pads instead.
@@ -1237,6 +1281,31 @@ mod tests {
     Vehicle::set_upright(&mut drive.scene, &drive.gravity);
     drive.run(2., |_| {});
     assert!(drive.lean() < 3., "{}°", drive.lean());
+  }
+
+  #[test]
+  fn steered_into_the_ground_it_gets_off_its_side_but_not_off_its_roof() {
+    // How far it leans after lying there, and then after steering.
+    let steer = |lean: f64, key: &str| {
+      let mut rig = Rig::new(0.);
+      let over = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), lean.to_radians());
+      rig.scene.get_body_mut(Vehicle::NODE).unwrap().set_position(Isometry3::from_parts((Vector3::y() * 1.3).into(), over), true);
+      let lay = rig.run(3., |_| {}).lean();
+      let mut fastest = 0f64;
+      let after = rig.hold(&[key]).run(4., |r| fastest = fastest.max(r.velocity().norm())).lean();
+      println!("dropped at {lean}°: lies at {lay:.0}°, {key}: {after:.0}°, at most {fastest:.1} m/s");
+      assert!(fastest < 6., "it isn't thrown about: {fastest} m/s");
+      (lay, after)
+    };
+    // Turned about its tail, it lies on its right side when that's negative.
+    for (lean, into, away) in [(-90., "KeyD", "KeyA"), (90., "KeyA", "KeyD")] {
+      let ((lay, up), (_, still)) = (steer(lean, into), steer(lean, away));
+      assert!(lay > 70. && lay < 110. && up < 5. && (still - lay).abs() < 5., "{lean}: {lay}°, {up}°, {still}°");
+    }
+    for key in ["KeyA", "KeyD"] {
+      let (lay, after) = steer(175., key);
+      assert!(lay > 150. && (after - lay).abs() < 2., "{lay}°, {after}°");
+    }
   }
 
   #[test]

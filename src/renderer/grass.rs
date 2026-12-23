@@ -20,15 +20,18 @@
 //!   | 2     | 100 to 200 m | 33 m | crossed cards: 3 quads of many blades       | 8×      |
 //!   | 3     | 200 to 500 m | 65 m | one card, turned to face the eye            | 8×      |
 //!
-//!   Within [`GRASS_THICK`] every clump is drawn; past it a share falling with
+//!   That's at [`Level::High`](super::Level); at lower levels simple
+//!   clumps take over sooner within layer 0, and less is drawn ([`GrassQuality`]).
+//!
+//!   Within [`GrassQuality::thick`] every clump is drawn; past it a share falling with
 //!   the square of the distance, widened (both ways) by as much, up to
-//!   [`WIDEST`], so the ground is as thickly covered from above as from the
+//!   [`GrassQuality::widest`], so the ground is as thickly covered from above as from the
 //!   side out to 100 m. Past 500 m the ground's own color carries the grass on.
 //!   Whole tiles out of view or past the reach, and the clumps of a tile past
 //!   the most any of it draws, are passed over before being read.
 //!
 //!   As thinning cuts a tile's count, the last kept clump shrinks away smoothly
-//!   rather than popping; over the final [`FADE`] m before [`GRASS_REACH`], the
+//!   rather than popping; over the final [`GrassQuality::fade`] m of its reach, the
 //!   furthest clumps shrink into the ground.
 //! - **Look** (`grass.wgsl`). Blades bend in the wind (gusts rolling over the
 //!   land, each blade fluttering on its own) and away from the player. They take
@@ -54,7 +57,7 @@ use web_sys::{
 };
 
 use super::atmosphere::with_atmosphere;
-use super::{as_bytes, EyeView, Floats, DEPTH_FORMAT, OPAQUE_COLOR};
+use super::{as_bytes, EyeView, Floats, GrassQuality, DEPTH_FORMAT, OPAQUE_COLOR};
 use web_sys::GpuMultisampleState;
 use crate::utils::iter_to_array;
 
@@ -92,21 +95,13 @@ pub const GRASS_TILE_CAPACITY: usize = 1280;
 /// Most tiles at once: the planet keeps about a thousand. With
 /// [`GRASS_TILE_CAPACITY`] clumps each, the pool takes 42 MB.
 const MAX_TILES: usize = 2048;
-/// Distance (m) from the eye that every clump is drawn within; past it a
-/// share falling with the square of the distance.
-const GRASS_THICK: f32 = 12.5;
 /// Distance (m) the first layer reaches; each after reaches twice as far as
-/// the last, but the last, which reaches [`GRASS_REACH`]. At least twice
-/// [`GRASS_THICK`], so each layer's tiles hold as many clumps as are drawn
+/// the last, but the last, which reaches [`GRASS_REACH`]. At least twice any
+/// [`GrassQuality::thick`], so each layer's tiles hold as many clumps as are drawn
 /// where it starts.
 pub const GRASS_LAYER: f32 = 50.;
-/// Distance (m) from the eye that grass is drawn within.
+/// Furthest (m) from the eye that any level draws grass.
 pub const GRASS_REACH: f32 = 500.;
-/// How far (m) before [`GRASS_REACH`] the last clumps shrink into the ground.
-const FADE: f32 = 60.;
-/// How much wider far clumps are drawn at most, making up for those left out:
-/// the ground stays as covered out to this many times [`GRASS_THICK`].
-const WIDEST: f32 = 8.;
 /// Ways grass is drawn: one for each layer.
 const LOOKS: usize = 4;
 /// Clumps drawn each way at most. In the lushest grassland, all round the eye,
@@ -492,8 +487,17 @@ impl Grass {
   }
 
   /// Culls this frame's clumps for `view` into the indirect draws, `time`
-  /// seconds in (for the wind), with wind `wind` (0 calm, 1 a breeze).
-  pub fn prepare(&mut self, queue: &GpuQueue, encoder: &GpuCommandEncoder, view: &EyeView, time: f64, wind: f32) {
+  /// seconds in (for the wind), with wind `wind` (0 calm, 1 a breeze), as
+  /// finely as `quality`.
+  pub fn prepare(
+    &mut self,
+    queue: &GpuQueue,
+    encoder: &GpuCommandEncoder,
+    view: &EyeView,
+    time: f64,
+    wind: f32,
+    quality: &GrassQuality,
+  ) {
     self.active = !self.slots.is_empty() && self.frame_groups.is_some();
     if !self.active {
       return;
@@ -517,8 +521,11 @@ impl Grass {
       uniform.extend([column.x, column.y, column.z, 0.]);
     }
     uniform.extend([center.x, center.y, center.z, (time % 3600.) as f32]);
-    uniform.extend([GRASS_REACH, FADE, 0., 0.]);
-    uniform.extend([GRASS_THICK, WIDEST, if self.lod_view { 1. } else { 0. }, 0.]);
+    // Full clumps fade into simple ones over the last of their distance, but at
+    // the most they fill their layer to its very end.
+    let full = if quality.full >= GRASS_LAYER as f64 { GRASS_REACH as f64 } else { quality.full };
+    uniform.extend([quality.reach, quality.fade(), full, quality.shadow_samples].map(|v| v as f32));
+    uniform.extend([quality.thick as f32, quality.widest as f32, if self.lod_view { 1. } else { 0. }, 0.]);
     uniform.extend([axis.x, axis.y, axis.z, wind * WIND]);
     uniform.extend(CAPACITY.map(f32::from_bits));
     debug_assert_eq!(uniform.len(), UNIFORM_FLOATS);
@@ -542,7 +549,7 @@ impl Grass {
     pass.end();
   }
 
-  /// Draws the nearest layer's depth (full clumps, within 50 m), in the pass
+  /// Draws the full clumps' depth (within 50 m at most), in the pass
   /// ahead of the frame that contact shading reads: so clumps shade the ground
   /// between them, and each other, as the player does. The main pass then
   /// shades only the nearest of what's there.

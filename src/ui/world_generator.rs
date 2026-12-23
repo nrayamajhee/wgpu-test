@@ -21,6 +21,7 @@ use web_sys::{
   Element, Event, HtmlCanvasElement, HtmlInputElement, KeyboardEvent, PointerEvent, WheelEvent,
 };
 
+use crate::renderer::Graded;
 use crate::game::{Motion, Paint};
 use crate::ui::{
   accordion, breadcrumb, button, card, card_stack, key_chip, keyed_button, confirm, icon_button, icons, more_menu, noise_group, section, toggle,
@@ -1684,11 +1685,21 @@ impl WorldGeneratorUI {
       let class = format!("pointer-events-none fixed left-1/2 {place} z-20 w-[420px] -translate-x-1/2 flex-col gap-1 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/55 px-4 pb-2 pt-2 backdrop-blur-[10px]");
       let names: Vec<Element> = LAYERS
         .iter()
-        .map(|&(reach, look, _)| {
+        .enumerate()
+        .map(|(i, &(end, look, _))| {
+          let app = app_state.clone();
+          // The level can end full clumps sooner, and all grass.
+          let reach = move || {
+            let grass = app.quality().grass;
+            if !grass.on() || (i > 0 && LAYERS[i - 1].0 >= grass.reach) {
+              return "none".to_owned();
+            }
+            format!("to {}", Units::now().length(end.min(if i == 0 { grass.full.min(grass.reach) } else { grass.reach })))
+          };
           html! {
             span class="flex flex-1 flex-col items-center text-[10px] leading-tight text-white/80" {
               span { { look } }
-              span class="text-white/55" { { move || format!("to {}", Units::now().length(reach)) } }
+              span class="text-white/55" { { move || reach() } }
             }
           }
         })

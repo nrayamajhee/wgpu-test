@@ -201,8 +201,9 @@ fn pixel_noise(pixel: vec2<f32>) -> f32 {
 // the receiver (blocker search), (2) the penumbra grows with the gap between
 // blocker and receiver times the sun's angular size, (3) PCF over that width.
 // Shadows are sharp where things touch and soften with distance, like real
-// sunlight. Far cascades use a fixed 1.5-texel blur.
-fn cascade_shadow(c: u32, world: vec3<f32>, normal: vec3<f32>, rotation: mat2x2<f32>) -> f32 {
+// sunlight. Far cascades use a fixed 1.5-texel blur, as everything does with
+// `most` taps 1: one look can't tell how wide a penumbra is.
+fn cascade_shadow(c: u32, world: vec3<f32>, normal: vec3<f32>, rotation: mat2x2<f32>, most: u32) -> f32 {
   let map_size = frame.shadow.y;
   let texel_world = frame.cascade_size[c] / map_size;
   let texel_uv = 1.0 / map_size;
@@ -215,8 +216,8 @@ fn cascade_shadow(c: u32, world: vec3<f32>, normal: vec3<f32>, rotation: mat2x2<
   let receiver = p.z - 0.5 * texel_world / frame.cascade_depth[c];
 
   var radius = 1.5 * texel_uv;
-  let taps = min(u32(frame.shadow.x), 16u);
-  if c < PCSS_CASCADES && frame.shadow.z > 0.0 {
+  let taps = min(u32(frame.shadow.x), most);
+  if c < PCSS_CASCADES && frame.shadow.z > 0.0 && most > 1u {
     // 1. Blocker search over the area occluders within reach could shade.
     let search = clamp(frame.shadow.z * BLOCKER_REACH / frame.cascade_size[c],
                        2.0 * texel_uv, MAX_BLUR_TEXELS * texel_uv);
@@ -249,8 +250,9 @@ fn cascade_shadow(c: u32, world: vec3<f32>, normal: vec3<f32>, rotation: mat2x2<
 
 // Sunlight reaching `world` through the cascade covering its view depth,
 // blending into the next cascade (or out to fully lit past the last) at
-// each cascade's far end.
-fn sun_shadow(world: vec3<f32>, normal: vec3<f32>, pixel: vec2<f32>) -> f32 {
+// each cascade's far end. Takes `most` taps (up to 16) if the settings' own
+// aren't fewer.
+fn sun_shadow(world: vec3<f32>, normal: vec3<f32>, pixel: vec2<f32>, most: u32) -> f32 {
   if frame.shadow.x < 0.5 {
     return 1.0;
   }
@@ -266,7 +268,7 @@ fn sun_shadow(world: vec3<f32>, normal: vec3<f32>, pixel: vec2<f32>) -> f32 {
   }
   let angle = 6.2831853 * pixel_noise(pixel);
   let rotation = mat2x2(cos(angle), sin(angle), -sin(angle), cos(angle));
-  var lit = cascade_shadow(c, world, normal, rotation);
+  var lit = cascade_shadow(c, world, normal, rotation, most);
   let start = select(frame.shadow.w, frame.cascade_split[max(c, 1u) - 1u], c > 0u);
   let band = CASCADE_BLEND * (frame.cascade_split[c] - start);
   let t = (depth - (frame.cascade_split[c] - band)) / band;
@@ -274,7 +276,7 @@ fn sun_shadow(world: vec3<f32>, normal: vec3<f32>, pixel: vec2<f32>) -> f32 {
     var next = 1.0;
     // The maps not in use have no size.
     if c + 1u < CASCADES && frame.cascade_size[min(c + 1u, CASCADES - 1u)] > 0.0 {
-      next = cascade_shadow(c + 1u, world, normal, rotation);
+      next = cascade_shadow(c + 1u, world, normal, rotation, most);
     }
     lit = mix(lit, next, saturate(t));
   }
@@ -597,7 +599,7 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
       }
       if i == u32(frame.counts.w) {
         let surface_n = normalize(in.normal) * select(-1.0, 1.0, front_facing);
-        let lit = sun_shadow(in.world_position, surface_n, in.clip_position.xy);
+        let lit = sun_shadow(in.world_position, surface_n, in.clip_position.xy, 16u);
         sunlight *= lit;
         // Ground turned away from the sun says nothing about what's around it.
         sunlit = mix(1.0, lit, smoothstep(0.0, 0.3, dot(n, l)));

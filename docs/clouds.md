@@ -88,6 +88,22 @@ aggressively culled:
 Together, these optimizations drop zoomed-in World Builder cloud cost from
 ~14 ms to 4–5 ms GPU, and 0.5 ms from orbit.
 
+## Quality
+
+**Settings → Clouds** picks a level ([`CloudQuality`](api/wgpu_test/renderer/struct.CloudQuality.html)),
+kept in [saved games](world-builder.md#saving-games). It changes at once, and so do its values if you set your own (**Custom**):
+
+| | Low | Medium | High (default) |
+|---|---:|---:|---:|
+| Step length along a ray | 2.5× | 1.5× | 1× (80 m or more) |
+| Most steps along a ray | 24 | 40 | 72 |
+| Steps towards the light | 2 | 3 | 5 (3 far off) |
+
+**Off** clears the sky, and the clouds' shade with it. At 1600×900 on an Apple
+GPU, marching took about 1 ms a frame at **High** and 0.7 ms at **Low** from above
+the clouds, and **Off** saved about 2 ms in all. It grows with the pixels drawn, so
+the levels matter most at a high **Render Scale**.
+
 ## Near the camera
 
 When looking down through the deck in the zoomed World Builder or spawn picker,

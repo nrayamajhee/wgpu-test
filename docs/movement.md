@@ -124,13 +124,24 @@ stands, and then its brakes hold it. Spawning in orbit, the car's
 | `V` | Reset the camera behind the car |
 | `F` | Get out |
 
-It reaches 100 km/h in about 2.5 s, tops out near 140 km/h, and stops from there
-in some 30 m. Let go of the keys and it slows to a stop and holds itself there,
+It reaches 100 km/h in about 2.5 s and 255 km/h (158 mph) at sea level, from where it
+stops in some 130 m. That isn't a set limit: it's where air and ground take all of the
+motor's 300 kW.
+
+- **Air** is the shuttle's, as thick as Earth's at sea level, but half as thick every
+  350 m up. In half the air it goes 300 km/h (190 mph).
+- **Ground** resists by 5% of the car's weight, as grass and earth do, and gravity here is 2.5
+  times Earth's.
+- **Hills** count too: faster down, slower up.
+
+Let go of the keys and it slows to a stop and holds itself there,
 as it does parked, on slopes up to about 40°. Steeper ground is loose, and it slides.
 
 On the level its tyres slide before it tips over, but across a steep slope, or tripped
-by a bump, it can roll. On its side or roof it can't be entered or driven: get out with
-`F`, look at it, and once it lies still, `Z` flips it back onto its wheels.
+by a bump, it can roll. On its side, steer toward the ground (`A` or `D`, as the prompt
+says): the front wheel digs in and pushes it back onto its wheels. On its roof the wheels
+face the sky and can't help: get out with `F`, look at it, and once it lies still, `Z`
+flips it back. It can't be entered on its side or roof.
 
 The [`Vehicle`](api/wgpu_test/game/vehicle/struct.Vehicle.html) shares only its
 way of feeling the terrain with the shuttle. Everything else comes from its four
@@ -168,7 +179,7 @@ they can hold spins them: they pull less and hardly steer until you ease off.
 
 **Regen** and **Coast** say what letting go of `W` does. In **Regen**, which it
 starts with, the motor slows the car by up to 2.5 m/s² and charges the battery
-a little. In **Coast** it rolls on, losing little speed, and charges
+a little. In **Coast** only the air and the ground slow it, and it charges
 nothing. Braking with `S` charges in both: the motor takes up to 60 kW,
 and the brake pads do the rest. Slowing gently therefore puts back more than stopping hard.
 
@@ -198,7 +209,7 @@ one at the bottom right has heading and the battery:
 | **FWD / RWD / AWD**, **Regen / Coast**, **TC** | The drive mode, what letting go does, and traction control (lit while on); click them or press `H`, `C` and `T` |
 
 Pulling away uses little power, though the pull is strongest: power is pull times
-speed, and reaches 100% at about 65 km/h. A full battery (20 kWh) lasts 4
+speed, and reaches 100% at about 65 km/h. A full battery (20 kWh) lasts under 3
 minutes flat out, or about 37 km (23 miles) at 70 km/h. Slowing by the motor puts
 back up to 40% of the energy it takes out, at up to 60 kW. Nothing else
 charges it but the shuttle: within 30 m of it, or aboard, it gains 2% a second. Run out

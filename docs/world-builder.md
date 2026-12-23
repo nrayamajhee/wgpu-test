@@ -256,15 +256,23 @@ clear behind it so changes preview immediately:
 
 ![Full-frame camera lens and aspect-ratio crop](diagrams/wb-fov-lens.svg)
 
+The panel at the left of the screen holds what takes one choice. The one at the
+right holds **Shadows**,
+**Grass** and **Clouds**: each is Off, Low, Medium or High, and its **Details** below
+show the values that level comes to, each with a slider and a number box. Pick
+another level to see them move; change one yourself and the level becomes
+**Custom**. Hover over a value for what it does.
+
 | Setting | Default | What it does |
 |---|---|---|
 | **Field of View** | `84° · 20 mm` | Sets [`Viewport`](api/wgpu_test/renderer/viewport/struct.Viewport.html) lens on a 35 mm full-frame (36 × 24 mm, 3:2) sensor from 10–100 mm (122°–20° horizontal on ≥ 3:2 windows). Wider windows keep horizontal FOV (`84° × 54°` at 20 mm, `54.4° × 32.3°` at 35 mm on 16:9); narrower keep vertical (`37.8°` at 35 mm). 20 mm is wide, 35 mm natural-wide, 50 mm eye-like; saving the lens makes window resizes behave like a camera crop. Builder/menu keep a fixed 72° vertical view. In-game `Cmd`/`Ctrl` + scroll adjusts lens ~14% per step (up = longer) and shows it at bottom center for 1.5 s (shifting the path key up). |
 | **Units** | Imperial | What readings are in: mph, feet, miles, pounds, °F and inches of rain, or **Metric**: km/h, metres, km, tonnes, °C and mm. What the USA measures in metric too stays so (a lens's mm, the motor's kW, g). Only what's shown changes, not worlds or saves. This book is in metric. |
 | **Render Scale** | 1x | Pixels drawn for each of the page's, each way: 0.5x to 2x. Under 1x is faster and blurrier; 2x is a Retina screen's own sharpness, for four times the pixels. |
 | **Anti-Aliasing** | MSAA 4x | Smooth [edges](rendering.md#anti-aliasing), or Off. Browsers offer 4x only, not 2x. |
-| **Shadows** | High | Sun and night-moon [cascaded shadow maps](rendering.md#shadows): Off, Low, Medium, High or **Custom**. **Shadow Details** below shows the level's values, each with a slider and a number box; changing one makes it Custom: **Maps** (how many the distance is cut into; fewer is faster and coarser), **Resolution** (how fine), **Distance** (how far off), **Softness** (how fast they widen away from what casts them; 0 is sharp) and **Samples** (fewer are grainier). Off skips shadow passes; mountains still shade land and clouds still shade ground. |
-| **Grass** | On | Scatters and draws [grass](grass.md) ([`Grass`](api/wgpu_test/renderer/grass/struct.Grass.html)). Off saves frame time on slower machines. |
 | **Ambient Occlusion** | On | [Contact shading](rendering.md#contact-shading) ([`ContactShading`](api/wgpu_test/renderer/contact/struct.ContactShading.html)) where surfaces meet. Off skips two compute passes and the pre-frame depth pass. |
+| **Shadows** | High | Sun and night-moon [cascaded shadow maps](rendering.md#shadows): **Maps** (how many the distance is cut into; fewer is faster and coarser), **Resolution** (how fine), **Distance** (how far off), **Softness** (how fast they widen away from what casts them; 0 is sharp) and **Samples** (fewer are grainier). Off skips shadow passes; mountains still shade land and clouds still shade ground. |
+| **Grass** | High | How far off [grass](grass.md#quality) is drawn (**Reach**), has every clump (**Full Thickness**) and has every blade (**Full Detail**), how much wider far clumps get to cover for those left out (**Widening**), and its **Shadow Samples**. The biggest saving there is in a field. |
+| **Clouds** | High | How [clouds](clouds.md#quality) are marched through: **Step Length**, **Most Steps** along each ray, and **Light Steps** towards the sun from each. Off clears the sky. |
 
 ## Launch and return
 

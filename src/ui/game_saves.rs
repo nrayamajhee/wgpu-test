@@ -187,7 +187,7 @@ impl GameSaves {
 mod tests {
   use super::*;
   use crate::game::{BodyState, FlightState, Settings, ThrottleMode};
-  use crate::renderer::{Quality, ShadowLevel, ShadowQuality};
+  use crate::renderer::{CloudQuality, Graded, GrassQuality, Level, Quality, ShadowQuality};
   use crate::ui::Units;
   use crate::world::PlanetParams;
 
@@ -250,12 +250,17 @@ mod tests {
 
   #[test]
   fn saves_keep_their_settings_and_older_ones_still_load() {
-    let quality = Quality { shadows: ShadowQuality { resolution: 4096., ..ShadowQuality::default().at(ShadowLevel::Custom) }, scale: 1.5, grass: false, ..Quality::default() };
+    let quality = Quality { shadows: ShadowQuality { resolution: 4096., ..ShadowQuality::default().at(Level::Custom) }, scale: 1.5, grass: GrassQuality { reach: 80., ..GrassQuality::default().at(Level::Custom) }, clouds: CloudQuality::default().at(Level::Off), ..Quality::default() };
     let own = Settings { lens: 35., quality, units: Units::Metric, throttle_mode: ThrottleMode::Hold, path: true, orbit_note: true, orbit_guide: false };
     let save = game(1.).with_settings(own);
     assert_eq!(serde_json::from_str::<GameSave>(&serde_json::to_string(&save).unwrap()).unwrap(), save);
     // A setting it doesn't have is the default, and doesn't stop it loading.
     assert_eq!(serde_json::from_str::<Settings>(r#"{"quality": {"shadows": {}}}"#).unwrap(), Settings::default());
+
+    // Grass was only on or off, then only a level.
+    for (was, level) in [("true", Level::High), ("false", Level::Off), (r#""Low""#, Level::Low)] {
+      assert_eq!(serde_json::from_str::<Quality>(&format!(r#"{{"grass": {was}}}"#)).unwrap(), Quality { grass: GrassQuality::default().at(level), ..Quality::default() });
+    }
 
     let mut old = serde_json::to_value(game(1.)).unwrap();
     let fields = old.as_object_mut().unwrap();

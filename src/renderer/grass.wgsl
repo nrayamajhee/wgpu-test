@@ -195,7 +195,7 @@ fn grass_shade(in: GrassOut, front_facing: bool, albedo_sample: vec3<f32>, norma
       sunlight *= cloud_shadow(from_center, l);
     }
     if i == u32(frame.counts.w) {
-      sunlight *= sun_shadow(in.world_position, up, in.clip_position.xy);
+      sunlight *= sun_shadow(in.world_position, up, in.clip_position.xy, u32(grass.ranges.w));
     }
     sunlight *= mix(open, 1.0, 0.5);
     color += sunlight * direct(n, v, l, sun.color.rgb, albedo, 0.0, GRASS_ROUGHNESS, vec3(0.04));

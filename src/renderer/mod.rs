@@ -57,7 +57,7 @@ pub use grass::unpack_clump;
 pub use material::{Material, MaterialType, ProceduralBump, TextureSource};
 #[allow(unused_imports)]
 pub use mesh::{bounding_sphere, interleave_pbr, Floats, Indices, Mesh, CUBEMAP_UNIFORM_SIZE, PBR_UNIFORM_SIZE, PBR_VERTEX_FLOATS};
-pub use quality::{Quality, ShadowLevel, ShadowQuality};
+pub use quality::{CloudQuality, Detail, Graded, GrassQuality, Level, Quality, ShadowQuality};
 pub use rig::{blend_rotations, Layer, Model, Part, Rig};
 pub use signs::Sign;
 pub use target_flight::TargetFlight;
@@ -191,8 +191,8 @@ pub struct Renderer {
   contact: ContactShading,
   /// Whether contact shading runs; see [`Renderer::set_contact_shading`].
   contact_shading: bool,
-  /// See [`Renderer::set_grass_drawn`].
-  grass_drawn: bool,
+  /// See [`Renderer::set_grass_quality`].
+  grass_quality: GrassQuality,
   /// How well shadows are drawn; see [`Renderer::set_shadow_quality`].
   shadow_quality: ShadowQuality,
   /// What the main pass draws into, if it's antialiased.
@@ -683,7 +683,7 @@ impl Renderer {
       frame_bind_group_near_depth,
       contact,
       contact_shading: false,
-      grass_drawn: true,
+      grass_quality: GrassQuality::default(),
       shadow_quality: ShadowQuality::default(),
       msaa,
       most_pixels,
@@ -880,14 +880,20 @@ impl Renderer {
     self.msaa.is_some()
   }
 
-  /// Draws the grass or leaves it out (the **Settings** menu's **Grass**).
-  pub fn set_grass_drawn(&mut self, on: bool) {
-    self.grass_drawn = on;
+  /// How the grass is drawn, or whether it's left out (the **Settings** menu's
+  /// **Grass**).
+  pub fn set_grass_quality(&mut self, quality: GrassQuality) {
+    self.grass_quality = quality;
   }
 
   /// Surrounds the planet with `air`, lit by the scene's first sun.
   pub fn set_atmosphere(&mut self, air: Atmosphere) {
     self.air = air;
+  }
+
+  /// How finely the clouds are drawn (the **Settings** menu's **Clouds**).
+  pub fn set_cloud_quality(&mut self, quality: CloudQuality) {
+    self.clouds.quality = quality;
   }
 
   /// Puts a layer of clouds in the air (`None`: clear skies), leaving out those
@@ -1183,8 +1189,8 @@ impl Renderer {
       moon,
     };
     self.clouds.prepare(&queue, &command_encoder, &cloud_view);
-    if self.grass_drawn {
-      self.grass.get_mut().prepare(&queue, &command_encoder, &view, now_ms() / 1000., 1.);
+    if self.grass_quality.on() {
+      self.grass.get_mut().prepare(&queue, &command_encoder, &view, now_ms() / 1000., 1., &self.grass_quality);
     }
     self.trajectory.prepare(&queue, &view, size);
     self.signs.prepare(&queue, &view);
@@ -1232,7 +1238,7 @@ impl Renderer {
         pass.draw_indexed(mesh.index_count);
       }
       // The nearest grass too, so it shades the ground as the player does.
-      if self.grass_drawn {
+      if self.grass_quality.on() {
         self.grass.borrow().draw_depth(&pass);
       }
       pass.end();
@@ -1304,7 +1310,7 @@ impl Renderer {
       stats.drawn += 1;
     }
     // Grass, opaque too, its draws counted on the GPU.
-    if self.grass_drawn {
+    if self.grass_quality.on() {
       self.grass.borrow().draw(&pass);
     }
     bound.set(None);

@@ -76,7 +76,12 @@ impl Prompts {
       }
       // From the seat, wherever the driver looks.
       if let Some(at) = player.stuck(scene) {
-        offers.push((&[('F', "Get out to flip")], at, 1.));
+        let lines: Lines = match player.tips_back(scene) {
+          Some(way) if way > 0. => &[('D', "Tip back"), ('F', "Get out to flip")],
+          Some(_) => &[('A', "Tip back"), ('F', "Get out to flip")],
+          None => &[('F', "Get out to flip")],
+        };
+        offers.push((lines, at, 1.));
       }
     }
     for &(lines, at, opacity) in &offers {

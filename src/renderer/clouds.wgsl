@@ -16,6 +16,7 @@ struct Clouds {
   moon: vec4<f32>,       // xyz: toward the moon (world), w: how much the weather swirls (0: not at all)
   moon_light: vec4<f32>, // rgb: moonlight, as the sun's `sun_light`, w: the weather's size (m)
   view: vec4<f32>,       // x: frame, y: clear around the camera (m), z: first face to update, w: 1 = history
+  detail: vec4<f32>,     // x: length of the steps along a ray, against the finest, y: most of them, z: steps toward the light
   before: mat4x4<f32>,   // from now (relative to the centre) to where it was on screen last frame
 };
 
@@ -273,14 +274,13 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
 const NEAR: f32 = 0.1;
 // Which pixel of each 2 × 2 is marched, frame after frame.
 const JITTER = array<vec2<u32>, 4>(vec2(0u, 0u), vec2(1u, 1u), vec2(1u, 0u), vec2(0u, 1u));
-// Steps along a ray: at least, at most, and the length each would like (m) at
-// a distance of 0 and per metre away.
+// Steps along a ray: at least, and the length each would like (m) at a distance
+// of 0 and per metre away. `clouds.detail` makes them longer and fewer.
 const MIN_STEPS: f32 = 12.0;
-const MAX_STEPS: f32 = 72.0;
 const STEP: f32 = 80.0;
 const STEP_PER_DISTANCE: f32 = 0.01;
-// Steps toward the light, the first one's length (m), and how much longer each next one is.
-const LIGHT_STEPS: u32 = 5u;
+// The first step toward the light's length (m), where there are 5, and how much
+// longer each next one is.
 const LIGHT_STEP: f32 = 120.0;
 const LIGHT_GROWTH: f32 = 1.8;
 // Water in a cloud at its most, against a mild one, as the map holds it as a
@@ -326,8 +326,8 @@ fn luminance(c: vec3<f32>) -> f32 {
 fn toward_light(q: vec3<f32>, toward: vec3<f32>, lod: f32, steps: u32, detail: f32) -> f32 {
   var depth = 0.0;
   var t = 0.0;
-  // Fewer steps reach as far.
-  var step = LIGHT_STEP * select(1.0, 3.0, steps < LIGHT_STEPS);
+  // Fewer steps reach as far: 3, or 2.
+  var step = LIGHT_STEP * select(select(1.0, 3.0, steps < 5u), 7.0, steps < 3u);
   for (var k = 0u; k < steps; k++) {
     depth += cloud_density(q + toward * (t + 0.5 * step), lod + f32(k) * 0.5, select(0.0, detail, k < 2u)) * step;
     t += step;
@@ -409,13 +409,14 @@ fn march_ray(p: vec3<f32>, d: vec3<f32>, limit: f32, pixel: vec2<f32>, noise: f3
   // Marched in the planet's frame, which the maps are in.
   let q = unturned(p);
   let e = unturned(d);
-  let ideal = max(STEP, STEP_PER_DISTANCE * (a.x + 0.5 * total));
-  let fewest = mix(MIN_STEPS, FAR_STEPS, smoothstep(FAR, 3.0 * FAR, a.x));
+  let ideal = max(STEP, STEP_PER_DISTANCE * (a.x + 0.5 * total)) * clouds.detail.x;
+  let fewest = mix(MIN_STEPS, FAR_STEPS, smoothstep(FAR, 3.0 * FAR, a.x)) / clouds.detail.x;
   // Not a whole number: rounded, the count would jump along circles around the
   // point under the camera, and so would the clouds. The last step is short.
-  let steps = clamp(total / ideal, fewest, MAX_STEPS);
+  let steps = clamp(total / ideal, fewest, clouds.detail.y);
   // From inside the layer, steps start short and lengthen.
   let curve = select(1.0, 2.0, a.x <= 0.0 && la > 0.0);
+  let light_steps = u32(clouds.detail.z);
   let pixel_angle = 4.0 * length(atmosphere.up.xyz) / atmosphere.up.w;
   let clear_around = clouds.view.y;
   var clear = 1.0;
@@ -443,7 +444,7 @@ fn march_ray(p: vec3<f32>, d: vec3<f32>, limit: f32, pixel: vec2<f32>, noise: f3
     }
     if density > 0.0 {
       let extinction = density * clouds.layer.w;
-      let depth = toward_light(x, toward, lod, select(FAR_LIGHT_STEPS, LIGHT_STEPS, near), detail);
+      let depth = toward_light(x, toward, lod, select(min(FAR_LIGHT_STEPS, light_steps), light_steps, near), detail);
       var direct = 0.0;
       var strength = 1.0;
       var reach = 1.0;

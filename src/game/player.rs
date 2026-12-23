@@ -419,6 +419,11 @@ impl Player {
     lying.then(|| at + self.gravity.up(at) * 2. * Self::OVER_CAR)
   }
 
+  /// See [`Vehicle::tips_back`].
+  pub fn tips_back(&self, scene: &Scene) -> Option<f64> {
+    Vehicle::tips_back(scene, &self.gravity)
+  }
+
   /// Whether the car's near enough to the shuttle to stow.
   fn car_in_reach(&self, scene: &Scene) -> bool {
     let at = |node| scene.get_body(node).map(|body| *body.translation());

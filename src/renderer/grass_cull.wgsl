@@ -24,7 +24,7 @@ struct Cull {
   view_proj: mat4x4<f32>,    // eye-relative world → clip
   turn: array<vec4<f32>, 3>, // the planet's rotation, by column
   center: vec4<f32>,         // xyz: planet's centre, eye-relative; w: time (s)
-  ranges: vec4<f32>,         // x: how far grass reaches (m), y: how far before it the last shrink away (m)
+  ranges: vec4<f32>,         // x: how far grass reaches (m), y: how far before it the last shrink away (m), z: how far full clumps reach (m), w: shadow samples
   thin: vec4<f32>,           // x: where thinning starts (m), y: most a clump is widened, z: 1 = layer view
   wind: vec4<f32>,           // xyz: the planet's axis (world), w: wind strength
   capacity: vec4<u32>,       // room for each look
@@ -135,7 +135,12 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
   // Its tile's layer, from the share it was scattered with (1 in the nearest,
   // a quarter for each further), says how it's drawn: full clumps, simple
   // clumps, crossed cards, one card.
-  let layer = min(u32(round(log(share) / log(0.25))), 3u);
+  var layer = min(u32(round(log(share) / log(0.25))), 3u);
+  // Simple clumps may take over before the nearest tiles end: here and there at
+  // first, by a chance of each clump's own, so there's no edge to see.
+  if layer == 0u && d > cull.ranges.z * (0.7 + 0.3 * hash(index)) {
+    layer = 1u;
+  }
   // Past the thickest, fewer are drawn the further off (as the square, so
   // they look as many on screen), wider by as much (both ways, so the ground
   // is as covered from above); a tile scattered thinner has fewer to start

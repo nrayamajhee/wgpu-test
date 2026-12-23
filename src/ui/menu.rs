@@ -8,7 +8,7 @@ use fluid_macro::html;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, HtmlInputElement, KeyboardEvent};
 
-use crate::renderer::{Quality, ShadowLevel, ShadowQuality, Viewport};
+use crate::renderer::{Detail, Graded, Level, Quality, Viewport};
 use crate::ui::components::HINT_LOOK;
 use crate::ui::{
   button, confirm, keyed_button, toggle, icon_button, icons, labeled_icon_button, link_button, more_menu, yield_frame, AppState, Confirm,
@@ -90,57 +90,87 @@ fn quality_toggle<T: Copy + PartialEq + 'static>(
   })
 }
 
-/// A slider and a number box for one of the shadows' details, which can be
-/// `(least, most, step)`.
-fn shadow_slider(
+/// A [`Graded`] `part` of the [`Quality`]: its level, and under it what that comes
+/// to, which folds away. Changing any of it makes the level **Custom**.
+fn graded<T: Graded>(app: &Rc<AppState>, name: &'static str, part: fn(&mut Quality) -> &mut T) -> Element {
+  let level = quality_toggle(app, name, &Level::ALL, move |q| part(&mut q.clone()).level(), move |q, level| {
+    let part = part(q);
+    *part = part.at(level);
+  });
+  let sliders: Vec<Element> = T::DETAILS.iter().map(|detail| detail_slider(app, name, part, detail)).collect();
+  let chevron = html! {
+    span class="-rotate-90 text-white/60 transition-transform group-open/details:rotate-0" {}
+  };
+  chevron.set_inner_html(icons::CHEVRON);
+  let app = app.clone();
+  html! {
+    div class="flex flex-col" {
+      { setting(name, level) }
+      details open={ true } class="group/details mb-2" class:hidden={ move || !part(&mut app.quality()).on() } {
+        summary class="flex cursor-pointer list-none select-none items-center justify-between py-1.5 text-sm text-white/90 [&::-webkit-details-marker]:hidden" {
+          span { "Details" }
+          { chevron }
+        }
+        { sliders }
+      }
+    }
+  }
+}
+
+/// A slider and a number box for one `detail` of a [`graded`] part.
+fn detail_slider<T: Graded>(
   app: &Rc<AppState>,
-  name: &'static str,
-  range: (f64, f64, f64),
-  get: fn(&ShadowQuality) -> f64,
-  set: fn(&mut ShadowQuality, f64),
+  of: &'static str,
+  part: fn(&mut Quality) -> &mut T,
+  detail: &'static Detail<T>,
 ) -> Element {
-  let (least, most, step) = range;
-  let (in_box, on_slider) = (app.clone(), app.clone());
+  let (least, most, step) = detail.range;
+  let now = {
+    let app = app.clone();
+    Rc::new(move || format!("{}", detail.get(*part(&mut app.quality()))))
+  };
+  let (in_box, on_slider) = (now.clone(), now);
   let change = {
     let app = app.clone();
     Rc::new(move |e: web_sys::Event| {
       let Some(input) = e.target().and_then(|t| t.dyn_into::<HtmlInputElement>().ok()) else { return };
       let mut quality = app.quality();
-      let now = get(&quality.shadows);
-      let value = ShadowQuality::fit(input.value().parse().unwrap_or(f64::NAN), range, now);
+      let part = part(&mut quality);
+      let now = detail.get(*part);
+      let value = detail.fit(input.value().parse().unwrap_or(f64::NAN), now);
       if value != now {
-        quality.shadows.level = ShadowLevel::Custom;
+        *part = part.at(Level::Custom);
+        *(detail.field)(part) = value;
+        app.set_quality(quality);
       }
-      set(&mut quality.shadows, value);
-      app.set_quality(quality);
       // What was typed may not be what it came to.
       input.set_value(&format!("{value}"));
     })
   };
   let (typed, slid) = (change.clone(), change);
   html! {
-    div class="flex flex-col gap-1.5 py-2" {
+    div class="flex flex-col gap-1.5 py-2" title={ detail.about } {
       div class="flex items-center justify-between text-sm text-white/90" {
-        span { { name } }
+        span { { detail.name } }
         // Read when done typing: halfway to 1024 is 10.
         input
           type="number"
-          aria-label={ format!("{name} value") }
+          aria-label={ format!("{of}: {} value", detail.name) }
           min={ least }
           max={ most }
           step={ step }
           class="w-20 rounded-[var(--radius-ui)] border-2 border-white/15 bg-black/30 px-2 py-0.5 text-right text-sm tabular-nums text-white focus:border-white/30 focus:outline-none"
-          prop:value={ move || format!("{}", get(&in_box.quality().shadows)) }
+          prop:value={ move || in_box() }
           @change={ move |e: web_sys::Event| typed(e) }
         {}
       }
       input
         type="range"
-        aria-label={ name }
+        aria-label={ format!("{of}: {}", detail.name) }
         min={ least }
         max={ most }
         step={ step }
-        prop:value={ move || format!("{}", get(&on_slider.quality().shadows)) }
+        prop:value={ move || on_slider() }
         @input={ move |e: web_sys::Event| slid(e) }
       {}
     }
@@ -510,8 +540,11 @@ impl MainMenu {
   /// Shared Tailwind classes for a divided card of rows in the **Save** and
   /// **Load** views.
   const CARD: &'static str = "panel-scroll pointer-events-auto flex max-h-[min(420px,60vh)] w-80 flex-col divide-y-2 divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]";
-  /// Like [`Self::CARD`], without dividers between rows, for the **Settings** view.
-  const SETTINGS_CARD: &'static str = "panel-scroll pointer-events-auto flex max-h-[min(720px,70vh)] w-[26rem] max-w-[92vw] flex-col overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 py-1 backdrop-blur-[10px]";
+  /// One of the **Settings** view's two panels, at the sides of the page like the
+  /// World Builder's, each scrolling by itself. On a narrow page they stack, and
+  /// scroll as one. Wider than the builder's, with less room around the labels:
+  /// five levels go side by side.
+  const SETTINGS_CARD: &'static str = "panel-scroll pointer-events-auto flex w-[22rem] max-w-full shrink-0 flex-col rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 py-1 backdrop-blur-[10px] md:h-full md:overflow-y-auto [&_button]:px-1";
 
   /// The **Save** view: **New**, which opens a card in its place to name a
   /// new save (offering a fresh name) with **Save**, the saved games to save
@@ -712,9 +745,9 @@ impl MainMenu {
     }
   }
 
-  /// The **Settings** view: the game camera's **Field of View**, **Units**, the
-  /// graphics settings ([`Quality`]), what the shadows' level comes to
-  /// (folds away; changing any makes it **Custom**), then **Back**.
+  /// The **Settings** view, then **Back**. On the left what takes one choice: the
+  /// game camera's **Field of View**, **Units**, and the simple graphics
+  /// settings ([`Quality`]). On the right those with a level ([`graded`]).
   fn settings_view(app: &Rc<AppState>, view: &Rc<fluid::Signal<View>>) -> Element {
     let row = "flex flex-col gap-1.5 py-3";
     let caption = "flex items-baseline justify-between text-sm text-white/90";
@@ -724,65 +757,56 @@ impl MainMenu {
       let (w, h) = app.size();
       w.max(1) as f64 / h.max(1) as f64
     };
-    let shadowed = app.clone();
-    let chevron = html! {
-      span class="-rotate-90 text-white/60 transition-transform group-open/shadows:rotate-0" {}
-    };
-    chevron.set_inner_html(icons::CHEVRON);
     let on_off = [("On", true), ("Off", false)];
     let (units_get, units_set) = (app.clone(), app.clone());
     let back = view.clone();
     let (min, max) = AppState::LENS;
     html! {
-      div class="flex flex-col items-center gap-2.5" {
-        div class={ Self::SETTINGS_CARD } {
-          label class={ row } {
-            span class={ caption } {
-              span { "Field of View" }
-              span class="tabular-nums text-white/60" { { move || {
-                let (mm, aspect) = (lens_label.lens(), aspect(&lens_label));
-                format!("{:.0}° · {mm:.0} mm", Viewport::lens_fov_across(mm, aspect).to_degrees())
-              } } }
+      div {
+        div class="panel-scroll pointer-events-none fixed inset-x-5 top-[72px] bottom-[72px] flex items-start justify-between gap-2.5 max-md:pointer-events-auto max-md:flex-col max-md:items-center max-md:justify-start max-md:overflow-y-auto" {
+          div class={ Self::SETTINGS_CARD } {
+            label class={ row } {
+              span class={ caption } {
+                span { "Field of View" }
+                span class="tabular-nums text-white/60" { { move || {
+                  let (mm, aspect) = (lens_label.lens(), aspect(&lens_label));
+                  format!("{:.0}° · {mm:.0} mm", Viewport::lens_fov_across(mm, aspect).to_degrees())
+                } } }
+              }
+              input
+                type="range"
+                aria-label="Field of view across (degrees)"
+                // The ends exactly the range's lenses (not whole degrees, which
+                // would stop short of them), moved through smoothly.
+                min={ move || format!("{}", Viewport::lens_fov_across(max, aspect(&range_min)).to_degrees()) }
+                max={ move || format!("{}", Viewport::lens_fov_across(min, aspect(&range_max)).to_degrees()) }
+                step="any"
+                prop:value={ move || format!("{}", Viewport::lens_fov_across(lens_get.lens(), aspect(&lens_get)).to_degrees()) }
+                @input={ move |e: web_sys::Event| {
+                  let Some(input) = e.target().and_then(|t| t.dyn_into::<HtmlInputElement>().ok()) else { return };
+                  if let Ok(across) = input.value().parse::<f64>() {
+                    lens_set.set_lens(Viewport::lens_for_fov_across(across.to_radians(), aspect(&lens_set)));
+                  }
+                } }
+              {}
             }
-            input
-              type="range"
-              aria-label="Field of view across (degrees)"
-              // The ends exactly the range's lenses (not whole degrees, which
-              // would stop short of them), moved through smoothly.
-              min={ move || format!("{}", Viewport::lens_fov_across(max, aspect(&range_min)).to_degrees()) }
-              max={ move || format!("{}", Viewport::lens_fov_across(min, aspect(&range_max)).to_degrees()) }
-              step="any"
-              prop:value={ move || format!("{}", Viewport::lens_fov_across(lens_get.lens(), aspect(&lens_get)).to_degrees()) }
-              @input={ move |e: web_sys::Event| {
-                let Some(input) = e.target().and_then(|t| t.dyn_into::<HtmlInputElement>().ok()) else { return };
-                if let Ok(across) = input.value().parse::<f64>() {
-                  lens_set.set_lens(Viewport::lens_for_fov_across(across.to_radians(), aspect(&lens_set)));
-                }
-              } }
-            {}
-          }
-          div class={ row } {
-            span class={ caption } { span { "Units" } }
-            { toggle("Units", &Units::ALL, move || units_get.units(), move |units| units_set.set_units(units)) }
-          }
-          { setting("Render Scale", quality_toggle(app, "Render scale", &Quality::SCALES, |q| q.scale, |q, scale| q.scale = scale)) }
-          { setting("Anti-Aliasing", quality_toggle(app, "Anti-aliasing (MSAA)", &[("Off", false), ("MSAA 4x", true)], |q| q.antialiased, |q, on| q.antialiased = on)) }
-          { setting("Grass", quality_toggle(app, "Grass", &on_off, |q| q.grass, |q, on| q.grass = on)) }
-          { setting("Ambient Occlusion", quality_toggle(app, "Ambient occlusion", &on_off, |q| q.occlusion, |q, on| q.occlusion = on)) }
-          { setting("Shadows", quality_toggle(app, "Shadows", &ShadowLevel::ALL, |q| q.shadows.level, |q, level| q.shadows = q.shadows.at(level))) }
-          details open={ true } class="group/shadows mb-2" class:hidden={ move || !shadowed.quality().shadows.on() } {
-            summary class="flex cursor-pointer list-none select-none items-center justify-between py-1.5 text-sm text-white/90 [&::-webkit-details-marker]:hidden" {
-              span { "Shadow Details" }
-              { chevron }
+            div class={ row } {
+              span class={ caption } { span { "Units" } }
+              { toggle("Units", &Units::ALL, move || units_get.units(), move |units| units_set.set_units(units)) }
             }
-            { shadow_slider(app, "Maps", ShadowQuality::MAPS, |s| s.maps, |s, v| s.maps = v) }
-            { shadow_slider(app, "Resolution", ShadowQuality::RESOLUTION, |s| s.resolution, |s, v| s.resolution = v) }
-            { shadow_slider(app, "Distance (m)", ShadowQuality::DISTANCE, |s| s.distance, |s, v| s.distance = v) }
-            { shadow_slider(app, "Softness", ShadowQuality::SOFTNESS, |s| s.softness, |s, v| s.softness = v) }
-            { shadow_slider(app, "Samples", ShadowQuality::SAMPLES, |s| s.samples, |s, v| s.samples = v) }
+            { setting("Render Scale", quality_toggle(app, "Render scale", &Quality::SCALES, |q| q.scale, |q, scale| q.scale = scale)) }
+            { setting("Anti-Aliasing", quality_toggle(app, "Anti-aliasing (MSAA)", &[("Off", false), ("MSAA 4x", true)], |q| q.antialiased, |q, on| q.antialiased = on)) }
+            { setting("Ambient Occlusion", quality_toggle(app, "Ambient occlusion", &on_off, |q| q.occlusion, |q, on| q.occlusion = on)) }
+          }
+          div class={ Self::SETTINGS_CARD } {
+            { graded(app, "Shadows", |q| &mut q.shadows) }
+            { graded(app, "Grass", |q| &mut q.grass) }
+            { graded(app, "Clouds", |q| &mut q.clouds) }
           }
         }
-        { button("Back", move |_| back.set(View::Main)) }
+        div class="pointer-events-auto fixed bottom-5 left-1/2 -translate-x-1/2" {
+          { button("Back", move |_| back.set(View::Main)) }
+        }
       }
     }
   }

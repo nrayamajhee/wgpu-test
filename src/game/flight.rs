@@ -43,7 +43,7 @@ const WING_LOADING: f64 = 580.;
 /// [`WING_LOADING`].
 const WING: f64 = FULL_MASS / WING_LOADING;
 /// Sea-level air density (kg/m³).
-const SEA_AIR: f64 = 1.225;
+pub const SEA_AIR: f64 = 1.225;
 /// Lift coefficient slope (1/rad) below [`STALL`].
 const LIFT_SLOPE: f64 = 3.5;
 /// Angle of attack (rad, ~18°) at which the wings stall and lift begins to

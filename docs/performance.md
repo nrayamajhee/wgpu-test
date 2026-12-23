@@ -112,7 +112,7 @@ colliders, and physics (see
 | **Quarter-res cloud reprojection** | [`Clouds`](api/wgpu_test/renderer/clouds/struct.Clouds.html) ray-marches 1 pixel per 2 × 2 block per frame with temporal resolve; weather and cloud-shade cube maps refresh at most 1 face per frame |
 | **Dirty atmosphere LUTs** | [`AtmosphereTables`](api/wgpu_test/renderer/atmosphere/struct.AtmosphereTables.html) rebuilds transmittance, multiscatter, and sky-irradiance tables only on parameter edits; sky-view, aerial-perspective, and env cube maps refresh only when camera, sun, or ground color changes |
 | **Builder slider throttle** | [`PlanetPreview`](api/wgpu_test/world/planet/struct.PlanetPreview.html) caps planet-layer resampling to once every 250 ms while dragging sliders so workers are not repeatedly cancelled mid-preview |
-| **Settings toggles** | [`AppState`](api/wgpu_test/ui/app_state/struct.AppState.html) sets **Render Scale**, **Anti-Aliasing** and **Shadows** (by level or detail), and toggles **Grass** and **Ambient Occlusion** ([`ContactShading`](api/wgpu_test/renderer/contact/struct.ContactShading.html)) off in **Settings** (previewed live while paused) to lower GPU load |
+| **Settings toggles** | [`AppState`](api/wgpu_test/ui/app_state/struct.AppState.html) sets **Render Scale**, **Anti-Aliasing**, **Shadows**, **Grass** and **Clouds** (by level or detail), and toggles **Ambient Occlusion** ([`ContactShading`](api/wgpu_test/renderer/contact/struct.ContactShading.html)) off in **Settings** (previewed live while paused) to lower GPU load |
 
 ## What's next
 

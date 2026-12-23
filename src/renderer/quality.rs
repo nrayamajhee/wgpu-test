@@ -1,10 +1,12 @@
 //! How well frames are drawn, against how fast. See [`Quality`].
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-/// Which [`ShadowQuality`] is chosen.
+use super::{GRASS_LAYER, GRASS_REACH};
+
+/// Which of its presets a [`Graded`] setting is at.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ShadowLevel {
+pub enum Level {
   Off,
   Low,
   Medium,
@@ -14,7 +16,7 @@ pub enum ShadowLevel {
   Custom,
 }
 
-impl ShadowLevel {
+impl Level {
   /// All, with their labels.
   pub const ALL: [(&'static str, Self); 5] = [
     ("Off", Self::Off),
@@ -25,12 +27,57 @@ impl ShadowLevel {
   ];
 }
 
+/// One number of a [`Graded`] setting, as the **Settings** menu shows it.
+pub struct Detail<T: 'static> {
+  pub name: &'static str,
+  /// What it does, for the player.
+  pub about: &'static str,
+  /// `(least, most, step)`.
+  pub range: (f64, f64, f64),
+  pub field: fn(&mut T) -> &mut f64,
+}
+
+impl<T: Copy> Detail<T> {
+  pub fn get(&self, mut of: T) -> f64 {
+    *(self.field)(&mut of)
+  }
+
+  /// The nearest to `value` it can be; `usual` if it's no number.
+  pub fn fit(&self, value: f64, usual: f64) -> f64 {
+    let (least, most, step) = self.range;
+    if value.is_finite() { ((value / step).round() * step).clamp(least, most) } else { usual }
+  }
+}
+
+/// A setting with a [`Level`], and the details it comes to.
+pub trait Graded: Copy + Default + 'static {
+  const DETAILS: &'static [Detail<Self>];
+
+  fn level(&self) -> Level;
+
+  /// At `level`. Off and custom keep the details there are.
+  fn at(self, level: Level) -> Self;
+
+  fn on(&self) -> bool {
+    self.level() != Level::Off
+  }
+
+  /// With every detail one it can be, and those of its level if it has any.
+  fn fitted(mut self) -> Self {
+    for detail in Self::DETAILS {
+      let value = detail.fit(detail.get(self), detail.get(Self::default()));
+      *(detail.field)(&mut self) = value;
+    }
+    self.at(self.level())
+  }
+}
+
 /// How the sun's (and the moon's) shadows are drawn. Mountains shade the land,
 /// and clouds the ground, whatever these are.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShadowQuality {
-  pub level: ShadowLevel,
+  pub level: Level,
   /// Maps the view's distance is cut into. Everything near is drawn into each.
   pub maps: f64,
   /// Width (texels) of each map: how fine shadows are.
@@ -47,37 +94,150 @@ pub struct ShadowQuality {
 
 impl Default for ShadowQuality {
   fn default() -> Self {
-    Self { level: ShadowLevel::High, maps: 4., resolution: 2048., distance: 1500., softness: 1., samples: 16. }
+    Self { level: Level::High, maps: 4., resolution: 2048., distance: 1500., softness: 1., samples: 16. }
   }
 }
 
-impl ShadowQuality {
-  /// What each detail can be: `(least, most, step)`.
-  pub const MAPS: (f64, f64, f64) = (1., 4., 1.);
-  pub const RESOLUTION: (f64, f64, f64) = (512., 4096., 512.);
-  pub const DISTANCE: (f64, f64, f64) = (50., 5000., 50.);
-  pub const SOFTNESS: (f64, f64, f64) = (0., 4., 0.25);
-  pub const SAMPLES: (f64, f64, f64) = (1., 16., 1.);
+impl Graded for ShadowQuality {
+  const DETAILS: &'static [Detail<Self>] = &[
+    Detail { name: "Maps", about: "How many the distance is cut into. Fewer are faster and coarser.", range: (1., 4., 1.), field: |s| &mut s.maps },
+    Detail { name: "Resolution", about: "How fine shadows are.", range: (512., 4096., 512.), field: |s| &mut s.resolution },
+    Detail { name: "Distance (m)", about: "How far off shadows are drawn.", range: (50., 5000., 50.), field: |s| &mut s.distance },
+    Detail { name: "Softness", about: "How fast shadows blur away from what casts them. 0 is sharp.", range: (0., 4., 0.25), field: |s| &mut s.softness },
+    Detail { name: "Samples", about: "Looks into the shadows for each pixel. Fewer are faster and grainier.", range: (1., 16., 1.), field: |s| &mut s.samples },
+  ];
 
-  /// At `level`. Off and custom keep the details there are.
-  pub fn at(self, level: ShadowLevel) -> Self {
+  fn level(&self) -> Level {
+    self.level
+  }
+
+  fn at(self, level: Level) -> Self {
     match level {
-      ShadowLevel::Off | ShadowLevel::Custom => Self { level, ..self },
-      ShadowLevel::Low => Self { level, maps: 2., resolution: 1024., distance: 250., softness: 0., samples: 4. },
-      ShadowLevel::Medium => Self { level, maps: 3., resolution: 2048., distance: 700., softness: 1., samples: 8. },
-      ShadowLevel::High => Self::default(),
+      Level::Off | Level::Custom => Self { level, ..self },
+      Level::Low => Self { level, maps: 2., resolution: 1024., distance: 250., softness: 0., samples: 4. },
+      Level::Medium => Self { level, maps: 3., resolution: 2048., distance: 700., softness: 1., samples: 8. },
+      Level::High => Self::default(),
     }
   }
+}
 
-  pub fn on(&self) -> bool {
-    self.level != ShadowLevel::Off
+/// How the grass is drawn. Far clumps are both fewer and wider, so fewer alone
+/// hardly saves any time: nearly all of it goes into the blades' pixels, by how
+/// many blades each has and how many looks each takes for shade.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GrassQuality {
+  pub level: Level,
+  /// Distance (m) from the eye grass is drawn within.
+  pub reach: f64,
+  /// Distance (m) every clump is drawn within; past it a share falling with the
+  /// square of the distance.
+  pub thick: f64,
+  /// Distance (m) full clumps reach, up to all of their layer; simple ones
+  /// take over from there.
+  pub full: f64,
+  /// How much wider far clumps are drawn at most, making up for those left out:
+  /// the ground stays as covered out to this many times `thick`.
+  pub widest: f64,
+  /// Most looks into the shadow map for each pixel, if the shadows' own
+  /// aren't fewer. With one they aren't softened.
+  pub shadow_samples: f64,
+}
+
+impl Default for GrassQuality {
+  fn default() -> Self {
+    Self { level: Level::High, reach: GRASS_REACH as f64, thick: 12.5, full: GRASS_LAYER as f64, widest: 8., shadow_samples: 4. }
+  }
+}
+
+impl GrassQuality {
+  /// How far (m) before its reach the last clumps shrink into the ground.
+  pub fn fade(&self) -> f64 {
+    (0.25 * self.reach).min(60.)
+  }
+}
+
+impl Graded for GrassQuality {
+  const DETAILS: &'static [Detail<Self>] = &[
+    Detail { name: "Reach (m)", about: "How far off grass is drawn.", range: (50., GRASS_REACH as f64, 10.), field: |g| &mut g.reach },
+    // The layers' tiles hold no more clumps than 12.5 m takes.
+    Detail { name: "Full Thickness (m)", about: "How far off every clump is drawn. Past it there are fewer, but wider.", range: (2., 12.5, 0.5), field: |g| &mut g.thick },
+    Detail { name: "Full Detail (m)", about: "How far off clumps have all their blades. Past it they are simpler.", range: (5., GRASS_LAYER as f64, 1.), field: |g| &mut g.full },
+    Detail { name: "Widening (×)", about: "How much wider far clumps get at most, to cover for those left out.", range: (1., 8., 0.5), field: |g| &mut g.widest },
+    Detail { name: "Shadow Samples", about: "Looks into the shadows for each pixel of grass. Fewer are faster and grainier.", range: (1., 16., 1.), field: |g| &mut g.shadow_samples },
+  ];
+
+  fn level(&self) -> Level {
+    self.level
   }
 
-  /// The nearest to `value` in a detail's `(least, most, step)`; `usual` if it's
-  /// no number.
-  pub fn fit(value: f64, (least, most, step): (f64, f64, f64), usual: f64) -> f64 {
-    if value.is_finite() { ((value / step).round() * step).clamp(least, most) } else { usual }
+  fn at(self, level: Level) -> Self {
+    match level {
+      Level::Off | Level::Custom => Self { level, ..self },
+      Level::Low => Self { level, reach: 150., thick: 6., full: 12., widest: 5., shadow_samples: 1. },
+      Level::Medium => Self { level, reach: 350., thick: 10., full: 25., widest: 6., shadow_samples: 4. },
+      Level::High => Self::default(),
+    }
   }
+}
+
+/// How finely the clouds are marched through. Each step along a ray that's in a
+/// cloud takes more steps towards the light, so the two multiply.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudQuality {
+  pub level: Level,
+  /// Length of the steps along each ray, against High's.
+  pub stride: f64,
+  /// Most steps along a ray.
+  pub steps: f64,
+  /// Steps from each towards the light; `clouds.wgsl` lengthens fewer to reach
+  /// about as far.
+  pub light_steps: f64,
+}
+
+impl Default for CloudQuality {
+  fn default() -> Self {
+    Self { level: Level::High, stride: 1., steps: 72., light_steps: 5. }
+  }
+}
+
+impl Graded for CloudQuality {
+  const DETAILS: &'static [Detail<Self>] = &[
+    Detail { name: "Step Length (×)", about: "How far apart clouds are looked at along each ray. Longer is faster and coarser.", range: (0.5, 4., 0.25), field: |c| &mut c.stride },
+    // At least the 12 a ray always takes, at the shortest stride.
+    Detail { name: "Most Steps", about: "Where long rays stop taking more steps and take longer ones.", range: (24., 128., 8.), field: |c| &mut c.steps },
+    Detail { name: "Light Steps", about: "Steps towards the sun from each, for the clouds' own shade.", range: (2., 5., 1.), field: |c| &mut c.light_steps },
+  ];
+
+  fn level(&self) -> Level {
+    self.level
+  }
+
+  fn at(self, level: Level) -> Self {
+    match level {
+      Level::Off | Level::Custom => Self { level, ..self },
+      Level::Low => Self { level, stride: 2.5, steps: 24., light_steps: 2. },
+      Level::Medium => Self { level, stride: 1.5, steps: 40., light_steps: 3. },
+      Level::High => Self::default(),
+    }
+  }
+}
+
+/// Reads a setting that saves once held as only on or off, or only its level.
+fn graded<'de, D: Deserializer<'de>, T: Graded + Deserialize<'de>>(from: D) -> Result<T, D::Error> {
+  #[derive(Deserialize)]
+  #[serde(untagged)]
+  enum Saved<T> {
+    On(bool),
+    Level(Level),
+    Details(T),
+  }
+  Ok(match Saved::deserialize(from)? {
+    Saved::On(on) => T::default().at(if on { Level::High } else { Level::Off }),
+    Saved::Level(level) => T::default().at(level),
+    Saved::Details(details) => details,
+  })
 }
 
 /// The **Settings** that trade looks for speed, kept in saved games.
@@ -89,14 +249,17 @@ pub struct Quality {
   /// MSAA 4x: smooth edges.
   pub antialiased: bool,
   pub shadows: ShadowQuality,
-  pub grass: bool,
+  #[serde(deserialize_with = "graded")]
+  pub grass: GrassQuality,
+  #[serde(deserialize_with = "graded")]
+  pub clouds: CloudQuality,
   /// Contact shading.
   pub occlusion: bool,
 }
 
 impl Default for Quality {
   fn default() -> Self {
-    Self { scale: 1., antialiased: true, shadows: ShadowQuality::default(), grass: true, occlusion: true }
+    Self { scale: 1., antialiased: true, shadows: ShadowQuality::default(), grass: GrassQuality::default(), clouds: CloudQuality::default(), occlusion: true }
   }
 }
 
@@ -107,21 +270,18 @@ impl Quality {
   /// These settings, each made one that's on offer: a save may be from when others
   /// were, and sizes go straight to the GPU.
   pub fn offered(self) -> Self {
-    let usual = Self::default();
-    let shadows = self.shadows;
-    let details = ShadowQuality {
-      level: shadows.level,
-      maps: ShadowQuality::fit(shadows.maps, ShadowQuality::MAPS, usual.shadows.maps),
-      resolution: ShadowQuality::fit(shadows.resolution, ShadowQuality::RESOLUTION, usual.shadows.resolution),
-      distance: ShadowQuality::fit(shadows.distance, ShadowQuality::DISTANCE, usual.shadows.distance),
-      softness: ShadowQuality::fit(shadows.softness, ShadowQuality::SOFTNESS, usual.shadows.softness),
-      samples: ShadowQuality::fit(shadows.samples, ShadowQuality::SAMPLES, usual.shadows.samples),
-    };
     Self {
-      scale: if Self::SCALES.iter().any(|(_, scale)| *scale == self.scale) { self.scale } else { usual.scale },
-      shadows: details.at(shadows.level),
+      scale: if Self::SCALES.iter().any(|(_, scale)| *scale == self.scale) { self.scale } else { Self::default().scale },
+      shadows: self.shadows.fitted(),
+      grass: self.grass.fitted(),
+      clouds: self.clouds.fitted(),
       ..self
     }
+  }
+
+  /// How far (m) from the eye grass grows, if any does.
+  pub fn grass_reach(&self) -> Option<f64> {
+    self.grass.on().then_some(self.grass.reach)
   }
 
   /// The canvas's size for a page of `size` pixels: scaled, but never past
@@ -141,19 +301,30 @@ mod tests {
   fn only_offered_settings_are_used_and_the_canvas_fits_the_gpu() {
     let usual = Quality::default();
     let mut seen = Vec::new();
-    for (_, level) in ShadowLevel::ALL {
-      let quality = Quality { shadows: usual.shadows.at(level), ..usual };
-      assert_eq!((quality.offered(), quality.shadows.on()), (quality, level != ShadowLevel::Off));
-      seen.push(quality.shadows.samples);
+    for (_, level) in Level::ALL {
+      let quality = Quality { shadows: usual.shadows.at(level), grass: usual.grass.at(level), clouds: usual.clouds.at(level), ..usual };
+      assert_eq!((quality.offered(), quality.grass.on()), (quality, level != Level::Off), "{level:?} is one its sliders can show");
+      seen.push((quality.shadows.samples, quality.grass.reach, quality.clouds.steps));
     }
-    assert_eq!(seen, [16., 4., 8., 16., 16.], "off and custom keep what there was");
+    let high = (16., 500., 72.);
+    assert_eq!(seen, [high, (4., 150., 24.), (8., 350., 40.), high, high], "off and custom keep what there was");
 
-    let custom = usual.shadows.at(ShadowLevel::Custom);
-    let own = Quality { shadows: ShadowQuality { resolution: 4096., softness: 0.25, ..custom }, scale: 1.5, antialiased: false, grass: false, occlusion: true };
+    let shadows = usual.shadows.at(Level::Custom);
+    let grass = usual.grass.at(Level::Custom);
+    let own = Quality { shadows: ShadowQuality { resolution: 4096., softness: 0.25, ..shadows }, scale: 1.5, antialiased: false, grass: GrassQuality { reach: 80., ..grass }, clouds: usual.clouds.at(Level::Off), occlusion: true };
     assert_eq!(own.offered(), own);
-    let broken = ShadowQuality { maps: 9., resolution: 999., distance: -1., softness: f64::NAN, samples: 0., ..custom };
-    let fitted = ShadowQuality { maps: 4., resolution: 1024., distance: 50., softness: 1., samples: 1., ..custom };
-    assert_eq!(Quality { scale: 9., shadows: broken, ..usual }.offered(), Quality { shadows: fitted, ..usual });
+    let broken = Quality {
+      scale: 9.,
+      shadows: ShadowQuality { maps: 9., resolution: 999., distance: -1., softness: f64::NAN, samples: 0., ..shadows },
+      grass: GrassQuality { reach: 1e9, thick: 0., ..grass },
+      ..usual
+    };
+    let fitted = Quality {
+      shadows: ShadowQuality { maps: 4., resolution: 1024., distance: 50., softness: 1., samples: 1., ..shadows },
+      grass: GrassQuality { reach: 500., thick: 2., ..grass },
+      ..usual
+    };
+    assert_eq!(broken.offered(), fitted);
 
     let at = |scale, size| Quality { scale, ..Quality::default() }.canvas_size(size, 8192);
     assert_eq!([at(1.5, (1600, 900)), at(0.5, (1, 0)), at(2., (5120, 1440))], [(2400, 1350), (1, 1), (8192, 2304)]);

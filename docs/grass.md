@@ -40,11 +40,10 @@ ground:
 | 2 | 100–200 m | 33 m | Crossed cards: 3 multi-blade quads | 8× |
 | 3 | 200–500 m | 65 m | Single billboard card facing the eye | 8× |
 
-Every clump renders within 12.5 m
-([`GRASS_THICK`](api/wgpu_test/renderer/grass/constant.GRASS_THICK.html)).
+These are the distances at **High**; [lower levels](#quality) end sooner. Every
+clump renders within 12.5 m.
 Beyond that, kept density falls with the inverse square of distance while
-surviving clumps widen both ways up to 8×
-([`WIDEST`](api/wgpu_test/renderer/grass/constant.WIDEST.html)), keeping screen
+surviving clumps widen both ways up to 8×, keeping screen
 coverage steady from both top and side views. Past 500 m
 ([`GRASS_REACH`](api/wgpu_test/renderer/grass/constant.GRASS_REACH.html), or
 above 500 m altitude), terrain color carries the look.
@@ -116,8 +115,7 @@ One compute pass filters every active tile:
   shrinks smoothly to zero to eliminate popping, while kept clumps widen up to
   8×.
 - **Frustum & horizon fade:** discards off-screen clumps and shrinks layer 3
-  clumps into the ground over the last 60 m
-  ([`FADE`](api/wgpu_test/renderer/grass/constant.FADE.html)).
+  clumps into the ground over the last 60 m.
 
 Kept clumps append into four indirect draw buffers
 ([`CAPACITY`](api/wgpu_test/renderer/grass/constant.CAPACITY.html): 131,072
@@ -169,19 +167,35 @@ beneath.
 <figure><a href="screenshots/22-grass-lod.png"><img src="screenshots/22-grass-lod.png" alt="Grass tinted red, blue, yellow and purple by distance" loading="lazy"></a><figcaption>The level of detail view, from red underfoot to purple at the horizon.</figcaption></figure>
 </div>
 
-**Settings → Grass** toggles grass on or off (kept in
-[saved games](world-builder.md#saving-games)). In the
+In the
 World Builder, grass auto-hides whenever **Hide Land** is active or when
 viewing **Plates** or climate
 [`GroundView`](api/wgpu_test/world/planet/enum.GroundView.html)s
 (**Temperature**, **Rain**, **Clouds**).
 
-## Cost
+## Quality
 
-On an Apple GPU landed in dense grassland, an earlier 300 m-reach benchmark
-measured ~11.5 ms GPU and ~3 ms CPU for the entire frame including
-[`Grass`](api/wgpu_test/renderer/grass/struct.Grass.html). Earlier 75 m runs
-showed normal run-to-run frame variance exceeded grass cost.
+**Settings → Grass** picks a level ([`GrassQuality`](api/wgpu_test/renderer/struct.GrassQuality.html)),
+kept in [saved games](world-builder.md#saving-games). It changes at once, and so do its values if you set your own (**Custom**):
+
+| | Low | Medium | High (default) |
+|---|---:|---:|---:|
+| Every clump drawn within | 6 m | 10 m | 12.5 m |
+| Full clumps to | 12 m | 25 m | 50 m |
+| Widened at most | 5× | 6× | 8× |
+| Grass reaches | 150 m | 350 m | 500 m |
+| Shadow samples at most | 1, not softened | 4 | 4 |
+| Whole frame, GPU | ~12 ms | ~16 ms | ~20 ms |
+
+**Off** grows none, and frames take about as long as at **Low**: the ground
+under the grass has to be drawn instead. Timed on an Apple GPU at 1600×900 with
+MSAA 4x, in a dense field.
+
+Below **High**, simple clumps take over from full ones inside layer 0, a few at
+first and then all, so no edge shows. Nearly all the time goes into the blades' pixels
+rather than their number: MSAA shades a pixel once for every blade that touches
+it, and each looks up its shadow. That's why grass takes fewer shadow samples than
+the ground does.
 
 ## Limits
 

@@ -21,7 +21,7 @@ use super::climate::{Climate, ClimateParams, Conditions};
 use super::Backdrop;
 use crate::lights::{Ambient, Sun};
 use crate::renderer::{
-  bounding_sphere, interleave_pbr, Color, Floats, Geometry, Indices, Material, Mesh, ProceduralBump, Renderer,
+  GRASS_REACH, bounding_sphere, interleave_pbr, Color, Floats, Geometry, Indices, Material, Mesh, ProceduralBump, Renderer,
   TextureSource,
 };
 use crate::scene::{Group, Scene};
@@ -2846,9 +2846,9 @@ impl PlanetPreview {
     self.planet.set_lod(lod);
   }
 
-  /// See [`Planet::set_grass_shown`].
-  pub fn set_grass_shown(&mut self, on: bool) {
-    self.planet.set_grass_shown(on);
+  /// See [`Planet::set_grass_reach`].
+  pub fn set_grass_reach(&mut self, reach: Option<f64>) {
+    self.planet.set_grass_reach(reach);
   }
 
   /// Applies updated [`PlanetParams`] and what colors the land. Nothing is
@@ -4196,8 +4196,8 @@ pub struct Planet {
   colors: ColorMap,
   /// The grass around the eye.
   grass: GrassField,
-  /// See [`Planet::set_grass_shown`].
-  grass_shown: bool,
+  /// See [`Planet::set_grass_reach`].
+  grass_reach: Option<f64>,
 }
 
 #[cfg(test)]
@@ -4273,16 +4273,15 @@ impl Planet {
   /// Color of the light that reaches everything, from nowhere in particular.
   const AMBIENT: Color = Color::rgb(0.65, 0.75, 0.95);
   /// Its strength in the World Builder: the globe's night side stays readable.
-  const BUILDER_AMBIENT: f32 = 0.3;
-  /// And in the game: just enough to make out shapes with no sun or moon up.
-  const GAME_AMBIENT: f32 = 0.06;
+  const BUILDER_AMBIENT: f32 = 0.5;
 
-  /// Switches the scene's `"ambient"` fill light between the World Builder's and
-  /// the game's strength.
+  /// Puts the World Builder's `"ambient"` fill light in the scene, or takes it out:
+  /// in the game only starlight reaches what the sun, moon and sky don't.
   pub fn set_builder_ambient(scene: &mut Scene, builder_mode: bool) {
     let _ = scene.take_group("ambient");
-    let strength = if builder_mode { Self::BUILDER_AMBIENT } else { Self::GAME_AMBIENT };
-    let _ = scene.add_group(Group::new("ambient").with_light(Ambient::new(Self::AMBIENT, strength)));
+    if builder_mode {
+      let _ = scene.add_group(Group::new("ambient").with_light(Ambient::new(Self::AMBIENT, Self::BUILDER_AMBIENT)));
+    }
   }
 
   /// Gameplay planet for `params`, using the already generated albedo texture.
@@ -4326,7 +4325,7 @@ impl Planet {
       lod,
       colors: ColorMap::default(),
       grass: GrassField::new(),
-      grass_shown: true,
+      grass_reach: Some(GRASS_REACH as f64),
     }
   }
 
@@ -4471,10 +4470,10 @@ impl Planet {
     ((t.pending.len() + w.pending.len()) as u32, (t.ready.len() + w.ready.len()) as u32, workers as u32)
   }
 
-  /// Grows grass around the eye, or none (the **Settings** menu's
-  /// **Grass**): off, what's grown goes and no more is scattered.
-  pub fn set_grass_shown(&mut self, on: bool) {
-    self.grass_shown = on;
+  /// Grows grass within `reach` metres of the eye (the **Settings** menu's
+  /// **Grass**). `None`: what's grown goes and no more is scattered.
+  pub fn set_grass_reach(&mut self, reach: Option<f64>) {
+    self.grass_reach = reach;
   }
 
   /// Changes how detail is spread, in place: patches split and merge into the
@@ -4568,12 +4567,13 @@ impl Planet {
     // Grass needs the land's patches no more than they need it: it's sampled
     // apart, and goes to the workers once the patches have had their turn.
     // None while the land is hidden (World Builder's Hide Land).
-    if let Some(eye) = eye.filter(|_| self.terrain.visible && self.grass_shown) {
+    let reach = self.grass_reach.filter(|_| self.terrain.visible);
+    if let (Some(eye), Some(reach)) = (eye, reach) {
       renderer.set_grass_frame(Self::center(), self.rotation);
       let workers = self.terrain.builds.workers.clone().filter(|w| w.alive());
       let land = &self.terrain;
-      self.grass.update(eye, &land.roots, &land.sampler, land.tag, workers.as_deref(), grass, renderer);
-    } else if !self.terrain.visible || !self.grass_shown {
+      self.grass.update(eye, reach, &land.roots, &land.sampler, land.tag, workers.as_deref(), grass, renderer);
+    } else if reach.is_none() {
       self.grass.clear(renderer);
     }
     scene.refresh_queries();

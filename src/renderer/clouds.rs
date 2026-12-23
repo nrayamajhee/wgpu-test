@@ -46,7 +46,7 @@ use web_sys::{
   GpuVertexState,
 };
 
-use super::as_bytes;
+use super::{as_bytes, CloudQuality};
 use super::atmosphere::{with_atmosphere, AtmosphereTables};
 use crate::utils::iter_to_array;
 
@@ -61,7 +61,7 @@ const SHAPE_SIZE: u32 = 128;
 /// Edge length (texels) of the 3D cloud edge-detail noise volume (with mipmaps).
 const DETAIL_SIZE: u32 = 32;
 /// Floats in the `Clouds` block of `clouds.wgsl`.
-const UNIFORM_FLOATS: usize = 4 * 8 + 16;
+const UNIFORM_FLOATS: usize = 4 * 9 + 16;
 /// Metres the wind blows in one phase of the weather: the shorter, the less a
 /// phase is stretched by winds that differ with latitude; the longer, the less
 /// often it fades.
@@ -137,6 +137,8 @@ fn visible_faces(eye: Vector3<f32>, radius: f32, top: f32) -> [bool; 6] {
 /// The GPU side: maps, noise, passes, and what carries over between frames.
 pub(super) struct Clouds {
   layer: Option<CloudLayer>,
+  /// How finely they're marched through.
+  pub quality: CloudQuality,
   /// Clouds within this distance (m) of the camera are left out.
   clear_around: f32,
   /// How far the wind has blown (m).
@@ -234,6 +236,7 @@ impl Clouds {
     };
     Self {
       layer: None,
+      quality: CloudQuality::default(),
       clear_around: 0.,
       run: 0.,
       last_run: 0.,
@@ -549,7 +552,7 @@ impl Clouds {
     let (axis, drift) = (layer.axis, self.drift);
     let (moon, [mr, mg, mb]) = view.moon;
     let mut u = [0.; UNIFORM_FLOATS];
-    u[..32].copy_from_slice(&[
+    u[..36].copy_from_slice(&[
       axis.x, axis.y, axis.z, layer.cover * self.grown,
       view.radius + layer.bottom, view.radius + layer.top, 1. / (layer.top - layer.bottom).max(1.), layer.extinction,
       a[0], a[1], a[2], a[3],
@@ -558,9 +561,10 @@ impl Clouds {
       moon.x, moon.y, moon.z, layer.swirl,
       mr, mg, mb, layer.size,
       (self.frame % 1024) as f32, self.clear_around, face as f32, if before.is_some() { 1. } else { 0. },
+      self.quality.stride as f32, self.quality.steps as f32, self.quality.light_steps as f32, 0.,
     ]);
     if let Some(before) = before {
-      u[32..].copy_from_slice(before.as_slice());
+      u[36..].copy_from_slice(before.as_slice());
     }
     u
   }

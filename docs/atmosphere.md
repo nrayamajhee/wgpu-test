@@ -74,9 +74,10 @@ handover invisible.
   average sky over 0.8–4 km from the camera.
 - **Stars:** Milky Way skybox ([`Backdrop`](api/wgpu_test/world/backdrop/struct.Backdrop.html)) dimmed by air and faded out as foreground sky
   brightens.
-- **Moon & ambient:** moonlight passes through the same air ([The moon](#the-moon));
-  a faint ambient floor ([`STARLIGHT`](api/wgpu_test/renderer/atmosphere/constant.STARLIGHT.html), one-fifth of the World Builder's fill) keeps shapes
-  readable on moonless nights.
+- **Moon & starlight:** moonlight passes through the same air ([The moon](#the-moon));
+  faint starlight ([`STARLIGHT`](api/wgpu_test/renderer/atmosphere/constant.STARLIGHT.html)) is all there is on moonless nights: enough to make out shapes nearby, but little more. The
+  World Builder adds a fill light 20 times as strong, so you can see what you edit on
+  the night side.
 - **Night vision:** on the ground only, exposure boosts up to 6× after sunset so
   sunsets never wash out.
 

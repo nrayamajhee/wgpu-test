@@ -55,7 +55,7 @@ by [tonielpro520](https://sketchfab.com/tonielpro520), under the same license.
 metres, its pieces merged by material and simplified (562,000 triangles to
 208,000; the painted body is as it was), its specular-glossiness materials
 converted to metallic-roughness and some adjusted, its lettering,
-logos and plate numbers removed, some inside-out faces turned round, a floor
+logos and plate numbers removed, its tail lights made glossier and the red of its emblem, some inside-out faces turned round, a floor
 added under it, the cabin mirrored for left-hand drive, its steering wheel made a part of its own, and each wheel and
 brake placed at its hub. The game colors its white paint, and enlarges it by a fifth
 when it loads, to suit its 2 m player.

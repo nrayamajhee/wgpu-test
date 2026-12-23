@@ -40,7 +40,7 @@ use game::{Chase, Craft, Environment, FlightWatch, GameSave, Gait, Gravity, Moti
 use input::{EventQueue, InputState};
 use lights::Light;
 use nalgebra::{Isometry3, Point3, UnitQuaternion, Vector3};
-use renderer::{Atmosphere, Quality, Renderer, TargetFlight, Viewport, ViewportFlight};
+use renderer::{Atmosphere, Graded, Quality, Renderer, TargetFlight, Viewport, ViewportFlight};
 use scene::{Group, Scene};
 use ui::{
   yield_frame, AppMode, AppState, BuilderTab, FpsCounter, FrameSample, LoadingScreen, LoadingState, MainMenu,
@@ -1127,7 +1127,7 @@ fn run_loop(
         WorldPhase::Builder { preview: Some(preview), .. } => preview.build_queue(),
         _ => (0, 0, 0),
       };
-      let clouds_coming = world_gen.sky().cloud_layer().is_some() && !r.clouds_ready();
+      let clouds_coming = quality.clouds.on() && world_gen.sky().cloud_layer().is_some() && !r.clouds_ready();
       // Builds still out with the workers. (Finished ones waiting in the cache
       // aren't: some are never wanted again, and the cache doesn't empty.)
       let settling = queue.0 > 0 || clouds_coming;
@@ -1204,7 +1204,7 @@ fn run_loop(
             let params = world_gen.params();
             preview.sync(&params, view);
             preview.set_lod(world_gen.lod());
-            preview.set_grass_shown(app_state.quality().grass);
+            preview.set_grass_reach(app_state.quality().grass_reach());
             // Land detail follows the orbit camera.
             let started = fluid::now();
             preview.update(scene, &r, &[planet_eye.coords]);
@@ -1309,7 +1309,7 @@ fn run_loop(
             focus = focus_points(scene, viewport);
           }
           let started = fluid::now();
-          planet.set_grass_shown(app_state.quality().grass);
+          planet.set_grass_reach(app_state.quality().grass_reach());
           planet.update(scene, &r, &focus);
           sample.lod_ms = fluid::now() - started;
           occluder = Some(planet.occluder());
@@ -1353,7 +1353,7 @@ fn run_loop(
           // landing freezes the spawn view's wide patch of fine triangles.
           let focus = focus_points(scene, viewport);
           let started = fluid::now();
-          planet.set_grass_shown(app_state.quality().grass);
+          planet.set_grass_reach(app_state.quality().grass_reach());
           planet.update(scene, &r, &focus);
           sample.lod_ms = fluid::now() - started;
           if paused {
@@ -1531,7 +1531,7 @@ fn run_loop(
       r.set_contact_shading(
         quality.occlusion && (matches!(&*phase, WorldPhase::Playing { .. }) || altitude < 300.),
       );
-      r.set_grass_drawn(quality.grass);
+      r.set_grass_quality(quality.grass);
       r.set_shadow_quality(quality.shadows);
       apply_sky(&sky, turn, viewport, scene, &mut r);
       // Looking down on the planet from among the clouds, as when choosing where
@@ -1552,7 +1552,9 @@ fn run_loop(
       let map_up = app_state.generating()
         && matches!(world_gen.ground_view(in_lod), GroundView::Temperature | GroundView::Rain | GroundView::Clouds);
       let hidden = app_state.mode() == AppMode::Create && (world_gen.hide_clouds(in_lod) || map_up);
-      r.set_clouds(sky.cloud_layer().filter(|_| !hidden), clear_around as f32);
+      let clouds = sky.cloud_layer().filter(|_| quality.clouds.on() && !hidden);
+      r.set_clouds(clouds, clear_around as f32);
+      r.set_cloud_quality(quality.clouds);
       // The wind stops with the game, and behind the main menu.
       if !halted {
         r.pass_clouds(dt as f32);

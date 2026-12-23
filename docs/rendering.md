@@ -426,7 +426,8 @@ menu's **Settings** screen, and are kept in [saved games](world-builder.md#savin
 | Render Scale | Settings | 0.5x–2x (default 1x) | Canvas pixels per page pixel, each way |
 | Anti-Aliasing | Settings | Off / MSAA 4x | Smooth geometry and grass edges ([Anti-aliasing](#anti-aliasing)) |
 | Shadows | Settings | Off / Low / Medium / High / Custom | Cascaded shadow maps ([Shadow quality](#shadow-quality)) |
-| Grass | Settings | On / Off | Toggles instanced grass scattering and rendering |
+| Grass | Settings | Off / Low / Medium / High / Custom | How finely grass is drawn, and how far ([Grass](grass.md#quality)) |
+| Clouds | Settings | Off / Low / Medium / High / Custom | Steps along each ray through the clouds ([Clouds](clouds.md#quality)) |
 | Ambient Occlusion | Settings | On / Off | Toggles screen-space GTAO contact shading |
 
 ## Not yet implemented

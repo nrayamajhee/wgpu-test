@@ -66,7 +66,9 @@ const WORKGROUP: u32 = 8;
 
 /// Base night-sky fill irradiance added to indirect diffuse light (tinted in
 /// `pbr.wgsl` and `grass.wgsl`, and added to cloud ambient in `clouds.wgsl`).
-const STARLIGHT: f32 = 0.01;
+/// All there is on a moonless night in the game: just enough to tell the ground
+/// from the sky and make out shapes nearby.
+const STARLIGHT: f32 = 0.025;
 
 /// A layer of air around a planet, made of the same things as Earth's.
 ///
