@@ -187,10 +187,10 @@ few rows per frame via [`AlbedoJob`](api/wgpu_test/world/planet/struct.AlbedoJob
 ```mermaid
 flowchart TD
     WB["World Builder edits (land, water, climate)"] -- "Save / Launch auto-save" --> SW["Saved Worlds (named presets in localStorage)"]
-    SW -- "Launch → Play → Save" --> SG["Saved Games (world snapshot + spawn turn + shuttle & player state)"]
+    SW -- "Launch → Play → Save" --> SG["Saved Games (world snapshot + spawn turn + shuttle & player state + Settings)"]
     SG -- "Main Menu: Load" --> Play["Resume exact play session (skips Spawn Select)"]
     SG -- "Main Menu: Edit" --> WB
-    Set["Browser Settings (FOV, Units, Shadows, Grass, AO, LOD, Atmosphere)"] -. "Global across all worlds & games" .-> Play
+    Set["Browser Settings (LOD, Atmosphere)"] -. "Global across all worlds & games" .-> Play
     Set -. "Global" .-> WB
 ```
 
@@ -218,6 +218,11 @@ rotation, the shuttle's pose, velocity, fuel, throttle, gear, and attitude
 hold, where the car is, its paint, charge and drive mode, plus whether the player is in either or
 their on-foot position and velocity.
 
+A save also keeps the game's [settings](#settings) and the flight panel's throttle
+mode, path, orbit note and guide. Loading it brings them back; a save from before
+they were kept leaves them as they are. Reloading the page starts from the
+defaults.
+
 Games launched from the builder remain unsaved until you save them. When no
 game is running, [`MainMenu`](api/wgpu_test/ui/menu/struct.MainMenu.html) lists saved games (newest first) with their
 world name and timestamp.
@@ -240,8 +245,8 @@ world name and timestamp.
 | **Main Menu** | **Create**, **Settings**, and saved game list: **Load** skips Spawn Select and flies straight to the saved player/shuttle (lands paused if pointer capture is refused); **⋮ → Edit** opens the game's world in the builder (as its original world if unchanged, else unsaved) without touching the game; **⋮ → Delete** confirms and deletes only the game, leaving its world intact |
 | **Saved Worlds vs Saved Games** | **Worlds** store reusable planet presets (edited in World Builder); **Games** store full play sessions with an independent world snapshot |
 
-**Settings** (accessible from both the main menu and `Pause / Settings`) stores
-visual preferences in the browser. While open, the paused game renders live and
+**Settings** (accessible from both the main menu and `Pause / Settings`) are kept in
+each saved game, not in the browser. While open, the paused game renders live and
 clear behind it so changes preview immediately:
 
 <div class="shots grid">
@@ -255,7 +260,9 @@ clear behind it so changes preview immediately:
 |---|---|---|
 | **Field of View** | `84° · 20 mm` | Sets [`Viewport`](api/wgpu_test/renderer/viewport/struct.Viewport.html) lens on a 35 mm full-frame (36 × 24 mm, 3:2) sensor from 10–100 mm (122°–20° horizontal on ≥ 3:2 windows). Wider windows keep horizontal FOV (`84° × 54°` at 20 mm, `54.4° × 32.3°` at 35 mm on 16:9); narrower keep vertical (`37.8°` at 35 mm). 20 mm is wide, 35 mm natural-wide, 50 mm eye-like; saving the lens makes window resizes behave like a camera crop. Builder/menu keep a fixed 72° vertical view. In-game `Cmd`/`Ctrl` + scroll adjusts lens ~14% per step (up = longer) and shows it at bottom center for 1.5 s (shifting the path key up). |
 | **Units** | Imperial | What readings are in: mph, feet, miles, pounds, °F and inches of rain, or **Metric**: km/h, metres, km, tonnes, °C and mm. What the USA measures in metric too stays so (a lens's mm, the motor's kW, g). Only what's shown changes, not worlds or saves. This book is in metric. |
-| **Shadows** | On | Sun and night-moon [cascaded shadow maps](rendering.md) ([`Shadows`](api/wgpu_test/renderer/shadows/struct.Shadows.html)). Off skips shadow passes; mountains still shade land and clouds still shade ground. |
+| **Render Scale** | 1x | Pixels drawn for each of the page's, each way: 0.5x to 2x. Under 1x is faster and blurrier; 2x is a Retina screen's own sharpness, for four times the pixels. |
+| **Anti-Aliasing** | MSAA 4x | Smooth [edges](rendering.md#anti-aliasing), or Off. Browsers offer 4x only, not 2x. |
+| **Shadows** | High | Sun and night-moon [cascaded shadow maps](rendering.md#shadows): Off, Low, Medium, High or **Custom**. **Shadow Details** below shows the level's values, each with a slider and a number box; changing one makes it Custom: **Maps** (how many the distance is cut into; fewer is faster and coarser), **Resolution** (how fine), **Distance** (how far off), **Softness** (how fast they widen away from what casts them; 0 is sharp) and **Samples** (fewer are grainier). Off skips shadow passes; mountains still shade land and clouds still shade ground. |
 | **Grass** | On | Scatters and draws [grass](grass.md) ([`Grass`](api/wgpu_test/renderer/grass/struct.Grass.html)). Off saves frame time on slower machines. |
 | **Ambient Occlusion** | On | [Contact shading](rendering.md#contact-shading) ([`ContactShading`](api/wgpu_test/renderer/contact/struct.ContactShading.html)) where surfaces meet. Off skips two compute passes and the pre-frame depth pass. |
 

@@ -29,7 +29,7 @@ impl Paint {
   /// The ready-made ones, by name.
   pub const ALL: [(&'static str, Self); 5] = [
     ("Boost Blue", Self([0, 112, 200])),
-    ("Red", Self([176, 14, 22])),
+    ("Red", Self([120, 10, 16])),
     ("Black", Self([12, 13, 15])),
     ("White", Self([240, 240, 236])),
     ("Orange", Self([232, 88, 10])),
@@ -82,6 +82,9 @@ pub struct Vehicle {
   /// Angle (rad) of the front wheels, positive to the right.
   steer: f64,
   wheels: [Wheel; 4],
+  /// Driven since it last stood: left now, it rolls on. One put down with nobody
+  /// in it has its brakes on, or it would roll off a slope.
+  pub adrift: bool,
   /// Whether the shuttle's charging it ([`Self::charge`]).
   plugged: bool,
   /// Energy (J/kg) used of [`Self::BATTERY`].
@@ -221,11 +224,14 @@ impl Vehicle {
   pub const NODE: &'static str = "vehicle";
   /// Id of the node of the painted part of the body.
   const PAINT_NODE: &'static str = "vehicle_paint";
-  /// The model's material for it: white, for [`Paint`] to color.
   /// Materials with some panels facing in, such as the cowl between dashboard
   /// and windshield: one-sided, they'd leave gaps.
   const DOUBLE_SIDED: [&'static str; 2] = ["Trim", "RedSeats"];
+  /// The model's material for the paint: white, for [`Paint`] to color.
   const PAINT_MATERIAL: &'static str = "Paint";
+  /// Roughness of the paint, in place of the model's 0.3, which smears the sun's
+  /// highlight over the whole hood. Lacquered, but not quite a mirror.
+  const PAINT_ROUGHNESS: f32 = 0.12;
   /// Path to the glTF model: nose along −Z, standing on the origin at its real
   /// size. Each hub has a node for the wheel and one for its brake, which steers
   /// with it but doesn't turn ([`Self::STILL`]). Credited in `gltf/README.md`.
@@ -315,24 +321,23 @@ impl Vehicle {
   const BRAKES: f64 = 22.;
   /// Slowing (m/s²) with nothing pressed, rolling freely.
   const COASTING: f64 = 0.4;
-  /// The same by the motor, up to [`Self::RECOVERY_POWER`]: enough to drive
-  /// with one pedal, at town speeds.
-  const REGEN: f64 = 5.;
+  /// The same by the motor, up to [`Self::RECOVERY_POWER`]: felt, but gentle.
+  const REGEN: f64 = 2.5;
   /// Air drag (1/m) in sea-level air: 5.6 m/s² at 40 m/s.
   const DRAG: f64 = 0.0035;
 
   /// Mass (kg) the battery's size goes by: a small electric car's.
   const KERB_MASS: f64 = 1200.;
-  /// Energy (J/kg) in a full battery: 60 kWh. Flat out it lasts 12 minutes; at
-  /// 70 km/h, over an hour.
-  const BATTERY: f64 = 60. * 3.6e6 / Self::KERB_MASS;
+  /// Energy (J/kg) in a full battery: 20 kWh, small so that the shuttle's never
+  /// far from mind. Flat out it lasts 4 minutes; at 70 km/h, about 37 km.
+  const BATTERY: f64 = 20. * 3.6e6 / Self::KERB_MASS;
   /// Share of the battery's energy that reaches the wheels.
   const EFFICIENCY: f64 = 0.9;
   /// Share of the energy taken out by slowing that gets back into the battery.
-  const RECOVERY: f64 = 0.7;
-  /// Most power (W/kg) the motor takes in when slowing (about 100 kW): the brake
+  const RECOVERY: f64 = 0.4;
+  /// Most power (W/kg) the motor takes in when slowing (60 kW): the brake
   /// pads do the rest.
-  const RECOVERY_POWER: f64 = 85.;
+  const RECOVERY_POWER: f64 = 50.;
   /// Share of the battery the shuttle charges each second.
   const CHARGING: f64 = 0.02;
   /// Distance (m) over which the range forgets how it was driven.
@@ -406,8 +411,12 @@ impl Vehicle {
     let mut steering = Group::new(Self::STEERING_NODE).with_transform(Self::steering_pose(0.));
     for (i, mut part) in parts.into_iter().enumerate() {
       part.material.double_sided |= Self::DOUBLE_SIDED.contains(&part.material_name.as_str());
+      let painted = part.material_name == Self::PAINT_MATERIAL;
+      if painted {
+        part.material.roughness = Self::PAINT_ROUGHNESS;
+      }
       let mesh = Mesh::new(renderer, &part.geometry, &part.material).await?;
-      let name = if part.material_name == Self::PAINT_MATERIAL { Self::PAINT_NODE.to_owned() } else { format!("vehicle_{i}") };
+      let name = if painted { Self::PAINT_NODE.to_owned() } else { format!("vehicle_{i}") };
       let node = Group::new(name).with_mesh(mesh);
       match Self::wheel_of(&part) {
         Some((wheel, true)) => wheels[wheel].add_child(node),
@@ -554,6 +563,7 @@ impl Vehicle {
   /// Puts the car in `scene` at rest at `pose`, or moves it there. Does nothing
   /// without a model.
   pub fn place(&mut self, scene: &mut Scene, pose: Isometry3<f64>) {
+    self.adrift = false;
     if let Some(group) = self.parked.take() {
       let _ = scene.add_group(group);
     }
@@ -640,8 +650,8 @@ impl Vehicle {
     (wheels, body.collect())
   }
 
-  /// Drives it on by `dt` (s) as `input` says; with `None` it's parked, brakes
-  /// on. Returns `None` if it's not in `scene`.
+  /// Drives it on by `dt` (s) as `input` says; with `None` nobody's in it: it
+  /// rolls on till it stands, then its brakes hold it. Returns `None` if it's not in `scene`.
   pub fn step(&mut self, scene: &mut Scene, gravity: &Gravity, environment: &Environment, input: Option<&InputState>, dt: f64) -> Option<()> {
     /// Share of a dent undone each step, and the fastest (m/s) it's pushed out.
     const LIFT: (f64, f64) = (0.2, 4.);
@@ -677,10 +687,11 @@ impl Vehicle {
     let handbrake = held("Space");
     let go = if handbrake && !against { 0. } else { go };
     let locked = |i: usize| handbrake && i >= 2;
-    let braking = input.is_none() || against || go == 0. && forward.abs() < STANDING;
+    self.adrift &= input.is_some() || forward.abs() >= STANDING;
+    let braking = input.is_none() && !self.adrift || against || go == 0. && forward.abs() < STANDING;
     let charged = if self.used < Self::BATTERY { 1. } else { 0. };
     let top = if go < 0. { Self::REVERSE_SPEED } else { Self::TOP_SPEED };
-    let coasting = !braking && go == 0. && (handbrake || !self.setup.regen);
+    let coasting = !braking && go == 0. && (handbrake || !self.setup.regen || input.is_none());
     let slowing = if braking {
       Self::BRAKES
     } else if coasting {
@@ -977,19 +988,19 @@ mod tests {
     let (north, gravity) = (Vector3::x(), drive.gravity);
     let reading = drive.car.read(&drive.scene, &gravity, north).unwrap();
     println!("{reading:?}");
-    assert!((0.75..=1.).contains(&reading.power) && (15e3..40e3).contains(&reading.range));
+    assert!((0.75..=1.).contains(&reading.power) && (5e3..13e3).contains(&reading.range));
     assert!((reading.heading - 270.).abs() < 1., "west, with north to the right: {}", reading.heading);
     let left = drive.car.battery();
-    // 20 s of up to 300 kW out of 60 kWh.
-    assert!((0.96..0.98).contains(&left), "{left}");
+    // 20 s of up to 300 kW out of 20 kWh.
+    assert!((0.88..0.94).contains(&left), "{left}");
     let mut least = 0f64;
     drive.brake(&["KeyS"], |d| {
       least = least.min(d.car.power);
       assert!(d.car.power > -0.02 || d.car.read(&d.scene, &gravity, north).unwrap().charging);
     });
     let back = drive.car.battery() - left;
-    // What it was moving with is 750 J/kg of 180 kJ/kg.
-    assert!((-0.35..-0.2).contains(&least) && back > 0. && back < 0.7 * 750. / 180e3, "{least}, {back}");
+    // What it was moving with is 750 J/kg of 60 kJ/kg.
+    assert!((-0.21..-0.1).contains(&least) && back > 0. && back < 0.4 * 750. / 60e3, "{least}, {back}");
     drive.car.set_battery(0.5);
     drive.hold(&[]).run(5., |_| {});
     assert_eq!(drive.car.battery(), 0.5, "not by standing about");

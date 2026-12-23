@@ -169,9 +169,8 @@ beneath.
 <figure><a href="screenshots/22-grass-lod.png"><img src="screenshots/22-grass-lod.png" alt="Grass tinted red, blue, yellow and purple by distance" loading="lazy"></a><figcaption>The level of detail view, from red underfoot to purple at the horizon.</figcaption></figure>
 </div>
 
-**Settings → Grass** toggles grass on or off (persisted in the browser via
-[`AppState`](api/wgpu_test/ui/app_state/struct.AppState.html) under
-[`GRASS_KEY`](api/wgpu_test/ui/app_state/constant.GRASS_KEY.html)). In the
+**Settings → Grass** toggles grass on or off (kept in
+[saved games](world-builder.md#saving-games)). In the
 World Builder, grass auto-hides whenever **Hide Land** is active or when
 viewing **Plates** or climate
 [`GroundView`](api/wgpu_test/world/planet/enum.GroundView.html)s

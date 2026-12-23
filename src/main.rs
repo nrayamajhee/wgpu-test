@@ -36,11 +36,11 @@ mod ui;
 mod utils;
 mod world;
 
-use game::{Chase, Craft, Environment, FlightWatch, GameSave, Gait, Gravity, Motion, Paint, Player, Prompts, Shuttle, Vehicle};
+use game::{Chase, Craft, Environment, FlightWatch, GameSave, Gait, Gravity, Motion, Paint, Player, Prompts, Settings, Shuttle, Vehicle};
 use input::{EventQueue, InputState};
 use lights::Light;
 use nalgebra::{Isometry3, Point3, UnitQuaternion, Vector3};
-use renderer::{Atmosphere, Renderer, TargetFlight, Viewport, ViewportFlight};
+use renderer::{Atmosphere, Quality, Renderer, TargetFlight, Viewport, ViewportFlight};
 use scene::{Group, Scene};
 use ui::{
   yield_frame, AppMode, AppState, BuilderTab, FpsCounter, FrameSample, LoadingScreen, LoadingState, MainMenu,
@@ -156,7 +156,7 @@ async fn async_main() -> Result<(), JsValue> {
   // Start on black, then show each piece as soon as it's ready: skybox, water,
   // land (the last launched world, or defaults), and finally the menu.
   loading.step("Initializing WebGPU Renderer").await;
-  let mut renderer = Renderer::new().await?;
+  let mut renderer = Renderer::new(Quality::default().antialiased).await?;
   let app_state = Rc::new(AppState::new(&ctx, renderer.canvas().clone()));
 
   let mut viewport = Viewport::new(renderer.canvas());
@@ -177,7 +177,7 @@ async fn async_main() -> Result<(), JsValue> {
   opening.advance(&mut viewport, 0.);
   let render = |scene: &mut Scene, renderer: &mut Renderer, viewport: &mut Viewport| {
     let size = app_state.size();
-    renderer.fit(size);
+    renderer.fit(size, &app_state.quality());
     viewport.fit(size);
     scene.sync_transforms();
     let sky = world_gen.sky();
@@ -922,10 +922,6 @@ async fn launch_world(
   .with_shuttle_start(player_group)
   .with_shuttle_feelers(feelers)
   .with_vehicle(Vehicle::new(vehicle));
-  let mut player = player;
-  if let Some(mode) = FlightPanel::stored_mode() {
-    player.flight_mut().mode = mode;
-  }
 
   {
     let mut rt = runtime.borrow_mut();
@@ -1043,7 +1039,11 @@ fn run_loop(
         return;
       };
 
-      r.fit(size);
+      let quality = app_state.quality();
+      r.fit(size, &quality);
+      if let Err(err) = r.set_antialiased(quality.antialiased) {
+        web_sys::console::error_1(&err);
+      }
       rt.viewport.fit(size);
       // In the game the camera looks through the chosen lens; the World
       // Builder and the menu's backdrop through the wide one that frames the
@@ -1089,7 +1089,16 @@ fn run_loop(
           let saved_at = js_sys::Date::now();
           let game = GameSave::capture(scene, player, &world, &world_gen.params(), Planet::center(), planet.rotation(), saved_at);
           if let Some(game) = game {
-            games.store(game.seen_from(viewport));
+            let settings = Settings {
+              lens: app_state.lens(),
+              quality: app_state.quality(),
+              units: app_state.units(),
+              throttle_mode: player.flight().mode,
+              path: flight_panel.shows_path(),
+              orbit_note: flight_panel.coach().note_open(),
+              orbit_guide: flight_panel.coach().guiding(),
+            };
+            games.store(game.seen_from(viewport).with_settings(settings));
           }
         }
       }
@@ -1195,7 +1204,7 @@ fn run_loop(
             let params = world_gen.params();
             preview.sync(&params, view);
             preview.set_lod(world_gen.lod());
-            preview.set_grass_shown(app_state.grass());
+            preview.set_grass_shown(app_state.quality().grass);
             // Land detail follows the orbit camera.
             let started = fluid::now();
             preview.update(scene, &r, &[planet_eye.coords]);
@@ -1233,6 +1242,14 @@ fn run_loop(
               if let Some(save) = games.take_restore() {
                 // A saved game: straight down to where it was.
                 let end = spawn::restore(scene, viewport, planet, player, &save);
+                if let Some(settings) = save.settings {
+                  app_state.set_lens(settings.lens);
+                  app_state.set_quality(settings.quality.offered());
+                  app_state.set_units(settings.units);
+                  player.flight_mut().mode = settings.throttle_mode;
+                  flight_panel.show_path(settings.path);
+                  flight_panel.coach().set(settings.orbit_note, settings.orbit_guide);
+                }
                 let flight = ViewportFlight::new(
                   viewport.clone(),
                   end,
@@ -1292,7 +1309,7 @@ fn run_loop(
             focus = focus_points(scene, viewport);
           }
           let started = fluid::now();
-          planet.set_grass_shown(app_state.grass());
+          planet.set_grass_shown(app_state.quality().grass);
           planet.update(scene, &r, &focus);
           sample.lod_ms = fluid::now() - started;
           occluder = Some(planet.occluder());
@@ -1336,7 +1353,7 @@ fn run_loop(
           // landing freezes the spawn view's wide patch of fine triangles.
           let focus = focus_points(scene, viewport);
           let started = fluid::now();
-          planet.set_grass_shown(app_state.grass());
+          planet.set_grass_shown(app_state.quality().grass);
           planet.update(scene, &r, &focus);
           sample.lod_ms = fluid::now() - started;
           if paused {
@@ -1417,13 +1434,9 @@ fn run_loop(
           }
           let offer = app_state.mode() == AppMode::Game && !app_state.car_view() && !looking && glide.is_none();
           r.set_signs(prompts.update(player, scene, viewport, offer, frame_dt.clamp(0., MAX_FRAME_DT)));
-          // The throttle mode, from the panel's toggle or T, is remembered.
-          let mode = player.flight().mode;
+          // The throttle mode, from the panel's toggle (T switches it too).
           if let Some(asked) = flight_panel.take_asked_mode() {
             player.flight_mut().mode = asked;
-          }
-          if player.flight().mode != mode {
-            FlightPanel::store_mode(player.flight().mode);
           }
           // The attitude hold mode, from the panel's control (H cycles it).
           if let Some(asked) = flight_panel.take_asked_attitude() {
@@ -1472,7 +1485,7 @@ fn run_loop(
         (sample.in_flight, sample.ready, sample.workers) = planet.build_queue();
       }
       r.set_occluder(occluder);
-      // Shadows reach farther the higher the camera: 1.5 km on the ground, the
+      // Shadows reach farther the higher the camera: 1.5 km at most on the ground, the
       // whole visible disc from orbit (where the nearest ground is far away).
       // Near the moon it's the height above that.
       let turn = match &*phase {
@@ -1487,7 +1500,7 @@ fn run_loop(
       let altitude = above_planet.min(above_moon).max(0.0);
       r.set_shadow_range(
         (0.6 * altitude - 100.0).clamp(0.1, 200_000.0) as f32,
-        (1500.0 + 2.0 * altitude).min(400_000.0) as f32,
+        (quality.shadows.distance + 2.0 * altitude).min(400_000.0) as f32,
       );
       // The shuttle, the car and the player, while they move: their shadows can't
       // come from a map kept from last frame.
@@ -1516,10 +1529,10 @@ fn run_loop(
       r.set_nearby_ground(nearby);
       // Only worth it with something near: the player, or the ground itself.
       r.set_contact_shading(
-        app_state.occlusion() && (matches!(&*phase, WorldPhase::Playing { .. }) || altitude < 300.),
+        quality.occlusion && (matches!(&*phase, WorldPhase::Playing { .. }) || altitude < 300.),
       );
-      r.set_grass_drawn(app_state.grass());
-      r.set_shadows_cast(app_state.shadows());
+      r.set_grass_drawn(quality.grass);
+      r.set_shadow_quality(quality.shadows);
       apply_sky(&sky, turn, viewport, scene, &mut r);
       // Looking down on the planet from among the clouds, as when choosing where
       // to land or zoomed in on it, those between the camera and the ground are

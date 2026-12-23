@@ -58,13 +58,13 @@ pub struct Trajectory {
 
 impl Trajectory {
   /// Allocates line/marker pipelines and storage buffers for a canvas in `format`.
-  pub fn new(device: &GpuDevice, format: GpuTextureFormat) -> Self {
+  pub fn new(device: &GpuDevice, format: GpuTextureFormat, samples: u32) -> Self {
     let buffer = |size: usize, usage: u32| device.create_buffer(&GpuBufferDescriptor::new(size as f64, usage));
     let storage = gpu_buffer_usage::STORAGE | gpu_buffer_usage::COPY_DST;
     let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(include_str!("trajectory.wgsl")));
     Self {
-      line: Self::pipeline(device, &module, "line", format),
-      mark: Self::pipeline(device, &module, "mark", format),
+      line: Self::pipeline(device, &module, "line", format, samples),
+      mark: Self::pipeline(device, &module, "mark", format, samples),
       uniform: buffer(16, gpu_buffer_usage::UNIFORM | gpu_buffer_usage::COPY_DST),
       segments: buffer(MAX_SEGMENTS * SEGMENT_FLOATS * 4, storage),
       marks: buffer(MAX_MARKS * MARK_FLOATS * 4, storage),
@@ -76,7 +76,7 @@ impl Trajectory {
 
   /// A pipeline drawing with `vs_{kind}` and `fs_{kind}`: blended, depth
   /// tested but not written.
-  fn pipeline(device: &GpuDevice, module: &GpuShaderModule, kind: &str, format: GpuTextureFormat) -> GpuRenderPipeline {
+  fn pipeline(device: &GpuDevice, module: &GpuShaderModule, kind: &str, format: GpuTextureFormat, samples: u32) -> GpuRenderPipeline {
     let mut vertex = GpuVertexState::new(module);
     vertex.entry_point(&format!("vs_{kind}"));
     let mut color = GpuBlendComponent::new();
@@ -94,6 +94,7 @@ impl Trajectory {
     descriptor
       .label(&format!("Trajectory {kind} pipeline"))
       .fragment(&fragment)
+      .multisample(web_sys::GpuMultisampleState::new().count(samples))
       .primitive(GpuPrimitiveState::new().topology(GpuPrimitiveTopology::TriangleList))
       .depth_stencil(
         GpuDepthStencilState::new(DEPTH_FORMAT)

@@ -87,7 +87,7 @@ pub struct Signs {
 }
 
 impl Signs {
-  pub fn new(device: &GpuDevice, mipmapper: &Mipmapper, format: GpuTextureFormat, frame: &GpuBuffer) -> Result<Self, JsValue> {
+  pub fn new(device: &GpuDevice, mipmapper: &Mipmapper, format: GpuTextureFormat, frame: &GpuBuffer, samples: u32) -> Result<Self, JsValue> {
     let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(include_str!("signs.wgsl")));
     let mut vertex = GpuVertexState::new(&module);
     vertex.entry_point("vs_main");
@@ -104,6 +104,7 @@ impl Signs {
     descriptor
       .label("Signs pipeline")
       .fragment(&fragment)
+      .multisample(web_sys::GpuMultisampleState::new().count(samples))
       .primitive(GpuPrimitiveState::new().topology(GpuPrimitiveTopology::TriangleList))
       .depth_stencil(
         GpuDepthStencilState::new(DEPTH_FORMAT)

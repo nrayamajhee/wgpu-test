@@ -184,7 +184,7 @@ than pitch black.
 
 One shadow map cannot stay sharp at your feet and reach the horizon. [`Shadows`](api/wgpu_test/renderer/shadows/struct.Shadows.html)
 splits the view into **4 cascades** ([`CASCADES`](api/wgpu_test/renderer/shadows/constant.CASCADES.html)), each rendered into a 2048 × 2048
-depth map ([`MAP_SIZE`](api/wgpu_test/renderer/shadows/constant.MAP_SIZE.html)) from the light's viewpoint.
+depth map (on High) from the light's viewpoint.
 
 ![Cascaded shadow maps](diagrams/shadow-cascades.svg)
 
@@ -227,6 +227,25 @@ distance. The two near cascades ([`PCSS_CASCADES`](api/wgpu_test/renderer/shadow
 The two far cascades skip blocker search for a fixed 1.5-texel filter since
 their texels already exceed most penumbras. Rotating the Poisson-disc tap
 pattern per pixel turns banding into fine noise.
+
+### Shadow quality
+
+The figures above are for High. **Settings** has three levels, and **Custom** for
+your own values:
+
+| Level | Maps | Resolution | Distance on the ground | Softness | Samples |
+|---|---:|---:|---:|---:|---:|
+| Low | 2 | 1024 | 250 m | 0: a 1.5-texel blur everywhere | 4 |
+| Medium | 3 | 2048 | 700 m | 1 (PCSS) | 8 + 8 |
+| High | 4 | 2048 | 1.5 km | 1 (PCSS) | 16 + 16 |
+| Custom | 1–4 | 512–4096 | 50 m–5 km | 0–4 | 1–16 |
+
+**Off** saves by far the most; Low, Medium and High are close to each other in speed, and
+differ mostly in looks. Whatever is under 4 texels wide in a map is left out of it: the
+car and the player, in the farthest.
+
+A resolution of 4096 takes 256 MB. A nearer distance also makes the shadows finer, as the
+same maps cover less ground.
 
 ### Acne and peter-panning
 
@@ -373,10 +392,28 @@ toward it, and the scroll wheel zooms within target-specific bounds:
 <figure><a href="screenshots/37-field-of-view.png"><img src="screenshots/37-field-of-view.png" alt="Shuttle in orbit through a longer lens with a field of view readout" loading="lazy"></a><figcaption><code>Cmd</code>/<code>Ctrl</code> + scroll zooms the lens, with the readout at the bottom.</figcaption></figure>
 </div>
 
+## Anti-aliasing
+
+With **MSAA 4x** the main pass draws into color and depth of four samples a pixel,
+shading each pixel once and averaging the samples into the canvas. Edges of
+meshes come out smooth. Grass cards and cut-out materials have their edges in a
+texture, not in triangles, so their alpha says how many of the samples they fill
+(alpha to coverage).
+
+```mermaid
+flowchart LR
+  Near["Near depth (1 sample)"] --> Contact["Contact shading"] --> Main
+  Main["Main pass (4 samples)"] -- average --> Canvas
+  Main -- "depth, first sample" --> Depth["Plain depth"] --> Clouds --> Canvas
+```
+
+WebGPU has no 2x. Switching takes a moment, as the main pass's pipelines are made
+again; the world stays loaded.
+
 ## Graphics settings
 
-Debug views live in the top bar; persistent graphics toggles live in the main
-menu's **Settings** screen (stored by [`AppState`](api/wgpu_test/ui/app_state/struct.AppState.html) in the browser):
+Debug views live in the top bar; graphics settings live in the main
+menu's **Settings** screen, and are kept in [saved games](world-builder.md#saving-games):
 
 | Control | Location | Range / options | Effect |
 |---|---|---|---|
@@ -386,7 +423,9 @@ menu's **Settings** screen (stored by [`AppState`](api/wgpu_test/ui/app_state/st
 | Collision Shapes | Top bar | On / Off | Edges of the player, shuttle and nearby terrain colliders ([Collision view](#collision-view)) |
 | Trajectory | Gameplay (`L`) | On / Off | 3 px predicted flight path and markers |
 | Field of View | Settings / `Cmd`/`Ctrl` + scroll | 10–100 mm (default 20 mm) | Full-frame gameplay camera lens |
-| Shadows | Settings | On / Off | Toggles cascaded directional shadow maps |
+| Render Scale | Settings | 0.5x–2x (default 1x) | Canvas pixels per page pixel, each way |
+| Anti-Aliasing | Settings | Off / MSAA 4x | Smooth geometry and grass edges ([Anti-aliasing](#anti-aliasing)) |
+| Shadows | Settings | Off / Low / Medium / High / Custom | Cascaded shadow maps ([Shadow quality](#shadow-quality)) |
 | Grass | Settings | On / Off | Toggles instanced grass scattering and rendering |
 | Ambient Occlusion | Settings | On / Off | Toggles screen-space GTAO contact shading |
 

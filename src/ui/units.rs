@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use fluid::Signal;
+use serde::{Deserialize, Serialize};
 
 const FEET_PER_METER: f64 = 1. / 0.3048;
 const METERS_PER_MILE: f64 = 1_609.344;
@@ -21,7 +22,7 @@ thread_local! {
 ///
 /// Imperial is as in the USA, so what's metric there too stays so: a lens's mm,
 /// the motor's kW, and g.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Units {
   #[default]
   Imperial,

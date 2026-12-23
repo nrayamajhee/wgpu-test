@@ -54,7 +54,8 @@ use web_sys::{
 };
 
 use super::atmosphere::with_atmosphere;
-use super::{as_bytes, EyeView, Floats, DEPTH_FORMAT};
+use super::{as_bytes, EyeView, Floats, DEPTH_FORMAT, OPAQUE_COLOR};
+use web_sys::GpuMultisampleState;
 use crate::utils::iter_to_array;
 
 /// Floats per scattered clump: position (from its tile's origin), and its look
@@ -158,6 +159,11 @@ pub struct Grass {
   depth: GpuRenderPipeline,
   /// Group 1 of each way of drawing: its part of the culled clumps.
   look_groups: [GpuBindGroup; LOOKS],
+  /// What those bind, to make them again ([`Self::set_samples`]).
+  shown: GpuBuffer,
+  textures: [GpuTextureView; 2],
+  sampler: GpuSampler,
+  draw_module: GpuShaderModule,
   /// Group 1 of `depth`: the nearest layer's part.
   depth_group: GpuBindGroup,
   /// Group 0 of `blades`, `cards` and `depth`: the frame's, made by the renderer.
@@ -181,7 +187,7 @@ pub struct Grass {
 impl Grass {
   /// Allocates GPU buffers, compiles culling and draw pipelines, bakes blade and
   /// card textures, and uploads the four clump meshes for a canvas in `format`.
-  pub fn new(device: &GpuDevice, format: GpuTextureFormat) -> Self {
+  pub fn new(device: &GpuDevice, format: GpuTextureFormat, samples: u32) -> Self {
     let buffer = |size: u64, usage: u32| device.create_buffer(&GpuBufferDescriptor::new(size as f64, usage));
     let storage = gpu_buffer_usage::STORAGE | gpu_buffer_usage::COPY_DST;
     let pool = buffer((MAX_TILES * GRASS_TILE_CAPACITY * GRASS_FLOATS * 4) as u64, storage);
@@ -213,9 +219,9 @@ impl Grass {
     let clamp_group = group(&clamp_pass.get_bind_group_layout(0), vec![whole(0, &uniform), whole(3, &draws)]);
 
     let draw_module = module(concat!(with_atmosphere!("pbr.wgsl"), include_str!("grass.wgsl")));
-    let blades = Self::pipeline(device, &draw_module, "fs_blade", Some(format));
-    let cards = Self::pipeline(device, &draw_module, "fs_card", Some(format));
-    let depth = Self::pipeline(device, &draw_module, "fs_grass_depth", None);
+    let blades = Self::pipeline(device, &draw_module, "fs_blade", Some(format), samples);
+    let cards = Self::pipeline(device, &draw_module, "fs_card", Some(format), samples);
+    let depth = Self::pipeline(device, &draw_module, "fs_grass_depth", None, 1);
 
     let (albedo, normals) = Self::bake(device);
     let mut sampler = GpuSamplerDescriptor::new();
@@ -231,24 +237,7 @@ impl Grass {
     near.offset(0.).size((CAPACITY[0] as u64 * SHOWN_BYTES) as f64);
     let depth_group =
       group(&depth.get_bind_group_layout(1), vec![GpuBindGroupEntry::new(20, &near), whole(21, &uniform)]);
-    let mut offset = 0u64;
-    let look_groups = [0, 1, 2, 3].map(|look| {
-      let size = CAPACITY[look] as u64 * SHOWN_BYTES;
-      let mut part = GpuBufferBinding::new(&shown);
-      part.offset(offset as f64).size(size as f64);
-      offset += size;
-      let pipeline = if look >= 2 { &cards } else { &blades };
-      group(
-        &pipeline.get_bind_group_layout(1),
-        vec![
-          GpuBindGroupEntry::new(20, &part),
-          whole(21, &uniform),
-          GpuBindGroupEntry::new(22, &albedo),
-          GpuBindGroupEntry::new(23, &normals),
-          GpuBindGroupEntry::new(24, &sampler),
-        ],
-      )
-    });
+    let look_groups = Self::look_groups(device, [&blades, &cards], &shown, &uniform, [&albedo, &normals], &sampler);
 
     let (vertex_data, index_data, parts) = meshes();
     let vertices = buffer((vertex_data.len() * 4) as u64, gpu_buffer_usage::VERTEX | gpu_buffer_usage::COPY_DST);
@@ -272,6 +261,10 @@ impl Grass {
       depth,
       look_groups,
       depth_group,
+      shown,
+      textures: [albedo, normals],
+      sampler,
+      draw_module,
       frame_groups: None,
       vertices,
       indices,
@@ -286,6 +279,45 @@ impl Grass {
     }
   }
 
+  /// Draws into targets of `samples` a pixel in `format` from now on. Group 0
+  /// ([`Self::pipelines`]) is to be made again.
+  pub fn set_samples(&mut self, device: &GpuDevice, format: GpuTextureFormat, samples: u32) {
+    self.blades = Self::pipeline(device, &self.draw_module, "fs_blade", Some(format), samples);
+    self.cards = Self::pipeline(device, &self.draw_module, "fs_card", Some(format), samples);
+    let [albedo, normals] = &self.textures;
+    self.look_groups =
+      Self::look_groups(device, [&self.blades, &self.cards], &self.shown, &self.uniform, [albedo, normals], &self.sampler);
+  }
+
+  /// Group 1 for each of the four layers, nearest first: its part of `shown`.
+  fn look_groups(
+    device: &GpuDevice,
+    [blades, cards]: [&GpuRenderPipeline; 2],
+    shown: &GpuBuffer,
+    uniform: &GpuBuffer,
+    [albedo, normals]: [&GpuTextureView; 2],
+    sampler: &GpuSampler,
+  ) -> [GpuBindGroup; LOOKS] {
+    let mut offset = 0u64;
+    [0, 1, 2, 3].map(|look| {
+      let size = CAPACITY[look] as u64 * SHOWN_BYTES;
+      let mut part = GpuBufferBinding::new(shown);
+      part.offset(offset as f64).size(size as f64);
+      offset += size;
+      let entries = [
+        GpuBindGroupEntry::new(20, &part),
+        GpuBindGroupEntry::new(21, &GpuBufferBinding::new(uniform)),
+        GpuBindGroupEntry::new(22, albedo),
+        GpuBindGroupEntry::new(23, normals),
+        GpuBindGroupEntry::new(24, sampler),
+      ];
+      device.create_bind_group(&GpuBindGroupDescriptor::new(
+        &iter_to_array(entries.iter().map(JsValue::from)),
+        &if look >= 2 { cards } else { blades }.get_bind_group_layout(1),
+      ))
+    })
+  }
+
   /// The pipelines group 0 is made for: blades, cards, then depth.
   pub(super) fn pipelines(&self) -> [&GpuRenderPipeline; 3] {
     [&self.blades, &self.cards, &self.depth]
@@ -293,12 +325,13 @@ impl Grass {
 
   /// A pipeline drawing clumps with fragment entry `fragment`: double-sided,
   /// depth tested and written like any opaque surface; into `format`, or
-  /// depth only.
+  /// depth only. Of `samples` a pixel, cards' alpha is how many they fill.
   fn pipeline(
     device: &GpuDevice,
     module: &GpuShaderModule,
     fragment: &str,
     format: Option<GpuTextureFormat>,
+    samples: u32,
   ) -> GpuRenderPipeline {
     let mut vertex = GpuVertexState::new(module);
     vertex.entry_point("vs_grass");
@@ -312,13 +345,21 @@ impl Grass {
       (VERTEX_FLOATS * 4) as f64,
       &iter_to_array(attributes.iter().map(|&(format, offset, location)| GpuVertexAttribute::new(format, offset, location))),
     )]));
-    let targets = iter_to_array(format.map(GpuColorTargetState::new));
+    let cutout = samples > 1 && fragment == "fs_card";
+    let targets = iter_to_array(format.map(|format| {
+      let mut target = GpuColorTargetState::new(format);
+      if cutout {
+        target.write_mask(OPAQUE_COLOR);
+      }
+      target
+    }));
     let mut fragment_state = GpuFragmentState::new(module, &targets);
     fragment_state.entry_point(fragment);
     let mut descriptor = GpuRenderPipelineDescriptor::new(&"auto".into(), &vertex);
     descriptor
       .label(&format!("Grass {fragment} pipeline"))
       .fragment(&fragment_state)
+      .multisample(GpuMultisampleState::new().count(samples).alpha_to_coverage_enabled(cutout))
       .primitive(
         GpuPrimitiveState::new()
           .front_face(GpuFrontFace::Ccw)

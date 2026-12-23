@@ -12,11 +12,6 @@ use crate::game::{Hold, AttitudeMode, Craft, Telemetry, ThrottleMode};
 use crate::ui::components::{HINT_LOOK, HINT_SPOT};
 use crate::ui::{attitude_indicator, compact_button, compact_toggle, heading_indicator, key_chip, AppMode, AppState, OrbitCoach, Tone, Units};
 
-/// Where the throttle mode is remembered in the browser.
-const MODE_KEY: &str = "moksha.flight.throttle_mode";
-/// Where whether the predicted path is drawn is remembered.
-const PATH_KEY: &str = "moksha.flight.path";
-
 /// Shown telemetry: none while not piloting (or driving, on the car's panel).
 pub(super) type Reading<T = Telemetry> = Rc<Signal<Option<T>>>;
 
@@ -258,7 +253,7 @@ impl FlightPanel {
     let asked_mode = Rc::new(Cell::new(None));
     let hold = ctx.create_signal(Hold::default());
     let asked_attitude = Rc::new(Cell::new(None));
-    let draw_path = ctx.create_signal(Self::stored_path());
+    let draw_path = ctx.create_signal(false);
     let guide = ctx.create_signal(false);
     let escape = ctx.create_signal(Escape::None);
     let coach = OrbitCoach::new(ctx);
@@ -442,7 +437,7 @@ impl FlightPanel {
             "L",
             move || if lit.value() { Tone::On } else { Tone::Off },
             || true,
-            Some(Box::new(move |_| Self::set_path(&flip, !flip.value()))),
+            Some(Box::new(move |_| flip.set(!flip.value()))),
           )
         },
         // Always there, so the row never shifts: the gear is lit while down,
@@ -631,31 +626,12 @@ impl FlightPanel {
 
   /// Toggles whether the predicted path's lines are drawn (`L`).
   pub fn toggle_path(&self) {
-    Self::set_path(&self.path, !self.path.value());
+    self.show_path(!self.path.value());
   }
 
-  /// Updates the predicted-path visibility signal and persists it in
-  /// `localStorage`.
-  fn set_path(path: &Signal<bool>, on: bool) {
-    path.set(on);
-    #[cfg(target_arch = "wasm32")]
-    if let Ok(Some(storage)) = gloo_utils::window().local_storage() {
-      let _ = storage.set_item(PATH_KEY, if on { "true" } else { "false" });
-    }
-  }
-
-  /// Whether the path's lines were last drawn: not until asked for.
-  fn stored_path() -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-      let stored = gloo_utils::window().local_storage().ok().flatten().and_then(|s| s.get_item(PATH_KEY).ok().flatten());
-      stored.as_deref() == Some("true")
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      let _ = PATH_KEY;
-      false
-    }
+  /// Draws the predicted path's lines, or doesn't.
+  pub fn show_path(&self, on: bool) {
+    self.path.set_if_changed(on);
   }
 
   /// The throttle mode the button last asked for, once.
@@ -666,27 +642,6 @@ impl FlightPanel {
   /// The attitude hold mode the panel's control last asked for, once.
   pub fn take_asked_attitude(&self) -> Option<AttitudeMode> {
     self.asked_attitude.take()
-  }
-
-  /// The throttle mode remembered in the browser.
-  pub fn stored_mode() -> Option<ThrottleMode> {
-    #[cfg(target_arch = "wasm32")]
-    {
-      let raw = gloo_utils::window().local_storage().ok()??.get_item(MODE_KEY).ok()??;
-      serde_json::from_str(&raw).ok()
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    None
-  }
-
-  /// Remembers throttle `mode` in the browser.
-  pub fn store_mode(mode: ThrottleMode) {
-    #[cfg(target_arch = "wasm32")]
-    if let (Ok(Some(storage)), Ok(json)) = (gloo_utils::window().local_storage(), serde_json::to_string(&mode)) {
-      let _ = storage.set_item(MODE_KEY, &json);
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = (MODE_KEY, mode);
   }
 }
 

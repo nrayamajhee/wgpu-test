@@ -163,6 +163,8 @@ impl Mipmapper {
         GpuCullMode::None,
         None,
         false,
+        None,
+        1,
       );
       (format, pipeline)
     };

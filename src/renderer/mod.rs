@@ -34,8 +34,11 @@ mod font;
 mod geometry;
 mod gltf;
 mod grass;
+mod layouts;
 mod material;
 mod mesh;
+mod msaa;
+mod quality;
 mod rig;
 mod shadows;
 mod signs;
@@ -54,6 +57,7 @@ pub use grass::unpack_clump;
 pub use material::{Material, MaterialType, ProceduralBump, TextureSource};
 #[allow(unused_imports)]
 pub use mesh::{bounding_sphere, interleave_pbr, Floats, Indices, Mesh, CUBEMAP_UNIFORM_SIZE, PBR_UNIFORM_SIZE, PBR_VERTEX_FLOATS};
+pub use quality::{Quality, ShadowLevel, ShadowQuality};
 pub use rig::{blend_rotations, Layer, Model, Part, Rig};
 pub use signs::Sign;
 pub use target_flight::TargetFlight;
@@ -68,6 +72,8 @@ use atmosphere::{with_atmosphere, AtmosphereTables, Sunlight};
 use clouds::{CloudView, Clouds};
 use contact::ContactShading;
 use grass::Grass;
+use layouts::Layouts;
+use msaa::Msaa;
 use shadows::Shadows;
 use skin::Skin;
 use crate::lights::{Light, MAX_POINT_LIGHTS, MAX_SUNS};
@@ -92,7 +98,7 @@ use web_sys::{
   GpuRenderPipelineDescriptor, GpuSampler, GpuSamplerDescriptor, GpuShaderModuleDescriptor,
   GpuStoreOp, GpuTexture, GpuTextureDescriptor, GpuTextureFormat, GpuTextureViewDescriptor,
   GpuVertexAttribute, GpuVertexBufferLayout, GpuVertexFormat,
-  GpuVertexState, HtmlCanvasElement, Response,
+  GpuVertexState, GpuMultisampleState, GpuPipelineLayout, gpu_color_write, HtmlCanvasElement, Response,
 };
 
 /// Size in bytes of the per-frame uniform block (`Frame` in `pbr.wgsl`):
@@ -118,8 +124,46 @@ pub struct NearbyGround {
 /// (32-bit float for Reversed-Z precision on the main pass).
 const DEPTH_FORMAT: GpuTextureFormat = GpuTextureFormat::Depth32float;
 
+/// Writes color but no alpha, so the canvas stays opaque.
+const OPAQUE_COLOR: u32 = gpu_color_write::RED | gpu_color_write::GREEN | gpu_color_write::BLUE;
+
 /// A vertex buffer's stride (bytes) and its attributes: `(format, byte offset, location)`.
 type BufferLayout<'a> = (f64, &'a [(GpuVertexFormat, f64, u32)]);
+
+/// One interleaved buffer per mesh (see `mesh::PBR_VERTEX_FLOATS`): a single
+/// bind per draw instead of one per attribute.
+const PBR_BUFFERS: &[BufferLayout] = &[(
+  (mesh::PBR_VERTEX_FLOATS * 4) as f64,
+  &[
+    (GpuVertexFormat::Float32x3, 0., 0),  // position
+    (GpuVertexFormat::Float32x3, 12., 1), // normal
+    (GpuVertexFormat::Float32x4, 24., 2), // tangent
+    (GpuVertexFormat::Float32x2, 40., 3), // uv
+    (GpuVertexFormat::Float32x3, 48., 4), // color
+    (GpuVertexFormat::Float32x2, 60., 5), // surface (roughness, metallic)
+  ],
+)];
+
+/// The main pass's pipelines for meshes, all for the same number of samples.
+struct Pipelines {
+  /// Line pipeline for the wireframe overlay (`wireframe.wgsl`).
+  wireframe: GpuRenderPipeline,
+  /// Skybox (cube map) pipeline.
+  cubemap: GpuRenderPipeline,
+  /// PBR mesh pipeline (back-face culled).
+  pbr: GpuRenderPipeline,
+  /// PBR mesh pipeline with alpha blending, back-face culling, and depth writes disabled (front faces).
+  transparent: GpuRenderPipeline,
+  /// PBR mesh pipeline with culling disabled, for opaque double-sided surfaces:
+  /// see-through texels are left out.
+  double_sided: GpuRenderPipeline,
+  /// PBR mesh pipeline with alpha blending, front-face culling, and depth writes disabled (back faces of double-sided transparent meshes).
+  transparent_back: GpuRenderPipeline,
+  /// Depth-only pre-pass for the front faces of double-sided transparent meshes.
+  transparent_depth: GpuRenderPipeline,
+  /// Depth-only pipeline for the back faces of double-sided transparent meshes.
+  transparent_back_depth: GpuRenderPipeline,
+}
 
 /// Owns the canvas, GPU device, pipelines, render targets and shared GPU state.
 pub struct Renderer {
@@ -131,19 +175,10 @@ pub struct Renderer {
   device: GpuDevice,
   /// `-srgb` view format of the canvas, used as the render target format.
   surface_format: GpuTextureFormat,
-  /// PBR mesh pipeline (back-face culled).
-  pipeline_pbr: GpuRenderPipeline,
-  /// PBR mesh pipeline with culling disabled, for opaque double-sided surfaces:
-  /// see-through texels are left out.
-  pipeline_pbr_double_sided: GpuRenderPipeline,
-  /// PBR mesh pipeline with alpha blending, back-face culling, and depth writes disabled (front faces).
-  pipeline_pbr_transparent: GpuRenderPipeline,
-  /// PBR mesh pipeline with alpha blending, front-face culling, and depth writes disabled (back faces of double-sided transparent meshes).
-  pipeline_pbr_transparent_back: GpuRenderPipeline,
-  /// Depth-only pre-pass for the front faces of double-sided transparent meshes.
-  pipeline_pbr_transparent_depth: GpuRenderPipeline,
-  /// Depth-only pipeline for the back faces of double-sided transparent meshes.
-  pipeline_pbr_transparent_back_depth: GpuRenderPipeline,
+  /// What the main pass draws meshes with.
+  pipelines: Pipelines,
+  /// What those bind.
+  layouts: Layouts,
   /// Group 0 for `pipeline_pbr_transparent_back_depth` (frame uniforms only).
   frame_bind_group_transparent_back_depth: GpuBindGroup,
   /// Group 0 for `pipeline_pbr_transparent_depth` (frame uniforms only).
@@ -158,13 +193,15 @@ pub struct Renderer {
   contact_shading: bool,
   /// See [`Renderer::set_grass_drawn`].
   grass_drawn: bool,
-  /// See [`Renderer::set_shadows_cast`].
-  shadows_cast: bool,
+  /// How well shadows are drawn; see [`Renderer::set_shadow_quality`].
+  shadow_quality: ShadowQuality,
+  /// What the main pass draws into, if it's antialiased.
+  msaa: Option<Msaa>,
+  /// Largest canvas side (px) the GPU takes.
+  most_pixels: u32,
   /// Whether pass 2 draws the back faces (and underside seam skirts) of
   /// double-sided transparent meshes; see [`Renderer::set_transparent_back_faces`].
   transparent_back_faces: bool,
-  /// Line pipeline for the wireframe overlay (`wireframe.wgsl`).
-  pipeline_wireframe: GpuRenderPipeline,
   /// Group 0 for `pipeline_wireframe` (frame uniforms only).
   frame_bind_group_wireframe: GpuBindGroup,
   /// Whether PBR meshes with `Mesh::wireframe` set get a wireframe overlay;
@@ -188,8 +225,6 @@ pub struct Renderer {
   air: Atmosphere,
   /// What the last [`Renderer::render`] did; see [`RenderStats`].
   stats: RenderStats,
-  /// Skybox (cube map) pipeline.
-  pipeline_cubemap: GpuRenderPipeline,
   /// Poses skinned meshes; see [`Skin`].
   pipeline_skin: GpuComputePipeline,
   /// Depth/stencil target sized to the canvas. Kept alive for `depth_attachment`.
@@ -257,8 +292,8 @@ impl Renderer {
     (depth_texture, depth_attachment)
   }
 
-  /// Builds a triangle-list render pipeline with an `"auto"` layout, entry
-  /// points `vs_main` / `fragment`.
+  /// Builds a triangle-list render pipeline with `layout` (`"auto"` if none), entry
+  /// points `vs_main` / `fragment`, for targets of `samples` a pixel.
   ///
   /// `depth` is `(compare, write)`; `None` disables depth testing.
   /// When `blend` is `true`, standard source-over alpha blending is enabled.
@@ -272,6 +307,8 @@ impl Renderer {
     cull: GpuCullMode,
     depth: Option<(GpuCompareFunction, bool)>,
     blend: bool,
+    layout: Option<&GpuPipelineLayout>,
+    samples: u32,
   ) -> GpuRenderPipeline {
     let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(shader));
     let mut vertex = GpuVertexState::new(&module);
@@ -287,6 +324,12 @@ impl Renderer {
       )
     })));
     let mut color_target = GpuColorTargetState::new(target);
+    // Cutouts' alpha is how much of the pixel they cover (`coverage` in
+    // `pbr.wgsl`), which mustn't show the page through the canvas.
+    let cutout = samples > 1 && fragment == "fs_cutout";
+    if cutout {
+      color_target.write_mask(OPAQUE_COLOR);
+    }
     if blend {
       let mut color_blend = GpuBlendComponent::new();
       color_blend
@@ -302,10 +345,11 @@ impl Renderer {
     }
     let mut fragment_state = GpuFragmentState::new(&module, &iter_to_array([color_target]));
     fragment_state.entry_point(fragment);
-    let mut descriptor = GpuRenderPipelineDescriptor::new(&"auto".into(), &vertex);
+    let mut descriptor = GpuRenderPipelineDescriptor::new(&layout.map_or("auto".into(), JsValue::from), &vertex);
     descriptor
       .label(label)
       .fragment(&fragment_state)
+      .multisample(GpuMultisampleState::new().count(samples).alpha_to_coverage_enabled(cutout))
       .primitive(
         GpuPrimitiveState::new()
           .front_face(GpuFrontFace::Ccw)
@@ -324,15 +368,16 @@ impl Renderer {
 
   /// Line pipeline for the wireframe overlay: no vertex buffers (the shader
   /// reads indices and positions from storage), depth tested but not written.
-  fn create_wireframe_pipeline(device: &GpuDevice, target: GpuTextureFormat) -> GpuRenderPipeline {
+  fn create_wireframe_pipeline(device: &GpuDevice, target: GpuTextureFormat, layout: &GpuPipelineLayout, samples: u32) -> GpuRenderPipeline {
     let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(include_str!("wireframe.wgsl")));
     let mut vertex = GpuVertexState::new(&module);
     vertex.entry_point("vs_main");
     let mut fragment = GpuFragmentState::new(&module, &iter_to_array([GpuColorTargetState::new(target)]));
     fragment.entry_point("fs_main");
-    let mut descriptor = GpuRenderPipelineDescriptor::new(&"auto".into(), &vertex);
+    let mut descriptor = GpuRenderPipelineDescriptor::new(layout, &vertex);
     descriptor
       .label("Wireframe pipeline")
+      .multisample(GpuMultisampleState::new().count(samples))
       .fragment(&fragment)
       .primitive(GpuPrimitiveState::new().topology(GpuPrimitiveTopology::LineList))
       .depth_stencil(
@@ -353,6 +398,8 @@ impl Renderer {
     buffers: &[BufferLayout],
     target: Option<GpuTextureFormat>,
     cull: GpuCullMode,
+    layout: &GpuPipelineLayout,
+    samples: u32,
   ) -> GpuRenderPipeline {
     let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(shader));
     let mut vertex = GpuVertexState::new(&module);
@@ -367,7 +414,8 @@ impl Renderer {
         ),
       )
     })));
-    let mut descriptor = GpuRenderPipelineDescriptor::new(&"auto".into(), &vertex);
+    let mut descriptor = GpuRenderPipelineDescriptor::new(layout, &vertex);
+    descriptor.multisample(GpuMultisampleState::new().count(samples));
     if let Some(target) = target {
       let mut color_target = GpuColorTargetState::new(target);
       color_target.write_mask(0);
@@ -391,12 +439,109 @@ impl Renderer {
     device.create_render_pipeline(&descriptor)
   }
 
+  /// The main pass's pipelines for meshes, for targets of `samples` a pixel.
+  fn create_pipelines(device: &GpuDevice, layouts: &Layouts, surface_format: GpuTextureFormat, samples: u32) -> Pipelines {
+    // Greater-or-equal, as the near meshes' depth is there already.
+    let pbr = Self::create_pipeline(
+      device,
+      "PBR pipeline",
+      with_atmosphere!("pbr.wgsl"),
+      "fs_main",
+      PBR_BUFFERS,
+      surface_format,
+      GpuCullMode::Back,
+      Some((GpuCompareFunction::GreaterEqual, true)),
+      false,
+      Some(&layouts.pbr),
+      samples,
+    );
+    let double_sided = Self::create_pipeline(
+      device,
+      "PBR double-sided pipeline",
+      with_atmosphere!("pbr.wgsl"),
+      "fs_cutout",
+      PBR_BUFFERS,
+      surface_format,
+      GpuCullMode::None,
+      Some((GpuCompareFunction::GreaterEqual, true)),
+      false,
+      Some(&layouts.pbr),
+      samples,
+    );
+    // Greater-or-equal: front faces of double-sided transparent meshes pass
+    // exactly where their depth pre-pass left the nearest layer.
+    let transparent = Self::create_pipeline(
+      device,
+      "PBR transparent front pipeline",
+      with_atmosphere!("pbr.wgsl"),
+      "fs_main",
+      PBR_BUFFERS,
+      surface_format,
+      GpuCullMode::Back,
+      Some((GpuCompareFunction::GreaterEqual, false)),
+      true,
+      Some(&layouts.pbr),
+      samples,
+    );
+    let transparent_depth = Self::create_depth_pipeline(
+      device,
+      "PBR transparent depth pre-pass pipeline",
+      with_atmosphere!("pbr.wgsl"),
+      PBR_BUFFERS,
+      Some(surface_format),
+      GpuCullMode::Back,
+      &layouts.depth,
+      samples,
+    );
+    let transparent_back = Self::create_pipeline(
+      device,
+      "PBR transparent back pipeline",
+      with_atmosphere!("pbr.wgsl"),
+      "fs_main",
+      PBR_BUFFERS,
+      surface_format,
+      GpuCullMode::Front,
+      Some((GpuCompareFunction::GreaterEqual, false)),
+      true,
+      Some(&layouts.pbr),
+      samples,
+    );
+    let transparent_back_depth = Self::create_depth_pipeline(
+      device,
+      "PBR transparent back depth pipeline",
+      with_atmosphere!("pbr.wgsl"),
+      PBR_BUFFERS,
+      Some(surface_format),
+      GpuCullMode::Front,
+      &layouts.depth,
+      samples,
+    );
+    // Skybox sits at depth 0 (Reversed-Z far plane): drawn wherever nothing else
+    // is, in any order, without writing depth.
+    let cubemap = Self::create_pipeline(
+      device,
+      "Cube map pipeline",
+      with_atmosphere!("shader_cube.wgsl"),
+      "fs_main",
+      &[(12., &[(GpuVertexFormat::Float32x3, 0., 0)])],
+      surface_format,
+      GpuCullMode::Front,
+      Some((GpuCompareFunction::GreaterEqual, false)),
+      false,
+      Some(&layouts.sky),
+      samples,
+    );
+    let wireframe = Self::create_wireframe_pipeline(device, surface_format, &layouts.wireframe, samples);
+    Pipelines { pbr, double_sided, transparent, transparent_back, transparent_depth, transparent_back_depth, cubemap, wireframe }
+  }
+
   /// Creates a window-sized canvas (not yet attached to the DOM), requests a
-  /// GPU device and builds all pipelines.
+  /// GPU device and builds all pipelines. `antialiased`:
+  /// see [`Self::set_antialiased`].
   ///
   /// # Errors
   /// If WebGPU is unsupported or adapter/device/context acquisition fails.
-  pub async fn new() -> Result<Self, JsValue> {
+  pub async fn new(antialiased: bool) -> Result<Self, JsValue> {
     let canvas = window()
       .document()
       .unwrap()
@@ -428,6 +573,8 @@ impl Renderer {
       .alpha_mode(GpuCanvasAlphaMode::Premultiplied)
       .view_formats(&iter_to_array([JsValue::from(surface_format)]));
     context.configure(&ctx_config);
+    let samples = if antialiased { Msaa::SAMPLES } else { 1 };
+    let msaa = antialiased.then(|| Msaa::new(&device, surface_format, (width, height)));
 
     let mut color_attachment = GpuRenderPassColorAttachment::new(
       GpuLoadOp::Clear,
@@ -440,103 +587,17 @@ impl Renderer {
       GpuRenderPassDescriptor::new(&iter_to_array([JsValue::from(&color_attachment)]));
     render_pass_descriptor.depth_stencil_attachment(&depth_attachment);
 
-    use GpuVertexFormat::{Float32x2, Float32x3, Float32x4};
-    // One interleaved buffer per mesh (see `mesh::PBR_VERTEX_FLOATS`): a
-    // single bind per draw instead of one per attribute.
-    let pbr_buffers: &[BufferLayout] = &[(
-      (mesh::PBR_VERTEX_FLOATS * 4) as f64,
-      &[
-        (Float32x3, 0., 0),  // position
-        (Float32x3, 12., 1), // normal
-        (Float32x4, 24., 2), // tangent
-        (Float32x2, 40., 3), // uv
-        (Float32x3, 48., 4), // color
-        (Float32x2, 60., 5), // surface (roughness, metallic)
-      ],
-    )];
-    // Greater-or-equal, as the near meshes' depth is there already.
-    let pipeline_pbr = Self::create_pipeline(
-      &device,
-      "PBR pipeline",
-      with_atmosphere!("pbr.wgsl"),
-      "fs_main",
-      pbr_buffers,
-      surface_format,
-      GpuCullMode::Back,
-      Some((GpuCompareFunction::GreaterEqual, true)),
-      false,
-    );
-    let pipeline_pbr_double_sided = Self::create_pipeline(
-      &device,
-      "PBR double-sided pipeline",
-      with_atmosphere!("pbr.wgsl"),
-      "fs_cutout",
-      pbr_buffers,
-      surface_format,
-      GpuCullMode::None,
-      Some((GpuCompareFunction::GreaterEqual, true)),
-      false,
-    );
-    // Greater-or-equal: front faces of double-sided transparent meshes pass
-    // exactly where their depth pre-pass left the nearest layer.
-    let pipeline_pbr_transparent = Self::create_pipeline(
-      &device,
-      "PBR transparent front pipeline",
-      with_atmosphere!("pbr.wgsl"),
-      "fs_main",
-      pbr_buffers,
-      surface_format,
-      GpuCullMode::Back,
-      Some((GpuCompareFunction::GreaterEqual, false)),
-      true,
-    );
-    let pipeline_pbr_transparent_depth = Self::create_depth_pipeline(
-      &device,
-      "PBR transparent depth pre-pass pipeline",
-      with_atmosphere!("pbr.wgsl"),
-      pbr_buffers,
-      Some(surface_format),
-      GpuCullMode::Back,
-    );
-    let pipeline_pbr_transparent_back = Self::create_pipeline(
-      &device,
-      "PBR transparent back pipeline",
-      with_atmosphere!("pbr.wgsl"),
-      "fs_main",
-      pbr_buffers,
-      surface_format,
-      GpuCullMode::Front,
-      Some((GpuCompareFunction::GreaterEqual, false)),
-      true,
-    );
-    let pipeline_pbr_transparent_back_depth = Self::create_depth_pipeline(
-      &device,
-      "PBR transparent back depth pipeline",
-      with_atmosphere!("pbr.wgsl"),
-      pbr_buffers,
-      Some(surface_format),
-      GpuCullMode::Front,
-    );
+    let layouts = Layouts::new(&device);
+    let pipelines = Self::create_pipelines(&device, &layouts, surface_format, samples);
     let pipeline_near_depth = Self::create_depth_pipeline(
       &device,
       "Near depth pipeline",
       with_atmosphere!("pbr.wgsl"),
-      pbr_buffers,
+      PBR_BUFFERS,
       None,
       GpuCullMode::Back,
-    );
-    // Skybox sits at depth 0 (Reversed-Z far plane): drawn wherever nothing else
-    // is, in any order, without writing depth.
-    let pipeline_cubemap = Self::create_pipeline(
-      &device,
-      "Cube map pipeline",
-      with_atmosphere!("shader_cube.wgsl"),
-      "fs_main",
-      &[(12., &[(Float32x3, 0., 0)])],
-      surface_format,
-      GpuCullMode::Front,
-      Some((GpuCompareFunction::GreaterEqual, false)),
-      false,
+      &layouts.depth,
+      1,
     );
 
     let mut sampler_desc = GpuSamplerDescriptor::new();
@@ -557,37 +618,36 @@ impl Renderer {
     let stars = TextureCache::solid(&device, [0, 0, 0, 255], true, 6);
     let ground_colors = textures::ground_colors(&device, &mipmapper);
     let atmosphere = AtmosphereTables::new(&device, &stars, &ground_colors);
-    let sky_bind_group = atmosphere.sky_bind_group(&device, &pipeline_cubemap);
-    let shadows = Shadows::new(&device);
+    let sky_bind_group = atmosphere.sky_bind_group(&device, &pipelines.cubemap);
+    let shadows = Shadows::new(&device, ShadowQuality::default().resolution as u32);
     let contact = ContactShading::new(&device, &depth_texture);
     let mut clouds = Clouds::new(&device, surface_format);
     clouds.bind(&device, &atmosphere, &depth_texture);
     let frame_group =
       |pipeline| Self::frame_bind_group(&device, pipeline, &frame_buffer, &sampler, &atmosphere, &shadows, &contact, &clouds);
-    let frame_bind_group = frame_group(&pipeline_pbr);
-    let frame_bind_group_double_sided = frame_group(&pipeline_pbr_double_sided);
-    let frame_bind_group_transparent = frame_group(&pipeline_pbr_transparent);
-    let frame_bind_group_transparent_back = frame_group(&pipeline_pbr_transparent_back);
-    let mut grass = Grass::new(&device, surface_format);
+    let frame_bind_group = frame_group(&pipelines.pbr);
+    let frame_bind_group_double_sided = frame_group(&pipelines.double_sided);
+    let frame_bind_group_transparent = frame_group(&pipelines.transparent);
+    let frame_bind_group_transparent_back = frame_group(&pipelines.transparent_back);
+    let mut grass = Grass::new(&device, surface_format, samples);
     grass.frame_groups = Some(grass.pipelines().map(frame_group));
-    let pipeline_wireframe = Self::create_wireframe_pipeline(&device, surface_format);
-    let mut trajectory = trajectory::Trajectory::new(&device, surface_format);
+    let mut trajectory = trajectory::Trajectory::new(&device, surface_format, samples);
     trajectory.bind(&device, &frame_buffer);
-    let signs = signs::Signs::new(&device, &mipmapper, surface_format, &frame_buffer)?;
-    let collision = collision::CollisionView::new(&device, surface_format, &frame_buffer);
+    let signs = signs::Signs::new(&device, &mipmapper, surface_format, &frame_buffer, samples)?;
+    let collision = collision::CollisionView::new(&device, surface_format, &frame_buffer, samples);
     let frame_bind_group_wireframe = device.create_bind_group(&GpuBindGroupDescriptor::new(
       &iter_to_array([JsValue::from(&GpuBindGroupEntry::new(
         0,
         &GpuBufferBinding::new(&frame_buffer),
       ))]),
-      &pipeline_wireframe.get_bind_group_layout(0),
+      &pipelines.wireframe.get_bind_group_layout(0),
     ));
     let frame_bind_group_transparent_depth = device.create_bind_group(&GpuBindGroupDescriptor::new(
       &iter_to_array([JsValue::from(&GpuBindGroupEntry::new(
         0,
         &GpuBufferBinding::new(&frame_buffer),
       ))]),
-      &pipeline_pbr_transparent_depth.get_bind_group_layout(0),
+      &pipelines.transparent_depth.get_bind_group_layout(0),
     ));
 
     let frame_bind_group_transparent_back_depth = device.create_bind_group(&GpuBindGroupDescriptor::new(
@@ -595,7 +655,7 @@ impl Renderer {
         0,
         &GpuBufferBinding::new(&frame_buffer),
       ))]),
-      &pipeline_pbr_transparent_back_depth.get_bind_group_layout(0),
+      &pipelines.transparent_back_depth.get_bind_group_layout(0),
     ));
 
     let frame_bind_group_near_depth = device.create_bind_group(&GpuBindGroupDescriptor::new(
@@ -608,27 +668,26 @@ impl Renderer {
 
     let pipeline_skin = Skin::pipeline(&device);
 
+    let most_pixels = device.limits().max_texture_dimension_2d();
+
     Ok(Self {
       canvas,
       context,
       device,
       surface_format,
-      pipeline_pbr,
-      pipeline_pbr_double_sided,
-      pipeline_pbr_transparent,
-      pipeline_pbr_transparent_back,
+      pipelines,
+      layouts,
       frame_bind_group_transparent_depth,
-      pipeline_pbr_transparent_depth,
       frame_bind_group_transparent_back_depth,
-      pipeline_pbr_transparent_back_depth,
       pipeline_near_depth,
       frame_bind_group_near_depth,
       contact,
       contact_shading: false,
       grass_drawn: true,
-      shadows_cast: true,
+      shadow_quality: ShadowQuality::default(),
+      msaa,
+      most_pixels,
       transparent_back_faces: false,
-      pipeline_wireframe,
       frame_bind_group_wireframe,
       wireframe: false,
       trajectory,
@@ -640,7 +699,6 @@ impl Renderer {
       occluder: None,
       air: Atmosphere::default(),
       stats: RenderStats::default(),
-      pipeline_cubemap,
       pipeline_skin,
       depth_texture,
       color_attachment,
@@ -697,7 +755,7 @@ impl Renderer {
     let air = self.atmosphere.air;
     self.atmosphere = AtmosphereTables::new(&self.device, &stars, &self.ground_colors);
     self.atmosphere.air = air;
-    self.sky_bind_group = self.atmosphere.sky_bind_group(&self.device, &self.pipeline_cubemap);
+    self.sky_bind_group = self.atmosphere.sky_bind_group(&self.device, &self.pipelines.cubemap);
     self.stars = stars;
     self.clouds.bind(&self.device, &self.atmosphere, &self.depth_texture);
     self.renew_frame_groups();
@@ -711,10 +769,10 @@ impl Renderer {
         &self.clouds,
       )
     };
-    self.frame_bind_group = frame_group(&self.pipeline_pbr);
-    self.frame_bind_group_double_sided = frame_group(&self.pipeline_pbr_double_sided);
-    self.frame_bind_group_transparent = frame_group(&self.pipeline_pbr_transparent);
-    self.frame_bind_group_transparent_back = frame_group(&self.pipeline_pbr_transparent_back);
+    self.frame_bind_group = frame_group(&self.pipelines.pbr);
+    self.frame_bind_group_double_sided = frame_group(&self.pipelines.double_sided);
+    self.frame_bind_group_transparent = frame_group(&self.pipelines.transparent);
+    self.frame_bind_group_transparent_back = frame_group(&self.pipelines.transparent_back);
     let grass = self.grass.borrow().pipelines().map(frame_group);
     self.grass.get_mut().frame_groups = Some(grass);
   }
@@ -768,11 +826,58 @@ impl Renderer {
     self.contact_shading = on;
   }
 
-  /// Has the sun (or the moon) cast shadows, or not (the **Settings** menu's
-  /// **Shadows**): off, no shadow maps are drawn and everything it lights is
-  /// lit. Mountains still shade the land, and clouds the ground.
-  pub fn set_shadows_cast(&mut self, on: bool) {
-    self.shadows_cast = on;
+  /// How well the sun (or the moon) casts shadows. Off, no shadow maps are
+  /// drawn and everything it lights is lit; mountains still shade the land, and
+  /// clouds the ground.
+  pub fn set_shadow_quality(&mut self, quality: ShadowQuality) {
+    if quality == self.shadow_quality {
+      return;
+    }
+    let was_on = std::mem::replace(&mut self.shadow_quality, quality).on();
+    if quality.resolution as u32 != self.shadows.map_size() {
+      self.shadows.set_map_size(&self.device, quality.resolution as u32);
+      self.renew_frame_groups();
+    } else if !was_on {
+      // The far maps are from before they were off.
+      self.shadows.forget();
+    }
+  }
+
+  /// Smooths edges with MSAA, or not. Everything the main pass draws with is made
+  /// again for the other number of samples, which takes a moment, so only when it
+  /// changes; meshes stay as they are ([`Layouts`]).
+  ///
+  /// # Errors
+  /// If the signs' font can't be drawn.
+  pub fn set_antialiased(&mut self, on: bool) -> Result<(), JsValue> {
+    if on == self.antialiased() {
+      return Ok(());
+    }
+    if let Some(old) = self.msaa.take() {
+      old.destroy();
+    }
+    let (device, format) = (&self.device, self.surface_format);
+    self.msaa = on.then(|| Msaa::new(device, format, (self.canvas.width(), self.canvas.height())));
+    let samples = if on { Msaa::SAMPLES } else { 1 };
+    self.pipelines = Self::create_pipelines(device, &self.layouts, format, samples);
+    self.grass.get_mut().set_samples(device, format, samples);
+    self.trajectory = trajectory::Trajectory::new(device, format, samples);
+    self.trajectory.bind(device, &self.frame_buffer);
+    self.signs = signs::Signs::new(device, &self.mipmapper, format, &self.frame_buffer, samples)?;
+    self.collision = collision::CollisionView::new(device, format, &self.frame_buffer, samples);
+    self.color_attachment = GpuRenderPassColorAttachment::new(
+      GpuLoadOp::Clear,
+      GpuStoreOp::Store,
+      &self.context.get_current_texture().create_view(),
+    );
+    self.color_attachment.clear_value(&JsValue::from_serde(&Color::rgb(0., 0., 0.)).unwrap());
+    self.renew_frame_groups();
+    Ok(())
+  }
+
+  /// Whether edges are smoothed with MSAA.
+  pub fn antialiased(&self) -> bool {
+    self.msaa.is_some()
   }
 
   /// Draws the grass or leaves it out (the **Settings** menu's **Grass**).
@@ -824,22 +929,22 @@ impl Renderer {
   /// PBR pipeline matching `(double_sided, transparent)` (for bind group layouts).
   pub fn pipeline_pbr_for(&self, double_sided: bool, transparent: bool) -> &GpuRenderPipeline {
     if transparent {
-      &self.pipeline_pbr_transparent
+      &self.pipelines.transparent
     } else if double_sided {
-      &self.pipeline_pbr_double_sided
+      &self.pipelines.double_sided
     } else {
-      &self.pipeline_pbr
+      &self.pipelines.pbr
     }
   }
   /// Front-face culled PBR pipeline used for the back-face pass of
   /// double-sided transparent meshes (drawn before front faces).
   pub fn pipeline_pbr_transparent_back(&self) -> &GpuRenderPipeline {
-    &self.pipeline_pbr_transparent_back
+    &self.pipelines.transparent_back
   }
   /// Depth pre-pass pipeline for double-sided transparent meshes (its group 1
   /// holds only the object uniforms).
   pub fn pipeline_pbr_transparent_depth(&self) -> &GpuRenderPipeline {
-    &self.pipeline_pbr_transparent_depth
+    &self.pipelines.transparent_depth
   }
   /// PBR frame bind group matching `pipeline_pbr_for(double_sided, transparent)`.
   fn frame_bind_group_for(&self, double_sided: bool, transparent: bool) -> &GpuBindGroup {
@@ -853,7 +958,7 @@ impl Renderer {
   }
   /// Cube map pipeline (for bind group layouts).
   pub fn pipeline_cubemap(&self) -> &GpuRenderPipeline {
-    &self.pipeline_cubemap
+    &self.pipelines.cubemap
   }
   /// Skinning pipeline.
   pub fn skin_pipeline(&self) -> &GpuComputePipeline {
@@ -999,9 +1104,9 @@ impl Renderer {
     let (near, far) = self.shadows.range();
     let cascades = suns
       .get(caster)
-      .filter(|_| self.shadows_cast)
+      .filter(|_| self.shadow_quality.on())
       .map(|(direction, _)| {
-        self.shadows.advance(shadows::fit_cascades(&view.frustum, *direction, near, far, view.origin), view.origin)
+        self.shadows.advance(shadows::fit_cascades(&view.frustum, *direction, near, far, view.origin, self.shadows.map_size(), self.shadow_quality.maps as usize), view.origin)
       });
     self.write_frame_uniforms(&lights, &view, cascades.as_ref().map(|(c, _)| c), caster);
 
@@ -1051,7 +1156,11 @@ impl Renderer {
       .context
       .get_current_texture()
       .create_view_with_descriptor(GpuTextureViewDescriptor::new().format(self.surface_format));
-    self.color_attachment.view(&canvas_view);
+    // Antialiased, it's drawn into more samples and averaged into the canvas.
+    match &self.msaa {
+      Some(msaa) => self.color_attachment.view(&msaa.color_view).resolve_target(&canvas_view).store_op(GpuStoreOp::Discard),
+      None => self.color_attachment.view(&canvas_view),
+    };
     self
       .render_pass_descriptor
       .color_attachments(&iter_to_array([JsValue::from(&self.color_attachment)]));
@@ -1130,7 +1239,8 @@ impl Renderer {
       self.contact.update(&queue, &command_encoder, &view.frustum, Viewport::NEAR as f32);
       self.depth_attachment.depth_load_op(GpuLoadOp::Load);
     }
-    self.render_pass_descriptor.depth_stencil_attachment(&self.depth_attachment);
+    let depth = self.msaa.as_ref().map_or(&self.depth_attachment, |msaa| &msaa.depth_attachment);
+    self.render_pass_descriptor.depth_stencil_attachment(depth);
     let pass = command_encoder.begin_render_pass(&self.render_pass_descriptor);
     let (width, height) = (self.canvas.width(), self.canvas.height());
     pass.set_viewport(0., 0., width as f32, height as f32, 0., 1.);
@@ -1175,7 +1285,7 @@ impl Renderer {
     for (mesh, _) in shown().filter(|(m, _)| !m.transparent) {
       match mesh.material_type {
         MaterialType::CubeMap => {
-          bind(&self.pipeline_cubemap, None);
+          bind(&self.pipelines.cubemap, None);
           pass.set_bind_group(0, Some(&mesh.bind_groups[0]));
           pass.set_bind_group(1, Some(&mesh.bind_groups[1]));
           pass.set_bind_group(2, Some(&self.sky_bind_group));
@@ -1203,10 +1313,10 @@ impl Renderer {
     // pass 2b shades only their nearest layer.
     let back_faces = || shown().filter(|(m, _)| below && m.transparent && m.double_sided && m.bind_groups.len() > 1);
     for (mesh, _) in back_faces() {
-      bind(&self.pipeline_pbr_transparent_back_depth, Some(&self.frame_bind_group_transparent_back_depth));
+      bind(&self.pipelines.transparent_back_depth, Some(&self.frame_bind_group_transparent_back_depth));
       let group = mesh.back_depth_bind_group.get_or_init(|| {
         self.create_bind_group(
-          &self.pipeline_pbr_transparent_back_depth.get_bind_group_layout(1),
+          &self.pipelines.transparent_back_depth.get_bind_group_layout(1),
           &[GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&mesh.uniform_buffer))],
         )
       });
@@ -1216,7 +1326,7 @@ impl Renderer {
 
     // Pass 2b: Back faces of double-sided transparent meshes.
     for (mesh, _) in back_faces() {
-      bind(&self.pipeline_pbr_transparent_back, Some(&self.frame_bind_group_transparent_back));
+      bind(&self.pipelines.transparent_back, Some(&self.frame_bind_group_transparent_back));
       pass.set_bind_group(1, Some(&mesh.bind_groups[1]));
       draw_seen(mesh, true);
     }
@@ -1224,7 +1334,7 @@ impl Renderer {
     // Pass 3a: Depth of the front faces of double-sided transparent meshes, so
     // pass 3b shades only their nearest layer (no skirts seen through the sea).
     for (mesh, _) in shown().filter(|(m, _)| m.transparent && m.double_sided && m.bind_groups.len() > 2) {
-      bind(&self.pipeline_pbr_transparent_depth, Some(&self.frame_bind_group_transparent_depth));
+      bind(&self.pipelines.transparent_depth, Some(&self.frame_bind_group_transparent_depth));
       pass.set_bind_group(1, Some(&mesh.bind_groups[2]));
       draw_seen(mesh, !below);
     }
@@ -1232,7 +1342,7 @@ impl Renderer {
     // Pass 3b: Front faces of all transparent meshes. From below, the back
     // faces have already filled the seams.
     for (mesh, _) in shown().filter(|(m, _)| m.transparent) {
-      bind(&self.pipeline_pbr_transparent, Some(&self.frame_bind_group_transparent));
+      bind(&self.pipelines.transparent, Some(&self.frame_bind_group_transparent));
       pass.set_bind_group(1, Some(&mesh.bind_groups[0]));
       draw_seen(mesh, !below);
       stats.drawn += 1;
@@ -1246,11 +1356,11 @@ impl Renderer {
     // the water's depth hides the seabed's lines and only the surface on top
     // has any.
     if self.wireframe {
-      bind(&self.pipeline_wireframe, Some(&self.frame_bind_group_wireframe));
+      bind(&self.pipelines.wireframe, Some(&self.frame_bind_group_wireframe));
       for (mesh, _) in shown().filter(|(m, _)| m.wireframe && m.material_type == MaterialType::Pbr && m.index_count > 0) {
         let group = mesh.wireframe_bind_group.get_or_init(|| {
           self.create_bind_group(
-            &self.pipeline_wireframe.get_bind_group_layout(1),
+            &self.pipelines.wireframe.get_bind_group_layout(1),
             &[
               GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&mesh.uniform_buffer)),
               GpuBindGroupEntry::new(1, &GpuBufferBinding::new(&mesh.index_buffer)),
@@ -1268,6 +1378,11 @@ impl Renderer {
     self.collision.draw(&pass);
 
     pass.end();
+    // The clouds go behind what's drawn, by its depth.
+    if let Some(msaa) = self.msaa.as_ref().filter(|_| layer.is_some()) {
+      self.depth_attachment.depth_load_op(GpuLoadOp::Clear);
+      msaa.copy_depth(&command_encoder, &self.depth_attachment);
+    }
     // Clouds stay drawn in debug views.
     self.clouds.draw(&command_encoder, &canvas_view);
     queue.submit(&iter_to_array([command_encoder.finish()]));
@@ -1319,7 +1434,7 @@ impl Renderer {
 
     let mut data = Vec::with_capacity(FRAME_UNIFORM_SIZE / 4);
     data.extend_from_slice(view.view_proj.as_slice());
-    data.extend([eye.x, eye.y, eye.z, 1.]);
+    data.extend([eye.x, eye.y, eye.z, if self.antialiased() { 1. } else { 0. }]);
     data.extend([ambient[0], ambient[1], ambient[2], if self.occlusion_view { 1. } else { 0. }]);
     data.extend([(suns.len() / 8) as f32, (points.len() / 8) as f32, max_mip, caster as f32]);
     suns.resize(MAX_SUNS * 8, 0.);
@@ -1328,7 +1443,7 @@ impl Renderer {
     data.extend(points);
     let forward = view.forward;
     data.extend([forward.x, forward.y, forward.z, if self.contact_shading { 1. } else { 0. }]);
-    data.extend(Shadows::frame_uniforms(cascades, self.shadows.range().0));
+    data.extend(self.shadows.frame_uniforms(cascades, self.shadow_quality));
     match self.nearby_ground {
       Some(NearbyGround { point, color: [r, g, b], sunlit }) => {
         let p = view.point(point);
@@ -1344,11 +1459,12 @@ impl Renderer {
     );
   }
 
-  /// Resizes the canvas and depth texture to `(width, height)`, if different
-  /// from the current size. Call every frame with
-  /// [`AppState::size`](crate::ui::AppState::size).
-  pub fn fit(&mut self, (width, height): (u32, u32)) {
-    let (width, height) = (width.max(1), height.max(1));
+  /// Resizes the canvas and what's drawn into for a page of `size` pixels
+  /// ([`AppState::size`](crate::ui::AppState::size)) at `quality`'s scale, if
+  /// different from the current size. Call every frame. CSS stretches the canvas
+  /// over the page.
+  pub fn fit(&mut self, size: (u32, u32), quality: &Quality) {
+    let (width, height) = quality.canvas_size(size, self.most_pixels);
     if (width, height) == (self.canvas.width(), self.canvas.height()) {
       return;
     }
@@ -1357,6 +1473,10 @@ impl Renderer {
     let (depth_texture, depth_attachment) = Self::create_depth_texture(&self.device, width, height);
     self.depth_texture = depth_texture;
     self.depth_attachment = depth_attachment;
+    if let Some(old) = self.msaa.take() {
+      old.destroy();
+      self.msaa = Some(Msaa::new(&self.device, self.surface_format, (width, height)));
+    }
     self.contact = ContactShading::new(&self.device, &self.depth_texture);
     self.clouds.bind(&self.device, &self.atmosphere, &self.depth_texture);
     self.renew_frame_groups();

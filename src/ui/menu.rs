@@ -8,7 +8,7 @@ use fluid_macro::html;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, HtmlInputElement, KeyboardEvent};
 
-use crate::renderer::Viewport;
+use crate::renderer::{Quality, ShadowLevel, ShadowQuality, Viewport};
 use crate::ui::components::HINT_LOOK;
 use crate::ui::{
   button, confirm, keyed_button, toggle, icon_button, icons, labeled_icon_button, link_button, more_menu, yield_frame, AppState, Confirm,
@@ -44,9 +44,9 @@ enum View {
 /// - **Create** — when no world is running: opens the World Builder.
 /// - **Settings** — always: the game camera's **Field of View** (degrees
 ///   across, with the full-frame lens equivalent: 20 mm by default),
-///   **Units** ([`Units`], imperial by default), and **Shadows**, **Grass**, and **Ambient Occlusion** toggles. With it open
-///   while paused, the world behind is drawn live and unblurred. Persisted in
-///   `localStorage`.
+///   **Units** ([`Units`], imperial by default), and the graphics settings ([`Quality`]). With it open
+///   while paused, the world behind is drawn live and unblurred. Kept in
+///   saved games ([`Settings`](crate::game::Settings)); a reload starts from the defaults.
 /// - **Main Menu** — once a world is running: leaves it for the main menu
 ///   (asking first, as unsaved progress is lost).
 /// - **Book** (`docs/`, the mdBook) and **Docs** (`docs/api/`, rustdoc), built
@@ -63,6 +63,89 @@ enum View {
 /// [`AppState`], [`WorldGeneratorState`], and [`GameSaves`]; the frame loop
 /// applies the resulting state.
 pub struct MainMenu;
+
+/// A row of the **Settings**: its name and its `control`.
+fn setting(name: &'static str, control: Element) -> Element {
+  html! {
+    div class="flex flex-col gap-1.5 py-3" {
+      span class="text-sm text-white/90" { { name } }
+      { control }
+    }
+  }
+}
+
+/// A [`toggle`] for one part of the [`Quality`].
+fn quality_toggle<T: Copy + PartialEq + 'static>(
+  app: &Rc<AppState>,
+  label: &str,
+  options: &[(&str, T)],
+  get: impl Fn(&Quality) -> T + 'static,
+  set: impl Fn(&mut Quality, T) + 'static,
+) -> Element {
+  let (now, app) = (app.clone(), app.clone());
+  toggle(label, options, move || get(&now.quality()), move |value| {
+    let mut quality = app.quality();
+    set(&mut quality, value);
+    app.set_quality(quality);
+  })
+}
+
+/// A slider and a number box for one of the shadows' details, which can be
+/// `(least, most, step)`.
+fn shadow_slider(
+  app: &Rc<AppState>,
+  name: &'static str,
+  range: (f64, f64, f64),
+  get: fn(&ShadowQuality) -> f64,
+  set: fn(&mut ShadowQuality, f64),
+) -> Element {
+  let (least, most, step) = range;
+  let (in_box, on_slider) = (app.clone(), app.clone());
+  let change = {
+    let app = app.clone();
+    Rc::new(move |e: web_sys::Event| {
+      let Some(input) = e.target().and_then(|t| t.dyn_into::<HtmlInputElement>().ok()) else { return };
+      let mut quality = app.quality();
+      let now = get(&quality.shadows);
+      let value = ShadowQuality::fit(input.value().parse().unwrap_or(f64::NAN), range, now);
+      if value != now {
+        quality.shadows.level = ShadowLevel::Custom;
+      }
+      set(&mut quality.shadows, value);
+      app.set_quality(quality);
+      // What was typed may not be what it came to.
+      input.set_value(&format!("{value}"));
+    })
+  };
+  let (typed, slid) = (change.clone(), change);
+  html! {
+    div class="flex flex-col gap-1.5 py-2" {
+      div class="flex items-center justify-between text-sm text-white/90" {
+        span { { name } }
+        // Read when done typing: halfway to 1024 is 10.
+        input
+          type="number"
+          aria-label={ format!("{name} value") }
+          min={ least }
+          max={ most }
+          step={ step }
+          class="w-20 rounded-[var(--radius-ui)] border-2 border-white/15 bg-black/30 px-2 py-0.5 text-right text-sm tabular-nums text-white focus:border-white/30 focus:outline-none"
+          prop:value={ move || format!("{}", get(&in_box.quality().shadows)) }
+          @change={ move |e: web_sys::Event| typed(e) }
+        {}
+      }
+      input
+        type="range"
+        aria-label={ name }
+        min={ least }
+        max={ most }
+        step={ step }
+        prop:value={ move || format!("{}", get(&on_slider.quality().shadows)) }
+        @input={ move |e: web_sys::Event| slid(e) }
+      {}
+    }
+  }
+}
 
 /// What a saved game row needs to load its game.
 struct Loader {
@@ -428,7 +511,7 @@ impl MainMenu {
   /// **Load** views.
   const CARD: &'static str = "panel-scroll pointer-events-auto flex max-h-[min(420px,60vh)] w-80 flex-col divide-y-2 divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]";
   /// Like [`Self::CARD`], without dividers between rows, for the **Settings** view.
-  const SETTINGS_CARD: &'static str = "panel-scroll pointer-events-auto flex max-h-[min(420px,60vh)] w-80 flex-col overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 py-1 backdrop-blur-[10px]";
+  const SETTINGS_CARD: &'static str = "panel-scroll pointer-events-auto flex max-h-[min(720px,70vh)] w-[26rem] max-w-[92vw] flex-col overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 py-1 backdrop-blur-[10px]";
 
   /// The **Save** view: **New**, which opens a card in its place to name a
   /// new save (offering a fresh name) with **Save**, the saved games to save
@@ -629,8 +712,9 @@ impl MainMenu {
     }
   }
 
-  /// The **Settings** view: the game camera's **Field of View**, **Units**,
-  /// **Shadows**, **Grass** and **Ambient Occlusion**, then **Back**.
+  /// The **Settings** view: the game camera's **Field of View**, **Units**, the
+  /// graphics settings ([`Quality`]), what the shadows' level comes to
+  /// (folds away; changing any makes it **Custom**), then **Back**.
   fn settings_view(app: &Rc<AppState>, view: &Rc<fluid::Signal<View>>) -> Element {
     let row = "flex flex-col gap-1.5 py-3";
     let caption = "flex items-baseline justify-between text-sm text-white/90";
@@ -640,9 +724,12 @@ impl MainMenu {
       let (w, h) = app.size();
       w.max(1) as f64 / h.max(1) as f64
     };
-    let (grass_get, grass_set) = (app.clone(), app.clone());
-    let (ao_get, ao_set) = (app.clone(), app.clone());
-    let (shadows_get, shadows_set) = (app.clone(), app.clone());
+    let shadowed = app.clone();
+    let chevron = html! {
+      span class="-rotate-90 text-white/60 transition-transform group-open/shadows:rotate-0" {}
+    };
+    chevron.set_inner_html(icons::CHEVRON);
+    let on_off = [("On", true), ("Off", false)];
     let (units_get, units_set) = (app.clone(), app.clone());
     let back = view.clone();
     let (min, max) = AppState::LENS;
@@ -678,27 +765,21 @@ impl MainMenu {
             span class={ caption } { span { "Units" } }
             { toggle("Units", &Units::ALL, move || units_get.units(), move |units| units_set.set_units(units)) }
           }
-          div class={ row } {
-            span class={ caption } { span { "Shadows" } }
-            { toggle(
-              "Shadows",
-              &[("On", true), ("Off", false)],
-              move || shadows_get.shadows(),
-              move |on| shadows_set.set_shadows(on),
-            ) }
-          }
-          div class={ row } {
-            span class={ caption } { span { "Grass" } }
-            { toggle("Grass", &[("On", true), ("Off", false)], move || grass_get.grass(), move |on| grass_set.set_grass(on)) }
-          }
-          div class={ row } {
-            span class={ caption } { span { "Ambient Occlusion" } }
-            { toggle(
-              "Ambient occlusion",
-              &[("On", true), ("Off", false)],
-              move || ao_get.occlusion(),
-              move |on| ao_set.set_occlusion(on),
-            ) }
+          { setting("Render Scale", quality_toggle(app, "Render scale", &Quality::SCALES, |q| q.scale, |q, scale| q.scale = scale)) }
+          { setting("Anti-Aliasing", quality_toggle(app, "Anti-aliasing (MSAA)", &[("Off", false), ("MSAA 4x", true)], |q| q.antialiased, |q, on| q.antialiased = on)) }
+          { setting("Grass", quality_toggle(app, "Grass", &on_off, |q| q.grass, |q, on| q.grass = on)) }
+          { setting("Ambient Occlusion", quality_toggle(app, "Ambient occlusion", &on_off, |q| q.occlusion, |q, on| q.occlusion = on)) }
+          { setting("Shadows", quality_toggle(app, "Shadows", &ShadowLevel::ALL, |q| q.shadows.level, |q, level| q.shadows = q.shadows.at(level))) }
+          details open={ true } class="group/shadows mb-2" class:hidden={ move || !shadowed.quality().shadows.on() } {
+            summary class="flex cursor-pointer list-none select-none items-center justify-between py-1.5 text-sm text-white/90 [&::-webkit-details-marker]:hidden" {
+              span { "Shadow Details" }
+              { chevron }
+            }
+            { shadow_slider(app, "Maps", ShadowQuality::MAPS, |s| s.maps, |s, v| s.maps = v) }
+            { shadow_slider(app, "Resolution", ShadowQuality::RESOLUTION, |s| s.resolution, |s, v| s.resolution = v) }
+            { shadow_slider(app, "Distance (m)", ShadowQuality::DISTANCE, |s| s.distance, |s, v| s.distance = v) }
+            { shadow_slider(app, "Softness", ShadowQuality::SOFTNESS, |s| s.softness, |s, v| s.softness = v) }
+            { shadow_slider(app, "Samples", ShadowQuality::SAMPLES, |s| s.samples, |s, v| s.samples = v) }
           }
         }
         { button("Back", move |_| back.set(View::Main)) }

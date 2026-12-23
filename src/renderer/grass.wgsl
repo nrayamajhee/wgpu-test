@@ -241,8 +241,9 @@ fn fs_blade(in: GrassOut, @builtin(front_facing) front_facing: bool) -> @locatio
 fn fs_card(in: GrassOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
   let albedo = textureSample(grass_albedo, grass_sampler, in.uv, 1);
   let normal = textureSample(grass_normals, grass_sampler, in.uv, 1).xyz;
-  if albedo.a < 0.5 {
+  let covered = coverage(albedo.a, 0.5);
+  if covered <= 0.0 {
     discard;
   }
-  return vec4(grass_shade(in, front_facing, albedo.rgb, normal), 1.0);
+  return vec4(grass_shade(in, front_facing, albedo.rgb, normal), covered);
 }

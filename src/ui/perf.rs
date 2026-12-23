@@ -10,6 +10,8 @@ use gloo_utils::{document, window};
 use wasm_bindgen::prelude::*;
 use web_sys::{Element, KeyboardEvent};
 
+use crate::world::worker_memory;
+
 /// One frame's measurements (milliseconds and counts).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameSample {
@@ -44,6 +46,40 @@ pub struct FrameSample {
   pub ready: u32,
   /// Leaf workers running.
   pub workers: u32,
+}
+
+/// Memory (bytes) in use, as far as the page can tell: not what's on the GPU,
+/// nor the browser's own.
+#[derive(Clone, Copy, Debug, Default)]
+struct Memory {
+  /// The game's wasm memory. It never shrinks, so it's the most used so far.
+  game: f64,
+  /// The leaf workers' wasm memories together.
+  workers: f64,
+  /// The page's JavaScript heap, which only Chromium browsers tell.
+  page: Option<f64>,
+}
+
+impl Memory {
+  fn now() -> Self {
+    let get = |of: &JsValue, key: &str| js_sys::Reflect::get(of, &key.into()).ok();
+    let game = wasm_bindgen::memory();
+    Self {
+      game: get(&game, "buffer").and_then(|buffer| get(&buffer, "byteLength")).and_then(|size| size.as_f64()).unwrap_or(0.),
+      workers: worker_memory(),
+      page: get(&window(), "performance")
+        .and_then(|performance| get(&performance, "memory"))
+        .and_then(|memory| get(&memory, "usedJSHeapSize"))
+        .and_then(|used| used.as_f64()),
+    }
+  }
+
+  fn report(&self) -> String {
+    let mb = |bytes: f64| bytes / 1048576.;
+    let total = self.game + self.workers + self.page.unwrap_or(0.);
+    let page = self.page.map(|page| format!(" · page {:.0}", mb(page))).unwrap_or_default();
+    format!("memory {:.0} MB · game {:.0} · workers {:.0}{page}", mb(total), mb(self.game), mb(self.workers))
+  }
 }
 
 /// The overlay: a text panel, hidden until the backtick key toggles it.
@@ -112,7 +148,7 @@ impl PerfOverlay {
       return;
     }
     self.last_refresh_ms = now_ms;
-    self.text.set(Self::report(&self.window));
+    self.text.set(format!("{}\n{}", Self::report(&self.window), Memory::now().report()));
     self.window.clear();
   }
 

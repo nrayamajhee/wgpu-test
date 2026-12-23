@@ -33,7 +33,7 @@ mod lod;
 mod open_sea;
 mod surroundings;
 mod underfoot;
-pub use jobs::run_leaf_worker;
+pub use jobs::{run_leaf_worker, worker_memory};
 pub use lod::{LodOutlook, LodParams};
 pub use underfoot::Underfoot;
 use color_map::{ColorMap, Painted};
@@ -4618,10 +4618,12 @@ impl Planet {
     }
   }
 
-  /// Holds node `node`'s body still while it's near the ground but no ground
+  /// Holds node `node`'s body up while it's near the ground but no ground
   /// collider has loaded under it yet (a patch's collider can arrive a few
   /// frames after the body, e.g. right after spawning), so it can't fall
-  /// through ground that isn't there. Returns whether it was held.
+  /// through ground that isn't there. It keeps its speed along the ground: a
+  /// shuttle left at full throttle outruns the loading. Returns whether it was
+  /// held.
   pub fn hold_until_ground_loaded(&self, scene: &mut Scene, node: &str) -> bool {
     /// Bodies farther than this (m) above the ground aren't held: they're flying.
     const NEAR: f64 = 50.;
@@ -4643,7 +4645,8 @@ impl Planet {
       return false;
     }
     if let Some(body) = scene.get_body_mut(node) {
-      body.set_linvel(Vector3::zeros(), true);
+      let velocity = *body.linvel();
+      body.set_linvel(velocity - up * velocity.dot(&up).min(0.), true);
     }
     true
   }
@@ -5256,13 +5259,15 @@ mod tests {
     let center = Planet::center();
     let up = Vector3::y();
     let ground = center + up * planet.surface_radius(up);
-    let body = RigidBodyBuilder::dynamic().translation(ground + up * 2.).linvel(-up * 10.).build();
+    let body = RigidBodyBuilder::dynamic().translation(ground + up * 2.).linvel(Vector3::x() * 90. - up * 10.).build();
     scene
       .add_group(Group::new("walker").with_body(body).with_collider(ColliderBuilder::ball(0.5).build()))
       .unwrap();
     scene.physics();
     assert!(planet.hold_until_ground_loaded(&mut scene, "walker"), "no ground collider yet: held");
-    assert_eq!(*scene.get_body("walker").unwrap().linvel(), Vector3::zeros());
+    let velocity = *scene.get_body("walker").unwrap().linvel();
+    assert!(velocity.y.abs() < 0.1 && (velocity.x - 90.).abs() < 0.1, "it goes on along the ground: {velocity}");
+    scene.get_body_mut("walker").unwrap().set_translation(ground + up * 2., true);
 
     // Once a patch's collider is under it, it moves freely.
     let patch = Group::new("patch").with_collider(ColliderBuilder::cuboid(20., 1., 20.).translation(ground - up).build());

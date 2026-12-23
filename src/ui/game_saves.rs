@@ -186,7 +186,9 @@ impl GameSaves {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::game::{BodyState, FlightState};
+  use crate::game::{BodyState, FlightState, Settings, ThrottleMode};
+  use crate::renderer::{Quality, ShadowLevel, ShadowQuality};
+  use crate::ui::Units;
   use crate::world::PlanetParams;
 
   fn game(saved_at: f64) -> GameSave {
@@ -206,6 +208,7 @@ mod tests {
       paint: Default::default(),
       battery: 1.,
       setup: Default::default(),
+      settings: None,
     }
   }
 
@@ -246,7 +249,14 @@ mod tests {
   }
 
   #[test]
-  fn older_saves_still_load() {
+  fn saves_keep_their_settings_and_older_ones_still_load() {
+    let quality = Quality { shadows: ShadowQuality { resolution: 4096., ..ShadowQuality::default().at(ShadowLevel::Custom) }, scale: 1.5, grass: false, ..Quality::default() };
+    let own = Settings { lens: 35., quality, units: Units::Metric, throttle_mode: ThrottleMode::Hold, path: true, orbit_note: true, orbit_guide: false };
+    let save = game(1.).with_settings(own);
+    assert_eq!(serde_json::from_str::<GameSave>(&serde_json::to_string(&save).unwrap()).unwrap(), save);
+    // A setting it doesn't have is the default, and doesn't stop it loading.
+    assert_eq!(serde_json::from_str::<Settings>(r#"{"quality": {"shadows": {}}}"#).unwrap(), Settings::default());
+
     let mut old = serde_json::to_value(game(1.)).unwrap();
     let fields = old.as_object_mut().unwrap();
     // From before the car, and when the walk could be chosen.
@@ -255,6 +265,7 @@ mod tests {
     fields.remove("paint");
     fields.remove("battery");
     fields.remove("setup");
+    fields.remove("settings");
     old["moveset"] = serde_json::json!({ "Walk": "Walk Formal" });
     assert_eq!(serde_json::from_value::<GameSave>(old).unwrap(), game(1.));
   }

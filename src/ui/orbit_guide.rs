@@ -12,11 +12,6 @@ use crate::game::{Cue, OrbitGuide, Pitch, Telemetry};
 use crate::ui::components::HINT_LOOK;
 use crate::ui::{key_chip, Units};
 
-/// Where whether the note is open is remembered in the browser.
-const NOTE_KEY: &str = "moksha.flight.note";
-/// Where whether the guide is on is remembered.
-const GUIDE_KEY: &str = "moksha.flight.guide";
-
 /// A piece of a line telling the pilot what to do.
 enum Part {
   Text(String),
@@ -96,39 +91,8 @@ fn cue_line(cue: Cue) -> (Option<&'static str>, Vec<Part>) {
   }
 }
 
-/// A switch remembered in the browser under a key.
-#[derive(Clone)]
-struct Switch {
-  on: Rc<Signal<bool>>,
-  key: &'static str,
-}
-
-impl Switch {
-  /// As last left; `first` the first time.
-  fn new(ctx: &Context, key: &'static str, first: bool) -> Self {
-    #[cfg(target_arch = "wasm32")]
-    let first = gloo_utils::window()
-      .local_storage()
-      .ok()
-      .flatten()
-      .and_then(|s| s.get_item(key).ok().flatten())
-      .map_or(first, |stored| stored == "true");
-    Self { on: ctx.create_signal(first), key }
-  }
-
-  fn set(&self, on: bool) {
-    self.on.set(on);
-    #[cfg(target_arch = "wasm32")]
-    if let Ok(Some(storage)) = gloo_utils::window().local_storage() {
-      let _ = storage.set_item(self.key, if on { "true" } else { "false" });
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = self.key;
-  }
-}
-
-/// Helps the pilot to orbit, two ways, each with its own switch remembered in
-/// the browser: a short note of the whole way up ([`Self::note`], `N`), closed
+/// Helps the pilot to orbit, two ways, each with its own switch, kept in
+/// saved games: a short note of the whole way up ([`Self::note`], `N`), closed
 /// at first; and a popup with what to do right now ([`Self::popup`], `B`), from
 /// [`OrbitGuide`], on until the pilot has made it once.
 ///
@@ -138,8 +102,8 @@ impl Switch {
 #[derive(Clone)]
 pub struct OrbitCoach {
   guide: Rc<RefCell<OrbitGuide>>,
-  note: Switch,
-  popup: Switch,
+  note: Rc<Signal<bool>>,
+  popup: Rc<Signal<bool>>,
   cue: Rc<Signal<Option<Cue>>>,
   /// Lowest and highest (m) of the orbit the flight is heading for.
   orbit: Rc<Signal<Option<(f64, f64)>>>,
@@ -151,8 +115,8 @@ impl OrbitCoach {
   pub fn new(ctx: &Context) -> Self {
     Self {
       guide: Rc::default(),
-      note: Switch::new(ctx, NOTE_KEY, false),
-      popup: Switch::new(ctx, GUIDE_KEY, true),
+      note: ctx.create_signal(false),
+      popup: ctx.create_signal(true),
       cue: ctx.create_signal(None),
       orbit: ctx.create_signal(None),
       lowest_orbit: ctx.create_signal(0.),
@@ -167,7 +131,7 @@ impl OrbitCoach {
     if let Some(t) = telemetry {
       self.lowest_orbit.set_if_changed(t.lowest_orbit);
     }
-    if guide.finished() && self.popup.on.value() {
+    if guide.finished() && self.popup.value() {
       self.popup.set(false);
     }
     let orbit = guide.orbit();
@@ -178,7 +142,7 @@ impl OrbitCoach {
 
   /// Whether the note is open.
   pub fn note_open(&self) -> bool {
-    self.note.on.value()
+    self.note.value()
   }
 
   /// Opens or closes the note (`N`).
@@ -186,9 +150,17 @@ impl OrbitCoach {
     self.note.set(!self.note_open());
   }
 
+  /// Sets both switches, as a saved game had them. The guide starts afresh, so
+  /// an orbit made in the game before doesn't switch it off.
+  pub fn set(&self, note: bool, guide: bool) {
+    *self.guide.borrow_mut() = OrbitGuide::default();
+    self.note.set_if_changed(note);
+    self.popup.set_if_changed(guide);
+  }
+
   /// Whether the guide's popup is switched on.
   pub fn guiding(&self) -> bool {
-    self.popup.on.value()
+    self.popup.value()
   }
 
   /// Switches the guide's popup on or off (`B`). Switched on it starts afresh,

@@ -34,7 +34,7 @@ struct PointLight {
 // Group 0: per frame, owned by the renderer.
 struct Frame {
   view_proj: mat4x4<f32>,
-  camera_position: vec4<f32>,
+  camera_position: vec4<f32>, // w: 1 = antialiased (MSAA)
   ambient: vec4<f32>,     // rgb: sum of ambient lights, w: 1 = show ambient occlusion alone
   counts: vec4<f32>,      // x: suns, y: point lights, z: environment max mip, w: sun with shadows
   suns: array<Sun, MAX_SUNS>,
@@ -44,7 +44,7 @@ struct Frame {
   cascade_split: vec4<f32>,  // camera depth where each cascade's slice ends
   cascade_size: vec4<f32>,   // world width of each cascade's map (m)
   cascade_depth: vec4<f32>,  // world depth range of each cascade's map (m)
-  shadow: vec4<f32>,         // x: on, y: map size (texels), z: sun softness, w: first slice start
+  shadow: vec4<f32>,         // x: taps (0: no shadows), y: map size (texels), z: sun softness (0: fixed blur), w: first slice start
   place: vec4<f32>,          // xyz: ground under the player (world), w: share of it in the sun
   place_color: vec4<f32>,    // rgb: its color, w: 1 = known
 };
@@ -176,16 +176,17 @@ fn fs_depth() -> @location(0) vec4<f32> {
   return vec4(0.0);
 }
 
-// 16-tap Poisson disc in the unit circle, for blocker search and PCF.
+// 16-tap Poisson disc in the unit circle, for blocker search and PCF. Lower
+// qualities take the first 4 or 8, which go all round it too.
 const POISSON = array<vec2<f32>, 16>(
-  vec2(-0.94201624, -0.39906216), vec2(0.94558609, -0.76890725),
-  vec2(-0.09418410, -0.92938870), vec2(0.34495938, 0.29387760),
-  vec2(-0.91588581, 0.45771432), vec2(-0.81544232, -0.87912464),
-  vec2(-0.38277543, 0.27676845), vec2(0.97484398, 0.75648379),
-  vec2(0.44323325, -0.97511554), vec2(0.53742981, -0.47373420),
-  vec2(-0.26496911, -0.41893023), vec2(0.79197514, 0.19090188),
-  vec2(-0.24188840, 0.99706507), vec2(-0.81409955, 0.91437590),
+  vec2(0.94558609, -0.76890725), vec2(-0.81544232, -0.87912464),
+  vec2(0.97484398, 0.75648379), vec2(-0.81409955, 0.91437590),
+  vec2(-0.09418410, -0.92938870), vec2(-0.38277543, 0.27676845),
   vec2(0.19984126, 0.78641367), vec2(0.14383161, -0.14100790),
+  vec2(-0.94201624, -0.39906216), vec2(0.34495938, 0.29387760),
+  vec2(-0.91588581, 0.45771432), vec2(0.44323325, -0.97511554),
+  vec2(0.53742981, -0.47373420), vec2(-0.26496911, -0.41893023),
+  vec2(0.79197514, 0.19090188), vec2(-0.24188840, 0.99706507),
 );
 
 // Per-pixel noise in [0, 1) (interleaved gradient noise): rotates the disc so
@@ -214,13 +215,14 @@ fn cascade_shadow(c: u32, world: vec3<f32>, normal: vec3<f32>, rotation: mat2x2<
   let receiver = p.z - 0.5 * texel_world / frame.cascade_depth[c];
 
   var radius = 1.5 * texel_uv;
-  if c < PCSS_CASCADES {
+  let taps = min(u32(frame.shadow.x), 16u);
+  if c < PCSS_CASCADES && frame.shadow.z > 0.0 {
     // 1. Blocker search over the area occluders within reach could shade.
     let search = clamp(frame.shadow.z * BLOCKER_REACH / frame.cascade_size[c],
                        2.0 * texel_uv, MAX_BLUR_TEXELS * texel_uv);
     var blockers = 0.0;
     var count = 0.0;
-    for (var i = 0u; i < 16u; i++) {
+    for (var i = 0u; i < taps; i++) {
       let at = uv + rotation * POISSON[i] * search;
       let texel = clamp(vec2<i32>(at * map_size), vec2(0), vec2(i32(map_size) - 1));
       let depth = textureLoad(shadow_map, texel, c, 0);
@@ -239,10 +241,10 @@ fn cascade_shadow(c: u32, world: vec3<f32>, normal: vec3<f32>, rotation: mat2x2<
 
   // 3. Percentage-closer filtering: each tap is itself a bilinear 2×2 compare.
   var lit = 0.0;
-  for (var i = 0u; i < 16u; i++) {
+  for (var i = 0u; i < taps; i++) {
     lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + rotation * POISSON[i] * radius, c, receiver);
   }
-  return lit / 16.0;
+  return lit / f32(taps);
 }
 
 // Sunlight reaching `world` through the cascade covering its view depth,
@@ -270,7 +272,8 @@ fn sun_shadow(world: vec3<f32>, normal: vec3<f32>, pixel: vec2<f32>) -> f32 {
   let t = (depth - (frame.cascade_split[c] - band)) / band;
   if t > 0.0 {
     var next = 1.0;
-    if c + 1u < CASCADES {
+    // The maps not in use have no size.
+    if c + 1u < CASCADES && frame.cascade_size[min(c + 1u, CASCADES - 1u)] > 0.0 {
       next = cascade_shadow(c + 1u, world, normal, rotation);
     }
     lit = mix(lit, next, saturate(t));
@@ -420,10 +423,21 @@ const CUTOFF: f32 = 0.4;
 @fragment
 fn fs_cutout(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
   let color = shade(in, front_facing);
-  if color.a < CUTOFF {
+  let covered = coverage(color.a, CUTOFF);
+  if covered <= 0.0 {
     discard;
   }
-  return vec4(color.rgb, 1.0);
+  return vec4(color.rgb, covered);
+}
+
+// Share of the pixel that a cutout with this `alpha` fills, its edge being
+// where that's `cutoff`. Antialiased, that's how many samples are drawn; else
+// any at all is the whole pixel.
+fn coverage(alpha: f32, cutoff: f32) -> f32 {
+  if frame.camera_position.w < 0.5 {
+    return select(0.0, 1.0, alpha >= cutoff);
+  }
+  return saturate((alpha - cutoff) / max(fwidth(alpha), 1e-4) + 0.5);
 }
 
 // How open the pixel `at` is, `d` along the view axis, from the half-resolution

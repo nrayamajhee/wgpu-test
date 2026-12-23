@@ -69,13 +69,13 @@ pub struct CollisionView {
 
 impl CollisionView {
   /// `frame` is the frame uniform buffer (the leading view-projection).
-  pub fn new(device: &GpuDevice, format: GpuTextureFormat, frame: &GpuBuffer) -> Self {
+  pub fn new(device: &GpuDevice, format: GpuTextureFormat, frame: &GpuBuffer, samples: u32) -> Self {
     let shapes = device.create_buffer(&GpuBufferDescriptor::new(
       (MAX_SHAPES * SHAPE_FLOATS * 4) as f64,
       gpu_buffer_usage::STORAGE | gpu_buffer_usage::COPY_DST,
     ));
-    let seen = Self::pipeline(device, "fs_seen", GpuCompareFunction::GreaterEqual, format);
-    let behind = Self::pipeline(device, "fs_behind", GpuCompareFunction::Less, format);
+    let seen = Self::pipeline(device, "fs_seen", GpuCompareFunction::GreaterEqual, format, samples);
+    let behind = Self::pipeline(device, "fs_behind", GpuCompareFunction::Less, format, samples);
     let groups = [&seen, &behind].map(|pipeline| {
       device.create_bind_group(&GpuBindGroupDescriptor::new(
         &iter_to_array([
@@ -89,7 +89,7 @@ impl CollisionView {
   }
 
   /// A line pipeline for what passes `depth`: blended, depth not written.
-  fn pipeline(device: &GpuDevice, entry: &str, depth: GpuCompareFunction, format: GpuTextureFormat) -> GpuRenderPipeline {
+  fn pipeline(device: &GpuDevice, entry: &str, depth: GpuCompareFunction, format: GpuTextureFormat, samples: u32) -> GpuRenderPipeline {
     let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(include_str!("collision.wgsl")));
     let mut vertex = GpuVertexState::new(&module);
     vertex.entry_point("vs_main").buffers(&iter_to_array([GpuVertexBufferLayout::new(
@@ -111,6 +111,7 @@ impl CollisionView {
     descriptor
       .label(&format!("Collision view pipeline ({entry})"))
       .fragment(&fragment)
+      .multisample(web_sys::GpuMultisampleState::new().count(samples))
       .primitive(GpuPrimitiveState::new().topology(GpuPrimitiveTopology::LineList))
       .depth_stencil(GpuDepthStencilState::new(DEPTH_FORMAT).depth_compare(depth).depth_write_enabled(false));
     device.create_render_pipeline(&descriptor)

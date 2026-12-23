@@ -8,9 +8,10 @@ use nalgebra::{Quaternion, UnitQuaternion, Vector3};
 use serde::{Deserialize, Serialize};
 
 use crate::game::flight::FlightState;
-use crate::game::{Craft, Paint, Setup, Player, Shuttle, Vehicle};
-use crate::renderer::Viewport;
+use crate::game::{Craft, Paint, Setup, Player, Shuttle, ThrottleMode, Vehicle};
+use crate::renderer::{Quality, Viewport};
 use crate::scene::Scene;
+use crate::ui::{AppState, Units};
 use crate::world::PlanetParams;
 
 /// Pose and velocity of a rigid body relative to the planet's centre.
@@ -99,6 +100,43 @@ pub struct GameSave {
   /// ahead.
   #[serde(default)]
   pub view: Option<View>,
+  /// How the game was set up to play: `None` in saves without it, which load
+  /// with whatever's set.
+  #[serde(default)]
+  pub settings: Option<Settings>,
+}
+
+/// The menu's **Settings** and the flight panel's switches. They belong to a
+/// game: the page always opens with the defaults, and loading a game brings
+/// back its own.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+  /// The gameplay camera's focal length (mm).
+  pub lens: f64,
+  pub quality: Quality,
+  pub units: Units,
+  pub throttle_mode: ThrottleMode,
+  /// Whether the predicted path is drawn.
+  pub path: bool,
+  /// Whether the note on reaching orbit is open.
+  pub orbit_note: bool,
+  /// Whether the guide to orbit is on.
+  pub orbit_guide: bool,
+}
+
+impl Default for Settings {
+  fn default() -> Self {
+    Self {
+      lens: AppState::DEFAULT_LENS,
+      quality: Quality::default(),
+      units: Units::default(),
+      throttle_mode: ThrottleMode::default(),
+      path: false,
+      orbit_note: false,
+      orbit_guide: true,
+    }
+  }
 }
 
 /// The gameplay camera's view of the player, or of what they're in.
@@ -145,12 +183,18 @@ impl GameSave {
       battery: player.vehicle().battery(),
       driving: player.riding() == Some(Craft::Vehicle),
       view: None,
+      settings: None,
     })
   }
 
   /// The save with `camera`'s [`View`].
   pub fn seen_from(self, camera: &Viewport) -> Self {
     Self { view: Some(View { forward: camera.forward().into(), distance: camera.distance() }), ..self }
+  }
+
+  /// The save with the game's `settings`.
+  pub fn with_settings(self, settings: Settings) -> Self {
+    Self { settings: Some(settings), ..self }
   }
 
   /// Returns [`Self::planet_rotation`] normalized as a [`UnitQuaternion`].

@@ -28,6 +28,6 @@ pub use orbit_guide::{Cue, OrbitGuide, Pitch};
 pub use player::{Craft, Hold, MovementSpeed, Player};
 pub use prompts::{Offer, Prompts};
 #[allow(unused_imports)]
-pub use save::{BodyState, GameSave};
+pub use save::{BodyState, GameSave, Settings};
 pub use shuttle::Shuttle;
 pub use vehicle::{Drive, Paint, Setup, Vehicle, Wheels};

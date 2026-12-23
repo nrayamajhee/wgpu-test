@@ -20,5 +20,5 @@ pub use sky::{CloudParams, SkyParams};
 #[allow(unused_imports)]
 pub use planet::run_leaf_worker;
 pub use planet::{
-  take_upload_stats, Biomes, BumpParams, ClimateBiome, Finish, GroundView, LodOutlook, LodParams, NoiseParams, Planet, PlanetParams, PlanetPreview, TectonicParams, TerrainParams, Underfoot, WaterParams,
+  take_upload_stats, worker_memory, Biomes, BumpParams, ClimateBiome, Finish, GroundView, LodOutlook, LodParams, NoiseParams, Planet, PlanetParams, PlanetPreview, TectonicParams, TerrainParams, Underfoot, WaterParams,
 };

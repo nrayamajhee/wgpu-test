@@ -19,6 +19,9 @@ Source available. All rights reserved. &copy; Nishan Rayamajhee
 - Reexport important sub-module structs to top level module
 - All DOM UI is built using fluid by Nishan Rayamajhee
 - All CSS is done with tailwindcss
+- Don't write too many tests. Test should be prioritize quality over quantity. They should be
+  comprehensive not granular. If possible to test multiple related things at once, prefer that
+  over multiple minor tests.
 
 ### How to update docs
 

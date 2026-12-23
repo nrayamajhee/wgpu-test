@@ -38,10 +38,11 @@ flowchart TD
 
 | Mode / control | Key | Behavior |
 |---|---|---|
-| **Auto Thr** (default) | `T` (gray) | `W` opens to full in 2 s; releasing eases back to idle; `S` closes quickly. Saved in browser |
-| **Hold Thr** | `T` (blue) | `W` and `S` adjust throttle and leave it where set. Saved in browser |
+| **Auto Thr** (default) | `T` (gray) | `W` opens to full in 2 s; releasing eases back to idle; `S` closes quickly |
+| **Hold Thr** | `T` (blue) | `W` and `S` adjust throttle and leave it where set |
 | **Reverse thrust** | `S` at idle | Up to 15 % thrust ([`REVERSE_SHARE`](api/wgpu_test/game/flight/constant.REVERSE_SHARE.html)) backward along the nose anywhere (slows roll and reverses on ground; burns fuel; red below gauge line). Turning **Retro** + main engines is ~7× stronger |
 | **Wheel brakes** | `C` (hold) | Stops the shuttle on the ground without reversing; auto-holds still at idle even on slopes |
+| **Leaving it** | `F` | The engines stay as you left them, so it flies on without you until the fuel's gone; the attitude mode stays on too. Close the throttle first to have it wait |
 
 ## Engines and fuel
 
@@ -100,8 +101,8 @@ The guide (`B`) watches the flight and shows one instruction at a time at the
 top of the screen, with the key to press. The note highlights the same step. It
 works out the step from the flight itself, so it can pick up from a loaded game
 or a failed attempt. It's on at first, and turns itself off once you have made
-an orbit and rounded it or ended the flight. Both switches are saved in the
-browser.
+an orbit and rounded it or ended the flight. Both switches are kept in
+[saved games](world-builder.md#saving-games).
 
 ```mermaid
 flowchart LR
@@ -292,8 +293,8 @@ Both dials follow Cessna 172 conventions:
 | Bottom / top control | Key | Type & state |
 |---|---|---|
 | **Off \| Hold \| Pro \| Retro \| Inert** | `H` | Clickable segmented bar (top of left card); active lit blue (**Off** dim); hover tooltips |
-| **Auto Thr** / **Hold Thr** | `T` | Clickable button; blue on **Hold**, gray on **Auto** (remembered in browser under [`MODE_KEY`](api/wgpu_test/ui/flight_panel/constant.MODE_KEY.html)) |
-| **Path** | `L` | Clickable button; toggles path lines and legend (remembered between flights under [`PATH_KEY`](api/wgpu_test/ui/flight_panel/constant.PATH_KEY.html)) |
+| **Auto Thr** / **Hold Thr** | `T` | Clickable button; blue on **Hold**, gray on **Auto** (kept in saved games) |
+| **Path** | `L` | Clickable button; toggles path lines and legend (kept in saved games) |
 | **Stow Car** / **Drop Car** | `X` | Read-only: what `X` does with [the car](movement.md#taking-the-car-along), lit when it can |
 | **Gear** | `G` | Read-only status indicator; lit while gear is down |
 | **Brakes** | `C` | Read-only status indicator; lit while wheel brakes engage (ground only) |

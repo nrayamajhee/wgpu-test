@@ -313,6 +313,7 @@ impl Player {
     shuttle.set_linvel(Vector3::zeros(), true);
     self.flight.rates = Vector3::zeros();
     self.flight.throttle = 0.;
+    self.flight.adrift = false;
     self.ride(scene, None);
     if let Some(body) = scene.get_body_mut(&self.node) {
       // Soles 0.3 m above the ground; it drops onto it.
@@ -359,7 +360,7 @@ impl Player {
     self.flight.throttle = 0.;
     self.flight.reverse = 0.;
     self.flight.gear = false;
-    self.flight.braking = false;
+    (self.flight.braking, self.flight.adrift) = (false, false);
     self.ride(scene, Some(Craft::Shuttle));
     scene.sync_transforms();
   }
@@ -837,7 +838,7 @@ impl Player {
     self.going = Self::direction_keys(input) != (0., 0.);
 
     let (gravity, environment) = (self.gravity, self.environment);
-    // What's parked still falls, coasts and slows like anything else.
+    // What's been left goes on by itself: the shuttle flies, the car rolls.
     let controls = |craft| (self.riding == Some(craft)).then_some(input);
     let shuttle =
       Self::step_shuttle_body(scene, &gravity, &environment, &self.shuttle_feelers, &mut self.flight, controls(Craft::Shuttle), dt);
@@ -956,12 +957,14 @@ impl Player {
     let player = scene.take_group(&self.node);
     self.riding = Some(craft);
     if craft == Craft::Vehicle {
+      self.vehicle.adrift = true;
       // Seen in the seat, carried along by the car.
       if let Some(mut player) = player {
         (player.body, player.collider) = (None, None);
         let _ = scene.add_group_to(Vehicle::NODE, player.with_transform(Vehicle::seat()));
       }
     } else {
+      self.flight.adrift = true;
       self.stashed_player = player;
     }
   }
@@ -1242,8 +1245,9 @@ impl Player {
 
   /// Advances the shuttle rigid body by `dt` (s) using [`Flight::step`]. When
   /// `input` is `Some`, processes switches (`H`, `G`, `T`) and
-  /// [`Controls::from_input`]; when `None` (parked), cuts throttle/reverse and
-  /// applies full parking grip ([`GRIP`]).
+  /// [`Controls::from_input`]; when `None` (nobody aboard), it goes on as it was
+  /// left, engines and all, and once stopped at idle is parked, with full grip
+  /// ([`GRIP`]).
   ///
   /// Terrain contact is resolved via [`Self::keep_above`] (adding the reaction
   /// acceleration to `flight.felt`) rather than Rapier's mesh collider. While
@@ -1272,10 +1276,7 @@ impl Player {
         flight.switch(input, grounded);
         Controls::from_input(input)
       }
-      None => {
-        (flight.throttle, flight.reverse) = (0., 0.);
-        Controls::default()
-      }
+      None => Controls { unattended: true, ..Default::default() },
     };
     let pose = Pose { position, velocity, attitude, grounded };
     let (velocity, mut attitude) = flight.step(&pose, &controls, gravity, environment, dt);
@@ -1285,7 +1286,8 @@ impl Player {
       attitude = attitude.slerp(&flat, (Self::SHUTTLE_SETTLE_RATE * dt).min(1.));
     }
     let mut grip = flight.grip(attitude);
-    if input.is_none() {
+    flight.adrift &= input.is_some() || !flight.braking;
+    if input.is_none() && !flight.adrift {
       // Parked: brakes on, enough to hold it on any slope it can stand on.
       grip.along = GRIP;
     }
@@ -1302,6 +1304,7 @@ impl Player {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::game::ThrottleMode;
   use crate::input::Event;
 
   fn scene_with_player(pos: Vector3<f64>) -> Scene {
@@ -1457,6 +1460,45 @@ mod tests {
       assert!((body.translation().dot(&right) - Craft::Shuttle.exit_offset()).abs() < 0.01, "on its right");
       assert!((body.rotation() * Vector3::y() - up).norm() < 1e-4, "upright at once");
       assert!((body.rotation() * -Vector3::z() - Vector3::y()).norm() < 1e-4, "facing as the shuttle does");
+    }
+  }
+
+  #[test]
+  fn what_they_leave_goes_on_without_them() {
+    let mut scene = scene_with_player(vector![2.5, 1., 0.]);
+    let ground = ColliderBuilder::cuboid(3000., 1., 3000.).translation(vector![0., -1., 0.]).build();
+    scene.add_group(Group::new("ground").with_collider(ground)).unwrap();
+    // High over the ground, in the thin of the air.
+    let shuttle = RigidBodyBuilder::dynamic().translation(vector![0., 20_000., 0.]).additional_mass(5.).build();
+    scene.add_group(Group::new(Shuttle::NODE).with_body(shuttle).with_collider(Shuttle::test_hull().0)).unwrap();
+    let mut player = Player::new(Player::NODE, Gravity::new(vector![0., -1e6, 0.], 1e6)).with_vehicle(Vehicle::new(Some(Vehicle::bare_group())));
+    player.place_vehicle(&mut scene, Isometry3::translation(0., Vehicle::HEIGHT, 0.));
+    scene.refresh_queries();
+    let speed = |scene: &Scene, node: &str| scene.get_body(node).unwrap().linvel().norm();
+    let run = |player: &mut Player, scene: &mut Scene, seconds: f64| {
+      for _ in 0..(seconds / Player::DT) as usize {
+        player.update_with_basis(scene, -Vector3::z(), Vector3::x(), &InputState::default(), Player::DT).unwrap();
+        scene.physics();
+      }
+    };
+
+    player.get_in(&mut scene, Craft::Vehicle);
+    scene.get_body_mut(Vehicle::NODE).unwrap().set_linvel(vector![0., 0., -15.], true);
+    player.get_out(&mut scene);
+    run(&mut player, &mut scene, 5.);
+    let rolling = speed(&scene, Vehicle::NODE);
+    assert!((8. ..15.).contains(&rolling), "rolls on, slowing a little: {rolling}");
+    run(&mut player, &mut scene, 40.);
+    assert!(speed(&scene, Vehicle::NODE) < 0.1, "till it stands");
+
+    for mode in [ThrottleMode::Auto, ThrottleMode::Hold] {
+      player.get_in(&mut scene, Craft::Shuttle);
+      (player.flight.mode, player.flight.throttle) = (mode, 1.);
+      let before = speed(&scene, Shuttle::NODE);
+      player.get_out(&mut scene);
+      run(&mut player, &mut scene, 5.);
+      let after = speed(&scene, Shuttle::NODE);
+      assert!(player.flight.throttle == 1. && after > before + 20., "{mode:?}: {before} to {after}");
     }
   }
 

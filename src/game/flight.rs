@@ -249,6 +249,8 @@ pub struct Controls {
   pub strafe: Vector2<f64>,
   /// Wheel brakes (C), active on the ground.
   pub brake: bool,
+  /// Nobody's aboard: the engines stay as they were left.
+  pub unattended: bool,
 }
 
 /// Which RCS thrusters fired on the last step: rotational axes where thrusters
@@ -282,6 +284,7 @@ impl Controls {
       turn: Vector3::new(axis("ArrowDown", "ArrowUp"), axis("KeyA", "KeyD"), axis("ArrowLeft", "ArrowRight")),
       strafe: Vector2::new(axis("KeyE", "KeyQ"), axis("Space", "ShiftLeft")),
       brake: input.is_held("KeyC"),
+      unattended: false,
     }
   }
 }
@@ -341,6 +344,9 @@ pub struct Flight {
   /// Wheel brakes engaged: `true` when grounded and either C is held or parked
   /// at idle.
   pub braking: bool,
+  /// Flown since it last stood parked: left now, it isn't braked till it stops.
+  /// One set down with nobody aboard is, or it would slide off a steep slope.
+  pub adrift: bool,
   /// Throttle behaviour toggled by T; see [`ThrottleMode`].
   pub mode: ThrottleMode,
   /// Non-gravitational acceleration felt (m/s²) in world space last step
@@ -364,6 +370,7 @@ impl Default for Flight {
       aiming: false,
       gear: true,
       braking: false,
+      adrift: false,
       mode: ThrottleMode::Auto,
       felt: Vector3::zeros(),
       air: Air::default(),
@@ -513,6 +520,7 @@ impl Flight {
     let w = controls.throttle;
     let mut throttle = self.throttle;
     match self.mode {
+      _ if controls.unattended => {}
       ThrottleMode::Auto => {
         let (up, idle, down) = AUTO;
         throttle += if w > 0. { up } else if w < 0. { -down } else { -idle } * dt;
@@ -527,7 +535,9 @@ impl Flight {
     // S with the throttle closed: reverse thrust, anywhere. On the ground it
     // slows the roll and then backs up; in flight it slows it down. W ends it.
     let backing = w < 0. && self.throttle == 0.;
-    self.reverse = (self.reverse + if backing { REVERSE_RATE } else { -REVERSE_RATE } * dt).clamp(0., 1.);
+    if !controls.unattended {
+      self.reverse = (self.reverse + if backing { REVERSE_RATE } else { -REVERSE_RATE } * dt).clamp(0., 1.);
+    }
   }
 
   /// What the air does at `pose` in `environment`, with the gear as it is.

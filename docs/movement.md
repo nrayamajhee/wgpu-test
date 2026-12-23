@@ -107,7 +107,8 @@ to choose. A dim prompt is in reach but not looked at.
 Landing on the ground, a car is parked a few steps to your right. `F` gets in
 from within 4.5 m, and you can see yourself at the wheel through the windows, turning it as
 you steer. `F` again
-gets out at its left door, the driver's. Spawning in orbit, the car's
+gets out at its left door, the driver's. Left moving, it rolls on by itself until it
+stands, and then its brakes hold it. Spawning in orbit, the car's
 [aboard the shuttle](#taking-the-car-along).
 
 | Input | Action |
@@ -166,9 +167,9 @@ spin, and keeps their grip for steering first. Without it, asking for more than
 they can hold spins them: they pull less and hardly steer until you ease off.
 
 **Regen** and **Coast** say what letting go of `W` does. In **Regen**, which it
-starts with, the motor slows the car by up to 5 m/s² and charges the battery, so you can
-drive with `W` alone. In **Coast** it rolls on, losing little speed, and charges
-nothing. Braking with `S` charges in both: the motor takes up to 100 kW,
+starts with, the motor slows the car by up to 2.5 m/s² and charges the battery
+a little. In **Coast** it rolls on, losing little speed, and charges
+nothing. Braking with `S` charges in both: the motor takes up to 60 kW,
 and the brake pads do the rest. Slowing gently therefore puts back more than stopping hard.
 
 The handbrake is for tight corners. Steer in, then pull it with `Space`: the back tyres
@@ -197,9 +198,9 @@ one at the bottom right has heading and the battery:
 | **FWD / RWD / AWD**, **Regen / Coast**, **TC** | The drive mode, what letting go does, and traction control (lit while on); click them or press `H`, `C` and `T` |
 
 Pulling away uses little power, though the pull is strongest: power is pull times
-speed, and reaches 100% at about 65 km/h. A full battery (60 kWh) lasts 12
-minutes flat out, and over an hour at 70 km/h. Slowing by the motor puts
-back up to 70% of the energy it takes out, at up to 100 kW. Nothing else
+speed, and reaches 100% at about 65 km/h. A full battery (20 kWh) lasts 4
+minutes flat out, or about 37 km (23 miles) at 70 km/h. Slowing by the motor puts
+back up to 40% of the energy it takes out, at up to 60 kW. Nothing else
 charges it but the shuttle: within 30 m of it, or aboard, it gains 2% a second. Run out
 farther away and you walk back, or bring the shuttle to the car.
 

@@ -38,6 +38,8 @@ use super::{
 #[cfg(target_arch = "wasm32")]
 pub use wasm::run_leaf_worker;
 #[cfg(target_arch = "wasm32")]
+pub use wasm::worker_memory;
+#[cfg(target_arch = "wasm32")]
 pub(super) use wasm::LeafWorkers;
 
 /// Most leaf and grass builds in flight per worker: deep enough that a worker
@@ -102,6 +104,12 @@ impl LeafWorkers {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_leaf_worker() {}
 
+/// Always returns `0.` off wasm32.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn worker_memory() -> f64 {
+  0.
+}
+
 /// Web Worker pool and worker-side runtime (wasm32 only).
 #[cfg(target_arch = "wasm32")]
 mod wasm {
@@ -149,6 +157,8 @@ mod wasm {
     backlog: RefCell<Vec<JsValue>>,
     /// `(tag, key)` of leaf and grass jobs sent and not yet answered or cancelled.
     in_flight: RefCell<HashSet<(u32, u64)>>,
+    /// Size (bytes) of its wasm memory, as of its last reply.
+    memory: Cell<f64>,
   }
 
   impl Slot {
@@ -197,6 +207,20 @@ mod wasm {
       .unwrap_or_else(|| WORKER_URL.to_owned())
   }
 
+  /// Size (bytes) of this thread's own wasm memory. It only ever grows.
+  fn wasm_memory() -> f64 {
+    const PAGE: f64 = 65_536.;
+    core::arch::wasm32::memory_size(0) as f64 * PAGE
+  }
+
+  /// Size (bytes) of all the workers' wasm memories, each as of its last reply.
+  pub fn worker_memory() -> f64 {
+    SHARED.with(|shared| match &*shared.borrow() {
+      Some(Some(workers)) => workers.live().map(|slot| slot.memory.get()).sum(),
+      _ => 0.,
+    })
+  }
+
   impl LeafWorkers {
     /// The pool, started on first use; `None` if no worker could be created.
     pub(in super::super) fn shared() -> Option<Rc<Self>> {
@@ -234,12 +258,16 @@ mod wasm {
           dead: Cell::new(false),
           backlog: RefCell::default(),
           in_flight: RefCell::default(),
+          memory: Cell::default(),
         });
         let (s, r, a, c, g) = (slot.clone(), results.clone(), albedo.clone(), colors.clone(), grass.clone());
         let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
           let msg = e.data();
           let tag = get(&msg, "tag").as_f64().unwrap_or(0.) as u32;
           let key = get(&msg, "key").as_f64().unwrap_or(0.) as u64;
+          if let Some(memory) = get(&msg, "memory").as_f64() {
+            s.memory.set(memory);
+          }
           match get(&msg, "kind").as_string().as_deref() {
             Some("ready") => {
               s.ready.set(true);
@@ -747,6 +775,7 @@ mod wasm {
     set(&msg, "kind", &kind.into());
     set(&msg, "tag", &(tag as f64).into());
     set(&msg, "key", &key.into());
+    set(&msg, "memory", &wasm_memory().into());
     msg
   }
 

@@ -3,7 +3,7 @@
 //! *Rendering* chapter.
 //!
 //! The view out to the shadow distance is cut into [`CASCADES`] slices, each
-//! with its own [`MAP_SIZE`]² depth map rendered from the active shadow caster
+//! with its own square depth map rendered from the active shadow caster
 //! (the sun, or the moon once the sun has set), so near shadows get fine texels
 //! and far ones still get covered. Each slice is wrapped in a bounding sphere
 //! (its size depends only on the slice, not on where the camera looks) and the
@@ -12,7 +12,7 @@
 
 use nalgebra::{Matrix4, Point3, Similarity3, UnitQuaternion, Vector3, Vector4};
 
-use crate::renderer::{Mesh, MaterialType, DEPTH_FORMAT};
+use crate::renderer::{Mesh, MaterialType, ShadowQuality, DEPTH_FORMAT};
 use crate::utils::iter_to_array;
 use js_sys::Float32Array;
 use wasm_bindgen::JsValue;
@@ -30,8 +30,6 @@ use web_sys::{
 
 /// Number of cascades. Must match `CASCADES` in `pbr.wgsl`.
 pub const CASCADES: usize = 4;
-/// Width and height of each cascade's depth map, in texels.
-pub const MAP_SIZE: u32 = 2048;
 /// Number of near cascades filtered with full PCSS (blocker search + variable
 /// penumbra); the remaining cascades use a fixed 1.5-texel PCF blur. Must match
 /// `PCSS_CASCADES` in `pbr.wgsl`.
@@ -47,6 +45,8 @@ pub const SUN_SOFTNESS: f32 = 0.0093;
 const PULLBACK: f32 = 6000.;
 /// Share of the view slice split logarithmically (the rest evenly).
 const LOG_SPLIT: f32 = 0.98;
+/// Width (texels) under which a caster is left out of a map.
+const SPECK: f32 = 4.;
 /// First cascade that updates every other frame.
 const FAR_FROM: usize = 2;
 /// Byte stride between cascade matrices in the cascade buffer (WebGPU's
@@ -89,13 +89,14 @@ pub struct Cascade {
 ///
 /// The camera's frustum is relative to the eye, which is at `origin` in the
 /// world: the cascades snap to texels of the world, not of the eye, or their
-/// edges would crawl as it moves.
-pub fn fit_cascades(camera: &CameraFrustum, sun: Vector3<f32>, near: f32, far: f32, origin: Vector3<f64>) -> [Cascade; CASCADES] {
+/// edges would crawl as it moves. `map_size`: a map's width in texels.
+/// Only the first `count` are used: the rest have no size.
+pub fn fit_cascades(camera: &CameraFrustum, sun: Vector3<f32>, near: f32, far: f32, origin: Vector3<f64>, map_size: u32, count: usize) -> [Cascade; CASCADES] {
   let near = near.max(0.05);
   let far = far.max(near * 1.01);
   let splits: Vec<f32> = (0..=CASCADES)
     .map(|i| {
-      let t = i as f32 / CASCADES as f32;
+      let t = (i as f32 / count as f32).min(1.);
       LOG_SPLIT * near * (far / near).powf(t) + (1. - LOG_SPLIT) * (near + (far - near) * t)
     })
     .collect();
@@ -109,13 +110,16 @@ pub fn fit_cascades(camera: &CameraFrustum, sun: Vector3<f32>, near: f32, far: f
   let k2 = camera.tan_half_fov.powi(2) * (1. + camera.aspect.powi(2));
   std::array::from_fn(|i| {
     let (n, f) = (splits[i], splits[i + 1]);
+    if i >= count {
+      return Cascade { view_proj: Matrix4::zeros(), split: (f, f), size: 0., depth: 1., center: Vector3::zeros() };
+    }
     // Smallest sphere around the slice: its centre sits on the view axis,
     // and its radius depends only on the slice.
     let z = ((n + f) / 2. * (1. + k2)).min(f);
     let radius = ((f - z).powi(2) + f * f * k2).sqrt().max(((z - n).powi(2) + n * n * k2).sqrt());
     let center = camera.eye.coords + camera.forward * z;
     // Snap the centre to whole texels in the light's frame.
-    let texel = 2. * radius / MAP_SIZE as f32;
+    let texel = 2. * radius / map_size as f32;
     let mut c = to_light * center;
     let world = |x: f32, at: f64| at + x as f64;
     let snap = |x: f32, at: f64| (((world(x, at) / texel as f64).floor() * texel as f64) - at) as f32;
@@ -145,7 +149,9 @@ fn overlaps(cascade: &Cascade, center: Point3<f32>, radius: f32) -> bool {
 /// night): GPU resources and per-frame state.
 pub struct Shadows {
   /// [`CASCADES`]-layer depth array, one layer per cascade.
-  _texture: GpuTexture,
+  texture: GpuTexture,
+  /// Width and height of each layer, in texels.
+  map_size: u32,
   /// Whole array, bound to the PBR and grass shaders.
   pub array_view: GpuTextureView,
   /// Each layer as a cleared depth attachment.
@@ -224,36 +230,10 @@ impl CascadeCache {
 }
 
 impl Shadows {
-  /// Allocates the [`CASCADES`]-layer [`MAP_SIZE`]² depth array, comparison
+  /// Allocates the [`CASCADES`]-layer depth array of `map_size`² maps, comparison
   /// sampler, depth-only pipeline, and cascade uniform buffers.
-  pub fn new(device: &GpuDevice) -> Self {
-    let texture = device.create_texture(&GpuTextureDescriptor::new(
-      DEPTH_FORMAT,
-      &iter_to_array([MAP_SIZE, MAP_SIZE, CASCADES as u32]),
-      gpu_texture_usage::RENDER_ATTACHMENT | gpu_texture_usage::TEXTURE_BINDING,
-    ));
-    let array_view = texture.create_view_with_descriptor(
-      GpuTextureViewDescriptor::new()
-        .dimension(GpuTextureViewDimension::N2dArray)
-        .array_layer_count(CASCADES as u32),
-    );
-    let attachments = (0..CASCADES as u32)
-      .map(|layer| {
-        let view = texture.create_view_with_descriptor(
-          GpuTextureViewDescriptor::new()
-            .dimension(GpuTextureViewDimension::N2d)
-            .base_array_layer(layer)
-            .array_layer_count(1),
-        );
-        let mut attachment = GpuRenderPassDepthStencilAttachment::new(&view);
-        attachment
-          .depth_clear_value(1.)
-          .depth_load_op(GpuLoadOp::Clear)
-          .depth_store_op(GpuStoreOp::Store);
-        attachment
-      })
-      .collect();
-
+  pub fn new(device: &GpuDevice, map_size: u32) -> Self {
+    let (texture, array_view, attachments) = Self::maps(device, map_size);
     let mut sampler = GpuSamplerDescriptor::new();
     sampler
       .address_mode_u(GpuAddressMode::ClampToEdge)
@@ -305,7 +285,8 @@ impl Shadows {
       .collect();
 
     Self {
-      _texture: texture,
+      texture,
+      map_size,
       array_view,
       attachments,
       sampler,
@@ -317,6 +298,58 @@ impl Shadows {
       moving: Vec::new(),
       cache: CascadeCache::default(),
     }
+  }
+
+  /// Width of each map, in texels.
+  pub fn map_size(&self) -> u32 {
+    self.map_size
+  }
+
+  /// Has every map drawn afresh next frame, after a time without.
+  pub fn forget(&mut self) {
+    self.cache = CascadeCache::default();
+  }
+
+  /// Replaces the maps with ones `map_size` texels wide. The pipeline stays, as
+  /// the meshes' bind groups are made for it; what binds [`Self::array_view`] is
+  /// to be made again.
+  pub fn set_map_size(&mut self, device: &GpuDevice, map_size: u32) {
+    self.texture.destroy();
+    (self.texture, self.array_view, self.attachments) = Self::maps(device, map_size);
+    self.map_size = map_size;
+    self.forget();
+  }
+
+  /// A depth map of `map_size`² for each cascade: all of them, a view of them
+  /// together, and each as an attachment.
+  fn maps(device: &GpuDevice, map_size: u32) -> (GpuTexture, GpuTextureView, Vec<GpuRenderPassDepthStencilAttachment>) {
+    let texture = device.create_texture(&GpuTextureDescriptor::new(
+      DEPTH_FORMAT,
+      &iter_to_array([map_size, map_size, CASCADES as u32]),
+      gpu_texture_usage::RENDER_ATTACHMENT | gpu_texture_usage::TEXTURE_BINDING,
+    ));
+    let array_view = texture.create_view_with_descriptor(
+      GpuTextureViewDescriptor::new()
+        .dimension(GpuTextureViewDimension::N2dArray)
+        .array_layer_count(CASCADES as u32),
+    );
+    let attachments = (0..CASCADES as u32)
+      .map(|layer| {
+        let view = texture.create_view_with_descriptor(
+          GpuTextureViewDescriptor::new()
+            .dimension(GpuTextureViewDimension::N2d)
+            .base_array_layer(layer)
+            .array_layer_count(1),
+        );
+        let mut attachment = GpuRenderPassDepthStencilAttachment::new(&view);
+        attachment
+          .depth_clear_value(1.)
+          .depth_load_op(GpuLoadOp::Clear)
+          .depth_store_op(GpuStoreOp::Store);
+        attachment
+      })
+      .collect();
+    (texture, array_view, attachments)
   }
 
   /// This frame's cascades and which maps to re-render; see [`CascadeCache::advance`].
@@ -372,14 +405,16 @@ impl Shadows {
       .collect();
 
     let mut draws = 0;
-    for (i, cascade) in cascades.iter().enumerate().filter(|(i, _)| fresh[*i]) {
+    for (i, cascade) in cascades.iter().enumerate().filter(|(i, c)| fresh[*i] && c.size > 0.) {
       let mut descriptor = GpuRenderPassDescriptor::new(&iter_to_array(Vec::<JsValue>::new()));
       descriptor.depth_stencil_attachment(&self.attachments[i]);
       let pass = encoder.begin_render_pass(&descriptor);
       pass.set_pipeline(&self.pipeline);
       pass.set_bind_group(0, Some(&self.cascade_bind_groups[i]));
       for (mesh, center, radius) in &casters {
-        if !overlaps(cascade, *center, *radius) {
+        // The car and the player are detailed, and a speck in the far maps.
+        let texels = 2. * radius / cascade.size * self.map_size as f32;
+        if texels < SPECK || !overlaps(cascade, *center, *radius) {
           continue;
         }
         pass.set_bind_group(1, mesh.shadow_bind_group.as_ref());
@@ -394,8 +429,9 @@ impl Shadows {
   }
 
   /// The cascade block of the PBR frame uniforms (`Frame` in `pbr.wgsl`):
-  /// matrices, split ends, sizes, depths, and `[on, map size, softness, near]`.
-  pub fn frame_uniforms(cascades: Option<&[Cascade; CASCADES]>, near: f32) -> Vec<f32> {
+  /// matrices, split ends, sizes, depths, and `[taps (0: off), map size, softness
+  /// (0: the same everywhere), near]`.
+  pub fn frame_uniforms(&self, cascades: Option<&[Cascade; CASCADES]>, quality: ShadowQuality) -> Vec<f32> {
     let mut data = Vec::with_capacity(16 * CASCADES + 16);
     match cascades {
       Some(cascades) => {
@@ -405,7 +441,8 @@ impl Shadows {
         data.extend(cascades.iter().map(|c| c.split.1));
         data.extend(cascades.iter().map(|c| c.size));
         data.extend(cascades.iter().map(|c| c.depth));
-        data.extend([1., MAP_SIZE as f32, SUN_SOFTNESS, near]);
+        let softness = SUN_SOFTNESS * quality.softness as f32;
+        data.extend([quality.samples as f32, self.map_size as f32, softness, self.range.0]);
       }
       None => data.resize(16 * CASCADES + 16, 0.),
     }
@@ -416,6 +453,8 @@ impl Shadows {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  const MAP_SIZE: u32 = 2048;
 
   fn camera() -> CameraFrustum {
     CameraFrustum {
@@ -442,6 +481,26 @@ mod tests {
   }
 
   #[test]
+  fn fewer_maps_still_reach_as_far() {
+    let fit = |count| fit_cascades(&camera(), Vector3::new(0.4, -1., 0.2), 0.1, 700., Vector3::zeros(), MAP_SIZE, count);
+    for count in 1..=CASCADES {
+      let cascades = fit(count);
+      assert!((cascades[count - 1].split.1 - 700.).abs() < 0.1, "{count}");
+      for (i, cascade) in cascades.iter().enumerate() {
+        assert_eq!(cascade.size > 0., i < count, "{count}: {i}");
+        // Past the last, no depth in view is one's own.
+        assert!(i < count || cascade.split.0 == cascades[count - 1].split.1);
+      }
+    }
+    // From more maps to fewer and back, none is kept from before.
+    let mut cache = CascadeCache::default();
+    for count in [4, 4, 1, 4] {
+      let (used, fresh) = cache.advance(fit(count), Vector3::zeros(), &[]);
+      assert!(used.iter().zip(fresh).enumerate().all(|(i, (c, fresh))| (c.size > 0.) == (i < count) && (fresh || i >= FAR_FROM)));
+    }
+  }
+
+  #[test]
   fn shader_constants_match() {
     let shader = include_str!("pbr.wgsl");
     assert!(shader.contains(&format!("const CASCADES: u32 = {CASCADES}u;")));
@@ -451,7 +510,7 @@ mod tests {
   #[test]
   fn each_cascade_covers_its_whole_view_slice() {
     let cam = camera();
-    let cascades = fit_cascades(&cam, Vector3::new(0.4, -1., 0.2), 0.1, 1500., Vector3::zeros());
+    let cascades = fit_cascades(&cam, Vector3::new(0.4, -1., 0.2), 0.1, 1500., Vector3::zeros(), MAP_SIZE, CASCADES);
     let mut last = 0.1;
     for c in &cascades {
       assert!((c.split.0 - last).abs() < 1e-3 && c.split.1 > c.split.0, "contiguous splits");
@@ -470,7 +529,7 @@ mod tests {
   fn casters_toward_the_sun_land_in_the_map() {
     let cam = camera();
     let sun = Vector3::new(0.4, -1., 0.2).normalize();
-    let c = fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros())[1];
+    let c = fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros(), MAP_SIZE, CASCADES)[1];
     // A peak 1 km up-sun of the view still renders into the map, nearer the sun.
     let center = cam.eye + cam.forward * (c.split.0 + c.split.1) / 2.;
     let peak = center - sun * 1000.;
@@ -483,9 +542,9 @@ mod tests {
   fn moving_the_camera_shifts_the_map_by_whole_texels() {
     let sun = Vector3::new(0.4, -1., 0.2);
     let mut cam = camera();
-    let a = fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros())[2];
+    let a = fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros(), MAP_SIZE, CASCADES)[2];
     cam.eye += Vector3::new(0.37, 0.11, -0.52);
-    let b = fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros())[2];
+    let b = fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros(), MAP_SIZE, CASCADES)[2];
     // A fixed world point moves by a whole number of texels in the map.
     let p = Vector4::new(10., 10_000., 5., 1.);
     let (pa, pb) = (a.view_proj * p, b.view_proj * p);
@@ -501,12 +560,12 @@ mod tests {
     let (mut cache, sun) = (CascadeCache::default(), Vector3::new(0.4, -1., 0.2));
     let mut advance = |fitted| cache.advance(fitted, Vector3::zeros(), &[]);
     let mut cam = camera();
-    let (_, first) = advance(fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros()));
+    let (_, first) = advance(fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros(), MAP_SIZE, CASCADES));
     assert_eq!(first, [true; CASCADES], "everything renders the first time");
     let mut far_updates = [0; CASCADES];
     for _ in 0..10 {
       cam.eye += Vector3::new(0.05, 0., 0.);
-      let (used, fresh) = advance(fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros()));
+      let (used, fresh) = advance(fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros(), MAP_SIZE, CASCADES));
       assert!(fresh[0] && fresh[1], "near cascades every frame");
       assert!(fresh[2] != fresh[3], "far cascades take turns");
       for i in 0..CASCADES {
@@ -517,7 +576,7 @@ mod tests {
     assert_eq!((far_updates[2], far_updates[3]), (5, 5));
     // A sharp turn moves the far slices: both re-render at once.
     cam.forward = Vector3::new(-0.8, -0.2, 0.5).normalize();
-    let (_, fresh) = advance(fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros()));
+    let (_, fresh) = advance(fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros(), MAP_SIZE, CASCADES));
     assert_eq!(fresh, [true; CASCADES]);
   }
 
@@ -525,7 +584,7 @@ mod tests {
   fn a_moving_body_keeps_its_far_cascade_fresh() {
     let (mut cache, sun) = (CascadeCache::default(), Vector3::new(0.4, -1., 0.2));
     let cam = camera();
-    let fitted = || fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros());
+    let fitted = || fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros(), MAP_SIZE, CASCADES);
     cache.advance(fitted(), Vector3::zeros(), &[]);
     // A shuttle-sized body in cascade 2's slice, moving.
     let c2 = fitted()[2];
@@ -542,7 +601,7 @@ mod tests {
   #[test]
   fn culling_keeps_casters_near_the_map_only() {
     let cam = camera();
-    let c = fit_cascades(&cam, Vector3::new(0., -1., 0.), 0.1, 1500., Vector3::zeros())[0];
+    let c = fit_cascades(&cam, Vector3::new(0., -1., 0.), 0.1, 1500., Vector3::zeros(), MAP_SIZE, CASCADES)[0];
     let inside = cam.eye + cam.forward * c.split.1 * 0.5;
     assert!(overlaps(&c, inside, 1.));
     assert!(!overlaps(&c, inside + Vector3::x() * 5000., 1.));

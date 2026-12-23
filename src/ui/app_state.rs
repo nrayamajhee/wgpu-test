@@ -7,7 +7,7 @@ use fluid::{listen, Context, ListenerOptions, Signal};
 use gloo_utils::window;
 use web_sys::{Event, HtmlCanvasElement, KeyboardEvent};
 
-use crate::renderer::get_window_dimension;
+use crate::renderer::{get_window_dimension, Quality};
 use crate::ui::Units;
 
 /// Where the shuttle spawns: on the ground below the chosen place, or in orbit
@@ -41,17 +41,6 @@ fn count_down(wait: Rc<Signal<u32>>, ready_at: Rc<Cell<f64>>) {
     gloo_timers::callback::Timeout::new(100, move || count_down(wait, ready_at)).forget();
   }
 }
-
-/// `localStorage` key for the gameplay camera's focal length (mm).
-const LENS_KEY: &str = "moksha.camera.lens";
-/// `localStorage` key for the **Grass** setting (`"on"` or `"off"`).
-const GRASS_KEY: &str = "moksha.settings.grass";
-/// `localStorage` key for the **Ambient Occlusion** setting (`"on"` or `"off"`).
-const OCCLUSION_KEY: &str = "moksha.settings.occlusion";
-/// `localStorage` key for the **Shadows** setting (`"on"` or `"off"`).
-const SHADOWS_KEY: &str = "moksha.settings.shadows";
-/// `localStorage` key for the **Units** setting (`"metric"`, else imperial).
-const UNITS_KEY: &str = "moksha.settings.units";
 
 /// Active application flow stage (`Menu -> Create -> Game`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -170,21 +159,16 @@ pub struct AppState {
   spawn_confirmed: Rc<Cell<bool>>,
   /// Chosen shuttle spawn placement (`Ground` or `Orbit`) for the current launch.
   spawn_place: Rc<Signal<SpawnPlace>>,
-  /// Gameplay camera focal length (mm, full-frame equivalent; see [`Self::LENS`]),
-  /// persisted in `localStorage`.
+  /// Gameplay camera focal length (mm, full-frame equivalent; see [`Self::LENS`]).
+  /// Like the settings below, kept in saved games
+  /// ([`Settings`](crate::game::Settings)), not in the browser.
   lens: Rc<Signal<f64>>,
-  /// Whether grass rendering is enabled (**Settings -> Grass**), persisted in `localStorage`.
-  grass: Rc<Signal<bool>>,
+  /// The graphics settings.
+  quality: Rc<Signal<Quality>>,
   /// Whether the menu's **Settings** page is open (the paused world keeps
   /// rendering behind it so changes preview live).
   settings_open: Rc<Signal<bool>>,
-  /// Whether ambient occlusion is enabled (**Settings -> Ambient Occlusion**),
-  /// persisted in `localStorage`.
-  occlusion: Rc<Signal<bool>>,
-  /// Whether directional shadows are enabled (**Settings -> Shadows**),
-  /// persisted in `localStorage`.
-  shadows: Rc<Signal<bool>>,
-  /// What readings are shown in (**Settings -> Units**), persisted in `localStorage`.
+  /// What readings are shown in (**Settings -> Units**).
   units: Rc<Signal<Units>>,
   /// Pending **Main Menu** leave request from a paused game, consumed by the frame loop.
   leave_requested: Cell<bool>,
@@ -219,12 +203,10 @@ impl AppState {
     let choosing_spawn = context.create_signal(false);
     let spawn_confirmed = Rc::new(Cell::new(false));
     let spawn_place = context.create_signal(SpawnPlace::Ground);
-    let lens = context.create_signal(Self::stored_lens());
-    let grass = context.create_signal(Self::stored_switch(GRASS_KEY));
+    let lens = context.create_signal(Self::DEFAULT_LENS);
+    let quality = context.create_signal(Quality::default());
     let settings_open = context.create_signal(false);
-    let occlusion = context.create_signal(Self::stored_switch(OCCLUSION_KEY));
-    let shadows = context.create_signal(Self::stored_switch(SHADOWS_KEY));
-    let units = context.create_signal(Self::stored_units());
+    let units = context.create_signal(Units::default());
     Units::follow(units.clone());
     let size = context.create_signal(get_window_dimension());
 
@@ -372,10 +354,8 @@ impl AppState {
       spawn_confirmed,
       spawn_place,
       lens,
-      grass,
+      quality,
       settings_open,
-      occlusion,
-      shadows,
       units,
       leave_requested: Cell::new(false),
       size,
@@ -589,14 +569,10 @@ impl AppState {
     self.fov_shown.value()
   }
 
-  /// Uses a `mm` lens (kept in [`Self::LENS`]) from now on, remembered in
-  /// local storage.
+  /// Uses a `mm` lens (kept in [`Self::LENS`]) from now on.
   pub fn set_lens(&self, mm: f64) {
     let mm = mm.clamp(Self::LENS.0, Self::LENS.1);
     self.lens.set_if_changed(mm);
-    if let Some(storage) = window().local_storage().ok().flatten() {
-      let _ = storage.set_item(LENS_KEY, &mm.to_string());
-    }
   }
 
   /// Whether the menu's **Settings** page is open (the paused world keeps
@@ -610,37 +586,14 @@ impl AppState {
     self.settings_open.set_if_changed(open);
   }
 
-  /// Grass grows on the land (on unless switched off).
-  pub fn grass(&self) -> bool {
-    self.grass.value()
+  /// The graphics settings.
+  pub fn quality(&self) -> Quality {
+    self.quality.value()
   }
 
-  /// Grows grass or not from now on, remembered in local storage.
-  pub fn set_grass(&self, on: bool) {
-    self.grass.set_if_changed(on);
-    Self::store_switch(GRASS_KEY, on);
-  }
-
-  /// Contact shading, ambient occlusion, is on (unless switched off).
-  pub fn occlusion(&self) -> bool {
-    self.occlusion.value()
-  }
-
-  /// Turns contact shading on or off from now on, remembered in local storage.
-  pub fn set_occlusion(&self, on: bool) {
-    self.occlusion.set_if_changed(on);
-    Self::store_switch(OCCLUSION_KEY, on);
-  }
-
-  /// The sun (or the moon) casts shadows (unless switched off).
-  pub fn shadows(&self) -> bool {
-    self.shadows.value()
-  }
-
-  /// Casts shadows or not from now on, remembered in local storage.
-  pub fn set_shadows(&self, on: bool) {
-    self.shadows.set_if_changed(on);
-    Self::store_switch(SHADOWS_KEY, on);
+  /// Draws at `quality` from now on.
+  pub fn set_quality(&self, quality: Quality) {
+    self.quality.set_if_changed(quality);
   }
 
   /// What readings are shown in.
@@ -648,43 +601,9 @@ impl AppState {
     self.units.value()
   }
 
-  /// Shows readings in `units` from now on, remembered in local storage.
+  /// Shows readings in `units` from now on.
   pub fn set_units(&self, units: Units) {
     self.units.set_if_changed(units);
-    if let Some(storage) = window().local_storage().ok().flatten() {
-      let _ = storage.set_item(UNITS_KEY, if units == Units::Metric { "metric" } else { "imperial" });
-    }
-  }
-
-  /// The units last chosen.
-  fn stored_units() -> Units {
-    let stored = window().local_storage().ok().flatten().and_then(|s| s.get_item(UNITS_KEY).ok().flatten());
-    if stored.as_deref() == Some("metric") { Units::Metric } else { Units::default() }
-  }
-
-  /// Writes a boolean setting (`"on"` or `"off"`) to `localStorage` under `key`.
-  fn store_switch(key: &str, on: bool) {
-    if let Some(storage) = window().local_storage().ok().flatten() {
-      let _ = storage.set_item(key, if on { "on" } else { "off" });
-    }
-  }
-
-  /// Reads a stored boolean setting under `key`, defaulting to `true` unless `"off"`.
-  fn stored_switch(key: &str) -> bool {
-    let stored = window().local_storage().ok().flatten().and_then(|s| s.get_item(key).ok().flatten());
-    stored.as_deref() != Some("off")
-  }
-
-  /// Reads the stored camera focal length (mm), clamped to [`Self::LENS`], or [`Self::DEFAULT_LENS`].
-  fn stored_lens() -> f64 {
-    window()
-      .local_storage()
-      .ok()
-      .flatten()
-      .and_then(|s| s.get_item(LENS_KEY).ok().flatten())
-      .and_then(|v| v.parse::<f64>().ok())
-      .filter(|v| v.is_finite())
-      .map_or(Self::DEFAULT_LENS, |v| v.clamp(Self::LENS.0, Self::LENS.1))
   }
 
   /// Whether the player is choosing the spawn point.
