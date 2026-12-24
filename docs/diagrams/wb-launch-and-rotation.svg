@@ -27,10 +27,10 @@
     </marker>
   </defs>
   <rect x="0" y="0" width="960" height="448" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
-<text x="28" y="36" class="title">Launch Handoff — Ground vs. Orbit Spawn &amp; Whole-World Rotation</text>
+<text x="28" y="36" class="title">Launch Handoff — Hangar, Runway or Orbit &amp; Whole-World Rotation</text>
 <text x="28" y="56" class="subtitle">Confirming any spawn spot rotates the entire universe around the planet’s center so play begins at the north pole with zero visual jump</text>
   <rect x="28" y="76" width="444" height="352" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
-  <text x="44" y="100" class="heading" fill="#38bdf8">1. Spawn Select → Ground vs. Orbit Start</text>
+  <text x="44" y="100" class="heading" fill="#38bdf8">1. Spawn Select → Hangar, Runway or Orbit</text>
   <text x="44" y="117" class="label-sm">Approach flies 1.5 s to 180 m above shuttle; zoom 25 m – 19 km</text>
   <clipPath id="sp-clip"><rect x="36" y="128" width="428" height="292" rx="4"/></clipPath>
   <g clip-path="url(#sp-clip)">
@@ -47,7 +47,7 @@
     <line x1="152" y1="328" x2="152" y2="358" stroke="#facc15" stroke-width="1.5" stroke-dasharray="3 2" marker-end="url(#arrow-yellow)"/>
     <text x="140" y="314" text-anchor="end" class="mono-sm" fill="#facc15">Hover (Spawn Select)</text>
     <circle cx="250" cy="354" r="6" fill="#4ade80" stroke="#fff" stroke-width="1.4"/>
-    <text x="348" y="332" text-anchor="middle" class="badge" fill="#4ade80">Ground (Enter)</text>
+    <text x="348" y="332" text-anchor="middle" class="badge" fill="#4ade80">Hangar or Runway</text>
     <text x="348" y="348" text-anchor="middle" class="label-sm">Shuttle set down + player beside it</text>
   </g>
   <rect x="488" y="76" width="444" height="352" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>

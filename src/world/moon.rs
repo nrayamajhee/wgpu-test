@@ -28,9 +28,9 @@ impl Moon {
   /// moon has to come closer.
   pub const DISTANCE: f32 = Self::RADIUS / Atmosphere::SUN_RADIUS + Planet::RADIUS / 2.;
 
-  /// Light of a full moon. The real one is 400 000 times dimmer than the sun;
-  /// this is what it looks like to eyes that have adjusted to it.
-  const LIGHT: f32 = 0.15;
+  /// Light of a full moon: a 400th of the sun's. Really it's a 400 000th; the
+  /// renderer's eyes don't open that far.
+  const LIGHT: f32 = 0.02;
   /// Moonlight tint; moonlight only looks blue because eyes see color poorly in dim light.
   const COLOR: Color = Color::rgb(0.75, 0.88, 1.);
   /// Albedo multiplier that darkens the model's texture, which is stretched to full brightness.

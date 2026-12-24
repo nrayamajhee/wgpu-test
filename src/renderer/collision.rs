@@ -90,7 +90,7 @@ impl CollisionView {
 
   /// A line pipeline for what passes `depth`: blended, depth not written.
   fn pipeline(device: &GpuDevice, entry: &str, depth: GpuCompareFunction, format: GpuTextureFormat, samples: u32) -> GpuRenderPipeline {
-    let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(include_str!("collision.wgsl")));
+    let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(concat!(include_str!("tone.wgsl"), include_str!("collision.wgsl"))));
     let mut vertex = GpuVertexState::new(&module);
     vertex.entry_point("vs_main").buffers(&iter_to_array([GpuVertexBufferLayout::new(
       12.,

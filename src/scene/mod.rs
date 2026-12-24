@@ -18,10 +18,11 @@ use std::collections::HashMap;
 
 use crate::lights::Light;
 use crate::renderer::{blend_rotations, Mesh};
+use crate::world::Planet;
 use nalgebra::{vector, Isometry3, Point3, Similarity3, Vector3};
 use rapier3d::{
   dynamics::RigidBodyHandle,
-  geometry::{Ball, BroadPhaseMultiSap, Collider, Shape, SharedShape},
+  geometry::{Group as CollisionGroup, InteractionGroups, Ball, BroadPhaseMultiSap, Collider, Shape, SharedShape},
   parry::query::ShapeCastOptions,
   prelude::{
     CCDSolver, ColliderHandle, ColliderSet, ImpulseJointSet, IntegrationParameters, IslandManager,
@@ -503,6 +504,18 @@ impl Scene {
     self.rebuild_queries();
   }
 
+  /// Moves the static collider of node `key` alone, as
+  /// [`Self::sync_static_colliders`] does all of them. Raycasts find it there
+  /// after the next physics step.
+  pub fn sync_static_collider(&mut self, key: &str) {
+    let pose = self.collider_local.get(key).zip(self.world_transform(key)).map(|(local, world)| world.isometry * local);
+    let collider = self.c_handles.get(key).and_then(|handle| self.collider_set.get_mut(*handle));
+    if let (Some(pose), Some(collider)) = (pose, collider) {
+      collider.set_position(pose);
+      self.queries_stale = true;
+    }
+  }
+
   /// Whether node `key` exists.
   pub fn contains(&self, key: &str) -> bool {
     self.nodes.contains_key(key)
@@ -629,14 +642,15 @@ impl Scene {
   }
 
   /// As [`Self::cast_ray_to_surface`], but only the terrain or anything else that
-  /// can't move.
+  /// can't move and counts as ground: not a roof overhead.
   pub fn cast_ray_to_fixed(
     &self,
     origin: Point3<f64>,
     direction: Vector3<f64>,
     max_distance: f64,
   ) -> Option<(f64, Vector3<f64>)> {
-    self.cast_ray_filtered(origin, direction, max_distance, QueryFilter::only_fixed())
+    let ground = InteractionGroups::new(CollisionGroup::ALL, Planet::COLLISION_GROUP);
+    self.cast_ray_filtered(origin, direction, max_distance, QueryFilter::only_fixed().groups(ground))
   }
 
   /// The surface hit by a ray, of the colliders that pass `filter`.
@@ -673,7 +687,17 @@ impl Scene {
   ) -> Option<f64> {
     let excluded: Vec<ColliderHandle> = exclude_nodes.iter().filter_map(|&id| self.c_handles.get(id).copied()).collect();
     let counts = |handle: ColliderHandle, _: &Collider| !excluded.contains(&handle);
-    let filter = QueryFilter::default().predicate(&counts);
+    self.cast_sphere_filtered(origin, direction, radius, max_distance, QueryFilter::default().predicate(&counts))
+  }
+
+  /// As [`Self::cast_sphere`], but only buildings are in its way: what's fixed, but
+  /// isn't ground.
+  pub fn cast_sphere_to_walls(&self, origin: Point3<f64>, direction: Vector3<f64>, radius: f64, max_distance: f64) -> Option<f64> {
+    let walls = InteractionGroups::new(CollisionGroup::ALL, !Planet::COLLISION_GROUP);
+    self.cast_sphere_filtered(origin, direction, radius, max_distance, QueryFilter::only_fixed().groups(walls))
+  }
+
+  fn cast_sphere_filtered(&self, origin: Point3<f64>, direction: Vector3<f64>, radius: f64, max_distance: f64, filter: QueryFilter) -> Option<f64> {
     let shape = Ball::new(radius);
     let pos = Isometry3::translation(origin.x, origin.y, origin.z);
     self

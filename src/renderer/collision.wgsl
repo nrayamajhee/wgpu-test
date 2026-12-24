@@ -40,10 +40,10 @@ fn vs_main(@location(0) at: vec3<f32>, @builtin(instance_index) i: u32) -> LineO
 
 @fragment
 fn fs_seen(in: LineOut) -> @location(0) vec4<f32> {
-  return vec4(in.color, 1.0);
+  return vec4(undo_tone_map(in.color), 1.0);
 }
 
 @fragment
 fn fs_behind(in: LineOut) -> @location(0) vec4<f32> {
-  return vec4(in.color, BEHIND);
+  return vec4(undo_tone_map(in.color), BEHIND);
 }

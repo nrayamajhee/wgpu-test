@@ -210,6 +210,11 @@ impl InputState {
     self.wheel
   }
 
+  /// The same, leaving none for anything else.
+  pub fn take_wheel(&mut self) -> f32 {
+    std::mem::take(&mut self.wheel)
+  }
+
   /// Summed Cmd or Ctrl + wheel scroll this frame; positive = wider lens.
   pub fn lens(&self) -> f32 {
     self.lens

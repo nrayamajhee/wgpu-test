@@ -146,14 +146,14 @@ pub struct GrassQuality {
 
 impl Default for GrassQuality {
   fn default() -> Self {
-    Self { level: Level::High, reach: GRASS_REACH as f64, thick: 12.5, full: GRASS_LAYER as f64, widest: 8., shadow_samples: 4. }
+    Self { level: Level::High, reach: 250., thick: 12.5, full: GRASS_LAYER as f64, widest: 4., shadow_samples: 4. }
   }
 }
 
 impl GrassQuality {
   /// How far (m) before its reach the last clumps shrink into the ground.
   pub fn fade(&self) -> f64 {
-    (0.25 * self.reach).min(60.)
+    0.4 * self.reach
   }
 }
 
@@ -174,8 +174,8 @@ impl Graded for GrassQuality {
   fn at(self, level: Level) -> Self {
     match level {
       Level::Off | Level::Custom => Self { level, ..self },
-      Level::Low => Self { level, reach: 150., thick: 6., full: 12., widest: 5., shadow_samples: 1. },
-      Level::Medium => Self { level, reach: 350., thick: 10., full: 25., widest: 6., shadow_samples: 4. },
+      Level::Low => Self { level, reach: 120., thick: 6., full: 12., widest: 4., shadow_samples: 1. },
+      Level::Medium => Self { level, reach: 180., thick: 10., full: 25., widest: 4., shadow_samples: 4. },
       Level::High => Self::default(),
     }
   }
@@ -306,8 +306,8 @@ mod tests {
       assert_eq!((quality.offered(), quality.grass.on()), (quality, level != Level::Off), "{level:?} is one its sliders can show");
       seen.push((quality.shadows.samples, quality.grass.reach, quality.clouds.steps));
     }
-    let high = (16., 500., 72.);
-    assert_eq!(seen, [high, (4., 150., 24.), (8., 350., 40.), high, high], "off and custom keep what there was");
+    let high = (16., 250., 72.);
+    assert_eq!(seen, [high, (4., 120., 24.), (8., 180., 40.), high, high], "off and custom keep what there was");
 
     let shadows = usual.shadows.at(Level::Custom);
     let grass = usual.grass.at(Level::Custom);

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 560" font-family="system-ui, sans-serif" font-size="14" role="img" aria-label="The line and loops from above, and from the side in the air and to orbit">
+<rect width="900" height="560" rx="12" fill="#101820"/>
+<rect x="352" y="142" width="196" height="16" fill="#3a3d44"/>
+<g fill="none" stroke="#f2f2f2" stroke-width="2.5">
+<path d="M40 150 H860"/>
+<path d="M250 150 A55 55 0 0 1 250 40 H650 A55 55 0 0 1 650 150"/>
+<path d="M250 150 A55 55 0 0 0 250 260 H650 A55 55 0 0 0 650 150"/>
+</g>
+<g fill="#e8eef2"><text x="450" y="28" text-anchor="middle">Along the side, level</text><text x="450" y="180" text-anchor="middle">Runway: the line starts at its middle</text>
+<text x="182" y="78" text-anchor="end">Half a turn, banked,</text><text x="182" y="96" text-anchor="end">down onto the line</text><text x="44" y="142">Out to climb, in to land</text><text x="856" y="142" text-anchor="end">The same from this end</text>
+<text x="450" y="288" text-anchor="middle" fill="#9fb2bd">From above</text></g>
+<circle cx="450" cy="150" r="4" fill="#f2f2f2"/>
+<path d="M40 302 H860" stroke="#2b3a45"/>
+<path d="M40 510 H860" stroke="#6b7f5a" stroke-width="4"/><rect x="425" y="503" width="50" height="7" fill="#3a3d44"/>
+<path d="M40 362 H860" stroke="#5fb8ff" stroke-dasharray="4 6"/>
+<g fill="none" stroke="#f2f2f2" stroke-width="2.5">
+<path d="M450 501 H470 C530 499 640 350 860 350"/><path d="M450 501 H430 C370 499 260 350 40 350"/>
+<path d="M470 501 C500 500 530 482 600 482 H640" stroke-dasharray="7 5"/><path d="M430 501 C400 500 370 482 300 482 H260" stroke-dasharray="7 5"/>
+</g>
+<g fill="#e8eef2"><text x="44" y="340">Orbit: 4,500 m, 90 km out</text><text x="450" y="380" text-anchor="middle" fill="#5fb8ff">Top of the air, 4 km</text><text x="648" y="486">Air: 600 m, 18 km out</text><text x="450" y="532" text-anchor="middle">Runway</text>
+<text x="450" y="551" text-anchor="middle" fill="#9fb2bd">From the side (not to scale)</text></g>
+</svg>

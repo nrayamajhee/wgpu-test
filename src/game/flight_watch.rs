@@ -12,8 +12,9 @@ use crate::scene::Scene;
 const LINE: [f32; 4] = [0., 0.8, 1.0, 0.9];
 /// Highest-point (apoapsis) marker color (linear RGBA).
 const HIGHEST: [f32; 4] = [0.4, 0.9, 1.0, 1.0];
-/// Lowest-point (periapsis) marker color (linear RGBA).
-const LOWEST: [f32; 4] = [0.95, 0.95, 0.95, 1.0];
+/// Lowest-point (periapsis) marker color (linear RGBA), and that of the lines an
+/// [`Airfield`](crate::game::Airfield) draws to fly along.
+pub(super) const LOWEST: [f32; 4] = [0.95, 0.95, 0.95, 1.0];
 /// Ground-impact marker color (linear RGBA).
 const IMPACT: [f32; 4] = [1.0, 0.2, 0.2, 1.0];
 /// Escape-trajectory end marker color (linear RGBA).

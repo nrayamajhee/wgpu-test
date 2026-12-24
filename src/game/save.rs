@@ -8,7 +8,7 @@ use nalgebra::{Isometry3, Quaternion, UnitQuaternion, Vector3};
 use serde::{Deserialize, Serialize};
 
 use crate::game::flight::FlightState;
-use crate::game::{Craft, Paint, Setup, Player, Shuttle, ThrottleMode, Vehicle};
+use crate::game::{Airfield, Craft, Marker, Paint, Setup, Player, Shuttle, ThrottleMode, Vehicle};
 use crate::renderer::{Quality, Viewport};
 use crate::scene::Scene;
 use crate::ui::{AppState, Units};
@@ -99,10 +99,16 @@ pub struct GameSave {
   /// Where the runway and hangar are, if there are any.
   #[serde(default)]
   pub airfield: Option<BodyState>,
+  /// Whether its hangar's door is open.
+  #[serde(default)]
+  pub door_open: bool,
   /// Where the camera looked: `None` in saves without it, which load looking
   /// ahead.
   #[serde(default)]
   pub view: Option<View>,
+  /// Whether it's played from the player's eyes on foot.
+  #[serde(default)]
+  pub first_person: bool,
   /// How the game was set up to play: `None` in saves without it, which load
   /// with whatever's set.
   #[serde(default)]
@@ -122,6 +128,10 @@ pub struct Settings {
   pub throttle_mode: ThrottleMode,
   /// Whether the predicted path is drawn.
   pub path: bool,
+  /// How the airfield is pointed out from the shuttle. Older saves have it as this,
+  /// for its lines, and a `marker` of their own that was only for its labels.
+  #[serde(rename = "landing")]
+  pub marker: Marker,
   /// Whether the note on reaching orbit is open.
   pub orbit_note: bool,
   /// Whether the guide to orbit is on.
@@ -136,6 +146,7 @@ impl Default for Settings {
       units: Units::default(),
       throttle_mode: ThrottleMode::default(),
       path: false,
+      marker: Marker::default(),
       orbit_note: false,
       orbit_guide: true,
     }
@@ -186,20 +197,22 @@ impl GameSave {
       battery: player.vehicle().battery(),
       driving: player.riding() == Some(Craft::Vehicle),
       airfield: None,
+      door_open: false,
       view: None,
+      first_person: player.first_person(),
       settings: None,
     })
   }
 
-  /// The save with the airfield at `site` (`center` is the planet's).
-  pub fn with_airfield(self, site: Option<Isometry3<f64>>, center: Vector3<f64>) -> Self {
+  /// The save with `airfield` (`center` is the planet's).
+  pub fn with_airfield(self, airfield: &Airfield, center: Vector3<f64>) -> Self {
     let still = |site: Isometry3<f64>| BodyState {
       position: (site.translation.vector - center).into(),
       velocity: [0.; 3],
       rotation: site.rotation.coords.into(),
       spin: [0.; 3],
     };
-    Self { airfield: site.map(still), ..self }
+    Self { airfield: airfield.site().map(still), door_open: airfield.door_open(), ..self }
   }
 
   /// Where its airfield is, about the planet's `center`.
@@ -229,6 +242,7 @@ impl GameSave {
   pub fn restore(&self, scene: &mut Scene, player: &mut Player, center: Vector3<f64>) {
     self.shuttle.apply(scene, Shuttle::NODE, center);
     player.flight_mut().restore(&self.flight);
+    player.settle_gear(scene);
     if let Some(state) = &self.vehicle {
       player.place_vehicle(scene, Default::default());
       state.apply(scene, Vehicle::NODE, center);
@@ -237,6 +251,7 @@ impl GameSave {
     player.set_up_vehicle(self.setup);
     let craft = if self.driving { Some(Craft::Vehicle) } else { self.in_shuttle.then_some(Craft::Shuttle) };
     player.ride(scene, craft);
+    player.start_view(self.first_person, self.view.map(|view| view.distance));
     if let (None, Some(state)) = (craft, &self.player) {
       state.apply(scene, Player::NODE, center);
       player.face(state.attitude() * -Vector3::z());

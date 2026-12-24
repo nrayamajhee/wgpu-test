@@ -1,6 +1,5 @@
-// Grass: clumps of blades near the eye, simpler clumps further off, crossed
-// cards of many blades beyond, one instance per clump that `grass_cull.wgsl`
-// kept. Bends in the wind and away from the player. Lit like the ground
+// Grass: clumps of blades near the eye, simpler clumps further off, one
+// instance per clump that `grass_cull.wgsl` kept. Bends in the wind and away from the player. Lit like the ground
 // (sun, sky, shadows, the air in front) with light through the blades, and
 // the colour of the ground it grows on. Follows `pbr.wgsl`, whose frame
 // bindings (group 0) and light it shares. See src/renderer/grass.rs.
@@ -28,8 +27,8 @@ struct GrassShown {
 // Group 1 starts past `pbr.wgsl`'s bindings, which grass never uses.
 @group(1) @binding(20) var<storage, read> grass_shown: array<GrassShown>;
 @group(1) @binding(21) var<uniform> grass: GrassCull;
-@group(1) @binding(22) var grass_albedo: texture_2d_array<f32>;
-@group(1) @binding(23) var grass_normals: texture_2d_array<f32>;
+@group(1) @binding(22) var grass_albedo: texture_2d<f32>;
+@group(1) @binding(23) var grass_normals: texture_2d<f32>;
 @group(1) @binding(24) var grass_sampler: sampler;
 
 // How much lighter than the ground (seen from afar: shadows, soil and blades
@@ -52,6 +51,7 @@ struct GrassVertex {
   @location(1) normal: vec3<f32>,
   @location(2) uv: vec2<f32>,
   @location(3) extra: vec2<f32>,    // x: the blade's own phase, y: how far up it (0..1)
+  @location(4) lean: vec2<f32>,     // how much of the position's x and z is the blade leaning over
 };
 
 struct GrassOut {
@@ -71,6 +71,25 @@ struct GrassOut {
 
 @vertex
 fn vs_grass(in: GrassVertex, @builtin(instance_index) instance: u32) -> GrassOut {
+  return grown(in, instance);
+}
+
+// For the wireframe overlay: nearer by as much as its other lines (`LIFT` in
+// `wireframe.wgsl`).
+@vertex
+fn vs_grass_line(in: GrassVertex, @builtin(instance_index) instance: u32) -> @builtin(position) vec4<f32> {
+  var clip = grown(in, instance).clip_position;
+  clip.z *= 1.001;
+  return clip;
+}
+
+@fragment
+fn fs_grass_line() -> @location(0) vec4<f32> {
+  grass_uses_the_frame();
+  return vec4(undo_tone_map(vec3(1.0)), 1.0);
+}
+
+fn grown(in: GrassVertex, instance: u32) -> GrassOut {
   let g = grass_shown[instance];
   let root = g.a.xyz;
   let height = g.a.w;
@@ -81,8 +100,11 @@ fn vs_grass(in: GrassVertex, @builtin(instance_index) instance: u32) -> GrassOut
   let z0 = cross(x0, up);
   let x = x0 * cos(g.turn) + z0 * sin(g.turn);
   let z = cross(x, up);
-  let spread = g.width * (0.6 + 0.4 * height);
-  var p = x * in.position.x * spread + up * in.position.y * height + z * in.position.z * spread;
+  // Widened, blades are wider and further apart, but lean no further: they'd
+  // lie down as slanted strokes.
+  let grown = 0.6 + 0.4 * height;
+  let flat_place = ((in.position.xz - in.lean) * g.width + in.lean) * grown;
+  var p = x * flat_place.x + up * in.position.y * height + z * flat_place.y;
 
   // Bending: wind across the planet's axis, gusting, each blade fluttering
   // on its own; and away from where the player stands.
@@ -210,7 +232,7 @@ fn grass_shade(in: GrassOut, front_facing: bool, albedo_sample: vec3<f32>, norma
   // The land around (valley sides, canyon walls) hides some of the sky, as it
   // does from the ground under the clump, and shines back in its place.
   let sky_share = (0.5 + 0.5 * dot(n, up)) * in.ground_open;
-  let starlight = atmosphere.shape.w * STARLIGHT + frame.ambient.rgb;
+  let starlight = atmosphere.shape.w * STARLIGHT;
   color += (sky * sky_share + ground * (1.0 - sky_share) + starlight * in.ground_open) * albedo * open
     * with_bounces(contact, albedo);
 
@@ -218,7 +240,7 @@ fn grass_shade(in: GrassOut, front_facing: bool, albedo_sample: vec3<f32>, norma
     let haze = haze_to(aerial_light_lut, aerial_clear_lut, length(frame.camera_position.xyz - in.world_position), in.clip_position.xy);
     color = color * haze.clear + haze.light * full_sun;
   }
-  return tone_map(color * atmosphere.sun_light.w);
+  return color * atmosphere.sun_light.w;
 }
 
 // The near clumps' depth, ahead of the frame, for contact shading: their
@@ -228,22 +250,9 @@ fn fs_grass_depth() {
   grass_uses_the_frame();
 }
 
-// Full and simple clumps: their blades are their shape.
 @fragment
 fn fs_blade(in: GrassOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-  let albedo = textureSample(grass_albedo, grass_sampler, in.uv, 0).rgb;
-  let normal = textureSample(grass_normals, grass_sampler, in.uv, 0).xyz;
+  let albedo = textureSample(grass_albedo, grass_sampler, in.uv).rgb;
+  let normal = textureSample(grass_normals, grass_sampler, in.uv).xyz;
   return vec4(grass_shade(in, front_facing, albedo, normal), 1.0);
-}
-
-// Cards: blades where the texture has them.
-@fragment
-fn fs_card(in: GrassOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
-  let albedo = textureSample(grass_albedo, grass_sampler, in.uv, 1);
-  let normal = textureSample(grass_normals, grass_sampler, in.uv, 1).xyz;
-  let covered = coverage(albedo.a, 0.5);
-  if covered <= 0.0 {
-    discard;
-  }
-  return vec4(grass_shade(in, front_facing, albedo.rgb, normal), covered);
 }

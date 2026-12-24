@@ -191,7 +191,7 @@ pub fn compact_button(
   let el = html! {
     button
       type="button"
-      class="h-[22px] items-center gap-1 rounded-[4px] border px-1.5 py-0 text-[12px] font-semibold leading-none tracking-normal backdrop-blur-none active:translate-y-0"
+      class="h-[22px] items-center justify-center gap-1 rounded-[4px] border px-1.5 py-0 text-[12px] font-semibold leading-none tracking-normal backdrop-blur-none active:translate-y-0"
       class:flex={ move || show() }
       class:hidden={ move || !hide() }
       class:"pointer-events-auto"={ move || clickable }
@@ -280,7 +280,7 @@ fn compact_segment(
   let el = html! {
     button
       type="button"
-      class="flex h-full items-center rounded-[3px] border px-1.5 py-0 text-[12px] font-semibold leading-none tracking-normal backdrop-blur-none active:translate-y-0"
+      class="flex h-full grow items-center justify-center rounded-[3px] border px-1.5 py-0 text-[12px] font-semibold leading-none tracking-normal backdrop-blur-none active:translate-y-0"
       class:"border-white/20 bg-white/15 text-white/75 hover:bg-white/20 focus:bg-white/20"={ move || off() }
       class:"border-sky-300/60 bg-sky-400/30 text-white hover:bg-sky-400/40 focus:bg-sky-400/40"={ move || on() }
       class:"border-rose-400/70 bg-rose-500/45 text-white hover:bg-rose-500/55 focus:bg-rose-500/55"={ move || warn() }

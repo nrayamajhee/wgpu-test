@@ -1,34 +1,34 @@
 # Planet LOD
 
 Covering a 63.7 km-radius planet in 3 m triangles would require ~13 billion
-triangles plus colliders. Instead, [`Planet`](api/wgpu_test/world/planet/struct.Planet.html) keeps full detail near the player,
-shuttle, and camera while coarsening smoothly with distance—typically 1,000 to
-3,000 patches cover the entire globe.
+triangles plus colliders. Instead, [`Planet`](api/wgpu_test/world/planet/struct.Planet.html)
+keeps full detail near the player, active craft, and camera while coarsening
+smoothly with distance—typically 1,000 to 3,000 patches cover the entire globe.
 
-Terrain and water use two identical [`QuadtreeLayer`](api/wgpu_test/world/planet/struct.QuadtreeLayer.html) instances with the same
-[`LodParams`](api/wgpu_test/world/planet/lod/struct.LodParams.html).
+Terrain and water use two identical [`QuadtreeLayer`](api/wgpu_test/world/planet/struct.QuadtreeLayer.html)
+instances with the same [`LodParams`](api/wgpu_test/world/planet/lod/struct.LodParams.html).
 
 ## A quadtree on an icosahedron
 
-Cube-spheres distort heavily near their corners, so each [`QuadtreeLayer`](api/wgpu_test/world/planet/struct.QuadtreeLayer.html) starts from an
-**icosahedron** of 20 nearly equal triangles, each the root of a quadtree of [`QuadNode`](api/wgpu_test/world/planet/struct.QuadNode.html)s.
+Cube-spheres distort heavily near their corners, so each layer starts from an
+**icosahedron** of 20 nearly equal triangles, each the root of a quadtree.
 Splitting connects edge midpoints into four children and projects those
 midpoints onto the sphere so every level hugs the curvature more closely.
 
 ![Splitting a triangle into four and projecting midpoints onto the sphere](diagrams/triangle-split-wireframe.svg)
 
 Every node carries a 64-bit key packing its root face, depth, and child path.
-The same key names the node in the scene and indexes the [`LeafCache`](api/wgpu_test/world/planet/struct.LeafCache.html) without
+The same key names the node in the scene and indexes the patch cache without
 extra bookkeeping.
 
 ## Leaves are fixed-size patches
 
-Only leaves render. Every leaf at any depth is a fixed 256-triangle [`LeafData`](api/wgpu_test/world/planet/struct.LeafData.html) patch (configured per [`LayerConfig`](api/wgpu_test/world/planet/struct.LayerConfig.html)) that
+Only leaves render. Every leaf at any depth is a fixed 256-triangle patch that
 shrinks as depth grows. Large leaves cut patch count to a quarter of 64-triangle
 leaves at equal detail, reducing builds, swaps, and draw calls.
 
 Each terrain leaf becomes one mesh and—within 300 m of a focus point—one static
-Rapier [`LeafCollider`](api/wgpu_test/world/planet/enum.LeafCollider.html), so physics automatically matches visual detail.
+Rapier collider, so physics automatically matches visual detail.
 
 | | Terrain | Water |
 |---|---|---|
@@ -43,13 +43,13 @@ player cross patch seams so often that swaps jolt the ground; the bump map
 handles detail below ~25 cm.
 
 Water buried under land stays coarse: each water patch checks terrain height at
-its center via [`WaterSampler`](api/wgpu_test/world/planet/struct.WaterSampler.html) and only splits if the sea could surface inside it.
+its center and only splits if the sea could surface inside it.
 
 ## When to split and merge
 
-One continuous [`LodRule`](api/wgpu_test/world/planet/lod/struct.LodRule.html) spans every altitude from walking to orbit—replacing earlier
-ground/flight/orbit bands that visibly rebuilt at altitude borders. A patch
-splits while its edge exceeds the allowed length at distance `d`:
+One continuous [`LodRule`](api/wgpu_test/world/planet/lod/struct.LodRule.html)
+spans every altitude from walking to orbit. A patch splits while its edge
+exceeds the allowed length at distance `d`:
 
 ```text
 allowed(d) = view / detail × max(1, d / (sharp area × height)) ^ falloff
@@ -61,9 +61,8 @@ orbit, so triangles stop growing once the whole globe fits in view.
 
 ### The settings
 
-The World Builder's **LOD** tab configures [`LodParams`](api/wgpu_test/world/planet/lod/struct.LodParams.html) for all worlds (saved in browser storage
-as [`LOD_STORAGE_KEY`](api/wgpu_test/ui/world_generator/constant.LOD_STORAGE_KEY.html), auto-migrating older [`LEGACY_LOD_STORAGE_KEY`](api/wgpu_test/ui/world_generator/constant.LEGACY_LOD_STORAGE_KEY.html) saves) and carries straight
-into gameplay.
+The World Builder's **LOD** tab configures [`LodParams`](api/wgpu_test/world/planet/lod/struct.LodParams.html)
+globally (persisted in browser storage) and carries straight into gameplay:
 
 | Setting | Default | What it does |
 |---|---:|---|
@@ -73,29 +72,16 @@ into gameplay.
 | Subdivisions | 18 (25.6 cm) | Smallest triangles up close (range 13–20, ~8.2 m down to ~6.4 cm). |
 
 Regardless of falloff, every level keeps a ring at least half a patch wide so
-neighbors differ by at most two levels.
+neighbors differ by at most two levels. On foot, default level rings end at
+~32, 56, 99, 174, 308, and 547 m (1,244 patches standing / 2,609 at 20 m up),
+keeping triangles 7–16 pixels wide to the horizon at 1080p / 60° FOV (~3 ms CPU
+and ~11.5 ms GPU per ground frame on an Apple GPU). Grass uses its own
+eye-distance LOD (see [Grass](grass.md)).
 
-On foot, default level rings end at ~32, 56, 99, 174, 308, and 547 m, keeping
-triangles 7–16 pixels wide to the horizon (1080p, 60° FOV).
-
-Older defaults (Sharp Area 1.5, Falloff 2.5, for a 10× smaller planet) stopped
-at 13 m with ~25 px triangles at a quarter of the patches:
-
-| | Old defaults | Defaults |
-|---|---|---|
-| Finest level ends, standing | 13 m | 32 m |
-| Patches standing / 20 m up | 351 / 683 | 1,244 / 2,609 |
-
-Default settings cost ~3 ms CPU and ~11.5 ms GPU per ground frame (Apple GPU).
-Grass uses its own eye-distance LOD (see [Grass](grass.md)). Older saved
-settings stay intact until you click **Reset** on the tab.
-
-Below the sliders, a preview table computed via [`LodOutlook`](api/wgpu_test/world/planet/lod/struct.LodOutlook.html) estimates underfoot/horizon triangle size and
-patch counts on foot and at 100 m, 1 km, and 10 km.
-
-Opening the tab turns on **Wireframe**, hides **Clouds**, and selects **Biomes**
-Ground View. Each layer caps at 4,000 patches so extreme settings cannot stall
-the app.
+Below the sliders, a preview table estimates underfoot/horizon triangle size and
+patch counts on foot and at 100 m, 1 km, and 10 km. Opening the tab turns on
+**Wireframe**, hides **Clouds**, and selects **Biomes** Ground View. Each layer
+caps at 4,000 patches so extreme settings cannot stall the app.
 
 <div class="shots">
 <figure><a href="screenshots/07-builder-lod-wireframe.png"><img src="screenshots/07-builder-lod-wireframe.png" alt="LOD tab with the globe in wireframe" loading="lazy"></a><figcaption>The LOD tab, with wireframe on and clouds hidden.</figcaption></figure>
@@ -103,15 +89,15 @@ the app.
 
 ### Focus points
 
-Camera, player, and shuttle positions (collected by [`focus_points`](api/wgpu_test/fn.focus_points.html)) each evaluate the rule as a [`LodEye`](api/wgpu_test/world/planet/lod/struct.LodEye.html) from their own height; every
-patch uses the finest request so terrain refines around the player while the
-camera descends.
+Camera, player, and shuttle positions each evaluate the rule from their own
+height; every patch uses the finest request so terrain refines around the
+player while the camera descends.
 
 | Rule | Behavior |
 |---|---|
-| **Bounding-circle distance** | Measured to each patch's bounding circle ([`patch_radius`](api/wgpu_test/world/planet/lod/fn.patch_radius.html)) so the patch underfoot always refines. |
+| **Bounding-circle distance** | Measured to each patch's bounding circle so the patch underfoot always refines. |
 | **Merge hysteresis** | Merges only past 1.25× split distance *and* 1.2× finer than needed, preventing split/merge flicker. |
-| **Horizon culling** | Patches behind the planet's horizon ([`horizon_angle`](api/wgpu_test/world/planet/lod/fn.horizon_angle.html)) never split, with margin for tall mountains. |
+| **Horizon culling** | Patches behind the planet's horizon never split, with margin for tall mountains. |
 
 ## Streaming without hitches or holes
 
@@ -121,10 +107,10 @@ safeguards:
 
 | Mechanism | Budget / Rule | Role |
 |---|---|---|
-| **Worker pool** | Spare cores (`cores − 2`, or `cores − 1` past 8 cores, max 10) | [`LeafWorkers`](api/wgpu_test/world/planet/jobs/wasm/struct.LeafWorkers.html) (running [`run_leaf_worker`](api/wgpu_test/world/planet/jobs/wasm/fn.run_leaf_worker.html)) handle off-thread builds for terrain/water patches, grass scatter, albedo texture, and ground-color / usual-clouds cube maps. |
-| **Worker queue** | Up to 8 in-flight patch+grass jobs per worker | [`LeafBuilds`](api/wgpu_test/world/planet/struct.LeafBuilds.html) schedules [`LeafJob`](api/wgpu_test/world/planet/struct.LeafJob.html)s in priority order: (1) urgent albedo & usual-clouds maps, (2) nearest terrain & grass, (3) ground-color strips. Cancels after 30 unwanted frames; sampler tags drop stale results. |
+| **Worker pool** | Spare cores (`cores − 2`, or `cores − 1` past 8 cores, max 10) | [`LeafWorkers`](api/wgpu_test/world/planet/jobs/wasm/struct.LeafWorkers.html) handle off-thread builds for terrain/water patches, grass scatter, albedo texture, and ground-color / usual-clouds cube maps. |
+| **Worker queue** | Up to 8 in-flight patch+grass jobs per worker | Schedules jobs in priority order: (1) urgent albedo & usual-clouds maps, (2) nearest terrain & grass, (3) ground-color strips. Cancels after 30 unwanted frames; sampler tags drop stale results. |
 | **Worker fallback** | Content-hashed assets; inline fallback on crash | Prevents stale loader/wasm mismatches. Failed workers fall back to other workers or inline (cube maps stay worker-only); loading-screen preloads run inline with **Detail** capped at 1.0. |
-| **Frame upload budget** | 2 ms/frame terrain + 2 ms/frame water (≥1 patch always) | [`BuildBudget`](api/wgpu_test/world/planet/struct.BuildBudget.html) paces main-thread uploads nearest-first so detail ripples outward smoothly without frame spikes. |
+| **Frame upload budget** | 2 ms/frame terrain + 2 ms/frame water (≥1 patch always) | Paces main-thread uploads nearest-first so detail ripples outward smoothly without frame spikes. |
 | **Patch-local precision** | 64-bit math shifted to whole-metre patch origin | Keeps 32-bit GPU vertices within a few km of zero for sub-millimetre precision everywhere on the 64 km sphere. |
 | **Detached patch cache** | 256-entry LRU ([`LeafCache`](api/wgpu_test/world/planet/struct.LeafCache.html)) | Detached leaves keep GPU buffers and colliders alive; re-splitting or merging back to cached patches is free and skips the frame budget. |
 | **Collider reach** | Within 300 m of any focus point | Avoids building costly colliders far away; raycast tree rebuilds once per frame after swaps and after each physics step ([Performance](performance.md)). |
@@ -134,7 +120,7 @@ safeguards:
 Key streaming details that keep frames seamless:
 
 - **Zero-copy GPU upload:** workers transfer interleaved, GPU-ready vertex
-  arrays and bounds as [`PackedLeaf`](api/wgpu_test/world/planet/struct.PackedLeaf.html) so the main thread copies straight into GPU buffers without
+  arrays and bounds so the main thread copies straight into GPU buffers without
   bouncing through wasm memory.
 - **Border-ring normals:** every 16-per-edge patch samples a 1-vertex border
   ring (54 extra samples) to compute area-weighted normals from the 6 triangles
@@ -166,7 +152,7 @@ hairline cracks. Two measures hide them:
 
 | Measure | How it works |
 |---|---|
-| **Skirts** | Every land and water [`LeafData`](api/wgpu_test/world/planet/struct.LeafData.html) drops a double-sided, surface-normal wall deep enough for neighbors up to 3 levels coarser (8× triangles sagging `8·tri²/R` + relief; none for flat water). Depth tests and water's depth pre-pass hide buried skirts ([Rendering](rendering.md#draw-order-and-transparency)); underwater views draw upward skirts. Excluded from [`LeafCollider`](api/wgpu_test/world/planet/enum.LeafCollider.html). |
+| **Skirts** | Every land and water patch drops a double-sided, surface-normal wall deep enough for neighbors up to 3 levels coarser (8× triangles sagging `8·tri²/R` + relief; none for flat water). Depth tests and water's depth pre-pass hide buried skirts ([Rendering](rendering.md#draw-order-and-transparency)); underwater views draw upward skirts. Excluded from physics colliders. |
 | **Shared normals** | The symmetric 6-triangle stencil over the 1-vertex border ring yields identical normals on equal-depth shared edges, preventing lighting seams. |
 
 ![T-junction cracks and the skirts that hide them](diagrams/lod-seam-skirts-wireframe.svg)
@@ -174,9 +160,9 @@ hairline cracks. Two measures hide them:
 ## Keeping bodies above ground
 
 When coarse patches refine underfoot, resting bodies usually settle over
-centimetre shifts through [`Scene`](api/wgpu_test/scene/struct.Scene.html) physics. If a collider is still loading within 50 m or
-a large refinement leaves a body >4 m underground, the hold and rescue
-safeguards on [`Planet`](api/wgpu_test/world/planet/struct.Planet.html) keep [`Player`](api/wgpu_test/game/player/struct.Player.html) and [`Shuttle`](api/wgpu_test/game/shuttle/struct.Shuttle.html) safe:
+centimetre shifts through physics. If a collider is still loading within 50 m
+or a large refinement leaves a body >4 m underground, the hold and rescue
+safeguards keep bodies safe:
 
 ```mermaid
 flowchart TD

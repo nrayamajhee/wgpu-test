@@ -25,14 +25,15 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LodParams {
-  /// Patches are at most `1 / detail` of the height across, straight below
+  /// Patches are at most `2 / detail` of the height across, straight below
   /// (smaller from far away, see the [module docs](self)).
   pub detail: f32,
   /// How far that detail reaches, in multiples of the height.
   pub sharp_area: f32,
   /// How fast triangles grow beyond: `distance ^ falloff`.
   pub falloff: f32,
-  /// Deepest level, whatever the height (see [`Planet::triangle_at`]).
+  /// Deepest level, whatever the height, as if patches were
+  /// [`Self::SAVED_SUBDIVISIONS`] deep (see [`Self::finest_triangle`]).
   pub finest: u8,
 }
 
@@ -52,6 +53,22 @@ impl LodParams {
   pub const FALLOFF: (f32, f32) = (1.0, 4.0);
   /// Valid range for [`Self::finest`] (quadtree depth).
   pub const FINEST: (u8, u8) = (9, 16);
+
+  /// How finely patches were divided when these settings were first saved. What they
+  /// come to in triangles is as it was, with patches divided further and so fewer.
+  const SAVED_SUBDIVISIONS: usize = 4;
+
+  /// These, for patches as they're divided now.
+  fn for_patches(self) -> Self {
+    let bigger = (Planet::LEAF_SUBDIVISIONS - Self::SAVED_SUBDIVISIONS) as u8;
+    Self { detail: self.detail / (1u32 << bigger) as f32, finest: self.finest - bigger, ..self }
+  }
+
+  /// How often the planet's faces are divided into the smallest triangles, and how long
+  /// (m) those are.
+  pub fn finest_triangle(self) -> (usize, f32) {
+    (self.finest as usize + Self::SAVED_SUBDIVISIONS, Planet::triangle_at(self.for_patches().finest))
+  }
 
   /// Detail of the synchronous preloads, which build every patch inline.
   const PRELOAD_DETAIL: f32 = 1.0;
@@ -85,14 +102,15 @@ impl LodParams {
   /// What a layer looks like from `height` m up, for a surface reaching
   /// `max_relief` m: for the settings panel.
   pub fn outlook(self, height: f32, max_relief: f32) -> LodOutlook {
-    let eye = LodEye::new(self, Vector3::zeros(), height);
+    let lod = self.for_patches();
+    let eye = LodEye::new(lod, Vector3::zeros(), height);
     let r = Planet::RADIUS + height.max(LodEye::MIN_HEIGHT);
     // The level of a patch whose centre is `angle` around the planet from here.
     let depth_at = |angle: f32| {
       let chord = (r * r + Planet::RADIUS.powi(2) - 2.0 * r * Planet::RADIUS * angle.cos()).max(0.0).sqrt();
-      (0..self.finest)
+      (0..lod.finest)
         .find(|&depth| angle > horizon_angle(r, max_relief, depth) || (chord - patch_radius(depth)).max(0.0) >= eye.split[depth as usize])
-        .unwrap_or(self.finest)
+        .unwrap_or(lod.finest)
     };
     // Rings around the point below, spaced closer together near it.
     const RINGS: usize = 400;
@@ -224,6 +242,7 @@ impl LodRule {
 
   /// `eyes` are the focus points with their heights (m) above the surface.
   pub(super) fn new(lod: LodParams, max_relief: f32, eyes: impl Iterator<Item = (Vector3<f32>, f32)>) -> Self {
+    let lod = lod.for_patches();
     Self {
       eyes: eyes.map(|(point, height)| LodEye::new(lod, point, height)).collect(),
       finest: lod.finest,

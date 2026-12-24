@@ -47,8 +47,10 @@ const PULLBACK: f32 = 6000.;
 const LOG_SPLIT: f32 = 0.98;
 /// Width (texels) under which a caster is left out of a map.
 const SPECK: f32 = 4.;
-/// First cascade that updates every other frame.
+/// First cascade that isn't drawn every frame, and how many frames its map lasts: with
+/// nothing moving in it but the view, and with something.
 const FAR_FROM: usize = 2;
+const LASTS: (u64, u64) = (4, 2);
 /// Byte stride between cascade matrices in the cascade buffer (WebGPU's
 /// minimum uniform offset alignment).
 const CASCADE_STRIDE: u32 = 256;
@@ -82,6 +84,8 @@ pub struct Cascade {
   pub depth: f32,
   /// Centre of the view slice's bounding sphere (in `camera`'s coordinate frame).
   pub center: Vector3<f32>,
+  /// The way the camera looks, and how far (m) along it the centre is.
+  pub ahead: (Vector3<f32>, f32),
 }
 
 /// Fits [`CASCADES`] cascades to the view between camera depths `near` and
@@ -111,7 +115,7 @@ pub fn fit_cascades(camera: &CameraFrustum, sun: Vector3<f32>, near: f32, far: f
   std::array::from_fn(|i| {
     let (n, f) = (splits[i], splits[i + 1]);
     if i >= count {
-      return Cascade { view_proj: Matrix4::zeros(), split: (f, f), size: 0., depth: 1., center: Vector3::zeros() };
+      return Cascade { view_proj: Matrix4::zeros(), split: (f, f), size: 0., depth: 1., center: Vector3::zeros(), ahead: (camera.forward, f) };
     }
     // Smallest sphere around the slice: its centre sits on the view axis,
     // and its radius depends only on the slice.
@@ -134,6 +138,7 @@ pub fn fit_cascades(camera: &CameraFrustum, sun: Vector3<f32>, near: f32, far: f
       size: 2. * radius,
       depth,
       center,
+      ahead: (camera.forward, z),
     }
   })
 }
@@ -188,11 +193,12 @@ struct CascadeCache {
 impl CascadeCache {
   /// This frame's cascades from freshly `fitted` ones, and which maps to
   /// re-render. The near cascades always update; the far two take turns,
-  /// keeping last frame's map otherwise (it still covers its slice unless the
+  /// keeping their map otherwise (it still covers its slice unless the
   /// view moved far, which forces an update). A kept map holds its casters
-  /// where they were, so a far cascade that a `moving` body (world centre and
-  /// radius) overlaps updates too: else a fast shuttle low over the ground is
-  /// shaded every other frame by its own shadow from a frame before.
+  /// where they were, so a far cascade with a `moving` body (world centre and
+  /// radius) in its slice updates every frame: else a fast shuttle low over the ground is
+  /// shaded by its own shadow from a frame before. With one only casting into it, it's
+  /// kept half as long as with none.
   /// `fitted` are relative to the eye at `origin`; kept ones are moved there.
   fn advance(
     &mut self,
@@ -212,11 +218,14 @@ impl CascadeCache {
           ..previous[i]
         };
         let (old, new) = (&old, &fitted[i]);
-        let turn = (self.frame as usize + i) % 2 == 0;
         let drifted = (new.center - old.center).norm() > old.size * 0.05 || (new.size - old.size).abs() > old.size * 0.01;
-        let stirred = moving
-          .iter()
-          .any(|(at, radius)| overlaps(new, Point3::from((at - origin).cast::<f32>()), *radius));
+        let moving = || moving.iter().map(|(at, radius)| ((at - origin).cast::<f32>(), *radius)).filter(|(at, radius)| overlaps(new, Point3::from(*at), *radius));
+        // In the slice itself, not only over it: shaded by this map.
+        let stirred = moving().any(|(at, radius)| {
+          let away = new.ahead.1 + new.ahead.0.dot(&(at - new.center));
+          away + radius > new.split.0 && away - radius < new.split.1
+        });
+        let turn = if moving().next().is_some() { (self.frame + i as u64) % LASTS.1 == 0 } else { (self.frame + 2 * i as u64) % LASTS.0 == 0 };
         if !turn && !drifted && !stirred {
           // Old map, new split: the old map still covers this slice.
           cascades[i] = Cascade { split: new.split, ..*old };
@@ -379,6 +388,19 @@ impl Shadows {
     self.range
   }
 
+  /// Whether a caster is drawn into `cascade`'s map.
+  fn casts(&self, cascade: &Cascade, center: Point3<f32>, radius: f32) -> bool {
+    // The car and the player are detailed, and a speck in the far maps.
+    let texels = 2. * radius / cascade.size * self.map_size as f32;
+    texels >= SPECK && overlaps(cascade, center, radius)
+  }
+
+  /// Whether [`Self::render`] draws `mesh`, which is `at`.
+  pub fn draws(&self, cascades: &[Cascade; CASCADES], fresh: [bool; CASCADES], mesh: &Mesh, at: &Similarity3<f32>) -> bool {
+    let (center, radius) = (at * Point3::from(mesh.bounds.0), mesh.bounds.1 * at.scaling());
+    mesh.shadow_bind_group.is_some() && cascades.iter().zip(fresh).any(|(c, fresh)| fresh && c.size > 0. && self.casts(c, center, radius))
+  }
+
   /// Renders every opaque PBR mesh that overlaps each `fresh` cascade into
   /// its map; returns the draws made.
   pub fn render(
@@ -412,9 +434,7 @@ impl Shadows {
       pass.set_pipeline(&self.pipeline);
       pass.set_bind_group(0, Some(&self.cascade_bind_groups[i]));
       for (mesh, center, radius) in &casters {
-        // The car and the player are detailed, and a speck in the far maps.
-        let texels = 2. * radius / cascade.size * self.map_size as f32;
-        if texels < SPECK || !overlaps(cascade, *center, *radius) {
+        if !self.casts(cascade, *center, *radius) {
           continue;
         }
         pass.set_bind_group(1, mesh.shadow_bind_group.as_ref());
@@ -563,17 +583,17 @@ mod tests {
     let (_, first) = advance(fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros(), MAP_SIZE, CASCADES));
     assert_eq!(first, [true; CASCADES], "everything renders the first time");
     let mut far_updates = [0; CASCADES];
-    for _ in 0..10 {
+    for _ in 0..12 {
       cam.eye += Vector3::new(0.05, 0., 0.);
       let (used, fresh) = advance(fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros(), MAP_SIZE, CASCADES));
       assert!(fresh[0] && fresh[1], "near cascades every frame");
-      assert!(fresh[2] != fresh[3], "far cascades take turns");
+      assert!(!(fresh[2] && fresh[3]), "far cascades take turns");
       for i in 0..CASCADES {
         far_updates[i] += fresh[i] as u32;
       }
       assert!((used[3].split.1 - 1500.).abs() < 0.1, "splits stay current");
     }
-    assert_eq!((far_updates[2], far_updates[3]), (5, 5));
+    assert_eq!((far_updates[2], far_updates[3]), (3, 3));
     // A sharp turn moves the far slices: both re-render at once.
     cam.forward = Vector3::new(-0.8, -0.2, 0.5).normalize();
     let (_, fresh) = advance(fit_cascades(&cam, sun, 0.1, 1500., Vector3::zeros(), MAP_SIZE, CASCADES));
@@ -593,9 +613,11 @@ mod tests {
       let (_, fresh) = cache.advance(fitted(), Vector3::zeros(), &[(at, 20.)]);
       assert!(fresh[2], "cascade 2 re-renders every frame while it moves in it");
     }
-    // Still: it takes turns again.
-    let updates: u32 = (0..6).map(|_| cache.advance(fitted(), Vector3::zeros(), &[]).1[2] as u32).sum();
-    assert_eq!(updates, 3);
+    // Nearer than the slice it only casts into it: every other frame. Still, it takes
+    // turns again.
+    let near = (cam.eye + cam.forward * 2.).coords.cast::<f64>();
+    let mut updates = |moving: &[_]| (0..8).map(|_| cache.advance(fitted(), Vector3::zeros(), moving).1[2] as u32).sum::<u32>();
+    assert_eq!((updates(&[(near, 1.)]), updates(&[])), (4, 2));
   }
 
   #[test]

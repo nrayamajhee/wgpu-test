@@ -7,8 +7,9 @@ use web_sys::{
   gpu_buffer_usage, GpuBindGroup, GpuBindGroupDescriptor, GpuBindGroupEntry, GpuBlendComponent, GpuBlendFactor,
   GpuBlendOperation, GpuBlendState, GpuBuffer, GpuBufferBinding, GpuBufferDescriptor, GpuColorTargetState,
   GpuCompareFunction, GpuDepthStencilState, GpuDevice, GpuFragmentState, GpuPrimitiveState, GpuPrimitiveTopology,
-  GpuQueue, GpuRenderPassEncoder, GpuRenderPipeline, GpuRenderPipelineDescriptor, GpuShaderModule,
-  GpuShaderModuleDescriptor, GpuTextureFormat, GpuVertexState,
+  GpuCommandEncoder, GpuLoadOp, GpuQueue, GpuRenderPassColorAttachment, GpuRenderPassDepthStencilAttachment,
+  GpuRenderPassDescriptor, GpuRenderPipeline, GpuRenderPipelineDescriptor, GpuShaderModule, GpuShaderModuleDescriptor,
+  GpuStoreOp, GpuTexture, GpuTextureFormat, GpuTextureView, GpuVertexState,
 };
 
 use super::{as_bytes, EyeView, DEPTH_FORMAT};
@@ -36,7 +37,7 @@ pub struct TrajectoryLines {
 }
 
 /// Draws [`TrajectoryLines`]: constant-width lines and round markers, depth
-/// tested and alpha-blended over the world.
+/// tested and alpha-blended over the finished frame, clouds and all.
 pub struct Trajectory {
   /// Render pipeline for screen-space line quads (`vs_line` / `fs_line`).
   line: GpuRenderPipeline,
@@ -58,13 +59,13 @@ pub struct Trajectory {
 
 impl Trajectory {
   /// Allocates line/marker pipelines and storage buffers for a canvas in `format`.
-  pub fn new(device: &GpuDevice, format: GpuTextureFormat, samples: u32) -> Self {
+  pub fn new(device: &GpuDevice, format: GpuTextureFormat) -> Self {
     let buffer = |size: usize, usage: u32| device.create_buffer(&GpuBufferDescriptor::new(size as f64, usage));
     let storage = gpu_buffer_usage::STORAGE | gpu_buffer_usage::COPY_DST;
     let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(include_str!("trajectory.wgsl")));
     Self {
-      line: Self::pipeline(device, &module, "line", format, samples),
-      mark: Self::pipeline(device, &module, "mark", format, samples),
+      line: Self::pipeline(device, &module, "line", format),
+      mark: Self::pipeline(device, &module, "mark", format),
       uniform: buffer(16, gpu_buffer_usage::UNIFORM | gpu_buffer_usage::COPY_DST),
       segments: buffer(MAX_SEGMENTS * SEGMENT_FLOATS * 4, storage),
       marks: buffer(MAX_MARKS * MARK_FLOATS * 4, storage),
@@ -76,7 +77,7 @@ impl Trajectory {
 
   /// A pipeline drawing with `vs_{kind}` and `fs_{kind}`: blended, depth
   /// tested but not written.
-  fn pipeline(device: &GpuDevice, module: &GpuShaderModule, kind: &str, format: GpuTextureFormat, samples: u32) -> GpuRenderPipeline {
+  fn pipeline(device: &GpuDevice, module: &GpuShaderModule, kind: &str, format: GpuTextureFormat) -> GpuRenderPipeline {
     let mut vertex = GpuVertexState::new(module);
     vertex.entry_point(&format!("vs_{kind}"));
     let mut color = GpuBlendComponent::new();
@@ -94,7 +95,6 @@ impl Trajectory {
     descriptor
       .label(&format!("Trajectory {kind} pipeline"))
       .fragment(&fragment)
-      .multisample(web_sys::GpuMultisampleState::new().count(samples))
       .primitive(GpuPrimitiveState::new().topology(GpuPrimitiveTopology::TriangleList))
       .depth_stencil(
         GpuDepthStencilState::new(DEPTH_FORMAT)
@@ -170,13 +170,17 @@ impl Trajectory {
     queue.write_buffer_with_u32_and_u8_array(&self.uniform, 0, as_bytes(&uniform));
   }
 
-  /// Draws the uploaded lines, then markers, into `pass`; no-op before
-  /// [`Self::bind`] or when empty.
-  pub fn draw(&self, pass: &GpuRenderPassEncoder) {
-    let Some(groups) = &self.groups else {
+  /// Draws the uploaded lines, then markers, over `target`, the canvas, where nothing
+  /// in the frame's `depth` is before them; no-op before [`Self::bind`] or when empty.
+  pub fn draw(&self, encoder: &GpuCommandEncoder, target: &GpuTextureView, depth: &GpuTexture) {
+    let (Some(groups), (segments, marks)) = (&self.groups, self.counts) else { return };
+    if segments + marks == 0 {
       return;
-    };
-    let (segments, marks) = self.counts;
+    }
+    let attachment = GpuRenderPassColorAttachment::new(GpuLoadOp::Load, GpuStoreOp::Store, target);
+    let mut descriptor = GpuRenderPassDescriptor::new(&iter_to_array([JsValue::from(&attachment)]));
+    descriptor.depth_stencil_attachment(&GpuRenderPassDepthStencilAttachment::new(&depth.create_view()).depth_read_only(true));
+    let pass = encoder.begin_render_pass(&descriptor);
     if segments > 0 {
       pass.set_pipeline(&self.line);
       pass.set_bind_group(0, Some(&groups[0]));
@@ -189,5 +193,6 @@ impl Trajectory {
       pass.set_bind_group(1, Some(&groups[3]));
       pass.draw(marks * 6);
     }
+    pass.end();
   }
 }

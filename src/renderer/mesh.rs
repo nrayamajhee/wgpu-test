@@ -4,26 +4,28 @@
 //! [`Mesh::new_packed`] for pre-interleaved worker data) → add the mesh to a
 //! [`Group`](crate::scene::Group).
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::OnceCell;
 
 use wasm_bindgen::JsValue;
 use web_sys::{
-  GpuBindGroup, GpuBindGroupEntry, GpuBuffer, GpuBufferBinding, GpuTexture,
+  GpuBindGroup, GpuBindGroupEntry, GpuBuffer, GpuTexture,
   GpuTextureViewDescriptor, GpuTextureViewDimension,
 };
 
+use crate::renderer::objects::ObjectSlot;
 use crate::renderer::rig::Part;
 use crate::renderer::skin::Skin;
 use crate::renderer::{
-  Color, Geometry, Material, MaterialType, ProceduralBump, Renderer, TextureSource,
+  Color, Geometry, Material, MaterialType, ProceduralBump, Renderer, TextureSource, Wear,
 };
 
 /// Size in bytes of a PBR mesh's uniform block (`Object` in `pbr.wgsl`): model
 /// matrix, base color, `[metallic, roughness, normal_scale, occlusion_strength]`,
 /// emissive (`.w` = `triplanar_scale`), the two [`ProceduralBump`] vectors (the
 /// last lane holds the flat-normals flag), texture sampling origin and repeat
-/// period ([`Mesh::with_texture_origin`]), and `[reflectance, 0, 0, 0]`.
-pub const PBR_UNIFORM_SIZE: f64 = 176.;
+/// period ([`Mesh::with_texture_origin`]), `[reflectance, 0, 0, 0]`,
+/// and where its [`Wear`] goes.
+pub const PBR_UNIFORM_SIZE: f64 = 192.;
 /// Size in bytes of a cube map mesh's uniform block: one `mat4x4<f32>`.
 pub const CUBEMAP_UNIFORM_SIZE: f64 = 64.;
 
@@ -144,14 +146,14 @@ pub struct Mesh {
   pub emissive: Color,
   /// Whether back-face culling is disabled for this mesh.
   pub double_sided: bool,
-  /// Whether the wireframe overlay draws this mesh ([`Material::wireframe`]).
-  pub wireframe: bool,
   /// Whether this mesh uses the alpha-blended PBR pipeline and transparent pass.
   pub transparent: bool,
   /// Triplanar texture tiling density (`> 0.0` enables seamless 3-axis projection).
   pub triplanar_scale: f32,
   /// See [`Mesh::with_texture_origin`].
   pub texture_origin: [f32; 4],
+  /// See [`Wear::uniforms`].
+  pub wear: [f32; 4],
   /// Per-pixel procedural bump, written to uniforms every frame.
   pub bump: ProceduralBump,
   /// Shader-derived faceted normals, written to uniforms every frame.
@@ -161,8 +163,8 @@ pub struct Mesh {
   pub vertex_buffers: Vec<GpuBuffer>,
   /// `u32` triangle indices.
   pub index_buffer: GpuBuffer,
-  /// Per-mesh uniforms, rewritten by the renderer each frame.
-  pub uniform_buffer: GpuBuffer,
+  /// Its uniforms, kept up by the renderer each frame it's drawn.
+  pub uniforms: ObjectSlot,
   /// Mesh-owned bind groups (see table above).
   pub bind_groups: Vec<GpuBindGroup>,
   /// For cube maps: the cube texture, used by the renderer as the PBR
@@ -172,7 +174,7 @@ pub struct Mesh {
   /// shadow cascade and contact-shading culling.
   pub bounds: ([f32; 3], f32),
   /// Group 1 of the shadow cascade pipeline (the object uniforms), for opaque
-  /// PBR meshes: they cast sun shadows.
+  /// PBR meshes that cast sun shadows.
   pub shadow_bind_group: Option<GpuBindGroup>,
   /// Group 1 of the wireframe overlay (uniforms, indices, positions), made
   /// the first time the overlay draws this mesh.
@@ -183,11 +185,10 @@ pub struct Mesh {
   /// Group 1 of the depth pre-pass for contact shading (the object uniforms),
   /// made the first time the camera is near this mesh.
   pub near_depth_bind_group: OnceCell<GpuBindGroup>,
-  /// The uniforms last written to `uniform_buffer`: the renderer skips the
-  /// write when nothing changed (most meshes, most frames).
-  pub last_uniforms: RefCell<Vec<f32>>,
   /// Moves the vertices with a skeleton's bones; see [`Mesh::new_skinned`].
   pub skin: Option<Skin>,
+  /// Not seen itself, though its shadow is: the player's head, from inside it.
+  pub only_shadow: bool,
 }
 
 impl Mesh {
@@ -204,14 +205,14 @@ impl Mesh {
     let count = geometry.vertices.len();
     let index_buffer = renderer.create_index_buffer(&geometry.indices);
 
-    let (vertex_buffers, uniform_buffer, bind_groups, environment) = match material.material_type {
+    let (vertex_buffers, uniforms, bind_groups, environment) = match material.material_type {
       MaterialType::CubeMap => {
         let texture = renderer.cubemap_texture(&material.cubemap_faces).await?;
-        let uniform_buffer = renderer.create_uniform_buffer(CUBEMAP_UNIFORM_SIZE);
+        let uniforms = renderer.object_slot();
         let layout = |i| renderer.pipeline_cubemap().get_bind_group_layout(i);
-        let uniforms = renderer.create_bind_group(
+        let placed = renderer.create_bind_group(
           &layout(0),
-          &[GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&uniform_buffer))],
+          &[GpuBindGroupEntry::new(0, &uniforms.binding(CUBEMAP_UNIFORM_SIZE))],
         );
         let cube_view = texture.create_view_with_descriptor(
           GpuTextureViewDescriptor::new().dimension(GpuTextureViewDimension::Cube),
@@ -225,8 +226,8 @@ impl Mesh {
         );
         (
           vec![renderer.create_buffer(&flatten(&geometry.vertices))],
-          uniform_buffer,
-          vec![uniforms, textures],
+          uniforms,
+          vec![placed, textures],
           Some(texture),
         )
       }
@@ -244,9 +245,12 @@ impl Mesh {
         let metallic_roughness =
           texture(material.metallic_roughness_texture.as_ref(), false, WHITE).await?;
         let occlusion = texture(material.occlusion_texture.as_ref(), false, WHITE).await?;
-        let emissive = texture(material.emissive_texture.as_ref(), true, WHITE).await?;
+        let emissive = match &material.wear {
+          Some(wear) => texture(Some(&wear.map), false, WHITE).await?,
+          None => texture(material.emissive_texture.as_ref(), true, WHITE).await?,
+        };
 
-        let (uniform_buffer, bind_groups) = Self::pbr_bind_groups(
+        let (uniforms, bind_groups) = Self::pbr_bind_groups(
           renderer,
           material.double_sided,
           material.is_transparent(),
@@ -256,11 +260,11 @@ impl Mesh {
           &occlusion,
           &emissive,
         );
-        (vertex_buffers, uniform_buffer, bind_groups, None)
+        (vertex_buffers, uniforms, bind_groups, None)
       }
     };
 
-    let shadow_bind_group = Self::shadow_bind_group(renderer, material, &uniform_buffer);
+    let shadow_bind_group = Self::shadow_bind_group(renderer, material, &uniforms);
     Ok(Self {
       vertext_count: count as u32,
       index_count: geometry.indices.len() as u32,
@@ -274,24 +278,24 @@ impl Mesh {
       occlusion_strength: material.occlusion_strength,
       emissive: material.emissive,
       double_sided: material.double_sided,
-      wireframe: material.wireframe,
       transparent: material.is_transparent(),
       triplanar_scale: material.triplanar_scale,
       texture_origin: [0.; 4],
+      wear: Wear::uniforms(material.wear.as_ref()),
       bump: material.bump,
       flat_normals: material.flat_normals,
       vertex_buffers,
       index_buffer,
-      uniform_buffer,
+      uniforms,
       shadow_bind_group,
       wireframe_bind_group: OnceCell::new(),
       back_depth_bind_group: OnceCell::new(),
       near_depth_bind_group: OnceCell::new(),
-      last_uniforms: RefCell::new(Vec::new()),
       bind_groups,
       environment,
       bounds: bounding_sphere(&geometry.vertices),
       skin: None,
+      only_shadow: false,
     })
   }
 
@@ -326,7 +330,7 @@ impl Mesh {
   ///
   /// [`TextureSource::Rgba`] maps on `base_color_texture`, `normal_texture`,
   /// and `metallic_roughness_texture` are uploaded synchronously; missing or
-  /// non-`Rgba` textures (and occlusion/emissive) use 1×1 defaults.
+  /// non-`Rgba` textures (and occlusion/emissive/wear) use 1×1 defaults.
   /// `material`'s per-vertex attributes are ignored (they're in `vertices`).
   pub fn new_packed(
     renderer: &Renderer,
@@ -356,7 +360,7 @@ impl Mesh {
     let base_color = texture(&material.base_color_texture, true, &white_srgb);
     let normal = texture(&material.normal_texture, false, &renderer.solid_texture(FLAT_NORMAL, false));
     let metallic_roughness = texture(&material.metallic_roughness_texture, false, &white_lin);
-    let (uniform_buffer, bind_groups) = Self::pbr_bind_groups(
+    let (uniforms, bind_groups) = Self::pbr_bind_groups(
       renderer,
       material.double_sided,
       material.is_transparent(),
@@ -366,7 +370,7 @@ impl Mesh {
       &white_lin,
       &white_srgb,
     );
-    let shadow_bind_group = Self::shadow_bind_group(renderer, material, &uniform_buffer);
+    let shadow_bind_group = Self::shadow_bind_group(renderer, material, &uniforms);
     Self {
       vertext_count: (vertices.len() / PBR_VERTEX_FLOATS) as u32,
       index_count: indices.len() as u32,
@@ -380,15 +384,15 @@ impl Mesh {
       occlusion_strength: material.occlusion_strength,
       emissive: material.emissive,
       double_sided: material.double_sided,
-      wireframe: material.wireframe,
       transparent: material.is_transparent(),
       triplanar_scale: material.triplanar_scale,
       texture_origin: [0.; 4],
+      wear: Wear::uniforms(material.wear.as_ref()),
       bump: material.bump,
       flat_normals: material.flat_normals,
       vertex_buffers: vec![vertex_buffer],
       index_buffer,
-      uniform_buffer,
+      uniforms,
       bind_groups,
       environment: None,
       bounds,
@@ -396,8 +400,8 @@ impl Mesh {
       wireframe_bind_group: OnceCell::new(),
       back_depth_bind_group: OnceCell::new(),
       near_depth_bind_group: OnceCell::new(),
-      last_uniforms: RefCell::new(Vec::new()),
       skin: None,
+      only_shadow: false,
     }
   }
 
@@ -451,18 +455,18 @@ impl Mesh {
     )
   }
 
-  /// The shadow pass's bind group for an opaque PBR `material` (its shader
-  /// reads only the model matrix from `uniform_buffer`); `None` otherwise.
-  fn shadow_bind_group(renderer: &Renderer, material: &Material, uniform_buffer: &GpuBuffer) -> Option<GpuBindGroup> {
-    (matches!(material.material_type, MaterialType::Pbr) && !material.is_transparent()).then(|| {
+  /// The shadow pass's bind group for an opaque PBR `material` that casts
+  /// one (its shader reads only the model matrix from `uniforms`); `None` otherwise.
+  fn shadow_bind_group(renderer: &Renderer, material: &Material, uniforms: &ObjectSlot) -> Option<GpuBindGroup> {
+    (material.casts_shadows && matches!(material.material_type, MaterialType::Pbr) && !material.is_transparent()).then(|| {
       renderer.create_bind_group(
         &renderer.shadow_pipeline().get_bind_group_layout(1),
-        &[GpuBindGroupEntry::new(0, &GpuBufferBinding::new(uniform_buffer))],
+        &[GpuBindGroupEntry::new(0, &uniforms.binding(PBR_UNIFORM_SIZE))],
       )
     })
   }
 
-  /// Creates the per-mesh PBR uniform buffer and bind group(s) for group 1.
+  /// Takes the mesh's uniform slot and makes its bind group(s) for group 1.
   /// Double-sided transparent meshes allocate three bind groups: `[0]` for the
   /// front-face pass (`CullMode::Back`), `[1]` for the back-face pass
   /// (`CullMode::Front`), and `[2]` for the front-face depth pre-pass
@@ -477,13 +481,13 @@ impl Mesh {
     metallic_roughness: &GpuTexture,
     occlusion: &GpuTexture,
     emissive: &GpuTexture,
-  ) -> (GpuBuffer, Vec<GpuBindGroup>) {
-    let uniform_buffer = renderer.create_uniform_buffer(PBR_UNIFORM_SIZE);
+  ) -> (ObjectSlot, Vec<GpuBindGroup>) {
+    let uniforms = renderer.object_slot();
     let make_group = |pipeline: &web_sys::GpuRenderPipeline| {
       renderer.create_bind_group(
         &pipeline.get_bind_group_layout(1),
         &[
-          GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&uniform_buffer)),
+          GpuBindGroupEntry::new(0, &uniforms.binding(PBR_UNIFORM_SIZE)),
           GpuBindGroupEntry::new(1, renderer.texture_sampler()),
           GpuBindGroupEntry::new(2, &base_color.create_view()),
           GpuBindGroupEntry::new(3, &normal.create_view()),
@@ -499,10 +503,10 @@ impl Mesh {
       // Depth pre-pass: its shader reads only the object uniforms.
       groups.push(renderer.create_bind_group(
         &renderer.pipeline_pbr_transparent_depth().get_bind_group_layout(1),
-        &[GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&uniform_buffer))],
+        &[GpuBindGroupEntry::new(0, &uniforms.binding(PBR_UNIFORM_SIZE))],
       ));
     }
-    (uniform_buffer, groups)
+    (uniforms, groups)
   }
 }
 

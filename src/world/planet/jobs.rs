@@ -647,8 +647,10 @@ mod wasm {
             return;
           };
           let sampler = match spec {
-            SamplerSpec::Terrain { params, climate, view } => {
-              Sampler::Land(Planet::terrain_sampler(&params, &climate, view))
+            SamplerSpec::Terrain { params, climate, view, grading } => {
+              let mut land = Planet::terrain_sampler(&params, &climate, view);
+              land.grading = grading;
+              Sampler::Land(land)
             }
             SamplerSpec::Water { params, land, climate } => {
               Sampler::Water(WaterSampler::from_params(&params, &land).in_climate(&climate))

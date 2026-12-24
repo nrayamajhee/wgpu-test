@@ -34,6 +34,13 @@
   --color-glass-thumb-hover: rgba(255, 255, 255, 0.95);
 }
 
+/* In the car or the shuttle: the browser would blur the moving game behind every panel
+   afresh each frame, which takes longer than drawing the game's own shadows. */
+.piloting * {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
 @layer base {
   body {
     overflow: hidden;

@@ -45,14 +45,6 @@ fn vs_main(@location(0) position: vec3<f32>) -> VertexOutput {
   return out;
 }
 
-// HDR light that tone maps to `x`: the star images are already display colors.
-fn undo_tone_map(x_in: vec3<f32>) -> vec3<f32> {
-  let x = min(x_in, vec3(0.97));
-  let a = 2.51 - 2.43 * x;
-  let b = 0.03 - 0.59 * x;
-  return (-b + sqrt(b * b + 4.0 * a * 0.14 * x)) / (2.0 * a);
-}
-
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
   // Sample the top mip: without explicit LOD, derivatives across the
@@ -92,11 +84,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
   // Eyes adjusted to a bright sky can't see stars in it.
   let brightness = dot(sky, vec3(0.2126, 0.7152, 0.0722));
-  let stars = undo_tone_map(star) * clear * exp(-STAR_FADE * brightness);
-  let color = tone_map(sky + stars);
-
-  // Half a display step of noise keeps the smooth gradients from banding.
-  let noise = fract(52.9829189 * fract(dot(in.position.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
-  let display = pow(color, vec3(1.0 / 2.2)) + noise / 255.0;
-  return vec4(pow(max(display, vec3(0.0)), vec3(2.2)), 1.0);
+  let stars = undo_tone_map(star_light(star)) * exp(-STAR_FADE * brightness);
+  if below {
+    return vec4(sky, 1.0);
+  }
+  return vec4(sky + stars, 1.0);
 }

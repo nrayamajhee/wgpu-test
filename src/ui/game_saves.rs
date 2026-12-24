@@ -205,6 +205,8 @@ mod tests {
       vehicle: None,
       driving: false,
       airfield: None,
+      door_open: false,
+      first_person: false,
       view: None,
       paint: Default::default(),
       battery: 1.,
@@ -252,11 +254,14 @@ mod tests {
   #[test]
   fn saves_keep_their_settings_and_older_ones_still_load() {
     let quality = Quality { shadows: ShadowQuality { resolution: 4096., ..ShadowQuality::default().at(Level::Custom) }, scale: 1.5, grass: GrassQuality { reach: 80., ..GrassQuality::default().at(Level::Custom) }, clouds: CloudQuality::default().at(Level::Off), ..Quality::default() };
-    let own = Settings { lens: 35., quality, units: Units::Metric, throttle_mode: ThrottleMode::Hold, path: true, orbit_note: true, orbit_guide: false };
+    let own = Settings { lens: 35., quality, units: Units::Metric, throttle_mode: ThrottleMode::Hold, path: true, marker: crate::game::Marker::Orbit, orbit_note: true, orbit_guide: false };
     let save = game(1.).with_settings(own);
     assert_eq!(serde_json::from_str::<GameSave>(&serde_json::to_string(&save).unwrap()).unwrap(), save);
     // A setting it doesn't have is the default, and doesn't stop it loading.
     assert_eq!(serde_json::from_str::<Settings>(r#"{"quality": {"shadows": {}}}"#).unwrap(), Settings::default());
+
+    // The airfield's labels and lines were shown apart.
+    assert_eq!(serde_json::from_str::<Settings>(r#"{"marker": true, "landing": "Orbit"}"#).unwrap().marker, crate::game::Marker::Orbit);
 
     // Grass was only on or off, then only a level.
     for (was, level) in [("true", Level::High), ("false", Level::Off), (r#""Low""#, Level::Low)] {

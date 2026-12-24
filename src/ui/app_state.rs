@@ -11,23 +11,37 @@ use crate::game::Unfit;
 use crate::renderer::{get_window_dimension, Quality};
 use crate::ui::Units;
 
-/// Where the shuttle spawns: on the ground below the chosen place, or in orbit
-/// over it.
+/// Where the game starts, once the runway's placed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpawnPlace {
-  /// At the start of a runway below the chosen point, with the player on foot
-  /// beside the shuttle.
+  /// On foot in the hangar, with the shuttle and the car beside it.
   #[default]
-  Ground,
-  /// In orbit above the atmosphere and terrain, with the player aboard.
+  Hangar,
+  /// Aboard at the start of the runway, the car stowed.
+  Runway,
+  /// Aboard in orbit over the runway, above the atmosphere and terrain, the car
+  /// stowed.
   Orbit,
 }
 
 impl SpawnPlace {
-  fn other(self) -> Self {
+  /// Every place, as offered.
+  pub const ALL: [Self; 3] = [Self::Hangar, Self::Runway, Self::Orbit];
+
+  /// What it's called.
+  pub fn label(self) -> &'static str {
     match self {
-      Self::Ground => Self::Orbit,
-      Self::Orbit => Self::Ground,
+      Self::Hangar => "Hangar",
+      Self::Runway => "Runway",
+      Self::Orbit => "Orbit",
+    }
+  }
+
+  fn next(self) -> Self {
+    match self {
+      Self::Hangar => Self::Runway,
+      Self::Runway => Self::Orbit,
+      Self::Orbit => Self::Hangar,
     }
   }
 }
@@ -168,9 +182,11 @@ pub struct AppState {
   choosing_spawn: Rc<Signal<bool>>,
   /// Set when the spawn location is confirmed; consumed by the frame loop.
   spawn_confirmed: Rc<Cell<bool>>,
-  /// Chosen shuttle spawn placement (`Ground` or `Orbit`) for the current launch.
+  /// Whether the runway's placed, and it's where to start that's being chosen.
+  runway_placed: Rc<Signal<bool>>,
+  /// Where the game starts.
   spawn_place: Rc<Signal<SpawnPlace>>,
-  /// Why the shuttle can't spawn there, if it can't.
+  /// Why the runway can't go there, if it can't.
   spawn_blocked: Rc<Signal<Option<Unfit>>>,
   /// Gameplay camera focal length (mm, full-frame equivalent; see [`Self::LENS`]).
   /// Like the settings below, kept in saved games
@@ -215,7 +231,8 @@ impl AppState {
     let launching = context.create_signal(false);
     let choosing_spawn = context.create_signal(false);
     let spawn_confirmed = Rc::new(Cell::new(false));
-    let spawn_place = context.create_signal(SpawnPlace::Ground);
+    let spawn_place = context.create_signal(SpawnPlace::default());
+    let runway_placed = context.create_signal(false);
     let spawn_blocked = context.create_signal(None);
     let lens = context.create_signal(Self::DEFAULT_LENS);
     let quality = context.create_signal(Quality::default());
@@ -307,7 +324,7 @@ impl AppState {
         let spawn_confirmed = spawn_confirmed.clone();
         let canvas = canvas.clone();
         let tab = tab.clone();
-        let (spawn_place, spawn_blocked) = (spawn_place.clone(), spawn_blocked.clone());
+        let (spawn_place, spawn_blocked, runway_placed) = (spawn_place.clone(), spawn_blocked.clone(), runway_placed.clone());
         {
           // Playing without the pointer (the browser refused it on resuming),
           // or at "Click to play": a click on the world captures it, which
@@ -330,16 +347,20 @@ impl AppState {
         listen::<KeyboardEvent>(&window, "keydown", ListenerOptions::new().passive(false), move |e| {
           if choosing_spawn.value() && e.key() == "Tab" {
             e.prevent_default();
-            if !e.repeat() {
-              spawn_place.set(spawn_place.value().other());
+            if !e.repeat() && runway_placed.value() {
+              spawn_place.set(spawn_place.value().next());
             }
             return;
           }
-          // Return spawns there (and, being a user gesture, may capture the
+          // Return places the runway, then spawns (and, being a user gesture, may capture the
           // pointer for the player controls).
           if choosing_spawn.value() && matches!(e.code().as_str(), "Enter" | "NumpadEnter") {
             e.prevent_default();
             if e.repeat() || spawn_blocked.value().is_some() {
+              return;
+            }
+            if !runway_placed.value() {
+              runway_placed.set(true);
               return;
             }
             choosing_spawn.set(false);
@@ -347,9 +368,13 @@ impl AppState {
             canvas.request_pointer_lock();
             return;
           }
-          // Escape goes back to the World Builder (the pointer isn't captured
+          // Escape goes back a step, or to the World Builder (the pointer isn't captured
           // yet, so the browser leaves Escape to the page).
           if choosing_spawn.value() && e.key() == "Escape" && !e.repeat() && !e.default_prevented() {
+            if runway_placed.value() {
+              runway_placed.set(false);
+              return;
+            }
             choosing_spawn.set(false);
             spawn_confirmed.set(false);
             launching.set_if_changed(false);
@@ -378,6 +403,7 @@ impl AppState {
       launching,
       choosing_spawn,
       spawn_confirmed,
+      runway_placed,
       spawn_place,
       spawn_blocked,
       lens,
@@ -547,28 +573,35 @@ impl AppState {
   }
 
   /// Starts the spawn choice: the player orbits the planet, the shuttle
-  /// below them, until [`Self::confirm_spawn`].
+  /// below them, to place the runway, then picks where to start; each till
+  /// [`Self::confirm_spawn`].
   pub fn begin_spawn_choice(&self) {
     self.spawn_confirmed.set(false);
+    self.runway_placed.set_if_changed(false);
     self.choosing_spawn.set_if_changed(true);
   }
 
-  /// Where the shuttle spawns: on the ground or in orbit.
+  /// Whether the runway's placed, and it's where to start that's being chosen.
+  pub fn runway_placed(&self) -> bool {
+    self.runway_placed.value()
+  }
+
+  /// Where the game starts.
   pub fn spawn_place(&self) -> SpawnPlace {
     self.spawn_place.value()
   }
 
-  /// Chooses where the shuttle spawns.
+  /// Chooses where the game starts.
   pub fn set_spawn_place(&self, place: SpawnPlace) {
     self.spawn_place.set_if_changed(place);
   }
 
-  /// Why the shuttle can't spawn there, if it can't.
+  /// Why the runway can't go there, if it can't.
   pub fn spawn_blocked(&self) -> Option<Unfit> {
     self.spawn_blocked.value()
   }
 
-  /// Keeps the spawn point from being confirmed, or no longer (`None`).
+  /// Keeps the runway's place from being confirmed, or no longer (`None`).
   pub fn block_spawn(&self, why: Option<Unfit>) {
     self.spawn_blocked.set_if_changed(why);
   }
@@ -653,20 +686,28 @@ impl AppState {
     self.choosing_spawn.value()
   }
 
-  /// Confirms the spawn point and captures the pointer for the player controls
+  /// Places the runway, or then confirms where to start and captures the pointer for the player controls
   /// (call from a click or key press: pointer lock needs a user gesture).
   pub fn confirm_spawn(&self) {
     if self.choosing_spawn.value() && self.spawn_blocked.value().is_none() {
+      if !self.runway_placed.value() {
+        self.runway_placed.set(true);
+        return;
+      }
       self.choosing_spawn.set(false);
       self.spawn_confirmed.set(true);
       self.canvas.request_pointer_lock();
     }
   }
 
-  /// Leaves the spawn choice for the World Builder, the world discarded (the
+  /// Goes back to placing the runway, or from there leaves for the World Builder, the world discarded (the
   /// frame loop tears it down and reopens the builder from the same view).
-  pub fn back_to_builder(&self) {
+  pub fn back_from_spawn(&self) {
     if self.choosing_spawn.value() {
+      if self.runway_placed.value() {
+        self.runway_placed.set(false);
+        return;
+      }
       self.choosing_spawn.set(false);
       self.spawn_confirmed.set(false);
       self.launching.set_if_changed(false);

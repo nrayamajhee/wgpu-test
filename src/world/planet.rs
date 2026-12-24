@@ -19,7 +19,7 @@ use wasm_bindgen::JsValue;
 
 use super::climate::{Climate, ClimateParams, Conditions};
 use super::Backdrop;
-use crate::lights::{Ambient, Sun};
+use crate::lights::Sun;
 use crate::renderer::{
   GRASS_REACH, bounding_sphere, interleave_pbr, Color, Floats, Geometry, Indices, Material, Mesh, ProceduralBump, Renderer,
   TextureSource,
@@ -27,6 +27,7 @@ use crate::renderer::{
 use crate::scene::{Group, Scene};
 
 mod color_map;
+mod grading;
 mod grass;
 mod jobs;
 mod lod;
@@ -37,6 +38,7 @@ pub use jobs::{run_leaf_worker, worker_memory};
 pub use lod::{LodOutlook, LodParams};
 pub use underfoot::Underfoot;
 use color_map::{ColorMap, Painted};
+pub use grading::{Grading, Plot};
 pub use grass::Clearing;
 use grass::GrassField;
 use jobs::LeafWorkers;
@@ -1760,6 +1762,8 @@ struct TerrainSampler {
   rift_depth: f32,
 
   amp: f64,
+  /// Levelled for what's built on it.
+  grading: Option<Grading>,
   climate: Climate,
   biomes: BiomeMap,
   /// The seabed and the beach, and where they begin, lowest first.
@@ -1915,6 +1919,7 @@ impl TerrainSampler {
       rift_depth: t.rift_depth.clamp(0.0, 1.0),
 
       amp: p.displacement_amp,
+      grading: None,
       climate: Climate::new(&ClimateParams::default(), p.highest()),
       biomes: BiomeMap::new(p),
       seabed,
@@ -2406,7 +2411,8 @@ impl SurfaceSampler for TerrainSampler {
   fn elevation_for(&self, dir: Vector3<f32>, spacing: f32) -> (f32, f32) {
     let max_disp = (Planet::RADIUS as f64 * self.amp) as f32;
     let ground = self.shape(dir, &self.eval_tectonic_field(dir), spacing);
-    ((ground.height * max_disp).max(1.0 - Planet::RADIUS), ground.ridge)
+    let height = (ground.height * max_disp).max(1.0 - Planet::RADIUS);
+    (self.grading.as_ref().map_or(height, |g| g.apply(dir, height, spacing)), ground.ridge)
   }
 
   fn paint(&self, dir: Vector3<f32>, shape: (f32, f32), steepness: f32, spacing: f32) -> ([f32; 3], [f32; 2]) {
@@ -3007,6 +3013,7 @@ impl PlanetPreview {
         Planet::terrain_config(t, self.land_albedo, planet.lod, true, GroundView::Biomes),
       );
     }
+    planet.land = Planet::terrain_spec(&self.params, GroundView::Biomes);
     planet.terrain.retune(|c| c.with_collider = true);
     planet
   }
@@ -3388,7 +3395,7 @@ impl GroundView {
 /// they can build the same sampler.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum SamplerSpec {
-  Terrain { params: TerrainParams, climate: ClimateParams, view: GroundView },
+  Terrain { params: TerrainParams, climate: ClimateParams, view: GroundView, grading: Option<Grading> },
   Water { params: WaterParams, land: TerrainParams, climate: ClimateParams },
 }
 
@@ -3928,6 +3935,16 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     self.send_spec(Some(&spec));
   }
 
+  /// As [`Self::resample`], with the sampler changed in place.
+  fn reshape(&mut self, spec: &SamplerSpec, change: impl FnOnce(&mut S)) {
+    change(&mut self.sampler);
+    self.generation = self.generation.wrapping_add(1);
+    self.cache.clear();
+    self.tag = next_layer_tag();
+    self.builds.reset();
+    self.send_spec(Some(spec));
+  }
+
   /// Changes the tuning (LOD rule, colliders) for the same surface without
   /// rebuilding: patches stay on screen and in the cache, and ones missing a
   /// collider that the new tuning wants get it once a focus point comes near.
@@ -4148,7 +4165,6 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
       .with_roughness(config.roughness)
       .with_alpha(config.alpha)
       .with_double_sided(config.double_sided)
-      .with_wireframe(true)
       .with_triplanar(config.uv_tile_scale / Planet::RADIUS);
     if let Some(albedo_map) = &config.albedo_map {
       material = material.with_base_color_texture(albedo_map.clone());
@@ -4193,6 +4209,8 @@ pub struct Planet {
   rotation: UnitQuaternion<f64>,
   /// How detail is spread over both layers.
   lod: LodParams,
+  /// What the workers build the land from.
+  land: SamplerSpec,
   /// Its colors as a small map, for the light the ground reflects.
   colors: ColorMap,
   /// The grass around the eye.
@@ -4231,9 +4249,10 @@ impl Planet {
   /// Most patches a layer splits into: past it, refining stops until others
   /// merge, so extreme detail settings can't stall the app.
   pub const MAX_PATCHES: usize = 4_000;
-  /// Fixed subdivision inside every quadtree leaf (`4⁴ = 256` triangles, 153
-  /// vertices): big leaves, so few of them cover the view.
-  pub const LEAF_SUBDIVISIONS: usize = 4;
+  /// Fixed subdivision inside every quadtree leaf (`4⁵ = 1024` triangles, 561
+  /// vertices): big leaves, so few of them cover the view. Each is a draw or more, and
+  /// draws are what a frame waits for, not triangles.
+  pub const LEAF_SUBDIVISIONS: usize = 5;
   /// Patches have colliders within this distance (m) of a focus point: over
   /// two seconds' flight at the shuttle's top speed in air.
   const COLLIDER_REACH: f32 = 300.;
@@ -4249,7 +4268,7 @@ impl Planet {
   /// Resolution of the tileable procedural albedo map.
   pub const NORMAL_MAP_SIZE: u32 = 128;
 
-  /// Builds the static environment [`Group`] (`"skybox"`, `"sun"`, `"ambient"`).
+  /// Builds the static environment [`Group`] (`"skybox"`, `"sun"`).
   ///
   /// # Errors
   /// If a skybox image load fails.
@@ -4262,27 +4281,11 @@ impl Planet {
       Color::rgb(1., 0.98, 0.95),
       Planet::SUN_INTENSITY,
     ));
-    let ambient = Group::new("ambient").with_light(Ambient::new(Self::AMBIENT, Self::BUILDER_AMBIENT));
     Ok(
       Group::new("planet")
         .with_child(Backdrop::new(renderer).await?)
-        .with_child(sun)
-        .with_child(ambient),
+        .with_child(sun),
     )
-  }
-
-  /// Color of the light that reaches everything, from nowhere in particular.
-  const AMBIENT: Color = Color::rgb(0.65, 0.75, 0.95);
-  /// Its strength in the World Builder: the globe's night side stays readable.
-  const BUILDER_AMBIENT: f32 = 0.5;
-
-  /// Puts the World Builder's `"ambient"` fill light in the scene, or takes it out:
-  /// in the game only starlight reaches what the sun, moon and sky don't.
-  pub fn set_builder_ambient(scene: &mut Scene, builder_mode: bool) {
-    let _ = scene.take_group("ambient");
-    if builder_mode {
-      let _ = scene.add_group(Group::new("ambient").with_light(Ambient::new(Self::AMBIENT, Self::BUILDER_AMBIENT)));
-    }
   }
 
   /// Gameplay planet for `params`, using the already generated albedo texture.
@@ -4324,6 +4327,7 @@ impl Planet {
       water,
       rotation: UnitQuaternion::identity(),
       lod,
+      land: Self::terrain_spec(params, view),
       colors: ColorMap::default(),
       grass: GrassField::new(),
       grass_reach: Some(GRASS_REACH as f64),
@@ -4346,6 +4350,7 @@ impl Planet {
       params: p.terrain.clone(),
       climate: p.climate.clone(),
       view,
+      grading: None,
     }
   }
 
@@ -4478,8 +4483,24 @@ impl Planet {
   }
 
   /// Keeps grass off `cleared` (as the planet's turned now).
-  pub fn clear_land(&mut self, cleared: Option<Clearing>) {
-    self.grass.clear_land(cleared.map(|c| c.turned(self.rotation.inverse())));
+  pub fn clear_land(&mut self, cleared: Vec<Clearing>) {
+    self.grass.clear_land(cleared.into_iter().map(|c| c.turned(self.rotation.inverse())).collect());
+  }
+
+  /// Shapes the land to `to` (as the planet's turned now), or lets it be as it was. Its
+  /// patches are rebuilt in place, the nearest first.
+  pub fn grade(&mut self, to: Option<Grading>) {
+    let SamplerSpec::Terrain { grading, .. } = &mut self.land else { return };
+    let turn = self.rotation.inverse();
+    let to = to.map(|g| Grading {
+      origin: (turn * Vector3::from(g.origin)).into(),
+      axes: g.axes.map(|axis| (turn * Vector3::from(axis)).into()),
+      ..g
+    });
+    if *grading != to {
+      grading.clone_from(&to);
+      self.terrain.reshape(&self.land, |land| land.grading = to);
+    }
   }
 
   /// Changes how detail is spread, in place: patches split and merge into the
@@ -4953,8 +4974,8 @@ mod tests {
         2.0,
         true,
       );
-      assert_eq!(data.collider_indices.len(), 256);
-      assert_eq!(data.collider_vertices.len(), 153);
+      assert_eq!(data.collider_indices.len(), 1_024);
+      assert_eq!(data.collider_vertices.len(), 561);
       for &[a, b, c] in &data.collider_indices {
         let [pa, pb, pc] = [a, b, c].map(|i| data.centred(data.collider_vertices[i as usize].coords));
         let face = (pb - pa).cross(&(pc - pa));
@@ -5177,10 +5198,10 @@ mod tests {
       0.0,
       true,
     );
-    assert_eq!(data.geometry.vertices.len(), 153);
-    assert_eq!(data.geometry.indices.len(), 256 * 3);
-    assert_eq!(data.geometry.tangents.len(), 153);
-    assert_eq!(data.uvs.len(), 153);
+    assert_eq!(data.geometry.vertices.len(), 561);
+    assert_eq!(data.geometry.indices.len(), 1_024 * 3);
+    assert_eq!(data.geometry.tangents.len(), 561);
+    assert_eq!(data.uvs.len(), 561);
 
     let max_expected = (Planet::RADIUS as f64 * params.water.displacement_amp * 1.6) as f32;
     let mut min_r = f32::INFINITY;
@@ -5595,7 +5616,7 @@ mod tests {
     let lod = LodParams::default();
     let finest = |leaves: &[(u8, f32)]| leaves.iter().map(|l| l.0).max().unwrap();
     let mut last = land_leaves(lod, 2.0);
-    assert_eq!(finest(&last), lod.finest, "full detail on the ground");
+    assert_eq!(finest(&last) as usize + Planet::LEAF_SUBDIVISIONS, lod.finest_triangle().0, "full detail on the ground");
     let mut height = 2.0;
     while height < 20_000.0 {
       height *= 1.15;

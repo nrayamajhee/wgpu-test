@@ -35,7 +35,7 @@ struct PointLight {
 struct Frame {
   view_proj: mat4x4<f32>,
   camera_position: vec4<f32>, // w: 1 = antialiased (MSAA)
-  ambient: vec4<f32>,     // rgb: sum of ambient lights, w: 1 = show ambient occlusion alone
+  ambient: vec4<f32>,     // w: 1 = show ambient occlusion alone
   counts: vec4<f32>,      // x: suns, y: point lights, z: environment max mip, w: sun with shadows
   suns: array<Sun, MAX_SUNS>,
   points: array<PointLight, MAX_POINT_LIGHTS>,
@@ -47,6 +47,9 @@ struct Frame {
   shadow: vec4<f32>,         // x: taps (0: no shadows), y: map size (texels), z: sun softness (0: fixed blur), w: first slice start
   place: vec4<f32>,          // xyz: ground under the player (world), w: share of it in the sun
   place_color: vec4<f32>,    // rgb: its color, w: 1 = known
+  room: mat4x4<f32>,         // world → room: x out of its doorway, y up, from the middle of its sill
+  room_size: vec4<f32>,      // half its width (0: no room), height of its eaves and roof, length
+  room_door: vec4<f32>,      // half the doorway's width as it's open, its height, z: roof's exponent, w: share of the light at the door that's all about inside
 };
 
 // Flags in `Object.bump_shape.w`: flat normals.
@@ -66,6 +69,7 @@ struct Object {
   // centre; this is that origin less whole repeats, so it stays small too.
   texture_origin: vec4<f32>,
   surface: vec4<f32>,     // x: share of light a non-metal reflects head-on (F0): 0.04, water 0.02
+  wear: vec4<f32>,        // from the UVs to those of its wear: scale (0: it has none) and offset
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -91,7 +95,7 @@ struct Object {
 @group(1) @binding(3) var normal_texture: texture_2d<f32>;             // tangent space
 @group(1) @binding(4) var metallic_roughness_texture: texture_2d<f32>; // G roughness, B metallic
 @group(1) @binding(5) var occlusion_texture: texture_2d<f32>;          // R
-@group(1) @binding(6) var emissive_texture: texture_2d<f32>;           // sRGB
+@group(1) @binding(6) var emissive_texture: texture_2d<f32>;           // sRGB; or its wear, linear: a shader has 16 textures at most, all taken
 
 struct VertexInput {
   @location(0) position: vec3<f32>,
@@ -407,6 +411,13 @@ const STARLIGHT: vec3<f32> = vec3(0.6, 0.8, 1.2);
 const PLACE: vec2<f32> = vec2(15.0, 60.0);
 // Share of the land around a place in shadow that the sun still shines on.
 const SHADED_AROUND: f32 = 0.4;
+// Most exposure the moon itself is shown with: bright white, its seas still darker.
+const MOON_EXPOSURE: f32 = 8.0;
+// How it looks to eyes open for the night: no brown, and a little blue against the
+// warmth the air gives it, so it's white when it's high up.
+const MOON_WHITE: vec3<f32> = vec3(0.94, 1.0, 1.08);
+// Color of the concrete before the hangar.
+const PAVING: vec3<f32> = vec3(0.5, 0.49, 0.46);
 // Distances (m) over which reflections change from what's around the camera to
 // the average sky over the surface itself, which may be in another time of day.
 const LOCAL_REFLECTIONS: vec2<f32> = vec2(800.0, 4000.0);
@@ -459,6 +470,53 @@ fn contact_openness(at: vec2<f32>, d: f32, allowed: f32) -> f32 {
   return select(total.x / max(total.y, 1e-6), 1.0, total.y < 0.005);
 }
 
+// Whether a surface at `p` (in the room's frame) facing `n` is in the room, and
+// the share of what it sees that's the open doorway.
+fn indoors(p: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
+  // Between the two skins of its walls, and of its door.
+  const SKIN: f32 = 0.3;
+  const SILL: f32 = 1.2;
+  // Off the surface, so each skin is well on its own side.
+  let q = p + 0.35 * n;
+  let size = frame.room_size;
+  let rise = max(q.y - size.y, 0.0) / (size.z - SKIN - size.y);
+  let arch = pow(abs(q.z) / (size.x - SKIN), frame.room_door.z) + pow(rise, frame.room_door.z);
+  if size.x <= 0.0 || arch > 1.0 || q.x < SKIN - size.w {
+    return vec2(0.0);
+  }
+  // The floor carries on through the doorway, so it fades there while that's open:
+  // over less than the front wall's thickness, or its ends would be lit from outside.
+  let soft = 0.01 + 0.75 * (1.0 - abs(n.x)) * min(0.5 * frame.room_door.x, 1.0);
+  // The slot the door slides into is open to the room, up to the wall's outer skin.
+  // The floor and the doorway's top end at the shut door, whose three panels a side
+  // stand on tracks of their own, the middle ones farthest in.
+  let track = 1.625 - 0.525 * min(floor(abs(q.z) / 5.0), 2.0);
+  let floor_sill = mix(track, SILL, min(0.5 * frame.room_door.x, 1.0));
+  let sill = select(select(SILL, floor_sill, abs(n.y) > 0.5), 0.5, n.x < -0.5);
+  let inside = 1.0 - smoothstep(-soft, soft, q.x + sill);
+  // Lambert's form factor of the doorway, as the sum over its edges, and for one
+  // partly behind the surface that of a sphere as big (Heitz et al. 2016).
+  let depth = min(p.x + SILL, -0.05);
+  let half = frame.room_door.x;
+  if half < 0.01 {
+    return vec2(inside, 0.0);
+  }
+  let a = normalize(vec3(-depth, -p.y - 0.05, -half - p.z));
+  let b = normalize(vec3(-depth, -p.y - 0.05, half - p.z));
+  let c = normalize(vec3(-depth, frame.room_door.y - p.y, half - p.z));
+  let d = normalize(vec3(-depth, frame.room_door.y - p.y, -half - p.z));
+  var f = (edge_factor(a, b) + edge_factor(b, c) + edge_factor(c, d) + edge_factor(d, a)) / (2.0 * PI);
+  // Whichever way round its corners go, it's out of the room.
+  f *= sign(f.x);
+  let size_seen = length(f);
+  return vec2(inside, saturate((size_seen * size_seen + dot(f, n)) / (size_seen + 1.0)));
+}
+
+fn edge_factor(a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+  let angle = acos(clamp(dot(a, b), -0.9999, 0.9999));
+  return cross(a, b) * angle / sin(angle);
+}
+
 // Light that reaches a surface of color `albedo` that's `open` to this share of
 // its surroundings, counting what bounces between it and what's closing it in
 // (Jimenez et al. 2016).
@@ -493,7 +551,9 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
   let view_slope = fwidth(view_distance);
   // Sample occlusion and emissive maps up front in uniform control flow.
   let occlusion_sample = textureSample(occlusion_texture, tex_sampler, in.uv).r;
-  let emissive_sample = textureSample(emissive_texture, tex_sampler, in.uv).rgb;
+  let worn = object.wear.x != 0.0;
+  let emissive_uv = select(in.uv, in.uv * object.wear.xy + object.wear.zw, worn);
+  let emissive_sample = textureSample(emissive_texture, tex_sampler, emissive_uv).rgb;
   // Local units per pixel, for filtering procedural bump octaves.
   let local_dx = dpdx(in.local_position);
   let local_dy = dpdy(in.local_position);
@@ -564,7 +624,7 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
   }
 
   let base = base_sample * object.base_color * vec4(in.color, 1.0);
-  let albedo = base.rgb;
+  let albedo = base.rgb * select(vec3(1.0), emissive_sample, worn);
   let metallic = clamp(object.params.x * mr_sample.b * in.surface.y, 0.0, 1.0);
   let roughness = clamp(object.params.y * mr_sample.g * in.surface.x, 0.04, 1.0);
   let occlusion = mix(1.0, occlusion_sample, object.params.w);
@@ -646,15 +706,31 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
   }
   let ground = around_color * ground_light(up, around_sunlit) * nearness * nearness * full_sun;
   let sky_share = facing_up * open;
-  let starlight = atmosphere.shape.w * STARLIGHT + frame.ambient.rgb;
-  let diffuse_light = sky * sky_share + ground * (1.0 - sky_share) + starlight * open;
+  let starlight = atmosphere.shape.w * STARLIGHT;
+  var diffuse_light = sky * sky_share + ground * (1.0 - sky_share) + starlight * open;
+
+  // In the hangar, that all comes in by the door: the sky, and the paving before
+  // it, which light the room, which lights itself.
+  var room = vec2(0.0);
+  var room_light = vec3(0.0);
+  if tri_scale <= 0.0 && frame.room_size.x > 0.0 {
+    let turn = mat3x3(frame.room[0].xyz, frame.room[1].xyz, frame.room[2].xyz);
+    let at = (frame.room * vec4(in.world_position, 1.0)).xyz;
+    // The surface's own normal: a bumped one could look through a wall.
+    room = indoors(at, turn * normalize(in.normal) * select(-1.0, 1.0, front_facing));
+    let paving = PAVING * ground_light(up, 1.0) * full_sun;
+    let at_door = mix(paving, sky, 0.5) + starlight;
+    room_light = at_door * frame.room_door.w;
+    diffuse_light = mix(diffuse_light, room_light + (mix(paving, sky, facing_up) + starlight) * room.y, room.x);
+  }
 
   // Reflections: rougher surfaces read blurrier mips of the environment.
   let r = reflect(-v, n);
   let around = textureSampleLevel(environment, env_sampler, r, roughness * frame.counts.z).rgb;
   let there = mix(ground, sky, smoothstep(-0.1, 0.1, dot(r, up)));
   let distance = length(frame.camera_position.xyz - in.world_position);
-  let reflected = open * mix(around, there, smoothstep(LOCAL_REFLECTIONS.x, LOCAL_REFLECTIONS.y, distance));
+  let outside = open * mix(around, there, smoothstep(LOCAL_REFLECTIONS.x, LOCAL_REFLECTIONS.y, distance));
+  let reflected = mix(outside, room_light, room.x);
   // Where things touch, less of the indirect light gets in. Less still is
   // reflected, unless the surface faces the opening (Lagarde & de Rousiers 2014).
   var contact = 1.0;
@@ -664,14 +740,21 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
   if frame.ambient.w > 0.5 {
     // The ambient occlusion view, on every mesh: as the target encodes it,
     // the share that's open is the gray on screen.
-    return vec4(vec3(pow(open * contact * occlusion, 2.2)), base.a);
+    let lit = mix(open, saturate(room.y + frame.room_door.w), room.x);
+    return vec4(undo_tone_map(vec3(pow(lit * contact * occlusion, 2.2))), base.a);
   }
   let mirrored = saturate(pow(n_dot_v + contact, exp2(-16.0 * roughness - 1.0)) - 1.0 + contact);
   let indirect = diffuse_light * diffuse_color * with_bounces(contact, diffuse_color)
     + reflected * mirrored * env_brdf(f0, roughness, n_dot_v);
   color += indirect * occlusion;
 
-  color += emissive_sample * object.emissive.rgb;
+  color += select(emissive_sample, vec3(0.0), worn) * object.emissive.rgb;
+
+  // The moon's in full sun: to eyes open for the night it would be a blank white disc.
+  if length(from_center - atmosphere.moon.xyz) < 1.05 * atmosphere.moon.w {
+    let shown = min(MOON_EXPOSURE / atmosphere.sun_light.w, 1.0);
+    color = shown * mix(MOON_WHITE * dot(color, vec3(0.2126, 0.7152, 0.0722)), color, shown);
+  }
 
   var haze = Crossing(in.haze_light, in.haze_clear);
   if atmosphere.camera.w < 0.5 {
@@ -686,5 +769,5 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
   }
   color = color * haze.clear + haze.light * full_sun;
 
-  return vec4(tone_map(color * atmosphere.sun_light.w), base.a);
+  return vec4(color * atmosphere.sun_light.w, base.a);
 }

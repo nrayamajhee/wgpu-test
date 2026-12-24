@@ -132,6 +132,7 @@ features = [
   "GpuSamplerDescriptor",
   "gpu_shader_stage",
   "gpu_buffer_usage",
+  "gpu_map_mode",
   "gpu_texture_usage",
   "Response",
   "Blob",

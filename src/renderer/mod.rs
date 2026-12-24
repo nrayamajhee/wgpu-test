@@ -30,6 +30,7 @@ mod atmosphere;
 mod clouds;
 mod collision;
 mod contact;
+mod exposure;
 mod font;
 mod geometry;
 mod gltf;
@@ -38,6 +39,7 @@ mod layouts;
 mod material;
 mod mesh;
 mod msaa;
+mod objects;
 mod quality;
 mod rig;
 mod shadows;
@@ -54,7 +56,7 @@ pub use geometry::Geometry;
 pub use grass::{pack_clump, GRASS_FLOATS, GRASS_LAYER, GRASS_REACH, GRASS_TILE_CAPACITY};
 #[cfg(test)]
 pub use grass::unpack_clump;
-pub use material::{Material, MaterialType, ProceduralBump, TextureSource};
+pub use material::{Material, MaterialType, ProceduralBump, TextureSource, Wear};
 #[allow(unused_imports)]
 pub use mesh::{bounding_sphere, interleave_pbr, Floats, Indices, Mesh, CUBEMAP_UNIFORM_SIZE, PBR_UNIFORM_SIZE, PBR_VERTEX_FLOATS};
 pub use quality::{CloudQuality, Detail, Graded, GrassQuality, Level, Quality, ShadowQuality};
@@ -71,6 +73,7 @@ use crate::scene::Scene;
 use atmosphere::{with_atmosphere, AtmosphereTables, Sunlight};
 use clouds::{CloudView, Clouds};
 use contact::ContactShading;
+use exposure::Exposure;
 use grass::Grass;
 use layouts::Layouts;
 use msaa::Msaa;
@@ -81,7 +84,7 @@ use crate::utils::iter_to_array;
 use gloo_utils::format::JsValueSerdeExt;
 use gloo_utils::window;
 use js_sys::{ArrayBuffer, Float32Array, Uint8Array};
-use nalgebra::{Point3, Similarity3, Vector3, Vector4};
+use nalgebra::{Isometry3, Point3, Similarity3, Vector3, Vector4};
 use serde::Serialize;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::JsValue;
@@ -105,9 +108,53 @@ use web_sys::{
 /// view-projection, camera position, ambient, counts, [`MAX_SUNS`] suns and
 /// [`MAX_POINT_LIGHTS`] point lights (two `vec4`s each), camera forward, then
 /// the shadow cascades (a matrix each, four `vec4`s of cascade data) and the
-/// [`NearbyGround`].
+/// [`NearbyGround`] and the [`Room`].
 const FRAME_UNIFORM_SIZE: usize =
-  4 * (16 + 4 * 3 + 8 * (MAX_SUNS + MAX_POINT_LIGHTS) + 4 + 16 * shadows::CASCADES + 16 + 8);
+  4 * (16 + 4 * 3 + 8 * (MAX_SUNS + MAX_POINT_LIGHTS) + 4 + 16 * shadows::CASCADES + 16 + 8 + 24);
+
+/// A building's inside, where the light of the sky and the ground only comes in by
+/// its doorway: an arched hall with the doorway in one end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Room {
+  /// Where the middle of the doorway's sill is: +X out of it, +Y up.
+  pub at: Isometry3<f64>,
+  /// Half its width, the heights of its eaves and roof, and its length (m).
+  pub size: [f64; 4],
+  /// Exponent of its roof's superellipse.
+  pub round: f64,
+  /// Half the doorway's width, and its height (m).
+  pub door: (f64, f64),
+  /// How far the door is open (`0..=1`).
+  pub open: f64,
+}
+
+impl Room {
+  /// Share of the light at the door that ends up all about inside: what comes in is
+  /// spread over the walls, and thrown back and forth until they've taken it.
+  fn bounced(&self) -> f64 {
+    /// Share of the light its insides throw back.
+    const WHITE: f64 = 0.7;
+    /// What gets in round a shut door, so it's not pitch black.
+    const LEAK: f64 = 0.05;
+    let [half, eaves, top, length] = self.size;
+    let door = 2. * self.door.0 * self.door.1 * self.open;
+    // The roof's about as long across as an ellipse's half.
+    let round = 2. * eaves + std::f64::consts::PI * ((half * half + (top - eaves).powi(2)) / 2.).sqrt();
+    let inside = (2. * half + round) * length + 4. * half * (eaves + top) / 2.;
+    let share = door / inside;
+    (share * WHITE / (1. - WHITE * (1. - share))).max(LEAK)
+  }
+
+  /// As `Frame` in `pbr.wgsl` has it, seen from `view`.
+  fn uniforms(&self, view: &EyeView) -> [f32; 24] {
+    let to_room = view.pose(&Similarity3::from_isometry(self.at, 1.)).inverse().to_homogeneous();
+    let mut data = [0.; 24];
+    data[..16].copy_from_slice(to_room.as_slice());
+    data[16..20].copy_from_slice(&self.size.map(|m| m as f32));
+    data[20..].copy_from_slice(&[self.door.0 * self.open, self.door.1, self.round, self.bounced()].map(|x| x as f32));
+    data
+  }
+}
 
 /// The ground under the player: a patch small enough to have one color.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -173,8 +220,13 @@ pub struct Renderer {
   context: GpuCanvasContext,
   /// Logical GPU device.
   device: GpuDevice,
+  /// Every mesh's uniforms.
+  objects: objects::Objects,
   /// `-srgb` view format of the canvas, used as the render target format.
   surface_format: GpuTextureFormat,
+  exposure: Exposure,
+  /// Where the last frame was seen from (world).
+  last_eye: Point3<f64>,
   /// What the main pass draws meshes with.
   pipelines: Pipelines,
   /// What those bind.
@@ -204,7 +256,7 @@ pub struct Renderer {
   transparent_back_faces: bool,
   /// Group 0 for `pipeline_wireframe` (frame uniforms only).
   frame_bind_group_wireframe: GpuBindGroup,
-  /// Whether PBR meshes with `Mesh::wireframe` set get a wireframe overlay;
+  /// Whether PBR meshes get a wireframe overlay;
   /// see [`Renderer::set_wireframe`].
   wireframe: bool,
   /// The shuttle's predicted path; see [`Renderer::set_trajectory`].
@@ -255,6 +307,7 @@ pub struct Renderer {
   ground_colors: GpuTexture,
   /// Ground patch under the player for bounce light; see [`Renderer::set_nearby_ground`].
   nearby_ground: Option<NearbyGround>,
+  room: Option<Room>,
   /// The planet's air lookup tables and reflected environment cube.
   atmosphere: AtmosphereTables,
   /// Group 2 of the skybox pipeline: the air in front of the stars.
@@ -369,7 +422,7 @@ impl Renderer {
   /// Line pipeline for the wireframe overlay: no vertex buffers (the shader
   /// reads indices and positions from storage), depth tested but not written.
   fn create_wireframe_pipeline(device: &GpuDevice, target: GpuTextureFormat, layout: &GpuPipelineLayout, samples: u32) -> GpuRenderPipeline {
-    let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(include_str!("wireframe.wgsl")));
+    let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(concat!(include_str!("tone.wgsl"), include_str!("wireframe.wgsl"))));
     let mut vertex = GpuVertexState::new(&module);
     vertex.entry_point("vs_main");
     let mut fragment = GpuFragmentState::new(&module, &iter_to_array([GpuColorTargetState::new(target)]));
@@ -440,7 +493,7 @@ impl Renderer {
   }
 
   /// The main pass's pipelines for meshes, for targets of `samples` a pixel.
-  fn create_pipelines(device: &GpuDevice, layouts: &Layouts, surface_format: GpuTextureFormat, samples: u32) -> Pipelines {
+  fn create_pipelines(device: &GpuDevice, layouts: &Layouts, format: GpuTextureFormat, samples: u32) -> Pipelines {
     // Greater-or-equal, as the near meshes' depth is there already.
     let pbr = Self::create_pipeline(
       device,
@@ -448,7 +501,7 @@ impl Renderer {
       with_atmosphere!("pbr.wgsl"),
       "fs_main",
       PBR_BUFFERS,
-      surface_format,
+      format,
       GpuCullMode::Back,
       Some((GpuCompareFunction::GreaterEqual, true)),
       false,
@@ -461,7 +514,7 @@ impl Renderer {
       with_atmosphere!("pbr.wgsl"),
       "fs_cutout",
       PBR_BUFFERS,
-      surface_format,
+      format,
       GpuCullMode::None,
       Some((GpuCompareFunction::GreaterEqual, true)),
       false,
@@ -476,7 +529,7 @@ impl Renderer {
       with_atmosphere!("pbr.wgsl"),
       "fs_main",
       PBR_BUFFERS,
-      surface_format,
+      format,
       GpuCullMode::Back,
       Some((GpuCompareFunction::GreaterEqual, false)),
       true,
@@ -488,7 +541,7 @@ impl Renderer {
       "PBR transparent depth pre-pass pipeline",
       with_atmosphere!("pbr.wgsl"),
       PBR_BUFFERS,
-      Some(surface_format),
+      Some(format),
       GpuCullMode::Back,
       &layouts.depth,
       samples,
@@ -499,7 +552,7 @@ impl Renderer {
       with_atmosphere!("pbr.wgsl"),
       "fs_main",
       PBR_BUFFERS,
-      surface_format,
+      format,
       GpuCullMode::Front,
       Some((GpuCompareFunction::GreaterEqual, false)),
       true,
@@ -511,7 +564,7 @@ impl Renderer {
       "PBR transparent back depth pipeline",
       with_atmosphere!("pbr.wgsl"),
       PBR_BUFFERS,
-      Some(surface_format),
+      Some(format),
       GpuCullMode::Front,
       &layouts.depth,
       samples,
@@ -524,14 +577,14 @@ impl Renderer {
       with_atmosphere!("shader_cube.wgsl"),
       "fs_main",
       &[(12., &[(GpuVertexFormat::Float32x3, 0., 0)])],
-      surface_format,
+      format,
       GpuCullMode::Front,
       Some((GpuCompareFunction::GreaterEqual, false)),
       false,
       Some(&layouts.sky),
       samples,
     );
-    let wireframe = Self::create_wireframe_pipeline(device, surface_format, &layouts.wireframe, samples);
+    let wireframe = Self::create_wireframe_pipeline(device, format, &layouts.wireframe, samples);
     Pipelines { pbr, double_sided, transparent, transparent_back, transparent_depth, transparent_back_depth, cubemap, wireframe }
   }
 
@@ -574,7 +627,7 @@ impl Renderer {
       .view_formats(&iter_to_array([JsValue::from(surface_format)]));
     context.configure(&ctx_config);
     let samples = if antialiased { Msaa::SAMPLES } else { 1 };
-    let msaa = antialiased.then(|| Msaa::new(&device, surface_format, (width, height)));
+    let msaa = antialiased.then(|| Msaa::new(&device, Exposure::FORMAT, (width, height)));
 
     let mut color_attachment = GpuRenderPassColorAttachment::new(
       GpuLoadOp::Clear,
@@ -588,7 +641,7 @@ impl Renderer {
     render_pass_descriptor.depth_stencil_attachment(&depth_attachment);
 
     let layouts = Layouts::new(&device);
-    let pipelines = Self::create_pipelines(&device, &layouts, surface_format, samples);
+    let pipelines = Self::create_pipelines(&device, &layouts, Exposure::FORMAT, samples);
     let pipeline_near_depth = Self::create_depth_pipeline(
       &device,
       "Near depth pipeline",
@@ -621,7 +674,8 @@ impl Renderer {
     let sky_bind_group = atmosphere.sky_bind_group(&device, &pipelines.cubemap);
     let shadows = Shadows::new(&device, ShadowQuality::default().resolution as u32);
     let contact = ContactShading::new(&device, &depth_texture);
-    let mut clouds = Clouds::new(&device, surface_format);
+    let exposure = Exposure::new(&device, surface_format, &depth_texture);
+    let mut clouds = Clouds::new(&device, Exposure::FORMAT);
     clouds.bind(&device, &atmosphere, &depth_texture);
     let frame_group =
       |pipeline| Self::frame_bind_group(&device, pipeline, &frame_buffer, &sampler, &atmosphere, &shadows, &contact, &clouds);
@@ -629,12 +683,12 @@ impl Renderer {
     let frame_bind_group_double_sided = frame_group(&pipelines.double_sided);
     let frame_bind_group_transparent = frame_group(&pipelines.transparent);
     let frame_bind_group_transparent_back = frame_group(&pipelines.transparent_back);
-    let mut grass = Grass::new(&device, surface_format, samples);
+    let mut grass = Grass::new(&device, Exposure::FORMAT, samples);
     grass.frame_groups = Some(grass.pipelines().map(frame_group));
-    let mut trajectory = trajectory::Trajectory::new(&device, surface_format, samples);
+    let mut trajectory = trajectory::Trajectory::new(&device, surface_format);
     trajectory.bind(&device, &frame_buffer);
-    let signs = signs::Signs::new(&device, &mipmapper, surface_format, &frame_buffer, samples)?;
-    let collision = collision::CollisionView::new(&device, surface_format, &frame_buffer, samples);
+    let signs = signs::Signs::new(&device, &mipmapper, surface_format, &frame_buffer)?;
+    let collision = collision::CollisionView::new(&device, Exposure::FORMAT, &frame_buffer, samples);
     let frame_bind_group_wireframe = device.create_bind_group(&GpuBindGroupDescriptor::new(
       &iter_to_array([JsValue::from(&GpuBindGroupEntry::new(
         0,
@@ -673,8 +727,11 @@ impl Renderer {
     Ok(Self {
       canvas,
       context,
+      objects: objects::Objects::new(&device),
       device,
       surface_format,
+      exposure,
+      last_eye: Point3::origin(),
       pipelines,
       layouts,
       frame_bind_group_transparent_depth,
@@ -713,6 +770,7 @@ impl Renderer {
       stars,
       ground_colors,
       nearby_ground: None,
+      room: None,
       atmosphere,
       sky_bind_group,
       shadows,
@@ -805,6 +863,11 @@ impl Renderer {
     self.grass.borrow_mut().set_lod_view(on);
   }
 
+  /// The room to keep the light outside out of.
+  pub fn set_room(&mut self, room: Option<Room>) {
+    self.room = room;
+  }
+
   /// The ground under the player, for the light it reflects onto things there.
   pub fn set_nearby_ground(&mut self, ground: Option<NearbyGround>) {
     self.nearby_ground = ground;
@@ -846,24 +909,18 @@ impl Renderer {
   /// Smooths edges with MSAA, or not. Everything the main pass draws with is made
   /// again for the other number of samples, which takes a moment, so only when it
   /// changes; meshes stay as they are ([`Layouts`]).
-  ///
-  /// # Errors
-  /// If the signs' font can't be drawn.
-  pub fn set_antialiased(&mut self, on: bool) -> Result<(), JsValue> {
+  pub fn set_antialiased(&mut self, on: bool) {
     if on == self.antialiased() {
-      return Ok(());
+      return;
     }
     if let Some(old) = self.msaa.take() {
       old.destroy();
     }
-    let (device, format) = (&self.device, self.surface_format);
+    let (device, format) = (&self.device, Exposure::FORMAT);
     self.msaa = on.then(|| Msaa::new(device, format, (self.canvas.width(), self.canvas.height())));
     let samples = if on { Msaa::SAMPLES } else { 1 };
     self.pipelines = Self::create_pipelines(device, &self.layouts, format, samples);
     self.grass.get_mut().set_samples(device, format, samples);
-    self.trajectory = trajectory::Trajectory::new(device, format, samples);
-    self.trajectory.bind(device, &self.frame_buffer);
-    self.signs = signs::Signs::new(device, &self.mipmapper, format, &self.frame_buffer, samples)?;
     self.collision = collision::CollisionView::new(device, format, &self.frame_buffer, samples);
     self.color_attachment = GpuRenderPassColorAttachment::new(
       GpuLoadOp::Clear,
@@ -872,7 +929,6 @@ impl Renderer {
     );
     self.color_attachment.clear_value(&JsValue::from_serde(&Color::rgb(0., 0., 0.)).unwrap());
     self.renew_frame_groups();
-    Ok(())
   }
 
   /// Whether edges are smoothed with MSAA.
@@ -1019,9 +1075,8 @@ impl Renderer {
     self.stats
   }
 
-  /// Draws every triangle edge of the meshes whose material opts in
-  /// ([`Material::with_wireframe`]: land and water) over them, to see the
-  /// planet's level of detail. Each mesh's bind group for it is made on
+  /// Draws every triangle edge of all but the sky over them, to see the
+  /// planet's level of detail and what models are made of. Each mesh's bind group for it is made on
   /// first use.
   pub fn set_wireframe(&mut self, on: bool) {
     self.wireframe = on;
@@ -1060,7 +1115,7 @@ impl Renderer {
   /// per-mesh uniforms, then runs compute passes (atmosphere LUTs, clouds,
   /// grass culling, skinning), shadow cascades, optional near-depth and contact
   /// shading, the main pass (opaque, skybox, grass, transparent back/front with
-  /// depth pre-passes, trajectory, wireframe, collision view) and the cloud composite.
+  /// depth pre-passes, wireframe, collision view) and the cloud composite.
   pub fn render(&mut self, scene: &Scene, viewport: &Viewport) {
     let started = now_ms();
     let mut stats = RenderStats::default();
@@ -1099,8 +1154,16 @@ impl Renderer {
     // or the moon once the sun has set here. The far cascades are re-rendered
     // every other frame.
     let near_eye = |p: Point3<f32>| view.point(p.cast());
+    let air = Atmosphere { center: near_eye(self.air.center), ..self.air };
+    // Gone somewhere else at once, eyes have had time to get used to it.
+    const FAR: f64 = 1_000.;
+    let eye = viewport.eye_position();
+    if (eye - std::mem::replace(&mut self.last_eye, eye)).norm() > FAR {
+      self.exposure.settle();
+    }
     self.atmosphere.air = Atmosphere {
-      center: near_eye(self.air.center),
+      exposure: self.exposure.advance(&self.device.queue(), started, air.in_air(view.eye_position())),
+      center: air.center,
       moon: (near_eye(self.air.moon.0), self.air.moon.1),
       clouds: self.atmosphere.air.clouds,
       ..self.air
@@ -1117,22 +1180,26 @@ impl Renderer {
     self.write_frame_uniforms(&lights, &view, cascades.as_ref().map(|(c, _)| c), caster);
 
     // Which meshes the camera can see: inside the view, and not hidden
-    // behind the occluder. The skybox is always drawn.
+    // behind the occluder, nor only there for their shadow. The skybox is
+    // always drawn.
     let culling = Culling::new(&view, self.occluder.map(|(c, r)| (view.point(c), r as f32)));
     let visible: Vec<bool> = meshes
       .iter()
       .map(|(m, t)| {
         m.material_type == MaterialType::CubeMap
-          || culling.sees(t * Point3::from(m.bounds.0), m.bounds.1 * t.scaling())
+          || !m.only_shadow && culling.sees(t * Point3::from(m.bounds.0), m.bounds.1 * t.scaling())
       })
       .collect();
 
-    // Per-mesh uniforms, written only when they changed (straight from wasm
-    // memory, no JS array). Queue writes land before the command buffer runs,
-    // so the shadow and main passes both see this frame's.
+    // The uniforms of what's drawn, into a map or on screen. Queue writes land before
+    // the command buffer runs, so the shadow and main passes both see this frame's.
     let queue = self.device.queue();
-    let mut data = Vec::with_capacity(44);
-    for (mesh, transform) in &meshes {
+    let mut data = Vec::with_capacity(48);
+    let cast = |mesh: &Mesh, at: &Similarity3<f32>| cascades.as_ref().is_some_and(|(cascades, fresh)| self.shadows.draws(cascades, *fresh, mesh, at));
+    for ((mesh, transform), seen) in meshes.iter().zip(&visible) {
+      if !seen && !cast(mesh, transform) {
+        continue;
+      }
       data.clear();
       match mesh.material_type {
         MaterialType::CubeMap => data.extend_from_slice((view.view_proj * transform.isometry.rotation.to_homogeneous()).as_slice()),
@@ -1148,24 +1215,22 @@ impl Renderer {
           data.extend(bump);
           data.extend(mesh.texture_origin);
           data.extend([mesh.reflectance, 0., 0., 0.]);
+          data.extend(mesh.wear);
         }
       }
-      let mut last = mesh.last_uniforms.borrow_mut();
-      if *last != data {
-        queue.write_buffer_with_u32_and_u8_array(&mesh.uniform_buffer, 0, as_bytes(&data));
-        last.clone_from(&data);
-        stats.uniform_writes += 1;
-      }
+      mesh.uniforms.set(&data);
     }
+    stats.uniform_writes = self.objects.write(&queue);
 
     let canvas_view = self
       .context
       .get_current_texture()
       .create_view_with_descriptor(GpuTextureViewDescriptor::new().format(self.surface_format));
-    // Antialiased, it's drawn into more samples and averaged into the canvas.
+    // Drawn in real light, and shown on the canvas at the end. Antialiased, it's
+    // drawn into more samples and averaged into that.
     match &self.msaa {
-      Some(msaa) => self.color_attachment.view(&msaa.color_view).resolve_target(&canvas_view).store_op(GpuStoreOp::Discard),
-      None => self.color_attachment.view(&canvas_view),
+      Some(msaa) => self.color_attachment.view(&msaa.color_view).resolve_target(&self.exposure.view).store_op(GpuStoreOp::Discard),
+      None => self.color_attachment.view(&self.exposure.view),
     };
     self
       .render_pass_descriptor
@@ -1227,7 +1292,7 @@ impl Renderer {
         let group = mesh.near_depth_bind_group.get_or_init(|| {
           self.create_bind_group(
             &self.pipeline_near_depth.get_bind_group_layout(1),
-            &[GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&mesh.uniform_buffer))],
+            &[GpuBindGroupEntry::new(0, &mesh.uniforms.binding(mesh::PBR_UNIFORM_SIZE))],
           )
         });
         pass.set_bind_group(1, Some(group));
@@ -1323,7 +1388,7 @@ impl Renderer {
       let group = mesh.back_depth_bind_group.get_or_init(|| {
         self.create_bind_group(
           &self.pipelines.transparent_back_depth.get_bind_group_layout(1),
-          &[GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&mesh.uniform_buffer))],
+          &[GpuBindGroupEntry::new(0, &mesh.uniforms.binding(mesh::PBR_UNIFORM_SIZE))],
         )
       });
       pass.set_bind_group(1, Some(group));
@@ -1354,21 +1419,16 @@ impl Renderer {
       stats.drawn += 1;
     }
 
-    // The shuttle's predicted path, over the water's surface.
-    self.trajectory.draw(&pass);
-    self.signs.draw(&pass);
-
-    // Wireframe overlay of the meshes that opt in (land and water). Last, so
-    // the water's depth hides the seabed's lines and only the surface on top
-    // has any.
+    // Wireframe overlay. Last, so the water's depth hides the seabed's lines
+    // and only the surface on top has any.
     if self.wireframe {
       bind(&self.pipelines.wireframe, Some(&self.frame_bind_group_wireframe));
-      for (mesh, _) in shown().filter(|(m, _)| m.wireframe && m.material_type == MaterialType::Pbr && m.index_count > 0) {
+      for (mesh, _) in shown().filter(|(m, _)| m.material_type == MaterialType::Pbr && m.index_count > 0) {
         let group = mesh.wireframe_bind_group.get_or_init(|| {
           self.create_bind_group(
             &self.pipelines.wireframe.get_bind_group_layout(1),
             &[
-              GpuBindGroupEntry::new(0, &GpuBufferBinding::new(&mesh.uniform_buffer)),
+              GpuBindGroupEntry::new(0, &mesh.uniforms.binding(mesh::PBR_UNIFORM_SIZE)),
               GpuBindGroupEntry::new(1, &GpuBufferBinding::new(&mesh.index_buffer)),
               GpuBindGroupEntry::new(2, &GpuBufferBinding::new(&mesh.vertex_buffers[0])),
             ],
@@ -1379,19 +1439,27 @@ impl Renderer {
         let (first, count) = mesh.indices_seen(below, true);
         pass.draw_with_instance_count_and_first_vertex(count * 2, 1, first * 2);
       }
+      if self.grass_quality.on() {
+        self.grass.borrow().draw_lines(&pass);
+      }
     }
 
     self.collision.draw(&pass);
 
     pass.end();
-    // The clouds go behind what's drawn, by its depth.
-    if let Some(msaa) = self.msaa.as_ref().filter(|_| layer.is_some()) {
+    // The clouds go behind what's drawn, by its depth, and the sky is measured by it.
+    if let Some(msaa) = &self.msaa {
       self.depth_attachment.depth_load_op(GpuLoadOp::Clear);
       msaa.copy_depth(&command_encoder, &self.depth_attachment);
     }
     // Clouds stay drawn in debug views.
-    self.clouds.draw(&command_encoder, &canvas_view);
+    self.clouds.draw(&command_encoder, &self.exposure.view);
+    self.exposure.show(&command_encoder, &canvas_view);
+    // Over the clouds, which would hide what's there to fly by.
+    self.trajectory.draw(&command_encoder, &canvas_view, &self.depth_texture);
+    self.signs.draw(&command_encoder, &canvas_view);
     queue.submit(&iter_to_array([command_encoder.finish()]));
+    self.exposure.fetch();
     stats.meshes = meshes.len() as u32;
     stats.culled = visible.iter().filter(|v| !**v).count() as u32;
     stats.encode_ms = now_ms() - started;
@@ -1401,8 +1469,7 @@ impl Renderer {
 
   /// Packs camera, lights, shadow cascades, debug/contact flags and nearby
   /// ground into `frame_buffer` (layout of `Frame` in `pbr.wgsl`). Lights
-  /// beyond [`MAX_SUNS`] / [`MAX_POINT_LIGHTS`] are dropped; ambients are
-  /// summed.
+  /// beyond [`MAX_SUNS`] / [`MAX_POINT_LIGHTS`] are dropped.
   fn write_frame_uniforms(
     &self,
     lights: &[(&Light, Similarity3<f32>)],
@@ -1410,16 +1477,10 @@ impl Renderer {
     cascades: Option<&[shadows::Cascade; shadows::CASCADES]>,
     caster: usize,
   ) {
-    let mut ambient = [0f32; 3];
     let mut suns = Vec::with_capacity(MAX_SUNS * 8);
     let mut points = Vec::with_capacity(MAX_POINT_LIGHTS * 8);
     for (light, transform) in lights {
       match light {
-        Light::Ambient(a) => {
-          ambient[0] += a.color.r * a.intensity;
-          ambient[1] += a.color.g * a.intensity;
-          ambient[2] += a.color.b * a.intensity;
-        }
         Light::Sun(s) if suns.len() < MAX_SUNS * 8 => {
           let d = transform.isometry.rotation * s.direction.into_inner();
           let c = s.color;
@@ -1441,7 +1502,7 @@ impl Renderer {
     let mut data = Vec::with_capacity(FRAME_UNIFORM_SIZE / 4);
     data.extend_from_slice(view.view_proj.as_slice());
     data.extend([eye.x, eye.y, eye.z, if self.antialiased() { 1. } else { 0. }]);
-    data.extend([ambient[0], ambient[1], ambient[2], if self.occlusion_view { 1. } else { 0. }]);
+    data.extend([0., 0., 0., if self.occlusion_view { 1. } else { 0. }]);
     data.extend([(suns.len() / 8) as f32, (points.len() / 8) as f32, max_mip, caster as f32]);
     suns.resize(MAX_SUNS * 8, 0.);
     points.resize(MAX_POINT_LIGHTS * 8, 0.);
@@ -1457,6 +1518,7 @@ impl Renderer {
       }
       None => data.extend([0.; 8]),
     }
+    data.extend(self.room.map_or([0.; 24], |room| room.uniforms(view)));
     debug_assert_eq!(data.len() * 4, FRAME_UNIFORM_SIZE);
     self.device.queue().write_buffer_with_u32_and_buffer_source(
       &self.frame_buffer,
@@ -1481,9 +1543,10 @@ impl Renderer {
     self.depth_attachment = depth_attachment;
     if let Some(old) = self.msaa.take() {
       old.destroy();
-      self.msaa = Some(Msaa::new(&self.device, self.surface_format, (width, height)));
+      self.msaa = Some(Msaa::new(&self.device, Exposure::FORMAT, (width, height)));
     }
     self.contact = ContactShading::new(&self.device, &self.depth_texture);
+    self.exposure.fit(&self.device, &self.depth_texture);
     self.clouds.bind(&self.device, &self.atmosphere, &self.depth_texture);
     self.renew_frame_groups();
   }
@@ -1500,12 +1563,9 @@ impl Renderer {
     ))
   }
 
-  /// Creates a zeroed uniform buffer of `size` bytes, writable via the queue.
-  pub fn create_uniform_buffer(&self, size: f64) -> GpuBuffer {
-    self.device.create_buffer(&GpuBufferDescriptor::new(
-      size,
-      gpu_buffer_usage::UNIFORM | gpu_buffer_usage::COPY_DST,
-    ))
+  /// Uniforms for one mesh.
+  pub fn object_slot(&self) -> objects::ObjectSlot {
+    self.objects.slot()
   }
 
   /// Creates a `VERTEX | STORAGE` buffer initialised with `data` (size padded

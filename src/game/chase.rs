@@ -34,6 +34,8 @@ pub struct Chase {
   glance: Option<f64>,
   /// On its way back since [`Self::reset`], which moving the mouse doesn't stop.
   returning: bool,
+  /// Whether it looks from the player's eyes ([`Self::set_inside`]).
+  inside: bool,
 }
 
 impl Chase {
@@ -64,7 +66,8 @@ impl Chase {
   /// Resets the idle timer, spring velocity, and heading history while keeping
   /// walking-direction tracking intact.
   pub fn restart(&mut self) {
-    *self = Self { glided: self.glided, keys: self.keys, back: self.back, glance: self.glance, ..Self::default() };
+    let Self { glided, keys, back, glance, inside, .. } = *self;
+    *self = Self { glided, keys, back, glance, inside, ..Self::default() };
   }
 
   /// [`Self::restart`], but gliding back at once rather than after
@@ -93,6 +96,15 @@ impl Chase {
     }
   }
 
+  /// From the player's eyes there's nothing to come back behind: left alone, the
+  /// view stays, a glance behind keeps its tilt, and [`Self::reset`] levels it.
+  pub fn set_inside(&mut self, inside: bool) {
+    if inside != self.inside {
+      self.inside = inside;
+      self.restart();
+    }
+  }
+
   /// Glides `camera` toward its resting angle behind `ahead` over `dt` (s).
   ///
   /// Calls [`Self::restart`] if `moved` is `true` (but not in a glance behind
@@ -102,6 +114,11 @@ impl Chase {
   /// smoothly without overshoot, and holds its prior heading when `ahead` is
   /// steeper than [`Self::STEEP`].
   pub fn steer(&mut self, camera: &mut Viewport, ahead: Vector3<f64>, moved: bool, dt: f64) {
+    if self.inside && self.glance.is_none() && !self.returning {
+      // Whichever way it looks is ahead.
+      self.glided = 0.;
+      return;
+    }
     if moved && self.glance.is_none() && !self.returning {
       self.restart();
       return;
@@ -116,7 +133,12 @@ impl Chase {
     let turning = self.goal.map_or(0., |last| (wrap(goal - last) / dt).clamp(-Self::MAX_TURN, Self::MAX_TURN));
     self.goal = Some(goal);
     // A spring that just doesn't overshoot: it starts and stops gently.
-    let rate = if self.glance.is_some() { Self::GLANCE_PULL } else { Self::PULL };
+    let rate = if self.inside || self.glance.is_some() { Self::GLANCE_PULL } else { Self::PULL };
+    let rest = match self.inside {
+      false => Self::ELEVATION,
+      true if self.returning => 0.,
+      true => elevation,
+    };
     // In steps short enough for the spring to stay calm in a slow frame.
     let steps = (rate * dt / 0.2).ceil();
     let step = dt / steps;
@@ -129,11 +151,13 @@ impl Chase {
       gone
     };
     let turn = pull(&mut self.speed.0, wrap(goal - around), turning);
-    let tilt = pull(&mut self.speed.1, Self::ELEVATION - elevation, 0.);
+    let tilt = pull(&mut self.speed.1, rest - elevation, 0.);
     self.glided += turn;
     camera.set_angles(around + turn, elevation + tilt);
-    self.returning &= wrap(goal - around).abs().max((Self::ELEVATION - elevation).abs()) > 0.05;
-    self.glance = self.glance.map(|glided| glided + turn).filter(|_| self.back || wrap(goal - around).abs() > 0.1);
+    // Outside it glides on once it's near enough. From the eyes it stops there.
+    let (near, nearly) = if self.inside { (0.01, 0.01) } else { (0.05, 0.1) };
+    self.returning &= wrap(goal - around).abs().max((rest - elevation).abs()) > near;
+    self.glance = self.glance.map(|glided| glided + turn).filter(|_| self.back || wrap(goal - around).abs() > nearly);
   }
 
   /// Returns `(forward, right)` walking basis vectors for held direction `keys`

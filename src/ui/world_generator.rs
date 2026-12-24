@@ -171,6 +171,8 @@ pub struct WorldGeneratorState {
   show_collision: Rc<Signal<bool>>,
   /// What the player is doing on the Player tab.
   motion: Rc<Signal<Motion>>,
+  /// Whether the shuttle's landing gear is down on the Shuttle tab.
+  gear_down: Rc<Signal<bool>>,
   /// The car's paint, on the Vehicle tab and in the game.
   paint: Rc<Signal<Paint>>,
   /// Pending launch request, consumed by the frame loop.
@@ -247,6 +249,7 @@ impl WorldGeneratorState {
       show_grass_lod: ctx.create_signal(false),
       show_collision: ctx.create_signal(false),
       motion: ctx.create_signal(Motion::Idle),
+      gear_down: ctx.create_signal(true),
       paint: ctx.create_signal(read_json(PAINT_STORAGE_KEY).unwrap_or_default()),
       launch_requested: Cell::new(false),
       seed_nonce: Cell::new(1),
@@ -645,6 +648,11 @@ impl WorldGeneratorState {
   /// What the player is doing on the Player tab.
   pub fn motion(&self) -> Motion {
     self.motion.value()
+  }
+
+  /// Whether the shuttle's landing gear is down on the Shuttle tab.
+  pub fn gear_down(&self) -> bool {
+    self.gear_down.value()
   }
 
   pub fn paint(&self) -> Paint {
@@ -1442,6 +1450,7 @@ impl WorldGeneratorUI {
         div class="contents" {
           { settings }
           { Self::motion_card(state, app_state) }
+          { Self::gear_card(state, app_state) }
           { Self::paint_card(state, app_state) }
         }
       };
@@ -1568,6 +1577,25 @@ impl WorldGeneratorUI {
     }
   }
 
+  /// The Shuttle tab's card: its landing gear, up or down.
+  fn gear_card(state: &Rc<WorldGeneratorState>, app_state: &Rc<AppState>) -> Element {
+    let (get, set) = (state.clone(), state.clone());
+    let gear = toggle("Landing gear", &[("Up", false), ("Down", true)], move || get.gear_down(), move |down| {
+      set.gear_down.set_if_changed(down);
+    });
+    let rows = html! { div class="py-3" { { Self::choice("Gear", gear) } } };
+    let (show, hide) = (app_state.clone(), app_state.clone());
+    html! {
+      div
+        class="pointer-events-none fixed left-5 top-[72px] bottom-5 z-20 w-[280px] flex-col"
+        class:flex={ move || show.viewing(BuilderTab::Shuttle) }
+        class:hidden={ move || !hide.viewing(BuilderTab::Shuttle) }
+      {
+        { card("Shuttle", rows) }
+      }
+    }
+  }
+
   /// One side's `cards` on `tab`, shown while it's open.
   fn tab_cards(app_state: &Rc<AppState>, tab: BuilderTab, cards: Vec<Element>) -> Element {
     let (show, hide) = (app_state.clone(), app_state.clone());
@@ -1660,15 +1688,13 @@ impl WorldGeneratorUI {
   }
 
   /// Key to the grass layer view, while it's on: a block of color for each
-  /// layer, none blended (`LAYER_COLORS` in `grass_cull.wgsl` as the screen
+  /// look, none blended (`LAYER_COLORS` in `grass_cull.wgsl` as the screen
   /// shows them).
   fn grass_lod_key(state: &Rc<WorldGeneratorState>, app_state: &Rc<AppState>) -> Element {
-    /// Each layer, nearest first: where it ends (m), how it's drawn, its color.
-    const LAYERS: [(f64, &str, &str); 4] = [
+    /// Each look, nearest first: where it ends (m), what it is, its color.
+    const LAYERS: [(f64, &str, &str); 2] = [
       (50., "Full clumps", "#ff0000"),
-      (100., "Simple clumps", "#0059ff"),
-      (200., "Crossed cards", "#ffff00"),
-      (500., "One card", "#b400ff"),
+      (500., "Simple clumps", "#0059ff"),
     ];
     // Hard stops: each block its own color, from edge to edge.
     let share = 100. / LAYERS.len() as f32;
@@ -1715,7 +1741,7 @@ impl WorldGeneratorUI {
           div class="h-2.5 rounded-full border-2 border-white/30" style={ bar } {}
           div class="flex" { { names } }
           span class="text-[10px] leading-snug text-white/70" {
-            "By distance from the eye. Each layer is scattered on tiles twice as wide as the last, a quarter as thick; fewer are drawn the further off, wider to cover the ground."
+            "By distance from the eye. Fewer clumps are drawn the farther off, wider to cover the ground, and they sink into it toward the end."
           }
         }
       }
@@ -2486,7 +2512,10 @@ impl WorldGeneratorUI {
       Self::lod_slider(
         state,
         range("Subdivisions", (coarse as f32, fine as f32), 1.),
-        |l| format!("{} ({})", l.finest as usize + Planet::LEAF_SUBDIVISIONS, Units::now().length(Planet::triangle_at(l.finest) as f64)),
+        |l| {
+          let (times, long) = l.finest_triangle();
+          format!("{times} ({})", Units::now().length(long as f64))
+        },
         |l| l.finest as f64,
         |l, v| l.finest = v.round() as u8,
       ),

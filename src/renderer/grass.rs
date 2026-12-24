@@ -9,19 +9,17 @@
 //! - **Culling** (`grass_cull.wgsl`, compute). Every clump is looked at every
 //!   frame: thinned with distance (the clumps of a tile are in a random order,
 //!   so this draws only the first so many, wider), left out if it's outside
-//!   the view, and drawn as its tile's layer says, each counted into an
-//!   indirect draw. There are four layers, one for each size of tile, by
-//!   straight-line distance from the eye alone, however high it is:
+//!   the view, and drawn as one of two looks, each counted into an indirect
+//!   draw, by straight-line distance from the eye alone, however high it is:
 //!
-//!   | Layer | Distance     | Tile | Drawn as                                    | Widened |
-//!   |-------|--------------|------|---------------------------------------------|---------|
-//!   | 0     | to 50 m      | 8 m  | full clumps: 11 curved blades of 4 segments | 1–4×    |
-//!   | 1     | 50 to 100 m  | 16 m | simple clumps: 5 wider blades of 2 segments | 4–8×    |
-//!   | 2     | 100 to 200 m | 33 m | crossed cards: 3 quads of many blades       | 8×      |
-//!   | 3     | 200 to 500 m | 65 m | one card, turned to face the eye            | 8×      |
+//!   | Look | Distance   | Drawn as                                    |
+//!   |------|------------|---------------------------------------------|
+//!   | 0    | to 50 m    | full clumps: 11 curved blades of 4 segments |
+//!   | 1    | 50 m on    | simple clumps: 5 wider blades of 2 segments |
 //!
 //!   That's at [`Level::High`](super::Level); at lower levels simple
-//!   clumps take over sooner within layer 0, and less is drawn ([`GrassQuality`]).
+//!   clumps take over sooner. Thinning leaves so few clumps far off that real
+//!   blades cost no more there than flat cards of painted ones, which looked it.
 //!
 //!   Within [`GrassQuality::thick`] every clump is drawn; past it a share falling with
 //!   the square of the distance, widened (both ways) by as much, up to
@@ -38,8 +36,8 @@
 //!   the color of the ground they grow on, are lit like it (sun, sky, cloud,
 //!   contact, and cascaded shadows, the air in front) and let some sunlight
 //!   through.
-//! - **Textures** (`grass_bake.wgsl`). A blade's color and normal map, and a
-//!   card of many blades for far off, baked once on the GPU at startup.
+//! - **Textures** (`grass_bake.wgsl`). A blade's color and normal map, baked once
+//!   on the GPU at startup.
 
 use std::collections::HashMap;
 
@@ -57,7 +55,7 @@ use web_sys::{
 };
 
 use super::atmosphere::with_atmosphere;
-use super::{as_bytes, EyeView, Floats, GrassQuality, DEPTH_FORMAT, OPAQUE_COLOR};
+use super::{as_bytes, EyeView, Floats, GrassQuality, DEPTH_FORMAT};
 use web_sys::GpuMultisampleState;
 use crate::utils::iter_to_array;
 
@@ -95,19 +93,19 @@ pub const GRASS_TILE_CAPACITY: usize = 1280;
 /// Most tiles at once: the planet keeps about a thousand. With
 /// [`GRASS_TILE_CAPACITY`] clumps each, the pool takes 42 MB.
 const MAX_TILES: usize = 2048;
-/// Distance (m) the first layer reaches; each after reaches twice as far as
-/// the last, but the last, which reaches [`GRASS_REACH`]. At least twice any
+/// Distance (m) the first layer of tiles reaches; each after reaches twice as
+/// far as the last, but the last, which reaches [`GRASS_REACH`]. At least twice any
 /// [`GrassQuality::thick`], so each layer's tiles hold as many clumps as are drawn
 /// where it starts.
 pub const GRASS_LAYER: f32 = 50.;
 /// Furthest (m) from the eye that any level draws grass.
 pub const GRASS_REACH: f32 = 500.;
-/// Ways grass is drawn: one for each layer.
-const LOOKS: usize = 4;
+/// Ways grass is drawn: full clumps and simple ones.
+const LOOKS: usize = 2;
 /// Clumps drawn each way at most. In the lushest grassland, all round the eye,
 /// about 80,000 full clumps, then about 30,000 for each doubling of the
 /// distance.
-const CAPACITY: [u32; LOOKS] = [131_072, 65_536, 65_536, 65_536];
+const CAPACITY: [u32; LOOKS] = [131_072, 131_072];
 /// Base horizontal lean per metre of blade height at `wind = 1` (before gusts).
 const WIND: f32 = 0.22;
 /// Repeat period (m) for tile coordinates in planet space; must match
@@ -115,8 +113,8 @@ const WIND: f32 = 0.22;
 const PLACE_PERIOD: f64 = 1024.;
 /// Side of the baked textures (texels); must match `grass_bake.wgsl`.
 const TEXTURE_SIZE: u32 = 256;
-/// Floats per vertex of the clump meshes: position, normal, uv, extra.
-const VERTEX_FLOATS: usize = 10;
+/// Floats per vertex of the clump meshes: position, normal, uv, extra, lean.
+const VERTEX_FLOATS: usize = 12;
 /// Bytes of a clump as culled (`Shown` in `grass_cull.wgsl`).
 const SHOWN_BYTES: u64 = 32;
 
@@ -149,7 +147,6 @@ pub struct Grass {
   cull_group: GpuBindGroup,
   clamp_group: GpuBindGroup,
   blades: GpuRenderPipeline,
-  cards: GpuRenderPipeline,
   /// The nearest layer's clumps, depth only (see [`Self::draw_depth`]).
   depth: GpuRenderPipeline,
   /// Group 1 of each way of drawing: its part of the culled clumps.
@@ -161,7 +158,15 @@ pub struct Grass {
   draw_module: GpuShaderModule,
   /// Group 1 of `depth`: the nearest layer's part.
   depth_group: GpuBindGroup,
-  /// Group 0 of `blades`, `cards` and `depth`: the frame's, made by the renderer.
+  /// The blades' edges, for the wireframe overlay (see [`Self::draw_lines`]).
+  lines: GpuRenderPipeline,
+  /// Group 1 of `lines` for each way of drawing.
+  line_groups: [GpuBindGroup; LOOKS],
+  /// Both ends of each triangle's edges: twice as many as `indices`.
+  line_indices: GpuBuffer,
+  /// As `draws`, for `line_indices`: the culling's counts are copied in.
+  line_draws: GpuBuffer,
+  /// Group 0 of `blades`, `depth` and `lines`: the frame's, made by the renderer.
   pub(super) frame_groups: Option<[GpuBindGroup; 3]>,
   vertices: GpuBuffer,
   indices: GpuBuffer,
@@ -180,15 +185,16 @@ pub struct Grass {
 }
 
 impl Grass {
-  /// Allocates GPU buffers, compiles culling and draw pipelines, bakes blade and
-  /// card textures, and uploads the four clump meshes for a canvas in `format`.
+  /// Allocates GPU buffers, compiles culling and draw pipelines, bakes the
+  /// blade's textures, and uploads the clump meshes for a canvas in `format`.
   pub fn new(device: &GpuDevice, format: GpuTextureFormat, samples: u32) -> Self {
     let buffer = |size: u64, usage: u32| device.create_buffer(&GpuBufferDescriptor::new(size as f64, usage));
     let storage = gpu_buffer_usage::STORAGE | gpu_buffer_usage::COPY_DST;
     let pool = buffer((MAX_TILES * GRASS_TILE_CAPACITY * GRASS_FLOATS * 4) as u64, storage);
     let tiles = buffer((MAX_TILES * 8 * 4) as u64, storage);
     let uniform = buffer(UNIFORM_FLOATS as u64 * 4, gpu_buffer_usage::UNIFORM | gpu_buffer_usage::COPY_DST);
-    let draws = buffer(LOOKS as u64 * 5 * 4, storage | gpu_buffer_usage::INDIRECT);
+    let draws = buffer(LOOKS as u64 * 5 * 4, storage | gpu_buffer_usage::INDIRECT | gpu_buffer_usage::COPY_SRC);
+    let line_draws = buffer(LOOKS as u64 * 5 * 4, gpu_buffer_usage::COPY_DST | gpu_buffer_usage::INDIRECT);
     let shown_total: u32 = CAPACITY.iter().sum();
     let shown = buffer(shown_total as u64 * SHOWN_BYTES, gpu_buffer_usage::STORAGE);
 
@@ -215,8 +221,8 @@ impl Grass {
 
     let draw_module = module(concat!(with_atmosphere!("pbr.wgsl"), include_str!("grass.wgsl")));
     let blades = Self::pipeline(device, &draw_module, "fs_blade", Some(format), samples);
-    let cards = Self::pipeline(device, &draw_module, "fs_card", Some(format), samples);
     let depth = Self::pipeline(device, &draw_module, "fs_grass_depth", None, 1);
+    let lines = Self::pipeline(device, &draw_module, "fs_grass_line", Some(format), samples);
 
     let (albedo, normals) = Self::bake(device);
     let mut sampler = GpuSamplerDescriptor::new();
@@ -232,15 +238,19 @@ impl Grass {
     near.offset(0.).size((CAPACITY[0] as u64 * SHOWN_BYTES) as f64);
     let depth_group =
       group(&depth.get_bind_group_layout(1), vec![GpuBindGroupEntry::new(20, &near), whole(21, &uniform)]);
-    let look_groups = Self::look_groups(device, [&blades, &cards], &shown, &uniform, [&albedo, &normals], &sampler);
+    let look_groups = Self::look_groups(device, &blades, &shown, &uniform, Some(([&albedo, &normals], &sampler)));
+    let line_groups = Self::look_groups(device, &lines, &shown, &uniform, None);
 
     let (vertex_data, index_data, parts) = meshes();
     let vertices = buffer((vertex_data.len() * 4) as u64, gpu_buffer_usage::VERTEX | gpu_buffer_usage::COPY_DST);
     let indices = buffer((index_data.len() * 4) as u64, gpu_buffer_usage::INDEX | gpu_buffer_usage::COPY_DST);
+    let line_indices = buffer((index_data.len() * 2 * 4) as u64, gpu_buffer_usage::INDEX | gpu_buffer_usage::COPY_DST);
     let queue = device.queue();
     queue.write_buffer_with_u32_and_u8_array(&vertices, 0, as_bytes(&vertex_data));
-    let index_bytes: Vec<f32> = index_data.iter().map(|&i| f32::from_bits(i)).collect();
-    queue.write_buffer_with_u32_and_u8_array(&indices, 0, as_bytes(&index_bytes));
+    let bits = |indices: &[u32]| indices.iter().map(|&i| f32::from_bits(i)).collect::<Vec<f32>>();
+    queue.write_buffer_with_u32_and_u8_array(&indices, 0, as_bytes(&bits(&index_data)));
+    let edges: Vec<u32> = index_data.chunks(3).flat_map(|t| [t[0], t[1], t[1], t[2], t[2], t[0]]).collect();
+    queue.write_buffer_with_u32_and_u8_array(&line_indices, 0, as_bytes(&bits(&edges)));
 
     Self {
       pool,
@@ -252,10 +262,13 @@ impl Grass {
       cull_group,
       clamp_group,
       blades,
-      cards,
       depth,
       look_groups,
       depth_group,
+      lines,
+      line_groups,
+      line_indices,
+      line_draws,
       shown,
       textures: [albedo, normals],
       sampler,
@@ -278,49 +291,52 @@ impl Grass {
   /// ([`Self::pipelines`]) is to be made again.
   pub fn set_samples(&mut self, device: &GpuDevice, format: GpuTextureFormat, samples: u32) {
     self.blades = Self::pipeline(device, &self.draw_module, "fs_blade", Some(format), samples);
-    self.cards = Self::pipeline(device, &self.draw_module, "fs_card", Some(format), samples);
+    self.lines = Self::pipeline(device, &self.draw_module, "fs_grass_line", Some(format), samples);
     let [albedo, normals] = &self.textures;
     self.look_groups =
-      Self::look_groups(device, [&self.blades, &self.cards], &self.shown, &self.uniform, [albedo, normals], &self.sampler);
+      Self::look_groups(device, &self.blades, &self.shown, &self.uniform, Some(([albedo, normals], &self.sampler)));
+    self.line_groups = Self::look_groups(device, &self.lines, &self.shown, &self.uniform, None);
   }
 
-  /// Group 1 for each of the four layers, nearest first: its part of `shown`.
+  /// Group 1 of `pipeline` for each look, nearest first: its part of `shown`, and the
+  /// blade's textures if it's drawn with them.
   fn look_groups(
     device: &GpuDevice,
-    [blades, cards]: [&GpuRenderPipeline; 2],
+    pipeline: &GpuRenderPipeline,
     shown: &GpuBuffer,
     uniform: &GpuBuffer,
-    [albedo, normals]: [&GpuTextureView; 2],
-    sampler: &GpuSampler,
+    textures: Option<([&GpuTextureView; 2], &GpuSampler)>,
   ) -> [GpuBindGroup; LOOKS] {
     let mut offset = 0u64;
-    [0, 1, 2, 3].map(|look| {
+    [0, 1].map(|look| {
       let size = CAPACITY[look] as u64 * SHOWN_BYTES;
       let mut part = GpuBufferBinding::new(shown);
       part.offset(offset as f64).size(size as f64);
       offset += size;
-      let entries = [
-        GpuBindGroupEntry::new(20, &part),
-        GpuBindGroupEntry::new(21, &GpuBufferBinding::new(uniform)),
-        GpuBindGroupEntry::new(22, albedo),
-        GpuBindGroupEntry::new(23, normals),
-        GpuBindGroupEntry::new(24, sampler),
-      ];
+      let mut entries = vec![GpuBindGroupEntry::new(20, &part), GpuBindGroupEntry::new(21, &GpuBufferBinding::new(uniform))];
+      if let Some(([albedo, normals], sampler)) = textures {
+        entries.extend([
+          GpuBindGroupEntry::new(22, albedo),
+          GpuBindGroupEntry::new(23, normals),
+          GpuBindGroupEntry::new(24, sampler),
+        ]);
+      }
       device.create_bind_group(&GpuBindGroupDescriptor::new(
         &iter_to_array(entries.iter().map(JsValue::from)),
-        &if look >= 2 { cards } else { blades }.get_bind_group_layout(1),
+        &pipeline.get_bind_group_layout(1),
       ))
     })
   }
 
-  /// The pipelines group 0 is made for: blades, cards, then depth.
+  /// The pipelines group 0 is made for: blades, depth, then lines.
   pub(super) fn pipelines(&self) -> [&GpuRenderPipeline; 3] {
-    [&self.blades, &self.cards, &self.depth]
+    [&self.blades, &self.depth, &self.lines]
   }
 
   /// A pipeline drawing clumps with fragment entry `fragment`: double-sided,
-  /// depth tested and written like any opaque surface; into `format`, or
-  /// depth only. Of `samples` a pixel, cards' alpha is how many they fill.
+  /// depth tested and written like any opaque surface; into `format`,
+  /// of `samples` a pixel, or depth only. `fs_grass_line` instead draws lines
+  /// over what's there.
   fn pipeline(
     device: &GpuDevice,
     module: &GpuShaderModule,
@@ -329,42 +345,37 @@ impl Grass {
     samples: u32,
   ) -> GpuRenderPipeline {
     let mut vertex = GpuVertexState::new(module);
-    vertex.entry_point("vs_grass");
+    let lines = fragment == "fs_grass_line";
+    vertex.entry_point(if lines { "vs_grass_line" } else { "vs_grass" });
     let attributes = [
       (GpuVertexFormat::Float32x3, 0., 0),
       (GpuVertexFormat::Float32x3, 12., 1),
       (GpuVertexFormat::Float32x2, 24., 2),
       (GpuVertexFormat::Float32x2, 32., 3),
+      (GpuVertexFormat::Float32x2, 40., 4),
     ];
     vertex.buffers(&iter_to_array([GpuVertexBufferLayout::new(
       (VERTEX_FLOATS * 4) as f64,
       &iter_to_array(attributes.iter().map(|&(format, offset, location)| GpuVertexAttribute::new(format, offset, location))),
     )]));
-    let cutout = samples > 1 && fragment == "fs_card";
-    let targets = iter_to_array(format.map(|format| {
-      let mut target = GpuColorTargetState::new(format);
-      if cutout {
-        target.write_mask(OPAQUE_COLOR);
-      }
-      target
-    }));
+    let targets = iter_to_array(format.map(GpuColorTargetState::new));
     let mut fragment_state = GpuFragmentState::new(module, &targets);
     fragment_state.entry_point(fragment);
     let mut descriptor = GpuRenderPipelineDescriptor::new(&"auto".into(), &vertex);
     descriptor
       .label(&format!("Grass {fragment} pipeline"))
       .fragment(&fragment_state)
-      .multisample(GpuMultisampleState::new().count(samples).alpha_to_coverage_enabled(cutout))
+      .multisample(GpuMultisampleState::new().count(samples))
       .primitive(
         GpuPrimitiveState::new()
           .front_face(GpuFrontFace::Ccw)
           .cull_mode(GpuCullMode::None)
-          .topology(GpuPrimitiveTopology::TriangleList),
+          .topology(if lines { GpuPrimitiveTopology::LineList } else { GpuPrimitiveTopology::TriangleList }),
       )
       .depth_stencil(
         GpuDepthStencilState::new(DEPTH_FORMAT)
           .depth_compare(GpuCompareFunction::GreaterEqual)
-          .depth_write_enabled(true),
+          .depth_write_enabled(!lines),
       );
     device.create_render_pipeline(&descriptor)
   }
@@ -384,7 +395,7 @@ impl Grass {
     let texture = || {
       let mut descriptor = GpuTextureDescriptor::new(
         GpuTextureFormat::Rgba8unorm,
-        &iter_to_array([TEXTURE_SIZE, TEXTURE_SIZE, 2]),
+        &iter_to_array([TEXTURE_SIZE, TEXTURE_SIZE]),
         gpu_texture_usage::STORAGE_BINDING | gpu_texture_usage::TEXTURE_BINDING,
       );
       descriptor.mip_level_count(levels);
@@ -393,10 +404,7 @@ impl Grass {
     let (albedo, normals) = (texture(), texture());
     let level = |texture: &web_sys::GpuTexture, level: u32| {
       texture.create_view_with_descriptor(
-        GpuTextureViewDescriptor::new()
-          .dimension(GpuTextureViewDimension::N2dArray)
-          .base_mip_level(level)
-          .mip_level_count(1),
+        GpuTextureViewDescriptor::new().dimension(GpuTextureViewDimension::N2d).base_mip_level(level).mip_level_count(1),
       )
     };
     let encoder = device.create_command_encoder();
@@ -412,12 +420,12 @@ impl Grass {
       ));
       pass.set_bind_group(0, Some(&group));
       let n = (TEXTURE_SIZE >> l).max(1).div_ceil(8);
-      pass.dispatch_workgroups_with_workgroup_count_y_and_workgroup_count_z(n, n, 2);
+      pass.dispatch_workgroups_with_workgroup_count_y(n, n);
     }
     pass.end();
     device.queue().submit(&iter_to_array([encoder.finish()]));
     let whole = |texture: &web_sys::GpuTexture| {
-      texture.create_view_with_descriptor(GpuTextureViewDescriptor::new().dimension(GpuTextureViewDimension::N2dArray))
+      texture.create_view_with_descriptor(GpuTextureViewDescriptor::new().dimension(GpuTextureViewDimension::N2d))
     };
     (whole(&albedo), whole(&normals))
   }
@@ -428,9 +436,8 @@ impl Grass {
     self.rotation = rotation;
   }
 
-  /// Gives each clump a color for its layer in place of its own, still lit
-  /// as grass: red the nearest, then blue, yellow, and purple the furthest.
-  /// For seeing where the layers change.
+  /// Gives each clump a color for how it's drawn in place of its own, still lit
+  /// as grass: red full, blue simple. For seeing where they change.
   pub fn set_lod_view(&mut self, on: bool) {
     self.lod_view = on;
   }
@@ -527,17 +534,19 @@ impl Grass {
     uniform.extend([quality.reach, quality.fade(), full, quality.shadow_samples].map(|v| v as f32));
     uniform.extend([quality.thick as f32, quality.widest as f32, if self.lod_view { 1. } else { 0. }, 0.]);
     uniform.extend([axis.x, axis.y, axis.z, wind * WIND]);
-    uniform.extend(CAPACITY.map(f32::from_bits));
+    uniform.extend([CAPACITY[0], CAPACITY[1], 0, 0].map(f32::from_bits));
     debug_assert_eq!(uniform.len(), UNIFORM_FLOATS);
     queue.write_buffer_with_u32_and_u8_array(&self.uniform, 0, as_bytes(&uniform));
 
-    let draws: Vec<f32> = self
-      .parts
-      .iter()
-      .flat_map(|p| [p.index_count, 0, p.first_index, p.base_vertex, 0])
-      .map(f32::from_bits)
-      .collect();
-    queue.write_buffer_with_u32_and_u8_array(&self.draws, 0, as_bytes(&draws));
+    for (buffer, each) in [(&self.draws, 1), (&self.line_draws, 2)] {
+      let draws: Vec<f32> = self
+        .parts
+        .iter()
+        .flat_map(|p| [p.index_count * each, 0, p.first_index * each, p.base_vertex, 0])
+        .map(f32::from_bits)
+        .collect();
+      queue.write_buffer_with_u32_and_u8_array(buffer, 0, as_bytes(&draws));
+    }
 
     let pass = encoder.begin_compute_pass();
     pass.set_pipeline(&self.cull_pass);
@@ -547,6 +556,10 @@ impl Grass {
     pass.set_bind_group(0, Some(&self.clamp_group));
     pass.dispatch_workgroups(1);
     pass.end();
+    for look in 0..LOOKS as u32 {
+      let count = look * 20 + 4;
+      encoder.copy_buffer_to_buffer_with_u32_and_u32_and_u32(&self.draws, count, &self.line_draws, count, 4);
+    }
   }
 
   /// Draws the full clumps' depth (within 50 m at most), in the pass
@@ -554,7 +567,7 @@ impl Grass {
   /// between them, and each other, as the player does. The main pass then
   /// shades only the nearest of what's there.
   pub fn draw_depth(&self, pass: &GpuRenderPassEncoder) {
-    let Some([.., depth_frame]) = self.frame_groups.as_ref().filter(|_| self.active) else {
+    let Some([_, depth_frame, _]) = self.frame_groups.as_ref().filter(|_| self.active) else {
       return;
     };
     pass.set_vertex_buffer(0, Some(&self.vertices));
@@ -567,22 +580,31 @@ impl Grass {
 
   /// Draws what [`Self::prepare`] culled, in the main pass.
   pub fn draw(&self, pass: &GpuRenderPassEncoder) {
-    let Some([blade_frame, card_frame, _]) = self.frame_groups.as_ref().filter(|_| self.active) else {
+    let Some([blade_frame, ..]) = self.frame_groups.as_ref().filter(|_| self.active) else {
       return;
     };
     pass.set_vertex_buffer(0, Some(&self.vertices));
     pass.set_index_buffer(&self.indices, GpuIndexFormat::Uint32);
     pass.set_pipeline(&self.blades);
     pass.set_bind_group(0, Some(blade_frame));
-    for look in 0..2 {
+    for look in 0..LOOKS {
       pass.set_bind_group(1, Some(&self.look_groups[look]));
       pass.draw_indexed_indirect_with_u32(&self.draws, look as u32 * 20);
     }
-    pass.set_pipeline(&self.cards);
-    pass.set_bind_group(0, Some(card_frame));
-    for look in 2..LOOKS {
-      pass.set_bind_group(1, Some(&self.look_groups[look]));
-      pass.draw_indexed_indirect_with_u32(&self.draws, look as u32 * 20);
+  }
+
+  /// Draws the edges of the triangles [`Self::draw`] did, over them.
+  pub fn draw_lines(&self, pass: &GpuRenderPassEncoder) {
+    let Some([.., line_frame]) = self.frame_groups.as_ref().filter(|_| self.active) else {
+      return;
+    };
+    pass.set_vertex_buffer(0, Some(&self.vertices));
+    pass.set_index_buffer(&self.line_indices, GpuIndexFormat::Uint32);
+    pass.set_pipeline(&self.lines);
+    pass.set_bind_group(0, Some(line_frame));
+    for look in 0..LOOKS {
+      pass.set_bind_group(1, Some(&self.line_groups[look]));
+      pass.draw_indexed_indirect_with_u32(&self.line_draws, look as u32 * 20);
     }
   }
 }
@@ -602,8 +624,8 @@ impl Random {
   }
 }
 
-/// The four meshes ([`VERTEX_FLOATS`] floats a vertex) in one vertex and one
-/// index list: a full clump, a simple clump, crossed cards and one card.
+/// The meshes ([`VERTEX_FLOATS`] floats a vertex) in one vertex and one index
+/// list: a full clump and a simple one.
 fn meshes() -> (Vec<f32>, Vec<u32>, [Part; LOOKS]) {
   let (mut vertices, mut indices) = (Vec::new(), Vec::new());
   let mut part = |build: &dyn Fn(&mut Vec<f32>, &mut Vec<u32>)| {
@@ -620,9 +642,7 @@ fn meshes() -> (Vec<f32>, Vec<u32>, [Part; LOOKS]) {
   };
   let full = part(&|v, i| clump(11, 4, 1.0, 0x2545_f491, v, i));
   let simple = part(&|v, i| clump(5, 2, 1.8, 0x9e37_79b9, v, i));
-  let cards = part(&|v, i| crossed_cards(3, v, i));
-  let card = part(&|v, i| crossed_cards(1, v, i));
-  (vertices, indices, [full, simple, cards, card])
+  (vertices, indices, [full, simple])
 }
 
 /// A clump of `blades` curved, tapering blades of `segments` segments each,
@@ -648,7 +668,8 @@ fn clump(blades: usize, segments: usize, widen: f32, seed: u32, vertices: &mut V
       across.cross(&along).normalize()
     };
     let mut push = |p: Vector3<f32>, n: Vector3<f32>, u: f32, t: f32| {
-      vertices.extend([p.x, p.y, p.z, n.x, n.y, n.z, u, 1. - t, phase, t]);
+      let over = forward * lean * t * t;
+      vertices.extend([p.x, p.y, p.z, n.x, n.y, n.z, u, 1. - t, phase, t, over.x, over.z]);
     };
     for k in 0..segments {
       let t = k as f32 / segments as f32;
@@ -667,26 +688,6 @@ fn clump(blades: usize, segments: usize, widen: f32, seed: u32, vertices: &mut V
         indices.extend([l, r, r + 1]);
       }
     }
-  }
-}
-
-/// `quads` upright quads about one axis, evenly turned, each 0.75 m wide and
-/// 0.6 m tall at height 1, textured with the card of many blades.
-fn crossed_cards(quads: usize, vertices: &mut Vec<f32>, indices: &mut Vec<u32>) {
-  let (width, tall) = (0.75, 0.6);
-  let up = Vector3::y();
-  for q in 0..quads {
-    let angle = q as f32 * std::f32::consts::PI / quads as f32;
-    let across = Vector3::new(angle.cos(), 0., angle.sin());
-    // Facing half up, so the cards light like the lawn they stand for.
-    let n = (across.cross(&up) * 0.6 + up * 0.8).normalize();
-    let phase = q as f32 / quads as f32;
-    let first = (vertices.len() / VERTEX_FLOATS) as u32;
-    for (u, t) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
-      let p = across * (u - 0.5) * width + up * tall * t;
-      vertices.extend([p.x, p.y, p.z, n.x, n.y, n.z, u, 1. - t, phase, t]);
-    }
-    indices.extend([first, first + 1, first + 2, first, first + 2, first + 3]);
   }
 }
 
@@ -720,7 +721,6 @@ mod tests {
     // Full clumps: 11 blades of 4 segments (7 triangles each).
     assert_eq!(parts[0].index_count, 11 * 7 * 3);
     assert_eq!(parts[1].index_count, 5 * 3 * 3);
-    assert_eq!(parts[2].index_count, 3 * 2 * 3);
     for v in vertices.chunks_exact(VERTEX_FLOATS) {
       let (p, n, rise) = (Vector3::new(v[0], v[1], v[2]), Vector3::new(v[3], v[4], v[5]), v[9]);
       assert!((n.norm() - 1.).abs() < 1e-4, "normal not unit");

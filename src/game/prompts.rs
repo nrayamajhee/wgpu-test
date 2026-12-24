@@ -3,7 +3,7 @@
 
 use nalgebra::Vector3;
 
-use crate::game::{Craft, Hold, Player};
+use crate::game::{Craft, Hold, Player, Use};
 use crate::renderer::{Sign, Viewport};
 use crate::scene::Scene;
 
@@ -43,9 +43,8 @@ impl Prompts {
   const LOOKED_AT: (f64, f64) = (0.2, Offer::AIM);
   /// Rate (1/s) at which they brighten and fade.
   const RATE: f64 = 10.;
-  /// Least size (m) of a key, and its least share of its distance, to be read
-  /// from afar.
-  const SIZE: (f64, f64) = (0.26, 0.042);
+  /// Font size (px) of the keys and what they do, from near or far: as the page's own text.
+  const TEXT: f64 = 14.;
 
   /// How opaque an offer `off` the middle of the view is, `first` if it's the
   /// nearest to it.
@@ -57,17 +56,19 @@ impl Prompts {
   }
 
   /// The prompts `dt` (s) on, seen from `viewport`; with none on `offer`, the last
-  /// ones fade out.
-  pub fn update(&mut self, player: &Player, scene: &Scene, viewport: &Viewport, offer: bool, dt: f64) -> Vec<Sign> {
+  /// ones fade out. `door` is where the hangar door's goes, if it can be worked, and
+  /// whether it's open.
+  pub fn update(&mut self, player: &Player, scene: &Scene, viewport: &Viewport, offer: bool, door: Option<(Vector3<f64>, bool)>, dt: f64) -> Vec<Sign> {
     let mut offers: Vec<(Lines, Vector3<f64>, f64)> = Vec::new();
     if offer {
       let Hold { stowed, ready } = player.hold(scene);
+      let ready = ready && player.usable(scene) != Some(Use::Door);
       for (i, offer) in player.offers(scene, viewport.eye_position(), viewport.forward()).iter().enumerate() {
         let lines: Lines = match offer.craft {
-          Craft::Shuttle if ready && stowed => &[('F', "Enter"), ('X', "Drop car")],
-          Craft::Shuttle if ready => &[('F', "Enter"), ('X', "Stow car")],
+          Craft::Shuttle if ready && stowed => &[('F', "Enter"), ('E', "Drop car")],
+          Craft::Shuttle if ready => &[('F', "Enter"), ('E', "Stow car")],
           Craft::Shuttle => &[('F', "Enter")],
-          Craft::Vehicle if player.flippable(scene) => &[('Z', "Flip")],
+          Craft::Vehicle if player.flippable(scene) => &[('E', "Flip")],
           // Nothing to do with it till it lies still.
           Craft::Vehicle if player.overturned(scene) => continue,
           Craft::Vehicle => &[('F', "Enter"), ('G', "Customize")],
@@ -82,6 +83,18 @@ impl Prompts {
           None => &[('F', "Get out to flip")],
         };
         offers.push((lines, at, 1.));
+      }
+      match player.usable(scene) {
+        Some(Use::Door) => offers.extend(door.map(|(at, open)| {
+          let lines: Lines = if open { &[('E', "Close door")] } else { &[('E', "Open door")] };
+          (lines, at, 1.)
+        })),
+        // From the seat, which is in the way of looking at it.
+        Some(Use::Hold) if player.in_shuttle() => offers.extend(player.over_shuttle(scene).map(|at| {
+          let lines: Lines = if player.vehicle().stowed() { &[('E', "Drop car")] } else { &[('E', "Stow car")] };
+          (lines, at, 1.)
+        })),
+        _ => {}
       }
     }
     for &(lines, at, opacity) in &offers {
@@ -101,7 +114,10 @@ impl Prompts {
     });
     let (right, up) = (viewport.right(), viewport.right().cross(&viewport.forward()));
     let sign = |&(lines, at, opacity): &(Lines, Vector3<f64>, f64)| {
-      let size = Self::SIZE.0.max(Self::SIZE.1 * (at - viewport.eye_position().coords).norm());
+      // By depth into the view, which is what makes things look smaller.
+      let depth = (at - viewport.eye_position().coords).dot(&viewport.forward()).max(0.);
+      let size = Self::TEXT / Sign::TEXT * viewport.metres_per_pixel(depth);
+      let lines = lines.iter().map(|&(key, does)| (Some(key), does.to_owned())).collect();
       Sign { lines, at, right, up, size, opacity }
     };
     self.shown.iter().map(sign).collect()

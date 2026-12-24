@@ -53,27 +53,30 @@
   <text x="278" y="316" class="mono-sm" fill="#c084fc">Swing clear +</text>
   <text x="278" y="330" class="mono-sm" fill="#c084fc">log-scale distance</text>
   <rect x="508" y="76" width="424" height="346" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
-  <text x="524" y="100" class="heading" fill="#4ade80">2. Zoom Ladder — Planet Globe → Shuttle → Player</text>
+  <text x="524" y="100" class="heading" fill="#4ade80">2. Zoom Ladder — Globe → Shuttle → Vehicle → Player</text>
   <text x="524" y="117" class="label-sm">Logarithmic scale; closest globe zoom matches gameplay chase max</text>
-  <line x1="560" y1="142" x2="560" y2="390" stroke="#30363d" stroke-width="2.5"/>
-  <circle cx="560" cy="146" r="5.5" fill="#38bdf8" stroke="#0d1117" stroke-width="1.4"/>
-  <text x="574" y="150" class="badge" fill="#38bdf8">96 km ASL</text>
-  <text x="668" y="150" class="label-sm" fill="#e6edf3">Builder farthest zoom (2.5× R)</text>
-  <circle cx="560" cy="194" r="5.5" fill="#38bdf8" stroke="#0d1117" stroke-width="1.4"/>
-  <text x="574" y="198" class="badge" fill="#38bdf8">~510 m ASL</text>
-  <text x="668" y="198" class="label-sm" fill="#e6edf3">Builder closest (180 m above hover = shuttle chase max)</text>
-  <circle cx="560" cy="242" r="5.5" fill="#facc15" stroke="#0d1117" stroke-width="1.4"/>
-  <text x="574" y="246" class="badge" fill="#facc15">~330 m ASL</text>
-  <text x="668" y="246" class="label-sm" fill="#e6edf3">Shuttle hover point (clears 319 m max relief + 10 m)</text>
-  <circle cx="560" cy="290" r="5.5" fill="#f97316" stroke="#0d1117" stroke-width="1.4"/>
-  <text x="574" y="294" class="badge" fill="#f97316">35 m behind</text>
-  <text x="668" y="294" class="label-sm" fill="#e6edf3">Shuttle tab default (15° above, ground-up orbit)</text>
-  <circle cx="560" cy="338" r="5.5" fill="#c084fc" stroke="#0d1117" stroke-width="1.4"/>
-  <text x="574" y="342" class="badge" fill="#c084fc">28 m behind</text>
-  <text x="668" y="342" class="label-sm" fill="#e6edf3">Shuttle takes over from here when zooming out</text>
-  <circle cx="560" cy="386" r="5.5" fill="#4ade80" stroke="#0d1117" stroke-width="1.4"/>
-  <text x="574" y="390" class="badge" fill="#4ade80">5 m behind</text>
-  <text x="668" y="390" class="label-sm" fill="#e6edf3">Player tab default (15° above, preserves orbit angle)</text>
-  <line x1="538" y1="158" x2="538" y2="374" stroke="#4ade80" stroke-width="1.6" marker-end="url(#arrow-green)"/>
-  <text x="530" y="266" text-anchor="middle" class="mono-sm" fill="#4ade80" transform="rotate(-90 530 266)">inward zoom</text>
+  <line x1="560" y1="140" x2="560" y2="394" stroke="#30363d" stroke-width="2.5"/>
+  <circle cx="560" cy="144" r="5.5" fill="#38bdf8" stroke="#0d1117" stroke-width="1.4"/>
+  <text x="574" y="148" class="badge" fill="#38bdf8">96 km ASL</text>
+  <text x="668" y="148" class="label-sm" fill="#e6edf3">Builder farthest zoom (2.5× R)</text>
+  <circle cx="560" cy="185" r="5.5" fill="#38bdf8" stroke="#0d1117" stroke-width="1.4"/>
+  <text x="574" y="189" class="badge" fill="#38bdf8">~510 m ASL</text>
+  <text x="668" y="189" class="label-sm" fill="#e6edf3">Builder closest (180 m above hover = shuttle chase max)</text>
+  <circle cx="560" cy="226" r="5.5" fill="#facc15" stroke="#0d1117" stroke-width="1.4"/>
+  <text x="574" y="230" class="badge" fill="#facc15">~330 m ASL</text>
+  <text x="668" y="230" class="label-sm" fill="#e6edf3">Hover point (clears 319 m max relief + 10 m)</text>
+  <circle cx="560" cy="267" r="5.5" fill="#f97316" stroke="#0d1117" stroke-width="1.4"/>
+  <text x="574" y="271" class="badge" fill="#f97316">50 m behind</text>
+  <text x="668" y="271" class="label-sm" fill="#e6edf3">Shuttle tab default (15° above, ground-up orbit)</text>
+  <circle cx="560" cy="308" r="5.5" fill="#c084fc" stroke="#0d1117" stroke-width="1.4"/>
+  <text x="574" y="312" class="badge" fill="#c084fc">28 m behind</text>
+  <text x="668" y="312" class="label-sm" fill="#e6edf3">Shuttle takes over from here when zooming out</text>
+  <circle cx="560" cy="349" r="5.5" fill="#38bdf8" stroke="#0d1117" stroke-width="1.4"/>
+  <text x="574" y="353" class="badge" fill="#38bdf8">8.5 m behind</text>
+  <text x="668" y="353" class="label-sm" fill="#e6edf3">Vehicle tab default (15° above, preserves orbit angle)</text>
+  <circle cx="560" cy="390" r="5.5" fill="#4ade80" stroke="#0d1117" stroke-width="1.4"/>
+  <text x="574" y="394" class="badge" fill="#4ade80">5 m behind</text>
+  <text x="668" y="394" class="label-sm" fill="#e6edf3">Player tab default (15° above, preserves orbit angle)</text>
+  <line x1="538" y1="156" x2="538" y2="378" stroke="#4ade80" stroke-width="1.6" marker-end="url(#arrow-green)"/>
+  <text x="530" y="267" text-anchor="middle" class="mono-sm" fill="#4ade80" transform="rotate(-90 530 267)">inward zoom</text>
 </svg>

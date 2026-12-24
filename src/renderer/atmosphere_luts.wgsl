@@ -234,7 +234,8 @@ fn environment(@builtin(global_invocation_id) id: vec3<u32>) {
     let color = ground_color(there, to_ground * ATM_PI * 0.5 / f32(size.x) / slant);
     light += crossing.clear * color * ground_light(there, 1.0) * atmosphere.sun_light.rgb;
   } else {
-    light += crossing.clear * star;
+    // Stars look as bright whatever the exposure.
+    light += star_light(star) / atmosphere.sun_light.w;
   }
   textureStore(environment_out, id.xy, id.z, vec4(light, 1.0));
 }

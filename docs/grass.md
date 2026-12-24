@@ -1,15 +1,13 @@
 # Grass
 
-Grass grows across [biomes](terrain.md) out to 500 m from the eye in four
-detail layers. Each blade clump is one GPU instance; compute culling and indirect draws in
-[`Grass`](api/wgpu_test/renderer/grass/struct.Grass.html) manage every clump on
-the GPU so the CPU never touches individual blades.
+Grass grows across [biomes](terrain.md) out to 250 m from the eye in two detail
+layers. Each blade clump is one GPU instance; compute culling and indirect
+draws in [`Grass`](api/wgpu_test/renderer/grass/struct.Grass.html) manage every
+clump on the GPU so the CPU never touches individual blades.
 
 ## Where it grows
 
-Each [`Biome`](api/wgpu_test/world/planet/struct.Biome.html) (configured in
-[`Biomes`](api/wgpu_test/world/planet/struct.Biomes.html)) assigns a grass
-thickness from `0` to `1`:
+Each biome assigns a grass thickness from `0` to `1`:
 
 | Biome | Grass | Character |
 |---|---:|---|
@@ -25,9 +23,17 @@ thickness from `0` to `1`:
 Bare rock, cliffs, beaches, sand-washed canyon floors, and seabed grow no
 grass. Thickness blends smoothly across biome borders alongside terrain color.
 
+### Clearings
+
+Placed [airfields](airfield.md) pass rectangular
+[`Clearing`](api/wgpu_test/world/planet/grass/struct.Clearing.html) zones to
+grass scatter workers covering the runway, taxiway, hangar, aprons, and exposed
+overrun ramps (plus a 0.5 m edge margin so tall blades do not lean over
+pavement). Clumps falling inside a clearing are skipped during scatter.
+
 ## Layers
 
-Grass splits into four layers by straight-line distance from the eye,
+Grass splits into two layers by straight-line distance from the eye,
 independent of terrain [level of detail](planet-lod.md) or altitude above
 ground:
 
@@ -36,17 +42,14 @@ ground:
 | Layer | Distance | Tile size | Mesh | Widened |
 |---|---:|---:|---|---:|
 | 0 | 0–50 m | 8 m | Full clumps: 11 curved blades (4 segments) | 1–4× |
-| 1 | 50–100 m | 16 m | Simple clumps: 5 wider blades (2 segments) | 4–8× |
-| 2 | 100–200 m | 33 m | Crossed cards: 3 multi-blade quads | 8× |
-| 3 | 200–500 m | 65 m | Single billboard card facing the eye | 8× |
+| 1 | 50–250 m | 16–65 m | Simple clumps: 5 wider blades (2 segments) | 4× |
 
 These are the distances at **High**; [lower levels](#quality) end sooner. Every
-clump renders within 12.5 m.
-Beyond that, kept density falls with the inverse square of distance while
-surviving clumps widen both ways up to 8×, keeping screen
-coverage steady from both top and side views. Past 500 m
-([`GRASS_REACH`](api/wgpu_test/renderer/grass/constant.GRASS_REACH.html), or
-above 500 m altitude), terrain color carries the look.
+clump renders within 12.5 m. Beyond that, kept density falls with the inverse
+square of distance while surviving clumps widen both ways up to 4×, keeping
+screen coverage steady from top and side views. Past that width, blades look
+oversized, so farther grass thins instead and sinks into the ground over the
+final 40 % of reach; beyond that, terrain color carries the look.
 
 Early thinning keeps peak counts manageable: lush grassland draws ~80,000 full
 clumps near the eye and ~30,000 for each doubling of distance.
@@ -54,38 +57,29 @@ clumps near the eye and ~30,000 for each doubling of distance.
 ## Tiles
 
 Grass scatters over quadtree triangles matching each layer: 8 m edges (depth
-13, 29 m²) within 50 m, doubling in width each layer up to 65 m. Each wider
-tier scatters at a quarter the density so every tile holds roughly the same
-count — at most 1,280 clumps
-([`GRASS_TILE_CAPACITY`](api/wgpu_test/renderer/grass/constant.GRASS_TILE_CAPACITY.html)).
+13, 29 m²) within 50 m, doubling in width each tier up to 65 m. Each wider tier
+scatters at a quarter the density so every tile holds roughly the same count—at
+most 1,280 clumps.
 
-Around 1,000 tiles cover the 500 m radius (fewer when elevated; zero above
-500 m altitude). Walking down from the 20 icosahedron roots,
 [`GrassField`](api/wgpu_test/world/planet/grass/struct.GrassField.html) keeps
-[`GrassTile`](api/wgpu_test/world/planet/grass/struct.GrassTile.html)s within
-500 m plus a 15 m drop hysteresis
-([`KEEP_MARGIN`](api/wgpu_test/world/planet/grass/constant.KEEP_MARGIN.html)) to
-prevent edge thrashing.
-
-When moving closer or farther, a tile swaps with its four children (or four
-merge into a parent) only after all replacement tiles finish scattering. Swaps
-occur only beyond 50 m, keeping density matched and ground never bare.
+tiles out to 500 m (the maximum **Custom** reach, ~1,000 tiles on flat ground;
+zero above 500 m altitude) with a 15 m drop hysteresis to prevent edge
+thrashing. Moving closer or farther swaps a tile with its four children (or
+merges four into a parent) only after all replacement tiles finish scattering,
+so ground is never bare.
 
 ## Scatter
 
-Tiles ([`GrassJob`](api/wgpu_test/world/planet/grass/struct.GrassJob.html))
-[`scatter`](api/wgpu_test/world/planet/grass/fn.scatter.html) on
-[leaf workers](planet-lod.md)
-([`LeafWorkers`](api/wgpu_test/world/planet/jobs/wasm/struct.LeafWorkers.html))
+Tiles scatter on [leaf workers](planet-lod.md#streaming-without-hitches-or-holes)
 in the same nearest-first queue as terrain patches, seeded deterministically by
 tile key:
 
 | Aspect | Specification |
 |---|---|
-| Sampling lattice | Edge cuts of 8, 16, 32 for layers 0–2 (~1 m spacing) and 32 max for layer 3 (~2 m). Clumps interpolate on flat lattice triangles (≤ 25 cm height error in layer 0). |
-| Clump density | Up to 44 clumps/m² × biome thickness × layer share. |
+| Sampling lattice | Edge cuts of 8, 16, 32 (~1 m spacing) up to 32 max (~2 m); clumps interpolate on flat lattice triangles (≤ 25 cm height error in Layer 0). |
+| Clump density | Up to 44 clumps/m² × biome thickness × tile tier share. |
 | Patch & height noise | 3 m noise thins sparser grass into natural patches; 9 m noise varies stand height. |
-| Packed layout | 16 bytes/clump via [`pack_clump`](api/wgpu_test/renderer/grass/fn.pack_clump.html): tile-local position + 1 word (`√RGB` in 8 bits/channel, 5-bit height for 0.2–2.0 m, 3-bit sky openness). Yaw hashes from pool slot. |
+| Packed layout | 16 bytes/clump: tile-local position + 1 packed word (`√RGB` in 8 bits/channel, 5-bit height for 0.2–2.0 m, 3-bit sky openness). Yaw hashes from pool slot. |
 | Distance shuffling | Clumps shuffle randomly on workers so the GPU thins smoothly by drawing only a prefix of each tile. |
 | Wind & player push | Planet-frame gust noise plus per-blade flutter bend blades while keeping arc length; blades within 1.1 m of the player push aside. |
 
@@ -97,55 +91,46 @@ flowchart TD
   W --> P["42 MB GPU pool (2,048 slots)"]
   P --> C["Compute cull, thin & clamp"]
   C --> D0["Layer 0 near depth (<= 50 m)"]
-  C --> I["4 indirect draws (Layers 0–3)"]
+  C --> I["2 indirect draws (Layers 0–1)"]
 ```
 
-All tiles share one 42 MB GPU pool in
-[`Grass`](api/wgpu_test/renderer/grass/struct.Grass.html) (2,048
-[`Slot`](api/wgpu_test/renderer/grass/struct.Slot.html)s × up to 1,280 clumps).
-Clump positions stay tile-local while tile origins compute eye-relative in 64
-bits each frame ([Precision](architecture.md)), so clump buffers never rewrite.
+All tiles share one 42 MB GPU pool (2,048 slots × up to 1,280 clumps). Clump
+positions stay tile-local while tile origins compute eye-relative in 64 bits
+each frame ([Precision](architecture.md#precision-64-bits-in-the-world-32-on-the-gpu)),
+so clump buffers never rewrite.
 
 One compute pass filters every active tile:
 
-- **Tile & prefix cull:** skips tiles outside view or beyond 500 m, and skips
+- **Tile & prefix cull:** skips tiles outside view or beyond reach, and skips
   clumps past the tile's maximum kept prefix before reading them.
 - **Smooth thinning & widening:** keeps all clumps within 12.5 m, then applies
   inverse-square thinning over the tile's scatter share; the last kept clump
   shrinks smoothly to zero to eliminate popping, while kept clumps widen up to
-  8×.
-- **Frustum & horizon fade:** discards off-screen clumps and shrinks layer 3
-  clumps into the ground over the last 60 m.
+  4×.
+- **Frustum & horizon fade:** discards off-screen clumps and shrinks the rest
+  into the ground over the last two-fifths of reach.
 
-Kept clumps append into four indirect draw buffers
-([`CAPACITY`](api/wgpu_test/renderer/grass/constant.CAPACITY.html): 131,072
-full clumps; 65,536 for each outer layer), followed by a tiny clamp pass
-capping overflows.
+Kept clumps append into two indirect draw buffers (131,072 clumps each),
+followed by a tiny clamp pass capping overflows.
 
 ## Look
 
-- **Procedural meshes & baked textures:** all four
-  [`meshes`](api/wgpu_test/renderer/grass/fn.meshes.html)
-  ([`clump`](api/wgpu_test/renderer/grass/fn.clump.html) and
-  [`crossed_cards`](api/wgpu_test/renderer/grass/fn.crossed_cards.html)) build
-  at startup with leaning, tapering blades and rounded normals. Startup GPU
-  bakes generate the blade albedo/normal maps (midrib, veins, paler base, dry
-  tip) and an 18-blade distant card, computing every mip from geometry with
-  fuller distant cards so they don't thin out.
+- **Procedural meshes & baked textures:** both clump meshes build at startup
+  with leaning, tapering blades and rounded normals. Startup GPU bakes generate
+  blade albedo and normal maps (midrib, veins, paler base, dry tip), computing
+  every mip from geometry. Clumps widen without leaning further so distant
+  grass still stands upright.
 - **Color & contact shading:** clumps lighten their underlying terrain color
   (compensating for baked soil/shadow tones). Layer 0 (≤ 50 m) writes into the
-  [contact shading](rendering.md#contact-shading)
-  ([`ContactShading`](api/wgpu_test/renderer/contact/struct.ContactShading.html))
-  depth pass so clumps shade the ground and lower blades like the player's
-  feet.
+  [contact shading](rendering.md#contact-shading) depth pass so clumps shade
+  the ground and lower blades like the player's feet.
 - **Lighting:** lit like terrain (cascaded and cloud shadows, sky, ground
   bounce, aerial haze), darkened at clump bases and modulated by terrain sky
   openness ([Indirect light](rendering.md#indirect-light)). Backlit blades
   transmit sunlight, and upward-tilted normals light both sides softly.
-- **Motion:** planet-frame wind gusts
-  ([`WIND`](api/wgpu_test/renderer/grass/constant.WIND.html)) and per-blade
-  flutter bend and sink blades along their length; blades within 1.1 m of the
-  player part around their feet.
+- **Motion:** planet-frame wind gusts and per-blade flutter bend and sink
+  blades along their length; blades within 1.1 m of the player part around
+  their feet.
 
 ## Level of detail view
 
@@ -155,56 +140,39 @@ The top bar's grass button replaces clump colors with solid per-layer tints
 | Color | Layer |
 |---|---|
 | Red | 0: full clumps (0–50 m) |
-| Blue | 1: simple clumps (50–100 m) |
-| Yellow | 2: crossed cards (100–200 m) |
-| Purple | 3: single card (200–500 m) |
+| Blue | 1: simple clumps (50–250 m) |
 
-Sharp unblended colors expose every tier boundary directly. Ambient occlusion
-view overrides this mode, drawing grass plain white so ground occlusion shows
-beneath.
-
-<div class="shots">
-<figure><a href="screenshots/22-grass-lod.png"><img src="screenshots/22-grass-lod.png" alt="Grass tinted red, blue, yellow and purple by distance" loading="lazy"></a><figcaption>The level of detail view, from red underfoot to purple at the horizon.</figcaption></figure>
-</div>
-
-In the
-World Builder, grass auto-hides whenever **Hide Land** is active or when
-viewing **Plates** or climate
-[`GroundView`](api/wgpu_test/world/planet/enum.GroundView.html)s
-(**Temperature**, **Rain**, **Clouds**).
+Ambient occlusion view overrides this mode, drawing grass plain white so ground
+occlusion shows beneath. In the World Builder, grass auto-hides whenever **Hide
+Land** is active or when viewing **Plates** or climate Ground Views.
 
 ## Quality
 
-**Settings → Grass** picks a level ([`GrassQuality`](api/wgpu_test/renderer/struct.GrassQuality.html)),
-kept in [saved games](world-builder.md#saving-games). It changes at once, and so do its values if you set your own (**Custom**):
+**Settings → Grass** picks a level ([`GrassQuality`](api/wgpu_test/renderer/quality/struct.GrassQuality.html)),
+kept in [saved games](world-builder.md#saving-games), with live-editable
+**Custom** values:
 
 | | Low | Medium | High (default) |
 |---|---:|---:|---:|
 | Every clump drawn within | 6 m | 10 m | 12.5 m |
 | Full clumps to | 12 m | 25 m | 50 m |
-| Widened at most | 5× | 6× | 8× |
-| Grass reaches | 150 m | 350 m | 500 m |
+| Widened at most | 4× | 4× | 4× |
+| Grass reaches | 120 m | 180 m | 250 m |
 | Shadow samples at most | 1, not softened | 4 | 4 |
 | Whole frame, GPU | ~12 ms | ~16 ms | ~20 ms |
 
-**Off** grows none, and frames take about as long as at **Low**: the ground
-under the grass has to be drawn instead. Timed on an Apple GPU at 1600×900 with
-MSAA 4x, in a dense field.
-
-Below **High**, simple clumps take over from full ones inside layer 0, a few at
-first and then all, so no edge shows. Nearly all the time goes into the blades' pixels
-rather than their number: MSAA shades a pixel once for every blade that touches
-it, and each looks up its shadow. That's why grass takes fewer shadow samples than
-the ground does.
+**Off** grows none and frames take about as long as **Low** since the ground
+underneath must be shaded instead (timed on an Apple GPU at 1600×900 with MSAA
+4x in a dense field). Below **High**, simple clumps fade in gradually inside
+Layer 0 so no hard edge appears. Nearly all cost is pixel shading—MSAA shades
+every blade touching a pixel, which is why grass caps shadow samples lower than
+terrain.
 
 ## Limits
 
-- Grass grows under and through placed objects like the
-  [`Shuttle`](api/wgpu_test/game/shuttle/struct.Shuttle.html) (no footprint
-  cutout yet).
-- Grass casts no directional
-  [`Shadows`](api/wgpu_test/renderer/shadows/struct.Shadows.html), and only
-  layer 0 (≤ 50 m) enters the
-  [`ContactShading`](api/wgpu_test/renderer/contact/struct.ContactShading.html)
-  depth pass.
+- Placed airfields clear grass via [`Clearing`](api/wgpu_test/world/planet/grass/struct.Clearing.html),
+  but movable craft like the shuttle and car have no dynamic footprint cutout
+  yet.
+- Grass casts no directional shadows, and only Layer 0 (≤ 50 m) enters the
+  contact-shading depth pass.
 - Trees and bushes are planned next.

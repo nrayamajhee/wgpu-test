@@ -1,6 +1,6 @@
 //! Animation states of the player's character. See [`Motion`] and [`Gait`].
 
-use nalgebra::Matrix4;
+use nalgebra::{Matrix4, Point3};
 
 use crate::renderer::{Layer, Rig};
 
@@ -51,6 +51,8 @@ pub struct Movement {
   pub crouched: bool,
   /// Whether it's being told to go somewhere, whatever its speed so far.
   pub going: bool,
+  /// Whether it steps backward, facing the other way.
+  pub backward: bool,
 }
 
 /// A value that follows its target, easing both out of the old one and into the
@@ -126,6 +128,10 @@ pub struct Gait {
   /// Eased grounded factor (`0.0` airborne .. `1.0` grounded),
   /// damping brief terrain-contact blips.
   grounded: Eased,
+  /// The model's parts that are on its head.
+  head: Vec<usize>,
+  /// The bones of the two eyes.
+  eyes: [usize; 2],
   /// The motion shown by [`Self::show`] and its time (s), the one before, and
   /// how far the first has faded in.
   shown: Option<[(Motion, f32); 2]>,
@@ -192,6 +198,8 @@ impl Gait {
     for (clip, (name, _)) in clips.iter_mut().zip(Motion::ALL) {
       *clip = rig.clip(name)?;
     }
+    let eye = |name| rig.bones.iter().position(|bone| bone.name.contains(name));
+    let eyes = [eye("L_Eye")?, eye("R_Eye")?];
     let Rig { bones, clips: all, .. } = &mut rig;
     for clip in clips {
       all[clip].smooth(|bone| !Self::LEGS.iter().any(|leg| bones[bone].name.contains(leg)));
@@ -213,9 +221,20 @@ impl Gait {
       scale,
       speed: Eased::default(),
       grounded: Eased::at(1.),
+      head: Vec::new(),
+      eyes,
       shown: None,
       shown_weight: Eased::at(1.),
     })
+  }
+
+  /// Notes that the model's parts `head` are on its head.
+  pub fn with_head(self, head: Vec<usize>) -> Self {
+    Self { head, ..self }
+  }
+
+  pub fn head(&self) -> &[usize] {
+    &self.head
   }
 
   /// Target `[Idle, Walk, Run]` blend weights (summing to `1.0`) for `speed`
@@ -237,7 +256,7 @@ impl Gait {
   /// meets the ground whatever the clip's length. In a longer fall it waits in
   /// its last pose.
   pub fn advance(&mut self, now: Movement, dt: f32) {
-    let Movement { speed, climb, grounded, crouched, going } = now;
+    let Movement { speed, climb, grounded, crouched, going, backward } = now;
     self.shown = None;
     if self.air_time == 0. {
       self.jump_motion = if self.weights[2].value > 0.5 { Motion::RunJump } else { Motion::JumpStart };
@@ -287,7 +306,8 @@ impl Gait {
     let natural: f32 = shares.iter().zip(Self::STRIDES).map(|(share, motion)| share * Self::stride_of(motion).0 * self.scale).sum();
     let strides: f32 = shares.iter().zip(Self::STRIDES).map(|(share, motion)| share / self.duration(motion)).sum();
     let cadence = (self.speed.value / natural * strides).min(Self::MAX_CADENCE);
-    self.stride = (self.stride + cadence * (Self::AIR_RATE + (1. - Self::AIR_RATE) * self.grounded.value) * dt).fract();
+    let way = if backward { -1. } else { 1. };
+    self.stride = (self.stride + way * cadence * (Self::AIR_RATE + (1. - Self::AIR_RATE) * self.grounded.value) * dt).rem_euclid(1.);
   }
 
   /// Has it standing at once, with nothing before it fading out: for when the
@@ -356,6 +376,12 @@ impl Gait {
       layer(self.jump_motion, from + (to - from) * self.jump_phase, (1. - landed) * jump),
       layer(Motion::JumpLand, self.landing, landed),
     ]
+  }
+
+  /// The point between the eyes in `pose`, in model space.
+  pub fn between_eyes(&self, pose: &[Matrix4<f32>]) -> Point3<f32> {
+    let [left, right] = self.eyes.map(|bone| Point3::from(pose[bone].column(3).xyz()));
+    nalgebra::center(&left, &right)
   }
 
   /// Evaluates each bone's current transform in model space.

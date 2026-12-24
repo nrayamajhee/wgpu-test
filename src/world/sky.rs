@@ -207,6 +207,7 @@ impl SkyParams {
       moon: (self.moon_transform() * Point3::origin(), Moon::RADIUS),
       turn: UnitQuaternion::identity(),
       clouds: None,
+      ..Atmosphere::default()
     }
   }
 

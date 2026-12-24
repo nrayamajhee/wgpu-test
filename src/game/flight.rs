@@ -139,8 +139,8 @@ pub const BRAKES: f64 = 0.35;
 /// Sliding friction coefficient (both along the nose and sideways) on the
 /// belly with gear up.
 pub const BELLY: f64 = 0.5;
-/// Fraction of [`FUEL_MASS`] refilled per second while landed, stopped, and
-/// with engines off.
+/// Fraction of [`FUEL_MASS`] refilled per second while landed by the pumps
+/// ([`Flight::pumps`]), stopped, and with engines off.
 const REFUEL: f64 = 0.05;
 
 /// How W and S work the throttle.
@@ -167,10 +167,10 @@ pub enum ThrottleMode {
 pub enum AttitudeMode {
   /// Nothing holds it: in the air the nose weathervanes into the airflow, in
   /// space it keeps whatever spin it had.
+  #[default]
   Off,
   /// The attitude let go at, carried with the local horizon as it moves over
   /// the curved planet, with the wing leveler easing small banks level.
-  #[default]
   Hold,
   /// The nose along the velocity (relative to the planet), wings level with
   /// the horizon. As [`Hold`](Self::Hold) below [`AIM_SPEED`].
@@ -185,7 +185,7 @@ pub enum AttitudeMode {
 
 impl AttitudeMode {
   /// Every mode, in the order H cycles through them.
-  pub const ALL: [Self; 5] = [Self::Off, Self::Hold, Self::Prograde, Self::Retrograde, Self::Inertial];
+  pub const ALL: [Self; 5] = [Self::Off, Self::Hold, Self::Prograde, Self::Inertial, Self::Retrograde];
 
   /// The mode H switches to from this one: the next of [`Self::ALL`], round
   /// to the first after the last.
@@ -247,7 +247,7 @@ pub struct Controls {
   pub turn: Vector3<f64>,
   /// Airborne RCS translation along body right (E / Q) and up (R / V).
   pub strafe: Vector2<f64>,
-  /// Wheel brakes (C), active on the ground.
+  /// Wheel brakes (Space), active on the ground.
   pub brake: bool,
   /// Nobody's aboard: the engines stay as they were left.
   pub unattended: bool,
@@ -276,14 +276,14 @@ impl Rcs {
 
 impl Controls {
   /// Reads held flight keys: W/S throttle, ↑/↓ pitch, A/D yaw, ←/→ roll,
-  /// Q/E and Space/Shift strafe, C brakes.
+  /// Q/E and Space/Shift strafe off the ground, on which Space brakes.
   pub fn from_input(input: &InputState) -> Self {
     let axis = |plus, minus| (input.is_held(plus) as i8 - input.is_held(minus) as i8) as f64;
     Self {
       throttle: axis("KeyW", "KeyS"),
       turn: Vector3::new(axis("ArrowDown", "ArrowUp"), axis("KeyA", "KeyD"), axis("ArrowLeft", "ArrowRight")),
       strafe: Vector2::new(axis("KeyE", "KeyQ"), axis("Space", "ShiftLeft")),
-      brake: input.is_held("KeyC"),
+      brake: input.is_held("Space"),
       unattended: false,
     }
   }
@@ -329,6 +329,9 @@ pub struct Flight {
   pub reverse: f64,
   /// Fuel remaining (kg, `0..=`[`FUEL_MASS`]).
   pub fuel: f64,
+  /// Whether there's fuel to be had where it is: near the airfield, or anywhere on a
+  /// planet without one.
+  pub pumps: bool,
   /// Mass (kg) of what's aboard: the car, while it's stowed.
   pub cargo: f64,
   /// Body-frame turn rates (rad/s) about right, up, and tail: pitch, yaw, roll.
@@ -343,7 +346,7 @@ pub struct Flight {
   /// Landing gear extended (G): rolls on wheels when `true`, slides on belly
   /// when `false`.
   pub gear: bool,
-  /// Wheel brakes engaged: `true` when grounded and either C is held or parked
+  /// Wheel brakes engaged: `true` when grounded and either Space is held or parked
   /// at idle.
   pub braking: bool,
   /// Flown since it last stood parked: left now, it isn't braked till it stops.
@@ -358,6 +361,9 @@ pub struct Flight {
   pub air: Air,
   /// RCS thrusters that fired on the last step.
   pub rcs: Rcs,
+  /// How hard the pilot, or attitude hold for them, turned it on the last step:
+  /// `-1..=1` of all there is about right, up, and tail.
+  pub steering: Vector3<f64>,
 }
 
 impl Default for Flight {
@@ -366,6 +372,7 @@ impl Default for Flight {
       throttle: 0.,
       reverse: 0.,
       fuel: FUEL_MASS,
+      pumps: true,
       cargo: 0.,
       rates: Vector3::zeros(),
       attitude: AttitudeMode::default(),
@@ -378,6 +385,7 @@ impl Default for Flight {
       felt: Vector3::zeros(),
       air: Air::default(),
       rcs: Rcs::default(),
+      steering: Vector3::zeros(),
     }
   }
 }
@@ -533,7 +541,7 @@ impl Flight {
       ThrottleMode::Hold => throttle += w * HOLD_RATE * dt,
     }
     self.throttle = throttle.clamp(0., 1.);
-    // C on the ground: the wheel brakes. Stopped at idle, they hold it, on a
+    // Space on the ground: the wheel brakes. Stopped at idle, they hold it, on a
     // slope too.
     let parked = grounded && w == 0. && self.throttle == 0. && self.reverse == 0. && forward.abs() < 2. * STOPPED;
     self.braking = grounded && (controls.brake || parked);
@@ -676,6 +684,8 @@ impl Flight {
       !pose.grounded && THRUSTERS[i] >= THRUSTERS_SHOWN * authority[i] && control.abs() > 0.1 * authority[i]
     };
     let mut rcs = Rcs { pitch: thrusters(0), yaw: thrusters(1), roll: thrusters(2), strafe: false };
+    // On the ground the wheels do much of it: the surfaces go by the stick.
+    self.steering = if pose.grounded { controls.turn } else { (spin - passive).component_div(&authority) };
     self.rates += spin * dt;
     if wheels {
       // The nose wheel turns it no tighter than its tightest turn.
@@ -702,17 +712,17 @@ impl Flight {
     self.felt = push + airborne / dt;
     self.air = air;
 
-    // Fuel: burned as pushed, refilled landed and stopped with the engines off.
+    // Fuel: burned as pushed, refilled landed by the pumps and stopped with the engines off.
     let burn = ((self.throttle + REVERSE_SHARE * self.reverse) * THRUST + sideways.norm()) / EXHAUST_SPEED * dt;
     self.fuel = (self.fuel - burn).max(0.);
-    if pose.grounded && pose.velocity.norm() < STOPPED && self.throttle == 0. && self.reverse == 0. {
+    if self.pumps && pose.grounded && pose.velocity.norm() < STOPPED && self.throttle == 0. && self.reverse == 0. {
       self.fuel = (self.fuel + REFUEL * FUEL_MASS * dt).min(FUEL_MASS);
     }
     (velocity, attitude)
   }
 
   /// Ground friction coefficients for the current gear and brake state at
-  /// `attitude`: rolling or braked (C / parked) along the nose with lateral
+  /// `attitude`: rolling or braked (Space / parked) along the nose with lateral
   /// grip on wheels, or belly sliding with the gear up.
   pub fn grip(&self, attitude: UnitQuaternion<f64>) -> Grip {
     let nose = attitude * -Vector3::z();
@@ -1172,7 +1182,7 @@ pub mod tests {
   }
 
   #[test]
-  fn taking_off_needs_a_run_and_c_brakes_and_s_reverses() {
+  fn taking_off_needs_a_run_and_space_brakes_and_s_reverses() {
     let mut flight = Flight::default();
     let mut pose = on_ground();
     let dt = 1. / 60.;
@@ -1195,7 +1205,7 @@ pub mod tests {
     assert!(run > 250. && run < 2_500., "lifted off after {run:.0} m, {time:.1} s, at {:.0} km/h", speed * 3.6);
     assert!(speed > 100., "lifts off at {:.0} km/h", speed * 3.6);
 
-    // Back on the ground at speed: C brakes it to a stop, and it stays.
+    // Back on the ground at speed: Space brakes it to a stop, and it stays.
     let mut flight = Flight::default();
     let mut pose = Pose { velocity: Vector3::new(0., 0., -60.), ..on_ground() };
     let c = Controls { brake: true, ..Default::default() };
@@ -1319,6 +1329,11 @@ pub mod tests {
     flight.fuel = 0.;
     let (v2, _) = flight.step(&pose, &Controls::default(), &gravity, &env, 1.);
     assert!(((v2 - pose.velocity) - gravity.accel(pose.position)).norm() < 1e-9, "dry: only gravity");
+    for (pumps, filled) in [(false, 0.), (true, REFUEL * FUEL_MASS)] {
+      let mut parked = Flight { fuel: 0., pumps, ..Default::default() };
+      parked.step(&on_ground(), &Controls::default(), &gravity, &env, 1.);
+      assert_eq!(parked.fuel, filled, "pumps: {pumps}");
+    }
   }
 
   #[test]
@@ -1580,7 +1595,7 @@ pub mod tests {
     assert_eq!(serde_json::from_str::<FlightState>(&json).unwrap(), state);
     // Anything missing is as a new flight's.
     assert_eq!(serde_json::from_str::<FlightState>("{}").unwrap(), FlightState::default());
-    assert_eq!(FlightState::default().attitude, AttitudeMode::Hold);
+    assert_eq!(FlightState::default().attitude, AttitudeMode::Off);
   }
 
   #[test]
@@ -1597,7 +1612,7 @@ pub mod tests {
       seen.push(flight.attitude);
     }
     use AttitudeMode::*;
-    assert_eq!(seen, [Hold, Prograde, Retrograde, Inertial, Off, Hold]);
+    assert_eq!(seen, [Off, Hold, Prograde, Inertial, Retrograde, Off]);
   }
 
   /// Flies `flight` from `pose` with the keys let go for `seconds`, in steps

@@ -101,7 +101,7 @@ pub(super) struct GrassJob {
   /// Its quadtree depth: bigger tiles are scattered thinner.
   depth: u8,
   /// Where nothing grows.
-  cleared: Option<Clearing>,
+  cleared: Vec<Clearing>,
 }
 
 impl GrassJob {
@@ -160,7 +160,7 @@ pub(super) fn scatter<S: SurfaceSampler>(job: &GrassJob, sampler: &S) -> GrassTi
       let p = p0 * w[0] + p1 * w[1] + p2 * w[2];
       let thick = grass[0] * w[0] + grass[1] * w[1] + grass[2] * w[2];
       let place = origin + p.cast::<f64>();
-      if job.cleared.is_some_and(|c| c.holds(place)) {
+      if job.cleared.iter().any(|c| c.holds(place)) {
         continue;
       }
       let patchy = value_noise(place / PATCHES, job_seed(1));
@@ -286,7 +286,7 @@ pub(super) struct GrassField {
   /// shown, so the ground is never bare.
   leaving: HashSet<u64>,
   /// Where nothing grows.
-  cleared: Option<Clearing>,
+  cleared: Vec<Clearing>,
   /// Whether the tiles are from before [`Self::cleared`] changed.
   stale: bool,
 }
@@ -302,13 +302,13 @@ impl GrassField {
       pending: HashSet::new(),
       shown: HashSet::new(),
       leaving: HashSet::new(),
-      cleared: None,
+      cleared: Vec::new(),
       stale: false,
     }
   }
 
   /// Keeps grass off `cleared`: every tile is scattered again if that's new.
-  pub(super) fn clear_land(&mut self, cleared: Option<Clearing>) {
+  pub(super) fn clear_land(&mut self, cleared: Vec<Clearing>) {
     if self.cleared != cleared {
       (self.cleared, self.stale) = (cleared, true);
     }
@@ -321,7 +321,7 @@ impl GrassField {
       return;
     }
     renderer.clear_grass();
-    *self = Self { tag: self.tag, cleared: self.cleared, ..Self::new() };
+    *self = Self { tag: self.tag, cleared: std::mem::take(&mut self.cleared), ..Self::new() };
   }
 
   /// Brings the tiles up to date around `eye` (planet frame, from the
@@ -343,7 +343,7 @@ impl GrassField {
   ) {
     if tag != self.tag || self.stale {
       renderer.clear_grass();
-      *self = Self { tag, cleared: self.cleared, ..Self::new() };
+      *self = Self { tag, cleared: std::mem::take(&mut self.cleared), ..Self::new() };
     }
     if self.reach != reach || self.around.is_none_or(|at| (at - eye).norm() > RESELECT) {
       self.around = Some(eye);
@@ -376,7 +376,7 @@ impl GrassField {
       .iter()
       .filter(|w| !self.shown.contains(&w.key) && !self.pending.contains(&w.key))
       .take(room)
-      .map(|w| (w.key, w.distance, GrassJob { corners: w.corners, key: w.key, depth: w.depth, cleared: self.cleared }))
+      .map(|w| (w.key, w.distance, GrassJob { corners: w.corners, key: w.key, depth: w.depth, cleared: self.cleared.clone() }))
       .collect();
     for (key, distance, job) in next {
       match workers {
@@ -486,7 +486,7 @@ mod tests {
       key = QuadNode::pack_key(root.root_face, depth + 1, path);
       corners = child;
     }
-    GrassJob { corners: corners.map(Into::into), key, depth: DEPTH, cleared: None }
+    GrassJob { corners: corners.map(Into::into), key, depth: DEPTH, cleared: Vec::new() }
   }
 
   /// Where on the land the most grass and the least grows, among some places.
@@ -553,7 +553,7 @@ mod tests {
     // Half the tile cleared: all that's left is what grew on the other half.
     let across = origin.cross(&Vector3::x()).normalize();
     let cleared = Clearing { middle: (origin + across * 50.).into(), across: (across / 50.).into(), along: (origin.cross(&across).normalize() / 50.).into() };
-    let Floats::Rust(left) = scatter(&GrassJob { cleared: Some(cleared), ..job }, &sampler).instances else { unreachable!() };
+    let Floats::Rust(left) = scatter(&GrassJob { cleared: vec![cleared], ..job }, &sampler).instances else { unreachable!() };
     let side = |clump: &&[f32]| Vector3::new(clump[0], clump[1], clump[2]).cast::<f64>().dot(&across) <= 0.;
     let (kept, before) = (left.len() / GRASS_FLOATS, v.chunks_exact(GRASS_FLOATS).filter(side).count());
     assert!(left.chunks_exact(GRASS_FLOATS).all(|c| side(&c)));

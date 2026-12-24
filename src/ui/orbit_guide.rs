@@ -87,7 +87,7 @@ fn cue_line(cue: Cue) -> (Option<&'static str>, Vec<Part>) {
     Cue::TooHigh => (Some("Too high"), vec![say("Release"), Key("W"), say("and tap"), Key("S")]),
     Cue::FallsBack(s) => (Some("Will fall back"), vec![say("At Highest, burn"), Key("W"), seconds(s)]),
     Cue::Falling => (Some("Falling"), vec![say("Burn now"), Key("W")]),
-    Cue::NoFuel => (Some("Not enough fuel"), vec![say("Stop on the ground to refuel")]),
+    Cue::NoFuel => (Some("Not enough fuel"), vec![say("Park by the runway to refuel")]),
   }
 }
 

@@ -1,8 +1,8 @@
 # Climate
 
-The [`Climate`](api/wgpu_test/world/climate/struct.Climate.html) model computes local warmth and precipitation. Biomes, polar sea
-ice, plants, and clouds all query it directly while climate stays independent of
-them.
+The [`Climate`](api/wgpu_test/world/climate/struct.Climate.html) model computes
+local warmth and precipitation. Biomes, polar sea ice, grass, and clouds all
+query it directly while climate stays independent of them.
 
 It follows Devote's video
 [*How I Built a Truly Accurate Planet Generator*](https://www.youtube.com/watch?v=CeJz8tsgCPw).
@@ -10,7 +10,7 @@ It follows Devote's video
 ## What climate provides
 
 Given a direction from the planet's center and an altitude above sea level, the
-model returns four time-of-day-independent yearly means via [`Conditions`](api/wgpu_test/world/climate/struct.Conditions.html) and [`UsualClouds`](api/wgpu_test/world/climate/struct.UsualClouds.html):
+model returns four time-of-day-independent yearly means:
 
 | Output | Meaning |
 |---|---|
@@ -19,9 +19,10 @@ model returns four time-of-day-independent yearly means via [`Conditions`](api/w
 | **Sea-ice freezing** | Degrees below the sea-level freezing threshold, controlling polar sea ice. |
 | **Usual clouds** | Baseline cover, tower height, and water content that live weather varies around. |
 
-All settings live in [`ClimateParams`](api/wgpu_test/world/climate/struct.ClimateParams.html) (World Builder → **Biomes → Climate**). The bottom
-bar's **Temperature**, **Rain**, and **Clouds** [`GroundView`](api/wgpu_test/world/planet/enum.GroundView.html) modes paint these fields
-directly onto the globe.
+All settings live in [`ClimateParams`](api/wgpu_test/world/climate/struct.ClimateParams.html)
+(World Builder → **Biomes → Climate**). The bottom bar's **Temperature**,
+**Rain**, and **Clouds** Ground View modes paint these fields directly onto the
+globe.
 
 ![Global climate bands and sea-level curves](diagrams/climate-bands.svg)
 
@@ -31,7 +32,7 @@ directly onto the globe.
 
 ![Temperature curves by axial tilt, sun strength, and altitude](diagrams/climate-temperature.svg)
 
-Five terms in [`Climate`](api/wgpu_test/world/climate/struct.Climate.html) (tuned via [`ClimateParams`](api/wgpu_test/world/climate/struct.ClimateParams.html)) combine to produce local air temperature:
+Five terms combine to produce local air temperature:
 
 | Factor | Default / Rule | Effect |
 |---|---|---|
@@ -49,8 +50,8 @@ Five terms in [`Climate`](api/wgpu_test/world/climate/struct.Climate.html) (tune
 
 ![Annual rainfall curve and cold-air moisture cap](diagrams/climate-rain-snow.svg)
 
-Precipitation follows a latitude curve in [`Climate`](api/wgpu_test/world/climate/struct.Climate.html) adjusted by regional noise and cold-air
-capacity (configured in [`ClimateParams`](api/wgpu_test/world/climate/struct.ClimateParams.html)):
+Precipitation follows a latitude curve adjusted by regional noise and cold-air
+capacity:
 
 | Parameter | Default | Effect |
 |---|---|---|
@@ -69,15 +70,17 @@ capacity (configured in [`ClimateParams`](api/wgpu_test/world/climate/struct.Cli
 ![Sea ice freezing threshold and high-latitude curve](diagrams/climate-sea-ice.svg)
 
 The ocean freezes where yearly mean sea-level air temperature falls below
-**−8 °C** (reported in [`Conditions`](api/wgpu_test/world/climate/struct.Conditions.html) and read by [`WaterSampler`](api/wgpu_test/world/planet/struct.WaterSampler.html)). That threshold sits well below 0 °C because summer melts marginal
-ice. By default, sea ice covers 9 % of the ocean around both poles.
+**−8 °C** (well below 0 °C because summer melts marginal ice). By default, sea
+ice covers 9 % of the ocean around both poles.
 
 ## Usual clouds
 
 ![Usual clouds humidity, polar highs, towers, and water content](diagrams/climate-usual-clouds.svg)
 
-Moving [clouds](clouds.md) ([`Clouds`](api/wgpu_test/renderer/clouds/struct.Clouds.html)) vary around a static [`UsualClouds`](api/wgpu_test/world/climate/struct.UsualClouds.html) climate baseline so weather
-never alters climate. Workers evaluate four quantities across the globe via [`paint_clouds`](api/wgpu_test/world/planet/color_map/fn.paint_clouds.html):
+Moving [clouds](clouds.md) vary around a static
+[`UsualClouds`](api/wgpu_test/world/climate/struct.UsualClouds.html) climate
+baseline so weather never alters climate. Workers evaluate four quantities
+across the globe:
 
 | Output | Rule | Default / Result |
 |---|---|---|
@@ -86,8 +89,9 @@ never alters climate. Workers evaluate four quantities across the globe via [`pa
 | **Towers** | Ramps across 12–26 °C and 30–60 % humidity | Tall convective towers where warm and humid; flat tops elsewhere. |
 | **Water** | +7 % per °C | Matches the Density setting at 15 °C, drops to 1/10 at the poles, rises +25 % in the tropics. |
 
-Workers bake these into a 64²-per-face cube map ([`USUAL_CLOUDS_SIZE`](api/wgpu_test/renderer/clouds/constant.USUAL_CLOUDS_SIZE.html), ~1.6 km/texel) via [`ColorMap`](api/wgpu_test/world/planet/color_map/struct.ColorMap.html) as an urgent job
-ahead of terrain patches and ground-color strips so the sky updates immediately.
+Workers bake these into a 64²-per-face cube map (~1.6 km/texel) as an urgent
+job ahead of terrain patches and ground-color strips so the sky updates
+immediately.
 
 <div class="shots">
 <figure><a href="screenshots/06-ground-view-usual-clouds.png"><img src="screenshots/06-ground-view-usual-clouds.png" alt="Globe shaded by usual cloud cover" loading="lazy"></a><figcaption>The Clouds view: usual cover thins out over the desert belt.</figcaption></figure>
@@ -95,6 +99,6 @@ ahead of terrain patches and ground-color strips so the sky updates immediately.
 
 ## Cost
 
-Each [`Climate`](api/wgpu_test/world/climate/struct.Climate.html) query runs two 4-octave [`SimplexFbm`](api/wgpu_test/world/planet/struct.SimplexFbm.html) lookups (~5 % of a worker land-patch build).
-Sea-ice checks skip noise far outside the freezing band, covering most of the
-globe.
+Each climate query runs two 4-octave OpenSimplex fBm lookups (~5 % of a worker
+land-patch build). Sea-ice checks skip noise far outside the freezing band,
+covering most of the globe.

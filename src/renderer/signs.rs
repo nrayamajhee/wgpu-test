@@ -1,18 +1,18 @@
-//! Key prompts standing in the world, such as "F Enter" over the car: see
+//! Key prompts and names standing in the world, such as "F Enter" over the car: see
 //! [`Signs`] and `signs.wgsl`.
 
 use nalgebra::Vector3;
 use wasm_bindgen::JsValue;
 use web_sys::{
-  gpu_buffer_usage, GpuBindGroup, GpuBindGroupDescriptor, GpuBindGroupEntry, GpuBlendComponent,
+  gpu_buffer_usage, GpuCommandEncoder, GpuLoadOp, GpuRenderPassColorAttachment, GpuRenderPassDescriptor, GpuStoreOp, GpuTextureView, GpuBindGroup, GpuBindGroupDescriptor, GpuBindGroupEntry, GpuBlendComponent,
   GpuBlendFactor, GpuBlendOperation, GpuBlendState, GpuBuffer, GpuBufferBinding, GpuBufferDescriptor, GpuColorTargetState,
-  GpuCompareFunction, GpuDepthStencilState, GpuDevice, GpuFilterMode, GpuFragmentState, GpuMipmapFilterMode,
-  GpuPrimitiveState, GpuPrimitiveTopology, GpuQueue, GpuRenderPassEncoder, GpuRenderPipeline, GpuRenderPipelineDescriptor,
+  GpuDevice, GpuFilterMode, GpuFragmentState, GpuMipmapFilterMode,
+  GpuPrimitiveState, GpuPrimitiveTopology, GpuQueue, GpuRenderPipeline, GpuRenderPipelineDescriptor,
   GpuSamplerDescriptor, GpuShaderModuleDescriptor, GpuTextureFormat, GpuVertexState,
 };
 
 use super::font::Font;
-use super::{as_bytes, EyeView, Mipmapper, DEPTH_FORMAT};
+use super::{as_bytes, EyeView, Mipmapper};
 use crate::utils::iter_to_array;
 
 /// Most letters and keys drawn at once; the rest are left out.
@@ -21,10 +21,10 @@ const MAX_QUADS: usize = 256;
 const QUAD_FLOATS: usize = 16;
 
 /// A prompt in the world: lines each of a white key with its letter cut out, and
-/// what it does.
+/// what it does; or lines of a name, with no keys.
 #[derive(Clone, Debug)]
 pub struct Sign {
-  pub lines: &'static [(char, &'static str)],
+  pub lines: Vec<(Option<char>, String)>,
   /// Where the middle of its last line is (world, m).
   pub at: Vector3<f64>,
   /// Directions of its text and of its top: across the view and up it.
@@ -39,18 +39,18 @@ pub struct Sign {
 impl Sign {
   /// Sizes in keys: of the picture of a key with its shadow, from one line to the
   /// next, between key and label, and of an em of the label and of the key's
-  /// letter.
+  /// letter alike.
   const KEY: f64 = 1.25;
-  const LINE: f64 = 1.2;
-  const GAP: f64 = 0.24;
-  const LABEL: f64 = 0.58;
-  const LETTER: f64 = 0.74;
+  const LINE: f64 = 1.3;
+  const GAP: f64 = 0.3;
+  pub const TEXT: f64 = 0.76;
 
   /// Its letters and keys, seen from `eye`, as `signs.wgsl` takes them.
   fn quads(&self, font: &Font, eye: Vector3<f64>) -> Vec<f32> {
     let texts: Vec<_> = self.lines.iter().map(|(_, label)| font.lay_out(label)).collect();
-    let widest = texts.iter().map(|(_, width)| *width).fold(0., f64::max) * Self::LABEL;
-    // The keys are in line, with the longest line in the middle.
+    let widest = texts.iter().map(|(_, width)| *width).fold(0., f64::max) * Self::TEXT;
+    // The keys are in line, with the longest line in the middle. Without one, each
+    // line is in the middle.
     let left = -(1. + Self::GAP + widest) / 2.;
     let mut data = Vec::new();
     // A square `size` wide with its left at `x` and its middle `y` up, in keys.
@@ -62,19 +62,23 @@ impl Sign {
       }
       data.extend(cell);
     };
-    for (i, ((key, _), (glyphs, _))) in self.lines.iter().zip(&texts).enumerate() {
+    for (i, ((key, _), (glyphs, width))) in self.lines.iter().zip(&texts).enumerate() {
       let y = (self.lines.len() - 1 - i) as f64 * Self::LINE;
-      square(left + (1. - Self::KEY) / 2., y, Self::KEY, (Self::KEY, Font::CELL_SIZE * Self::LETTER), font.centered(*key));
+      let start = if key.is_some() { left + 1. + Self::GAP } else { -width * Self::TEXT / 2. };
+      if let Some(key) = key {
+        square(left + (1. - Self::KEY) / 2., y, Self::KEY, (Self::KEY, Font::CELL_SIZE * Self::TEXT), font.centered(*key));
+      }
       for glyph in glyphs {
-        square(left + 1. + Self::GAP + glyph.left * Self::LABEL, y, Font::CELL_SIZE * Self::LABEL, (0., 0.), glyph.cell);
+        square(start + glyph.left * Self::TEXT, y, Font::CELL_SIZE * Self::TEXT, (0., 0.), glyph.cell);
       }
     }
     data
   }
 }
 
-/// Draws the [`Sign`]s over everything else: they stand among big things that
-/// would hide them.
+/// Draws the [`Sign`]s over everything else, clouds too: they stand among big things
+/// that would hide them. That's straight into the canvas, as letters have smooth edges
+/// without more samples.
 pub struct Signs {
   pipeline: GpuRenderPipeline,
   buffer: GpuBuffer,
@@ -87,7 +91,7 @@ pub struct Signs {
 }
 
 impl Signs {
-  pub fn new(device: &GpuDevice, mipmapper: &Mipmapper, format: GpuTextureFormat, frame: &GpuBuffer, samples: u32) -> Result<Self, JsValue> {
+  pub fn new(device: &GpuDevice, mipmapper: &Mipmapper, format: GpuTextureFormat, frame: &GpuBuffer) -> Result<Self, JsValue> {
     let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(include_str!("signs.wgsl")));
     let mut vertex = GpuVertexState::new(&module);
     vertex.entry_point("vs_main");
@@ -104,13 +108,7 @@ impl Signs {
     descriptor
       .label("Signs pipeline")
       .fragment(&fragment)
-      .multisample(web_sys::GpuMultisampleState::new().count(samples))
-      .primitive(GpuPrimitiveState::new().topology(GpuPrimitiveTopology::TriangleList))
-      .depth_stencil(
-        GpuDepthStencilState::new(DEPTH_FORMAT)
-          .depth_compare(GpuCompareFunction::Always)
-          .depth_write_enabled(false),
-      );
+      .primitive(GpuPrimitiveState::new().topology(GpuPrimitiveTopology::TriangleList));
     let pipeline = device.create_render_pipeline(&descriptor);
     let buffer = device.create_buffer(&GpuBufferDescriptor::new(
       (MAX_QUADS * QUAD_FLOATS * 4) as f64,
@@ -155,13 +153,17 @@ impl Signs {
     }
   }
 
-  pub fn draw(&self, pass: &GpuRenderPassEncoder) {
+  /// Draws them over `target`, the canvas.
+  pub fn draw(&self, encoder: &GpuCommandEncoder, target: &GpuTextureView) {
     if self.count == 0 {
       return;
     }
+    let attachment = GpuRenderPassColorAttachment::new(GpuLoadOp::Load, GpuStoreOp::Store, target);
+    let pass = encoder.begin_render_pass(&GpuRenderPassDescriptor::new(&iter_to_array([JsValue::from(&attachment)])));
     pass.set_pipeline(&self.pipeline);
     pass.set_bind_group(0, Some(&self.groups[0]));
     pass.set_bind_group(1, Some(&self.groups[1]));
     pass.draw(self.count * 6);
+    pass.end();
   }
 }

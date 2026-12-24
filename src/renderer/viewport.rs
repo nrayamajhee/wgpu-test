@@ -364,13 +364,17 @@ impl Viewport {
   }
 
   /// Sets the rendered eye distance from the target without altering `desired_distance`.
+  /// The target is always straight ahead of the eye.
   fn set_effective_distance(&mut self, distance: f64) {
-    let offset = &mut self.view.translation.vector;
-    let current = offset.norm();
-    if current <= f64::EPSILON {
-      return;
-    }
-    *offset *= distance / current;
+    self.view.translation.vector = Vector3::new(0., 0., -distance);
+  }
+
+  /// Goes `share` of the way (`0.0..=1.0`) from where it is into `eye`, looking
+  /// the same way as before: all the way in, it turns on the spot.
+  /// [`Self::distance`] stays what it was.
+  pub fn come_in(&mut self, eye: Point3<f64>, share: f64) {
+    self.target.translation.vector = self.target.translation.vector.lerp(&eye.coords, share);
+    self.set_effective_distance(self.view.translation.vector.norm() * (1. - share));
   }
 
   /// Sweeps a sphere of [`Self::COLLISION_RADIUS`] from slightly above the
@@ -397,7 +401,50 @@ impl Viewport {
       None => self.desired_distance,
     };
     self.set_effective_distance(effective);
+    self.keep_inside(scene, origin, up);
     self.keep_off_ground(scene, up, low_node);
+  }
+
+  /// Keeps the eye on the target's side of any wall nearer than
+  /// `collision_min_distance`, which would otherwise put it through: swings it up over
+  /// the target as far as it takes to fit, or where it never does, brings it closer
+  /// than that where there's most room.
+  fn keep_inside(&mut self, scene: &Scene, origin: Point3<f64>, up: Vector3<f64>) {
+    /// Radius (m) of what has to fit: less than the sweep's, as a player can stand
+    /// closer to a wall than that.
+    const RADIUS: f64 = 0.2;
+    /// Between two ways tried (rad), and how many times the last step is halved, for it
+    /// not to jump.
+    const STEP: f64 = 0.06;
+    const HALVED: usize = 6;
+    /// Highest it swings (rad).
+    const HIGHEST: f64 = 1.45;
+    let (distance, back) = (self.view.translation.vector.norm(), -self.forward());
+    let free = |way: Vector3<f64>| scene.cast_sphere_to_walls(origin, way, RADIUS, distance).unwrap_or(distance);
+    if free(back) >= distance {
+      return;
+    }
+    let Some(level) = (back - up * back.dot(&up)).try_normalize(1e-6) else { return self.set_effective_distance(free(back)) };
+    let way = |elevation: f64| level * elevation.cos() + up * elevation.sin();
+    let mut low = back.dot(&up).clamp(-1., 1.).asin();
+    let (mut most, mut best) = (free(back), low);
+    while most < distance && low + STEP <= HIGHEST {
+      let next = low + STEP;
+      let room = free(way(next));
+      if room >= distance {
+        let mut high = next;
+        for _ in 0..HALVED {
+          let middle = (low + high) / 2.;
+          if free(way(middle)) >= distance { high = middle } else { low = middle }
+        }
+        (most, best) = (distance, high);
+      } else if room > most {
+        (most, best) = (room, next);
+      }
+      low = next;
+    }
+    let offset = self.target.rotation.inverse() * way(best) * most.max(RADIUS);
+    self.view = Isometry3::look_at_rh(&Point3::from(offset), &Point3::origin(), &Vector3::y());
   }
 
   /// Lifts the eye along `up` to [`Self::GROUND_CLEARANCE`] over the terrain

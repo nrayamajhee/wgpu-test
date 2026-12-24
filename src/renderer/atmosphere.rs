@@ -36,7 +36,7 @@ use crate::utils::iter_to_array;
 /// air, and noise.
 macro_rules! with_atmosphere {
   ($file:literal) => {
-    concat!(include_str!("atmosphere.wgsl"), include_str!("noise.wgsl"), include_str!($file))
+    concat!(include_str!("tone.wgsl"), include_str!("atmosphere.wgsl"), include_str!("noise.wgsl"), include_str!($file))
   };
 }
 pub(super) use with_atmosphere;
@@ -65,10 +65,10 @@ const ENVIRONMENT_MIPS: u32 = ENVIRONMENT_SIZE.ilog2() + 1;
 const WORKGROUP: u32 = 8;
 
 /// Base night-sky fill irradiance added to indirect diffuse light (tinted in
-/// `pbr.wgsl` and `grass.wgsl`, and added to cloud ambient in `clouds.wgsl`).
-/// All there is on a moonless night in the game: just enough to tell the ground
-/// from the sky and make out shapes nearby.
-const STARLIGHT: f32 = 0.025;
+/// `pbr.wgsl` and `grass.wgsl`, and added to cloud ambient in `clouds.wgsl`): all
+/// there is on a moonless night in the game. An 8th of a full moon's light on the
+/// ground; really it's a few hundredths of that again, too little to play by.
+const STARLIGHT: f32 = 1e-3;
 
 /// A layer of air around a planet, made of the same things as Earth's.
 ///
@@ -101,11 +101,13 @@ pub struct Atmosphere {
   /// Heights (m above sea level) of the bottom and top of the cloud layer, if
   /// active: shades surfaces beneath them and extends the aerial LUT's reach.
   pub clouds: Option<(f32, f32)>,
+  /// What everything drawn is multiplied by; see [`super::exposure`].
+  pub exposure: f32,
 }
 
 impl Default for Atmosphere {
   fn default() -> Self {
-    Self { center: Point3::origin(), radius: 10_000., height: 1_200., density: 1., haze: 1., sunset: 1., moon: (Point3::new(0., 1e6, 0.), 0.), turn: UnitQuaternion::identity(), clouds: None }
+    Self { center: Point3::origin(), radius: 10_000., height: 1_200., density: 1., haze: 1., sunset: 1., moon: (Point3::new(0., 1e6, 0.), 0.), turn: UnitQuaternion::identity(), clouds: None, exposure: 1. }
   }
 }
 
@@ -157,27 +159,11 @@ impl Atmosphere {
     to_horizon(altitude) + to_horizon(highest)
   }
 
-  /// How much to brighten the view, as eyes do when it gets dark: from
-  /// [`Self::DAY_EXPOSURE`] to [`Self::NIGHT_EXPOSURE`] at night on the ground.
-  /// `eye` is relative to the planet's centre. In space it's always day, since
-  /// something there is always in full sun.
-  fn exposure(&self, eye: Vector3<f32>, to_sun: Vector3<f32>) -> f32 {
-    let altitude = eye.norm() - self.radius;
-    let sun = eye.normalize().dot(&to_sun);
-    let smooth = |x: f32| {
-      let x = x.clamp(0., 1.);
-      x * x * (3. - 2. * x)
-    };
-    // Only once the sun is down: brightening a sunset washes its colors out.
-    let dark = smooth((0.05 - sun) / 0.35);
-    let in_air = 1. - smooth(altitude / self.height);
-    Self::DAY_EXPOSURE + (Self::NIGHT_EXPOSURE - Self::DAY_EXPOSURE) * dark * in_air
+  /// How far `eye` (world) is inside the air, from 1 on the ground to 0 above it.
+  pub(super) fn in_air(&self, eye: Point3<f32>) -> f32 {
+    let x = (((eye - self.center).norm() - self.radius) / self.height).clamp(0., 1.);
+    1. - x * x * (3. - 2. * x)
   }
-  /// Exposure in daylight (and in space): tuned for `tone_map` so bright colors
-  /// keep their saturation.
-  const DAY_EXPOSURE: f32 = 0.6;
-  /// Exposure at night inside the air once the sun is well below the horizon.
-  const NIGHT_EXPOSURE: f32 = 3.5;
 
   /// Whether the sun, toward `to_sun`, is up for someone at `eye` (world).
   /// Always, above the air: there's a day side in view.
@@ -217,7 +203,7 @@ impl Atmosphere {
       self.height, ozone_half, Self::GROUND_ALBEDO, STARLIGHT,
       self.sunset, Self::horizon_air(self.radius / rayleigh_height), clouds.0, clouds.1,
       s.x, s.y, s.z, SUN_SOFTNESS,
-      sr, sg, sb, self.exposure(eye, sun.toward),
+      sr, sg, sb, self.exposure,
       eye.x, eye.y, eye.z, above_air,
       f.x, f.y, f.z, self.sight(altitude),
       right.x, right.y, right.z, size.0 as f32,
@@ -518,7 +504,8 @@ impl AtmosphereTables {
     if !self.stale.take() && self.last == Some(uniforms) {
       return;
     }
-    let new_air = self.last.is_none_or(|last| last[..AIR_FLOATS] != uniforms[..AIR_FLOATS]);
+    // Not where its planet is: that's from the eye, and moves with it.
+    let new_air = self.last.is_none_or(|last| last[3..AIR_FLOATS] != uniforms[3..AIR_FLOATS]);
     self.last = Some(uniforms);
     queue.write_buffer_with_u32_and_u8_array(&self.buffer, 0, as_bytes(&uniforms));
 
@@ -612,19 +599,5 @@ mod tests {
     assert!(up(0., 0.1) && up(0., -0.005) && !up(0., -0.02));
     // The horizon dips from higher up.
     assert!(up(100., -0.1) && up(5_000., -1.));
-  }
-
-  #[test]
-  fn eyes_adjust_to_the_dark_on_the_ground_only() {
-    let air = Atmosphere::default();
-    let at = |altitude: f32, sun: f32| {
-      let toward = Vector3::new((1. - sun * sun).sqrt(), sun, 0.);
-      air.exposure(Vector3::new(0., 10_000. + altitude, 0.), toward)
-    };
-    assert_eq!(at(2., 0.8), Atmosphere::DAY_EXPOSURE);
-    assert!(at(2., 0.) < 0.85, "sunsets keep their colors");
-    assert!(at(2., -0.1) > 1.2 && at(2., -0.1) < at(2., -0.2));
-    assert!((at(2., -0.5) - Atmosphere::NIGHT_EXPOSURE).abs() < 0.01);
-    assert_eq!(at(5_000., -0.5), Atmosphere::DAY_EXPOSURE);
   }
 }

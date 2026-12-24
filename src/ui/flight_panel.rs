@@ -8,7 +8,7 @@ use fluid::{Context, Signal};
 use fluid_macro::html;
 use web_sys::Element;
 
-use crate::game::{Hold, AttitudeMode, Craft, Telemetry, ThrottleMode};
+use crate::game::{AttitudeMode, Craft, Marker, Settings, Telemetry, ThrottleMode};
 use crate::ui::components::{HINT_LOOK, HINT_SPOT};
 use crate::ui::{attitude_indicator, compact_button, compact_toggle, heading_indicator, key_chip, AppMode, AppState, OrbitCoach, Tone, Units};
 
@@ -18,6 +18,13 @@ pub(super) type Reading<T = Telemetry> = Rc<Signal<Option<T>>>;
 /// A card of a panel (the shuttle has two, the car one): one 12 px spacing (`p-3`, `gap-3`) round
 /// and between the gauges, dials and key/value columns.
 pub(super) const CARD: &str = "flex select-none gap-3 whitespace-nowrap rounded-[10px] bg-black/55 p-3 text-[13px] leading-tight text-white tabular-nums shadow-lg backdrop-blur-[10px]";
+/// Beside a [`CARD`]'s gauge, the same width on both cards: a control on top, what's
+/// read under it, and the buttons at the bottom, all as far apart as the card's edge.
+const COLUMN: &str = "flex w-[332px] flex-col gap-3";
+/// A row of controls in it, from side to side.
+const FILLED: &str = "flex items-center gap-1.5 [&>*]:grow";
+/// Its sections, from the top to the bottom row whatever their number of lines.
+const READINGS: &str = "flex min-w-0 flex-1 flex-col justify-between gap-2";
 
 /// Instruments for the shuttle, shown while piloting it, in two cards in the
 /// bottom corners, the middle left clear for the shuttle. On the left, flying
@@ -28,7 +35,8 @@ pub(super) const CARD: &str = "flex select-none gap-3 whitespace-nowrap rounded-
 /// clickable; predicted path lines, `L`, clickable; landing gear, `G`;
 /// brakes, `C`). On the right, as tall: predicted path, attitude (angle of
 /// attack and firing RCS thrusters), status (mass, G, and stall in red), the
-/// [`heading_indicator()`], the fuel gauge, and the buttons of the
+/// [`heading_indicator()`], the fuel gauge, on top how the airfield is
+/// pointed out ([`Marker`], `M`), and the buttons of the
 /// [`OrbitCoach`]'s note (`N`) and guide (`B`). While the path is drawn, a key
 /// to its lines and markers sits at the bottom centre between the cards.
 pub struct FlightPanel {
@@ -36,14 +44,14 @@ pub struct FlightPanel {
   root: Element,
   /// Latest shuttle telemetry, or `None` while not piloting.
   reading: Reading,
-  /// The shuttle's hold, for the car.
-  hold: Rc<Signal<Hold>>,
   /// The throttle mode button asked for this mode.
   asked_mode: Rc<Cell<Option<ThrottleMode>>>,
   /// The attitude hold control asked for this mode.
   asked_attitude: Rc<Cell<Option<AttitudeMode>>>,
   /// The predicted path's lines are drawn (the **Path** switch, L).
   path: Rc<Signal<bool>>,
+  /// How the airfield is pointed out (the **Marker** switch, M).
+  marker: Rc<Signal<Marker>>,
   /// The stall guide is showing ([`GUIDE_MS`] from a stall's start).
   guide: Rc<Signal<bool>>,
   /// Which stall's guide is up: a later stall's timer isn't cut short by an
@@ -251,9 +259,9 @@ impl FlightPanel {
   pub fn new(ctx: &Context, app_state: &Rc<AppState>) -> Self {
     let reading: Reading = ctx.create_signal(None);
     let asked_mode = Rc::new(Cell::new(None));
-    let hold = ctx.create_signal(Hold::default());
     let asked_attitude = Rc::new(Cell::new(None));
     let draw_path = ctx.create_signal(false);
+    let marker = ctx.create_signal(Settings::default().marker);
     let guide = ctx.create_signal(false);
     let escape = ctx.create_signal(Escape::None);
     let coach = OrbitCoach::new(ctx);
@@ -429,6 +437,15 @@ impl FlightPanel {
         "Attitude hold (H cycles): Off holds nothing; Hold keeps the attitude to the horizon and levels small banks; \
          Pro(grade) points the nose along the velocity, Retro(grade) against it, wings level; Inert(ial) stays fixed among the stars",
       );
+      let markers: Vec<(&str, Marker)> = Marker::ALL.iter().map(|&m| (m.label(), m)).collect();
+      let airfield = {
+        let (now, pick) = (marker.clone(), marker.clone());
+        compact_toggle("Marker", &markers, "M", move || now.value(), |m| if m == Marker::Off { Tone::Off } else { Tone::On }, move |m| { pick.set_if_changed(m); })
+      };
+      let _ = airfield.set_attribute(
+        "title",
+        "Marker (M cycles): how far the runway is, and lines to fly along. Orbit's go up to orbit and down from it, Air's to a height to fly round at; the loops on either side go round to land",
+      );
       let switches = vec![
         {
           let (lit, flip) = (draw_path.clone(), draw_path.clone());
@@ -443,20 +460,7 @@ impl FlightPanel {
         // Always there, so the row never shifts: the gear is lit while down,
         // the brakes while on (on the ground only).
         compact_button(named("Gear"), "G", lit(|t| t.gear, false), || true, None),
-        compact_button(named("Brakes"), "C", lit(|t| t.braking, false), || true, None),
-        {
-          // Says what X does; lit when it can.
-          let (label, lit) = (hold.clone(), hold.clone());
-          let car = compact_button(
-            move || if label.value().stowed { "Drop Car" } else { "Stow Car" }.to_owned(),
-            "X",
-            move || if lit.value().ready { Tone::On } else { Tone::Off },
-            || true,
-            None,
-          );
-          let _ = car.set_attribute("title", "X stows the car in the shuttle, or puts it down. Lit when it can: standing still on the ground, near the car");
-          car
-        },
+        compact_button(named("Brakes"), "Space", lit(|t| t.braking, false), || true, None),
       ];
       let help = vec![
         {
@@ -538,15 +542,14 @@ impl FlightPanel {
           }
           // Left: flying it. Throttle, speed and altitude, attitude, and
           // every switch.
-          div class={ format!("{CARD} items-stretch") } {
+          div class={ CARD } {
             { throttle }
-            div class="flex flex-col gap-2" {
-              // Lined up with the card's right edge.
-              div class="flex justify-end" { { attitude_hold } }
-              div class="flex items-stretch gap-3" {
+            div class={ COLUMN } {
+              div class={ FILLED } { { attitude_hold } }
+              div class="flex flex-1 gap-3" {
                 { horizon }
                 // One column of key/value sections, as the right card's.
-                div class="flex w-40 flex-col gap-2" {
+                div class={ READINGS } {
                   { speed }
                   hr class="border-t-2 border-white/10" {}
                   { altitude }
@@ -554,30 +557,35 @@ impl FlightPanel {
                   { orbit }
                 }
               }
-              div class="flex items-center gap-1 pt-0.5" { { mode } { switches } }
+              div class={ FILLED } { { mode } { switches } }
             }
           }
-          // Right: where it's going and what it has left; as tall as the
-          // left card, the gauges filling it.
-          div class={ format!("{CARD} flex-col") } {
-            div class="flex flex-1 items-stretch gap-3" {
-              div class="flex w-40 flex-col gap-2" {
-                { path }
-                hr class="border-t-2 border-white/10" {}
-                { attitude }
-                hr class="border-t-2 border-white/10" {}
-                { status }
+          // Right: where it's going and what it has left: the left card mirrored,
+          // and as tall.
+          div class={ CARD } {
+            div class={ COLUMN } {
+              div class="flex items-center gap-3" {
+                span class={ CAPTION } { "Marker" }
+                div class={ format!("{FILLED} flex-1") } { { airfield } }
               }
-              // Mirroring the left card: the dial, then the full-height gauge.
-              { compass }
-              { fuel }
+              div class="flex flex-1 gap-3" {
+                div class={ READINGS } {
+                  { path }
+                  hr class="border-t-2 border-white/10" {}
+                  { attitude }
+                  hr class="border-t-2 border-white/10" {}
+                  { status }
+                }
+                { compass }
+              }
+              div class={ FILLED } { { help } }
             }
-            div class="flex justify-end gap-1" { { help } }
+            { fuel }
           }
         }
       }
     });
-    Self { root, reading, hold, asked_mode, asked_attitude, path: draw_path, guide, guide_turn: Rc::new(Cell::new(0)), escape, coach }
+    Self { root, reading, asked_mode, asked_attitude, path: draw_path, marker, guide, guide_turn: Rc::new(Cell::new(0)), escape, coach }
   }
 
   /// Root element; append it to the DOM.
@@ -609,11 +617,6 @@ impl FlightPanel {
     self.reading.set_if_changed(reading);
   }
 
-  /// Shows whether the car's in the shuttle's `hold`.
-  pub fn show_hold(&self, hold: Hold) {
-    self.hold.set_if_changed(hold);
-  }
-
   /// The note and guide on reaching orbit.
   pub fn coach(&self) -> &OrbitCoach {
     &self.coach
@@ -632,6 +635,16 @@ impl FlightPanel {
   /// Draws the predicted path's lines, or doesn't.
   pub fn show_path(&self, on: bool) {
     self.path.set_if_changed(on);
+  }
+
+  /// How the airfield is pointed out.
+  pub fn marker(&self) -> Marker {
+    self.marker.value()
+  }
+
+  /// Points the airfield out as `marker` (`M` cycles them).
+  pub fn show_marker(&self, marker: Marker) {
+    self.marker.set_if_changed(marker);
   }
 
   /// The throttle mode the button last asked for, once.

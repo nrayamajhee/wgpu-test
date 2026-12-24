@@ -4,7 +4,6 @@
 //!
 //! | Type | Placement from its node |
 //! |---|---|
-//! | [`Ambient`] | none (uniform) |
 //! | [`Sun`] | direction is rotated by the node's world rotation |
 //! | [`PointLight`] | position is the node's world translation |
 
@@ -22,18 +21,10 @@ pub const MAX_POINT_LIGHTS: usize = 8;
 
 /// Any light a scene node can carry.
 pub enum Light {
-  /// Uniform light from all directions.
-  Ambient(Ambient),
   /// Parallel light from infinitely far away.
   Sun(Sun),
   /// Light radiating from a point.
   Point(PointLight),
-}
-
-impl From<Ambient> for Light {
-  fn from(light: Ambient) -> Self {
-    Light::Ambient(light)
-  }
 }
 
 impl From<Sun> for Light {
@@ -45,22 +36,6 @@ impl From<Sun> for Light {
 impl From<PointLight> for Light {
   fn from(light: PointLight) -> Self {
     Light::Point(light)
-  }
-}
-
-/// Constant indirect light added to every surface's diffuse term regardless of
-/// normal, modulated by sky openness and occlusion. Multiple ambients add up.
-pub struct Ambient {
-  /// Linear RGB color (alpha is ignored).
-  pub color: Color,
-  /// Multiplier on `color`.
-  pub intensity: f32,
-}
-
-impl Ambient {
-  /// Creates an ambient light of `color` scaled by `intensity`.
-  pub fn new(color: Color, intensity: f32) -> Self {
-    Self { color, intensity }
   }
 }
 

@@ -7,7 +7,7 @@
 //! (engines, fuel, aerodynamics, and landing gear).
 
 
-use nalgebra::{vector, Isometry3, Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
+use nalgebra::{vector, Isometry3, Matrix4, Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
 use rapier3d::{
   dynamics::{CoefficientCombineRule, RigidBodyBuilder},
   geometry::{ColliderBuilder, Ray, SharedShape},
@@ -15,9 +15,9 @@ use rapier3d::{
 use wasm_bindgen::JsValue;
 
 use crate::game::chase::Chase;
-use crate::game::flight::{Controls, Flight, Grip, Pose, GRIP};
+use crate::game::flight::{Controls, Flight, Grip, Pose, FUEL_MASS, GRIP};
 use crate::game::motion::{self, Body, Environment, Gravity, Handling};
-use crate::game::{Drive, Gait, Movement, Offer, Paint, Setup, Shuttle, Vehicle};
+use crate::game::{ControlSurfaces, Drive, Eyes, Gait, LandingGear, Movement, Offer, Paint, Setup, Shuttle, Vehicle};
 use crate::input::InputState;
 use crate::renderer::{Mesh, Model, Part, Renderer, Viewport};
 use crate::scene::{Group, Scene};
@@ -56,6 +56,17 @@ impl MovementSpeed {
       MovementSpeed::Crouched => 0.25,
     }
   }
+}
+
+/// What `E` does, as things are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Use {
+  /// Stows the car in the shuttle, or puts it down.
+  Hold,
+  /// Turns the overturned car back onto its wheels.
+  Flip,
+  /// Opens the hangar's door, or shuts it.
+  Door,
 }
 
 /// Terrain sample directly beneath (or above, if buried) a shuttle hull feeler.
@@ -135,11 +146,17 @@ pub struct Player {
   flight: Flight,
   /// Shuttle-local hull sample points for terrain contact (from [`Shuttle::new`]).
   shuttle_feelers: Vec<Vector3<f64>>,
+  /// The shuttle's legs and wheels, following [`Flight::gear`].
+  gear: Option<LandingGear>,
+  /// The shuttle's flaps and rudder, following [`Flight::steering`].
+  surfaces: ControlSurfaces,
   vehicle: Vehicle,
   /// What the player is in, if anything.
   riding: Option<Craft>,
   /// What `F` gets into: of what's in reach, the nearest to the middle of the view.
   aimed: Option<Craft>,
+  /// Whether the hangar's door is open, if it's near enough to work.
+  by_door: Option<bool>,
   /// Stashed player [`Group`] held meanwhile (`Some` iff riding).
   stashed_player: Option<Group>,
   /// Whether the shuttle stood still on the ground at the last step.
@@ -151,8 +168,14 @@ pub struct Player {
   crouched: bool,
   /// Whether direction keys are held on foot.
   going: bool,
+  /// Whether it's backward that it goes, facing ahead still.
+  backward: bool,
   /// Auto-recentering chase camera controller.
   chase: Chase,
+  /// First person on foot.
+  eyes: Eyes,
+  /// Where the model is in the player's node, from the first time it's animated.
+  fit: Option<Similarity3<f64>>,
 }
 
 impl Player {
@@ -224,6 +247,9 @@ impl Player {
   const STOW_DISTANCE: f64 = 30.;
   /// Slerp rate (1/s) for turning the player capsule toward its facing direction.
   const PLAYER_ROT_SMOOTH: f64 = 12.;
+  /// The same in first person: close on the view, or its shoulders would trail
+  /// behind it.
+  const EYES_ROT_SMOOTH: f64 = 30.;
   /// On-foot camera zoom distances (m): `(min, max, default, collision_min)`.
   const PLAYER_ZOOM: (f64, f64, f64, f64) = (1., 15., 5., 1.5);
   /// Shuttle camera zoom distances (m): `(min, max, default, collision_min)`.
@@ -244,15 +270,21 @@ impl Player {
       facing: -Vector3::z(),
       flight: Flight::default(),
       shuttle_feelers: Vec::new(),
+      gear: None,
+      surfaces: ControlSurfaces::default(),
       vehicle: Vehicle::default(),
       riding: None,
       aimed: None,
+      by_door: None,
       stashed_player: None,
       landed: false,
       gait: None,
       crouched: false,
       going: false,
+      backward: false,
       chase: Chase::default(),
+      eyes: Eyes::default(),
+      fit: None,
     }
   }
 
@@ -287,6 +319,10 @@ impl Player {
       let center = gravity.center;
       center + up * (surface(up) + height)
     };
+    // It stands on its wheels.
+    self.flight.gear = true;
+    self.settle_gear(scene);
+    let feelers = self.feelers();
     let Some(shuttle) = scene.get_body_mut(Shuttle::NODE) else {
       return;
     };
@@ -297,14 +333,14 @@ impl Player {
     let up = gravity.up(shuttle_pos);
     // Turning it moves it over other ground: a few rounds find the fit.
     for _ in 0..4 {
-      let under: Vec<_> = self.shuttle_feelers.iter().map(|p| ground(shuttle_pos + attitude * p, 0.)).collect();
+      let under: Vec<_> = feelers.iter().map(|p| ground(shuttle_pos + attitude * p, 0.)).collect();
       attitude = Self::flat_on(attitude, up, &under).unwrap_or(attitude);
     }
     let buried = |p: &Vector3<f64>| {
       let p = shuttle_pos + attitude * p;
       (ground(p, 0.) - p).dot(&up)
     };
-    let lift = self.shuttle_feelers.iter().map(buried).fold(f64::MIN, f64::max);
+    let lift = feelers.iter().map(buried).fold(f64::MIN, f64::max);
     if lift.is_finite() {
       shuttle_pos += up * (lift + 0.1);
     }
@@ -335,10 +371,17 @@ impl Player {
     scene.sync_transforms();
   }
 
+  /// Puts the player in the shuttle, and the car in its hold.
+  pub fn board_with_car(&mut self, scene: &mut Scene) {
+    self.vehicle.stow(scene);
+    self.ride(scene, Some(Craft::Shuttle));
+    scene.sync_transforms();
+  }
+
   /// Places the shuttle in a circular orbit `altitude` m above sea level over
   /// its current radial position, wings level along its horizontal nose
-  /// heading at circular orbital speed, with gear up, engines off, and the
-  /// player aboard.
+  /// heading at circular orbital speed, with gear up, engines off, half its fuel
+  /// gone getting there, and the player aboard.
   pub fn spawn_in_orbit(&mut self, scene: &mut Scene, altitude: f64) {
     let gravity = self.gravity;
     let Some(shuttle) = scene.get_body_mut(Shuttle::NODE) else {
@@ -360,6 +403,8 @@ impl Player {
     self.flight.throttle = 0.;
     self.flight.reverse = 0.;
     self.flight.gear = false;
+    self.flight.fuel = FUEL_MASS / 2.;
+    self.settle_gear(scene);
     (self.flight.braking, self.flight.adrift) = (false, false);
     self.ride(scene, Some(Craft::Shuttle));
     scene.sync_transforms();
@@ -388,8 +433,47 @@ impl Player {
     Isometry3::from_parts(at.into(), turn)
   }
 
-  /// The shuttle's hold: whether the car's in it, and whether `X` would do
-  /// anything now.
+  /// What `E` would do now, if anything: on foot, to what's looked at before the
+  /// hangar's door; from a seat, the door before the car. Shut, the door's first from
+  /// either: beside the shuttle in the hangar, it's the way out.
+  pub fn usable(&self, scene: &Scene) -> Option<Use> {
+    let door = self.by_door.map(|_| Use::Door);
+    let hold = || self.hold(scene).ready.then_some(Use::Hold);
+    match (self.riding, self.aimed) {
+      (Some(Craft::Shuttle), _) => door.or_else(hold),
+      (None, Some(Craft::Shuttle)) if self.by_door != Some(false) => hold().or(door),
+      (None, Some(Craft::Vehicle)) if self.in_reach(scene, Craft::Vehicle) && self.flippable(scene) => Some(Use::Flip),
+      _ => door,
+    }
+  }
+
+  /// Tells whether the hangar's door is open, if it's near enough to work.
+  pub fn set_by_door(&mut self, open: Option<bool>) {
+    self.by_door = open;
+  }
+
+  /// Turns the player on foot to `at` (world, m).
+  pub fn turn_to(&mut self, scene: &mut Scene, at: Vector3<f64>) {
+    let gravity = self.gravity;
+    let Some(body) = scene.get_body_mut(&self.node) else { return };
+    let (up, to) = (gravity.up(*body.translation()), at - body.translation());
+    if let Some(facing) = (to - up * to.dot(&up)).try_normalize(1e-6) {
+      self.facing = facing;
+      body.set_rotation(UnitQuaternion::face_towards(&-facing, &up), true);
+    }
+  }
+
+  /// Where the prompt to stow the car or put it down goes for the pilot (world, m):
+  /// over the shuttle.
+  pub fn over_shuttle(&self, scene: &Scene) -> Option<Vector3<f64>> {
+    /// Height (m) over its middle: clear of its back.
+    const OVER: f64 = 6.;
+    let at = *scene.get_body(Shuttle::NODE)?.translation();
+    Some(at + self.gravity.up(at) * OVER)
+  }
+
+  /// The shuttle's hold: whether the car's in it, and whether `E` would do
+  /// anything about it now.
   pub fn hold(&self, scene: &Scene) -> Hold {
     let stowed = self.vehicle.stowed();
     // From the shuttle, or on foot beside it.
@@ -511,6 +595,34 @@ impl Player {
     self
   }
 
+  /// Gives the shuttle its landing gear (from [`Shuttle::new`]): without, it
+  /// rests on its belly.
+  pub fn with_landing_gear(mut self, gear: Option<LandingGear>) -> Self {
+    self.gear = gear;
+    self
+  }
+
+  /// Gives the shuttle its flaps and rudder (from [`Shuttle::new`]).
+  pub fn with_control_surfaces(mut self, surfaces: ControlSurfaces) -> Self {
+    self.surfaces = surfaces;
+    self
+  }
+
+  /// Puts the landing gear all the way where [`Flight::gear`] has it.
+  pub fn settle_gear(&mut self, scene: &mut Scene) {
+    if let Some(gear) = &mut self.gear {
+      gear.settle(scene, self.flight.gear);
+    }
+  }
+
+  /// What of the shuttle can touch the ground: its hull, and its wheels where
+  /// they are now.
+  fn feelers(&self) -> Vec<Vector3<f64>> {
+    let mut feelers = self.shuttle_feelers.clone();
+    feelers.extend(self.gear.iter().flat_map(LandingGear::soles));
+    feelers
+  }
+
   /// The shuttle's [`Flight`] state.
   pub fn flight(&self) -> &Flight {
     &self.flight
@@ -531,7 +643,7 @@ impl Player {
   /// has no rigid body.
   pub fn shuttle_pose(&self, scene: &Scene) -> Option<Pose> {
     let body = scene.get_body(Shuttle::NODE)?;
-    let ground = Self::feel_ground(scene, &self.gravity, body.position(), &self.shuttle_feelers);
+    let ground = Self::feel_ground(scene, &self.gravity, body.position(), &self.feelers());
     Some(Pose {
       position: *body.translation(),
       velocity: *body.linvel(),
@@ -633,9 +745,10 @@ impl Player {
     let bytes = Renderer::fetch_bytes(Self::MODEL.0).await?;
     let Model { parts, rig } = Model::from_gltf(&bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
     let fit = Self::fit_model(&parts, Self::MODEL.1);
-    let gait = Gait::new(rig, fit.scaling());
+    let head = (0..parts.len()).filter(|&i| rig.hangs_from(&parts[i], "NeckTwist01")).collect();
+    let gait = Gait::new(rig, fit.scaling()).map(|gait| gait.with_head(head));
     let pose = gait.as_ref().map(Gait::pose);
-    let mut model = Group::new(format!("{}_model", Self::NODE)).with_transform(fit);
+    let mut model = Group::new(Self::model_node()).with_transform(fit);
     for (i, mut part) in parts.into_iter().enumerate() {
       let mut transform = part.transform;
       if pose.is_none() {
@@ -663,6 +776,11 @@ impl Player {
     Ok((group, gait))
   }
 
+  /// Node of the whole model.
+  fn model_node() -> String {
+    format!("{}_model", Self::NODE)
+  }
+
   /// Node of the model's part `i`.
   fn part_node(i: usize) -> String {
     format!("{}_model_{i}", Self::NODE)
@@ -674,6 +792,10 @@ impl Player {
     /// Soles this close (m) to the ground are on it.
     const ON_GROUND: f64 = 0.3;
     self.vehicle.animate(scene, dt);
+    if let Some(gear) = &mut self.gear {
+      gear.animate(scene, dt);
+    }
+    self.surfaces.animate(scene);
     if let Some(craft) = self.riding {
       if let (Craft::Vehicle, Some(gait)) = (craft, &mut self.gait) {
         gait.drive(self.vehicle.steered() as f32);
@@ -690,13 +812,17 @@ impl Player {
     // Falling doesn't move the legs.
     let climb = velocity.dot(&up);
     let speed = if grounded { velocity } else { velocity - up * climb }.norm();
-    let now = Movement { speed: speed as f32, climb: climb as f32, grounded, crouched: self.crouched, going: self.going };
+    let now = Movement { speed: speed as f32, climb: climb as f32, grounded, crouched: self.crouched, going: self.going, backward: self.backward };
     gait.advance(now, dt as f32);
-    Self::pose(scene, gait);
+    let pose = Self::pose(scene, gait);
+    self.fit = self.fit.or_else(|| scene.local_transform(&Self::model_node()));
+    if let Some(fit) = self.fit {
+      self.eyes.follow((fit * gait.between_eyes(&pose).cast()).coords, dt);
+    }
   }
 
-  /// Puts the character in `scene` in `gait`'s pose.
-  pub fn pose(scene: &mut Scene, gait: &Gait) {
+  /// Puts the character in `scene` in `gait`'s pose, and returns it.
+  pub fn pose(scene: &mut Scene, gait: &Gait) -> Vec<Matrix4<f32>> {
     let pose = gait.pose();
     for i in 0.. {
       let Some(mesh) = scene.get_mesh_mut(&Self::part_node(i)) else {
@@ -704,6 +830,7 @@ impl Player {
       };
       mesh.set_pose(&pose);
     }
+    pose
   }
 
   /// Computes the [`Similarity3`] that turns `parts` by `yaw` (rad) about `+Y`,
@@ -760,11 +887,97 @@ impl Player {
       }
       self.fit_camera(viewport);
     }
+    if input.just_pressed("KeyX") && self.riding.is_none() {
+      if self.eyes.on() {
+        viewport.set_distance(self.eyes.leave());
+      } else {
+        self.eyes.enter(viewport.distance());
+      }
+    }
+    self.chase.set_inside(self.first_person_on_foot());
     self.chase.look_back(input.is_held("KeyR"));
     if input.just_pressed("KeyV") {
       self.chase.reset();
     }
     result
+  }
+
+  /// Whether it's played from the player's eyes, whenever they're on foot.
+  pub fn first_person(&self) -> bool {
+    self.eyes.on()
+  }
+
+  /// [`Self::first_person`], and they are.
+  pub fn first_person_on_foot(&self) -> bool {
+    self.eyes.on() && self.riding.is_none()
+  }
+
+  /// Starts a game in first person or not, the camera coming in from `distance` (m)
+  /// or the usual, and going out to there again.
+  pub fn start_view(&mut self, first_person: bool, distance: Option<f64>) {
+    let (min, _, usual, _) = Self::PLAYER_ZOOM;
+    // Come all the way in by scrolling, it was at the least.
+    self.eyes.start(first_person, distance.filter(|distance| *distance > min).unwrap_or(usual));
+    self.chase = Chase::default();
+  }
+
+  /// Scrolls into first person by `wheel` (`< 0` in) once there's no nearer to
+  /// come, and out again. Returns whether that's all it does.
+  pub fn scroll_view(&mut self, viewport: &mut Viewport, wheel: f32) -> bool {
+    let (min, _, usual, _) = Self::PLAYER_ZOOM;
+    if self.riding.is_some() || wheel == 0. {
+      return false;
+    }
+    if self.eyes.on() {
+      if wheel > 0. {
+        self.eyes.leave();
+        viewport.set_distance(min);
+      }
+      return true;
+    }
+    let enters = wheel < 0. && viewport.distance() <= min;
+    if enters {
+      self.eyes.enter(usual);
+    }
+    enters
+  }
+
+  /// Has `viewport`, orbiting the player or what they're in, where it's seen from
+  /// `dt` (s) on: from outside, clear of anything in the way, or from the
+  /// player's eyes.
+  pub fn place_camera(&mut self, scene: &Scene, viewport: &mut Viewport, dt: f64) {
+    let body = scene.world_transform(&self.node).filter(|_| self.riding.is_none());
+    if let Some(body) = body {
+      // The car isn't a wall: the camera goes over it.
+      self.eyes.place(scene, viewport, &body.isometry, &[&self.node], Some(Vehicle::NODE), dt);
+    } else {
+      viewport.resolve_collision(scene, &[self.active_node()], None);
+      self.eyes.settle();
+    }
+  }
+
+  /// Where the player's own eyes are, turned as `viewport` is; `None` unless in
+  /// first person on foot.
+  pub fn eye(&self, scene: &Scene, viewport: &Viewport) -> Option<Point3<f64>> {
+    let body = scene.world_transform(&self.node).filter(|_| self.first_person_on_foot())?;
+    self.eyes.position(scene, viewport, &body.isometry, &[&self.node]).map(|(eye, _)| eye)
+  }
+
+  /// Leaves the character's head out of the view from inside it, but for its
+  /// shadow, and draws the body as far from a wall as its eyes are. Call once the
+  /// camera is where it's seen from.
+  pub fn show_body(&self, scene: &mut Scene, viewport: &Viewport) {
+    let body = scene.world_transform(&self.node).filter(|_| self.riding.is_none());
+    if let Some(fit) = self.fit {
+      let pushed = body.map_or_else(Vector3::zeros, |body| body.isometry.rotation.inverse() * self.eyes.pushed());
+      scene.set_local_transform(&Self::model_node(), Translation3::from(pushed) * fit);
+    }
+    let hidden = body.is_some_and(|body| self.eyes.in_head(viewport.eye_position(), &body.isometry));
+    for &i in self.gait.iter().flat_map(Gait::head) {
+      if let Some(mesh) = scene.get_mesh_mut(&Self::part_node(i)) {
+        mesh.only_shadow = hidden;
+      }
+    }
   }
 
   /// Direction keys held as `(right, forward)` from `D`/`A` and `W`/`S`, each
@@ -833,21 +1046,30 @@ impl Player {
         gait.stand();
       }
     }
-    if input.just_pressed("KeyX") && (self.in_shuttle() || self.aimed == Some(Craft::Shuttle)) {
-      self.stow_or_unload(scene);
-    }
-    if input.just_pressed("KeyZ") && self.aimed == Some(Craft::Vehicle) && self.in_reach(scene, Craft::Vehicle) && self.flippable(scene) {
-      Vehicle::set_upright(scene, &self.gravity);
+    if input.just_pressed("KeyE") {
+      match self.usable(scene) {
+        Some(Use::Hold) => self.stow_or_unload(scene),
+        Some(Use::Flip) => Vehicle::set_upright(scene, &self.gravity),
+        // The airfield's, so not for the player to slide.
+        Some(Use::Door) | None => {}
+      }
     }
     self.crouched = self.riding.is_none() && self.crouched != input.just_pressed("KeyC");
     self.going = Self::direction_keys(input) != (0., 0.);
+    // Outside it turns round to come back instead.
+    self.backward = self.first_person_on_foot() && Self::direction_keys(input).1 < 0.;
 
     let (gravity, environment) = (self.gravity, self.environment);
     // What's been left goes on by itself: the shuttle flies, the car rolls.
     let controls = |craft| (self.riding == Some(craft)).then_some(input);
     self.flight.cargo = if self.vehicle.stowed() { Vehicle::KERB_MASS } else { 0. };
-    let shuttle =
-      Self::step_shuttle_body(scene, &gravity, &environment, &self.shuttle_feelers, &mut self.flight, controls(Craft::Shuttle), dt);
+    let feelers = self.feelers();
+    let shuttle = Self::step_shuttle_body(scene, &gravity, &environment, &feelers, &mut self.flight, controls(Craft::Shuttle), dt);
+    if let (Some(gear), Some(body)) = (&mut self.gear, scene.get_body(Shuttle::NODE)) {
+      let ahead = body.linvel().dot(&(body.rotation() * -Vector3::z()));
+      gear.step(self.flight.gear, (shuttle == Some(true)).then_some(ahead), dt);
+    }
+    self.surfaces.step(self.flight.steering, dt);
     self.landed = shuttle.is_some_and(|grounded| grounded)
       && scene.get_body(Shuttle::NODE).is_some_and(|body| body.linvel().norm() < 0.5);
     let vehicle = self.vehicle.step(scene, &gravity, &environment, controls(Craft::Vehicle), dt);
@@ -867,6 +1089,7 @@ impl Player {
         cam_right,
         input,
         self.crouched,
+        self.eyes.on(),
         dt,
       ),
     }
@@ -1091,7 +1314,8 @@ impl Player {
   /// Advances the player capsule: camera-relative WASD pushes it along the
   /// ground, Space jumps, and [`motion::step`] adds gravity and resistance.
   /// On walkable ground the feet follow it ([`Self::walk_on`]). The capsule
-  /// turns smoothly to face where it walks, upright.
+  /// turns smoothly to face where it walks, or `by_view` where the camera looks,
+  /// upright.
   #[allow(clippy::too_many_arguments)]
   fn step_player_body(
     scene: &mut Scene,
@@ -1103,6 +1327,7 @@ impl Player {
     cam_right: Vector3<f64>,
     input: &InputState,
     crouched: bool,
+    by_view: bool,
     dt: f64,
   ) -> Option<()> {
     let body = scene.get_body(node)?;
@@ -1138,6 +1363,9 @@ impl Player {
       push = dir * MovementSpeed::from_input(input, crouched).factor();
       *facing_state = dir;
     }
+    if by_view {
+      *facing_state = forward;
+    }
 
     let state = Body {
       position,
@@ -1165,7 +1393,7 @@ impl Player {
     let body = scene.get_body_mut(node)?;
     let smooth_rot = body
       .rotation()
-      .slerp(&target_rot, (Self::PLAYER_ROT_SMOOTH * dt).min(1.));
+      .slerp(&target_rot, (if by_view { Self::EYES_ROT_SMOOTH } else { Self::PLAYER_ROT_SMOOTH } * dt).min(1.));
     body.set_rotation(smooth_rot, true);
     body.set_linvel(velocity, true);
     body.enable_ccd(Self::needs_sweep(velocity, Self::RADIUS, dt));
@@ -1475,7 +1703,8 @@ mod tests {
     let ground = ColliderBuilder::cuboid(3000., 1., 3000.).translation(vector![0., -1., 0.]).build();
     scene.add_group(Group::new("ground").with_collider(ground)).unwrap();
     // High over the ground, in the thin of the air.
-    let shuttle = RigidBodyBuilder::dynamic().translation(vector![0., 20_000., 0.]).additional_mass(5.).build();
+    let high = Isometry3::translation(0., 20_000., 0.);
+    let shuttle = RigidBodyBuilder::dynamic().position(high).additional_mass(5.).build();
     scene.add_group(Group::new(Shuttle::NODE).with_body(shuttle).with_collider(Shuttle::test_hull().0)).unwrap();
     let mut player = Player::new(Player::NODE, Gravity::new(vector![0., -1e6, 0.], 1e6)).with_vehicle(Vehicle::new(Some(Vehicle::bare_group())));
     player.place_vehicle(&mut scene, Isometry3::translation(0., Vehicle::HEIGHT, 0.));
@@ -1498,6 +1727,11 @@ mod tests {
     assert!(speed(&scene, Vehicle::NODE) < 0.1, "till it stands");
 
     for mode in [ThrottleMode::Auto, ThrottleMode::Hold] {
+      // It has fallen meanwhile: up again.
+      let body = scene.get_body_mut(Shuttle::NODE).unwrap();
+      body.set_position(high, true);
+      body.set_linvel(Vector3::zeros(), true);
+      body.set_angvel(Vector3::zeros(), true);
       player.get_in(&mut scene, Craft::Shuttle);
       (player.flight.mode, player.flight.throttle) = (mode, 1.);
       let before = speed(&scene, Shuttle::NODE);
@@ -1571,21 +1805,28 @@ mod tests {
     player.aimed = Some(Craft::Shuttle);
     // The shuttle settles first.
     press(&mut player, &mut scene, "KeyP");
-    press(&mut player, &mut scene, "KeyX");
+    press(&mut player, &mut scene, "KeyE");
     assert!(player.vehicle().stowed(), "from on foot, beside the shuttle");
     assert_eq!(player.flight().cargo, Vehicle::KERB_MASS, "which weighs that much more");
     // Standing where it would go, it goes farther on.
     scene.get_body_mut(Player::NODE).unwrap().set_translation(vector![11.5, 1., -5.], true);
-    press(&mut player, &mut scene, "KeyX");
+    press(&mut player, &mut scene, "KeyE");
     let (car, walker) = (scene.get_body(Vehicle::NODE).unwrap().translation(), scene.get_body(Player::NODE).unwrap().translation());
     assert!((car - walker).norm() > Vehicle::REACH, "{car:?} on {walker:?}");
     player.ride(&mut scene, Some(Craft::Shuttle));
-    press(&mut player, &mut scene, "KeyX");
+    press(&mut player, &mut scene, "KeyE");
     assert!(player.vehicle().stowed() && scene.get_body(Vehicle::NODE).is_none());
+
+    // By the hangar's door, that's what E is for.
+    player.set_by_door(Some(true));
+    press(&mut player, &mut scene, "KeyE");
+    assert!(player.vehicle().stowed() && player.usable(&scene) == Some(Use::Door));
+    player.set_by_door(None);
+    assert_eq!(player.usable(&scene), Some(Use::Hold));
 
     // Up in the air it stays aboard.
     scene.get_body_mut(Shuttle::NODE).unwrap().set_translation(vector![0., 500., 0.], true);
-    press(&mut player, &mut scene, "KeyX");
+    press(&mut player, &mut scene, "KeyE");
     assert!(player.vehicle().stowed() && !player.hold(&scene).ready);
 
     let shuttle = scene.get_body_mut(Shuttle::NODE).unwrap();
@@ -1596,9 +1837,9 @@ mod tests {
     shuttle.set_translation(vector![50., 1., 0.], true);
     shuttle.set_linvel(Vector3::zeros(), true);
     player.flight.throttle = 0.;
-    press(&mut player, &mut scene, "KeyC");
+    press(&mut player, &mut scene, "Space");
     assert_eq!(player.hold(&scene), Hold { stowed: true, ready: true });
-    press(&mut player, &mut scene, "KeyX");
+    press(&mut player, &mut scene, "KeyE");
     let car = scene.get_body(Vehicle::NODE).unwrap();
     let from = car.translation() - scene.get_body(Shuttle::NODE).unwrap().translation();
     assert!((from.x - 11.5).abs() < 0.3 && (from.z + 5.).abs() < 0.3, "ahead of its right wing: {from:?}");
@@ -1607,7 +1848,7 @@ mod tests {
     assert!((0.55..0.65).contains(&charge), "charged since, aboard and beside it: {charge}");
     let far = Isometry3::translation(50. + Player::STOW_DISTANCE + 5., Vehicle::HEIGHT, 0.);
     player.place_vehicle(&mut scene, far);
-    press(&mut player, &mut scene, "KeyX");
+    press(&mut player, &mut scene, "KeyE");
     assert!(player.vehicle().battery() <= charge && !player.vehicle().stowed(), "neither from too far off");
   }
 
@@ -1630,7 +1871,7 @@ mod tests {
     assert_eq!(player.riding(), None, "not on its roof");
     // Not while it's still tumbling.
     scene.get_body_mut(Vehicle::NODE).unwrap().set_angvel(vector![0., 0., 3.], true);
-    assert!(!player.flippable(&scene) && !press(&mut player, &mut scene, "KeyZ"));
+    assert!(!player.flippable(&scene) && !press(&mut player, &mut scene, "KeyE"));
     let still = |scene: &mut Scene| {
       let body = scene.get_body_mut(Vehicle::NODE).unwrap();
       body.set_linvel(Vector3::zeros(), true);
@@ -1639,10 +1880,10 @@ mod tests {
     still(&mut scene);
     // Overturned with the driver in it, they get out first.
     player.ride(&mut scene, Some(Craft::Vehicle));
-    assert!(player.stuck(&scene).is_some_and(|at| at.y > 2.5) && !press(&mut player, &mut scene, "KeyZ"));
+    assert!(player.stuck(&scene).is_some_and(|at| at.y > 2.5) && !press(&mut player, &mut scene, "KeyE"));
     press(&mut player, &mut scene, "KeyF");
     still(&mut scene);
-    assert!(player.riding().is_none() && press(&mut player, &mut scene, "KeyZ"));
+    assert!(player.riding().is_none() && press(&mut player, &mut scene, "KeyE"));
     player.aimed = None;
     press(&mut player, &mut scene, "KeyF");
     assert_eq!(player.riding(), None, "not looked at");
@@ -1858,4 +2099,142 @@ mod tests {
     assert!(toes > shins + 0.03, "{path} faces −Z: toes {toes} vs shins {shins}");
   }
 
+  /// The character on flat ground, played a frame at a time as the game does.
+  struct Played {
+    scene: Scene,
+    player: Player,
+    camera: Viewport,
+    input: InputState,
+  }
+
+  impl Played {
+    fn new() -> Self {
+      let Model { parts, rig } = Model::from_gltf(&std::fs::read("gltf/Character.glb").unwrap()).unwrap();
+      let head: Vec<_> = (0..parts.len()).filter(|&i| rig.hangs_from(&parts[i], "NeckTwist01")).collect();
+      let named = |i: &usize| parts[*i].material_name.as_str();
+      let on_body = ["Std_Skin_Body", "Std_Skin_Arm", "Rolled_sleeves_shirt", "Slim_fit_pants", "Sport_sneakers"];
+      assert!(head.iter().map(named).all(|name| !on_body.contains(&name)) && head.len() == 20, "{:?}", head.iter().map(named).collect::<Vec<_>>());
+      let fit = Player::fit_model(&parts, Player::MODEL.1);
+      let mut scene = Scene::new();
+      let ground = RigidBodyBuilder::fixed().translation(vector![0., -0.5, 0.]).build();
+      scene.add_group(Group::new("ground").with_body(ground).with_collider(ColliderBuilder::cuboid(500., 0.5, 500.).build())).unwrap();
+      let head = Similarity3::new(vector![0., Player::HEAD_HEIGHT as f32, 0.], Vector3::zeros(), 1.);
+      let body = Group::new(Player::NODE)
+        .with_body(Player::make_body(vector![0., 1., 0.]))
+        .with_collider(Player::make_collider())
+        .with_child(Group::new(format!("{}_model", Player::NODE)).with_transform(fit))
+        .with_child(Group::new(format!("{}_head", Player::NODE)).with_transform(head));
+      scene.add_group(body).unwrap();
+      scene.physics();
+      let player = Player::new(Player::NODE, Gravity::new(vector![0., -6_000., 0.], 6_000.)).with_gait(Gait::new(rig, fit.scaling()));
+      let mut camera = Viewport::for_tests();
+      camera.lock_axis(Some(Chase::LIMIT));
+      player.fit_camera(&mut camera);
+      let mut played = Self { scene, player, camera, input: InputState::default() };
+      played.go(0.1, []);
+      played
+    }
+
+    /// Plays on for `seconds`, with `events` in the first frame, and returns how
+    /// far the eye went up and down past the body, and across it.
+    fn go<const N: usize>(&mut self, seconds: f64, events: [Event; N]) -> (f64, f64) {
+      let mut events = Some(events);
+      let (mut low, mut high) = (Vector3::repeat(f64::MAX), Vector3::repeat(f64::MIN));
+      for _ in 0..(seconds / Player::DT).round() as usize {
+        self.input.apply(events.take().into_iter().flatten());
+        if self.player.scroll_view(&mut self.camera, self.input.wheel()) {
+          self.input.take_wheel();
+        }
+        self.camera.update(&self.input, false);
+        self.player.update(&mut self.scene, &mut self.camera, &self.input, Player::DT);
+        self.scene.physics();
+        self.scene.sync_transforms();
+        self.player.animate(&mut self.scene, Player::DT);
+        let head = self.scene.world_transform(self.player.camera_target_node()).unwrap().isometry.translation.vector;
+        self.camera.follow(head, Vector3::y());
+        self.player.steer_camera(&self.scene, &mut self.camera, self.input.mouse_delta() != (0, 0), Player::DT);
+        self.player.place_camera(&self.scene, &mut self.camera, Player::DT);
+        let eye = self.body().inverse() * self.camera.eye_position();
+        (low, high) = (low.inf(&eye.coords), high.sup(&eye.coords));
+      }
+      (high.y - low.y, high.x - low.x)
+    }
+
+    fn body(&self) -> Isometry3<f64> {
+      *self.scene.get_body(Player::NODE).unwrap().position()
+    }
+
+    /// Whether the camera is in the head.
+    fn in_head(&self) -> bool {
+      self.player.eyes.in_head(self.camera.eye_position(), &self.body())
+    }
+
+    /// How far (rad) round the body faces from where the camera looks.
+    fn off(&self) -> f64 {
+      let turn = self.camera.angles().0 - self.camera.angles_of(self.body().rotation * -Vector3::z()).0;
+      turn.sin().atan2(turn.cos()).abs()
+    }
+  }
+
+  #[test]
+  fn first_person_sees_from_steady_eyes_and_the_body_turns_with_them() {
+    let down = |key: &str| Event::KeyDown(key.to_owned());
+    let up = |key: &str| Event::KeyUp(key.to_owned());
+    let mut game = Played::new();
+    // Scrolled in as far as it goes, then a notch more.
+    for _ in 0..32 {
+      game.go(0.017, [Event::Wheel(-120.)]);
+    }
+    assert!(!game.player.first_person() && !game.in_head() && game.camera.distance() < 1.01);
+    game.go(0.2, [Event::Wheel(-120.), Event::MouseMove(700, 0)]);
+    let between = (game.camera.eye_position() - game.camera.target_position()).norm();
+    assert!((0.1..0.9).contains(&between), "on its way: {between}");
+    game.go(1., []);
+    assert!(game.player.first_person() && game.in_head() && game.off() < 0.02, "faces the way it looks: {}", game.off());
+    let eye = game.body().inverse() * game.camera.eye_position();
+    assert!((eye.y - 0.8).abs() < 0.03 && (-0.3..-0.1).contains(&eye.z) && eye.x.abs() < 0.02, "in front of the face: {eye:?}");
+
+    // The mouse turns it to the right and down, and left alone it stays.
+    let before = game.camera.forward();
+    let right = game.camera.right();
+    game.go(5., [Event::MouseMove(200, 100)]);
+    assert!(game.camera.forward().dot(&right) > 0.3 && game.camera.forward().y < before.y && game.off() < 0.02);
+    game.go(0.5, [Event::MouseMove(0, 5_000)]);
+    assert!((game.camera.angles().1 + Chase::LIMIT).abs() < 1e-6, "short of straight down");
+    game.go(1.2, [down("KeyV")]);
+    assert!(game.camera.angles().1.abs() < 0.02 && game.player.first_person(), "level again");
+
+    // Back it goes without turning round, and a run doesn't shake it.
+    let ahead = game.camera.forward();
+    let from = game.body().translation.vector;
+    game.go(1., [up("KeyV"), down("KeyS")]);
+    assert!((game.body().translation.vector - from).dot(&ahead) < -1. && game.off() < 0.02);
+    game.go(1.5, [up("KeyS"), down("KeyW"), down("ShiftLeft")]);
+    let (rise, sway) = game.go(2., []);
+    assert!(rise < 0.03 && sway < 0.005, "bobs {rise} m, sways {sway} m");
+
+    // Looking back it runs on the same way.
+    let from = game.body().translation.vector;
+    game.go(1., [down("KeyR")]);
+    assert!(game.camera.forward().dot(&ahead) < -0.99 && game.in_head());
+    game.go(1., [up("KeyR")]);
+    assert!(game.camera.forward().dot(&ahead) > 0.999 && (game.body().translation.vector - from).normalize().dot(&ahead) > 0.999);
+
+    // Crouched it's lower, and jumping goes up with the body.
+    game.go(1.5, [up("KeyW"), up("ShiftLeft"), down("KeyC")]);
+    assert!((game.camera.eye_position().y - 0.95).abs() < 0.06, "{}", game.camera.eye_position().y);
+    game.go(1.5, [up("KeyC"), down("KeyC")]);
+
+    // X goes out to where it was before X, and scrolling out only just out.
+    game.go(1., [down("KeyX")]);
+    assert!(!game.player.first_person() && !game.in_head() && game.camera.distance() == 5.);
+    game.camera.set_distance(7.);
+    game.go(1., [up("KeyX"), down("KeyX")]);
+    assert!(game.player.first_person() && game.in_head());
+    game.go(1., [up("KeyX"), down("KeyX")]);
+    assert!((game.camera.distance() - 7.).abs() < 1e-9);
+    game.go(1., [up("KeyX"), down("KeyX")]);
+    game.go(1., [Event::Wheel(120.)]);
+    assert!(!game.player.first_person() && !game.in_head() && game.camera.distance() < 1.1);
+  }
 }

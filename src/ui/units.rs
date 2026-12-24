@@ -73,6 +73,20 @@ impl Units {
     }
   }
 
+  /// How far off something is (m): tens of feet or metres close by, then miles or
+  /// km to a tenth.
+  pub fn away(self, length: f64) -> String {
+    let tens = |length: f64| (length / 10.).round() * 10.;
+    match self {
+      Self::Imperial if length * FEET_PER_METER < 995. => format!("{} ft", tens(length * FEET_PER_METER)),
+      Self::Metric if length < 995. => format!("{} m", tens(length)),
+      _ => {
+        let (length, unit) = self.road(length);
+        format!("{length:.1} {unit}")
+      }
+    }
+  }
+
   /// An altitude (m) in flight: feet below 10 miles, or metres below 10 km, then
   /// miles or km.
   pub fn altitude(self, height: f64) -> String {

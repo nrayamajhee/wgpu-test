@@ -50,6 +50,9 @@ pub struct Track {
   pub times: Vec<f32>,
   /// Key values, one per entry in `times`.
   pub keys: Keys,
+  /// Whether it eases in and out of every key, rather than passing smoothly
+  /// through them.
+  pub eased: bool,
 }
 
 impl Track {
@@ -71,6 +74,10 @@ impl Track {
     let (a, b) = (self.times[next - 1], self.times[next]);
     let t = (time - a) / (b - a).max(1e-6);
     let (t2, t3) = (t * t, t * t * t);
+    if self.eased {
+      let share = 3. * t2 - 2. * t3;
+      return [(next - 1, 1. - share), (next, share), (0, 0.), (0, 0.)];
+    }
     // A loop goes on past its ends.
     let before = if next > 1 { next - 2 } else if self.is_loop() { last - 1 } else { 0 };
     let after = if next < last { next + 1 } else if self.is_loop() { 1 } else { last };
@@ -200,6 +207,25 @@ impl Rig {
     let mut order: Vec<usize> = (0..bones.len()).collect();
     order.sort_by_key(|i| depth(*i));
     Self { bones, clips, order }
+  }
+
+  /// Whether `part` goes mostly with the bone whose name has `bone` in it, or with
+  /// those that hang from it.
+  pub fn hangs_from(&self, part: &Part, bone: &str) -> bool {
+    let Some(binding) = &part.binding else { return false };
+    let hangs = |mut i: usize| loop {
+      if self.bones[i].name.contains(bone) {
+        break true;
+      }
+      let Some(parent) = self.bones[i].parent else { break false };
+      i = parent;
+    };
+    let hangs: Vec<bool> = binding.joints.iter().map(|joint| hangs(*joint)).collect();
+    let weights = binding.vertex_joints.iter().flatten().zip(binding.vertex_weights.iter().flatten());
+    let (all, hung) = weights.fold((0., 0.), |(all, hung), (joint, weight)| {
+      (all + weight, hung + if hangs[*joint as usize] { *weight } else { 0. })
+    });
+    hung > all / 2.
   }
 
   /// Index of the clip called `name`.

@@ -23,7 +23,7 @@ struct Atmosphere {
   sunset: vec4<f32>,          // x: air toward a setting sun, relative to this planet's, y: that air here, in overheads,
                               // z, w: height of the bottom and top of the clouds (w = 0: none)
   sun: vec4<f32>,             // xyz: toward the sun, w: sine of its softened radius
-  sun_light: vec4<f32>,       // rgb: sunlight above the air, w: exposure
+  sun_light: vec4<f32>,       // rgb: sunlight above the air, w: exposure, that everything drawn is multiplied by
   camera: vec4<f32>,          // xyz: position, never below ground, w: 1 = above the air
   forward: vec4<f32>,         // view axis, w: reach of the aerial tables (m)
   right: vec4<f32>,           // half the view's width at distance 1, w: canvas width (px)
@@ -251,6 +251,17 @@ fn ground_light(up: vec3<f32>, sunlit: f32) -> vec3<f32> {
   return outside_eclipse(p) * (sun + sky_irradiance(0.0, mu)) / ATM_PI;
 }
 
+// The stars as they're shown, from their picture's color: at least as bright as it is,
+// and brighter the wider eyes have opened. On screen, whatever the exposure. What's
+// fainter than a star in the picture is mostly its compression's grain, and stays.
+fn star_light(star: vec3<f32>) -> vec3<f32> {
+  let opened = clamp(pow(atmosphere.sun_light.w / DAY_EXPOSURE, 0.25), 1.0, 4.0);
+  return star * mix(1.0, opened, smoothstep(0.002, 0.015, dot(star, vec3(0.2126, 0.7152, 0.0722))));
+}
+
+// Exposure of sunlit ground. Must match `Eyes::DAY` in `exposure.rs`.
+const DAY_EXPOSURE: f32 = 0.6;
+
 // A direction in the planet's own frame, which the stars share.
 fn unturned(d: vec3<f32>) -> vec3<f32> {
   let q = atmosphere.turn;
@@ -300,9 +311,4 @@ fn haze_to(light_table: texture_3d<f32>, clear_table: texture_3d<f32>, distance:
     textureSampleLevel(light_table, lut_sampler, at, 0.0).rgb * part,
     mix(vec3(1.0), textureSampleLevel(clear_table, lut_sampler, at, 0.0).rgb, part),
   );
-}
-
-// ACES filmic tone mapping (Narkowicz fit): HDR -> [0, 1].
-fn tone_map(x: vec3<f32>) -> vec3<f32> {
-  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3(0.0), vec3(1.0));
 }

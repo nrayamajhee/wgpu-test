@@ -105,6 +105,24 @@ impl Default for ProceduralBump {
   }
 }
 
+/// One picture over the whole of a surface whose textures repeat, that the base
+/// color is multiplied by: tyre marks along a runway, say. A small one does for soft
+/// marks, where the mesh would need a vertex at every change of shade.
+#[derive(Clone)]
+pub struct Wear {
+  /// Share of the color that's left, linear.
+  pub map: TextureSource,
+  /// Where its corners are, in the other textures' UVs: `[u0, u1, v0, v1]`.
+  pub over: [f32; 4],
+}
+
+impl Wear {
+  /// Scale and offset from the other textures' UVs to its own.
+  pub(super) fn uniforms(wear: Option<&Self>) -> [f32; 4] {
+    wear.map_or([0.; 4], |Self { over: [u0, u1, v0, v1], .. }| [1. / (u1 - u0), 1. / (v1 - v0), -u0 / (u1 - u0), -v0 / (v1 - v0)])
+  }
+}
+
 /// Surface description consumed by [`Mesh::new`](crate::renderer::Mesh::new)
 /// and [`Mesh::new_packed`](crate::renderer::Mesh::new_packed).
 ///
@@ -148,17 +166,18 @@ pub struct Material {
   pub occlusion_strength: f32,
   /// Emitted light texture, sRGB. Multiplied by `emissive`.
   pub emissive_texture: Option<TextureSource>,
+  /// Marks larger than the other textures' tiles. Goes in place of
+  /// `emissive_texture`: a shader can't have more textures.
+  pub wear: Option<Wear>,
   /// Emissive factor (linear RGB, alpha unused); black = no emission.
   pub emissive: Color,
   /// Disables back-face culling so both sides of triangles are rendered. An
   /// opaque material then also leaves out the see-through parts of its base
   /// color texture (under 40% alpha), e.g. around strands of hair.
   pub double_sided: bool,
-  /// Drawn in the wireframe overlay (see [`Renderer::set_wireframe`]) when
-  /// `true` (e.g. planet land and water).
-  ///
-  /// [`Renderer::set_wireframe`]: crate::renderer::Renderer::set_wireframe
-  pub wireframe: bool,
+  /// Whether it casts sun shadows, if opaque. Not worth it for what lies flat on
+  /// the ground: nothing's under it to fall on.
+  pub casts_shadows: bool,
   /// When `> 0.0`, samples `base_color_texture` and `metallic_roughness_texture`
   /// via 3-axis triplanar projection from local 3D vertex position at
   /// `triplanar_scale` tiles per local unit (ignoring UVs and `normal_texture`,
@@ -192,9 +211,10 @@ impl Material {
       occlusion_texture: None,
       occlusion_strength: 1.,
       emissive_texture: None,
+      wear: None,
       emissive: Color::rgb(0., 0., 0.),
       double_sided: false,
-      wireframe: false,
+      casts_shadows: true,
       triplanar_scale: 0.,
       bump: ProceduralBump::NONE,
       flat_normals: false,
@@ -292,12 +312,6 @@ impl Material {
   /// defaults to black, so set both).
   pub fn with_emissive_texture(mut self, source: TextureSource) -> Self {
     self.emissive_texture = Some(source);
-    self
-  }
-
-  /// Includes this material's meshes in the wireframe overlay.
-  pub fn with_wireframe(mut self, wireframe: bool) -> Self {
-    self.wireframe = wireframe;
     self
   }
 

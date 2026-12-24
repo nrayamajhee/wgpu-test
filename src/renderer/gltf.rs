@@ -54,9 +54,9 @@ impl Model {
   /// Loads a binary glTF (`.glb`) with its skeleton and animations: its parts
   /// as [`Geometry::from_gltf`] does (with the same limitations), skin bindings
   /// (`JOINTS_0`/`WEIGHTS_0`), and every animation's node tracks. Morph targets
-  /// are ignored, and sampler interpolation modes are dropped (cubic spline
-  /// tangents are discarded, keeping only the key values, and [`Rig`] evaluates
-  /// all tracks with its own interpolation).
+  /// are ignored, and [`Rig`] evaluates all tracks with its own interpolation,
+  /// except that cubic spline ones are taken to have flat tangents, and ease in
+  /// and out of their keys.
   ///
   /// # Errors
   /// If the data isn't valid glTF.
@@ -161,6 +161,7 @@ fn load_track(channel: &gltf::animation::Channel<'_>, sources: &Sources) -> Opti
     bone: channel.target().node().index(),
     times,
     keys,
+    eased: step == 3,
   })
 }
 

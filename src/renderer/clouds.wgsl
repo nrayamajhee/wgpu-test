@@ -583,8 +583,5 @@ fn fs_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
   let c = textureLoad(resolved, vec2<i32>(position.xy), 0);
   let alpha = saturate(1.0 - c.a);
   if alpha < 1.0 / 512.0 { discard; }
-  let color = tone_map(max(c.rgb, vec3(0.0)) / alpha * atmosphere.sun_light.w) * alpha;
-  // Half a display step of noise keeps soft gradients from banding.
-  let noise = (pixel_noise(position.xy) - 0.5) / 255.0;
-  return vec4(max(color + noise * alpha, vec3(0.0)), 1.0 - alpha);
+  return vec4(max(c.rgb, vec3(0.0)) * atmosphere.sun_light.w, 1.0 - alpha);
 }
