@@ -10,10 +10,10 @@ use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{
   gpu_buffer_usage, gpu_map_mode, gpu_texture_usage, GpuBindGroup, GpuBindGroupDescriptor, GpuBindGroupEntry, GpuBuffer,
   GpuBufferBinding, GpuBufferDescriptor, GpuColorTargetState, GpuCommandEncoder, GpuComputePipeline,
-  GpuComputePipelineDescriptor, GpuDevice, GpuFragmentState, GpuLoadOp, GpuProgrammableStage, GpuQueue,
-  GpuRenderPassColorAttachment, GpuRenderPassDescriptor, GpuRenderPipeline, GpuRenderPipelineDescriptor,
-  GpuShaderModuleDescriptor, GpuStoreOp, GpuTexture, GpuTextureDescriptor, GpuTextureFormat, GpuTextureView,
-  GpuVertexState,
+  GpuComputePipelineDescriptor, GpuDevice, GpuFilterMode, GpuFragmentState, GpuLoadOp, GpuProgrammableStage, GpuQueue,
+  GpuRenderPassColorAttachment, GpuRenderPassDescriptor, GpuRenderPipeline, GpuRenderPipelineDescriptor, GpuSampler,
+  GpuSamplerDescriptor, GpuShaderModuleDescriptor, GpuStoreOp, GpuTexture, GpuTextureDescriptor, GpuTextureFormat,
+  GpuTextureView, GpuVertexState,
 };
 
 use super::as_bytes;
@@ -110,7 +110,10 @@ pub(super) struct Exposure {
   readback: GpuBuffer,
   measure: GpuComputePipeline,
   show: GpuRenderPipeline,
-  groups: [GpuBindGroup; 2],
+  /// The same with the sea's surface in view, apart as it takes longer.
+  show_waterline: GpuRenderPipeline,
+  sampler: GpuSampler,
+  groups: [GpuBindGroup; 3],
   /// The latest reading, and whether one's on its way.
   reading: Rc<Cell<Option<[u32; BINS]>>>,
   pending: Rc<Cell<bool>>,
@@ -119,6 +122,8 @@ pub(super) struct Exposure {
 impl Exposure {
   /// Format of the light the scene is drawn in.
   pub const FORMAT: GpuTextureFormat = GpuTextureFormat::Rgba16float;
+  /// Offset (bytes) of the waterline in `Drawn` of `exposure.wgsl`, after the exposure.
+  const WATERLINE_AT: u32 = 4;
   /// Longest frame (s) to get used to the light in.
   const LONGEST: f64 = 0.1;
 
@@ -130,18 +135,23 @@ impl Exposure {
     let measure = device.create_compute_pipeline(GpuComputePipelineDescriptor::new(&"auto".into(), &stage).label("Exposure meter pipeline"));
     let mut vertex = GpuVertexState::new(&module);
     vertex.entry_point("vs_main");
-    let mut fragment = GpuFragmentState::new(&module, &iter_to_array([GpuColorTargetState::new(format)]));
-    fragment.entry_point("fs_main");
-    let mut descriptor = GpuRenderPipelineDescriptor::new(&"auto".into(), &vertex);
-    descriptor.label("Tone mapping pipeline").fragment(&fragment);
-    let show = device.create_render_pipeline(&descriptor);
+    let [show, show_waterline] = ["fs_main", "fs_waterline"].map(|entry| {
+      let mut fragment = GpuFragmentState::new(&module, &iter_to_array([GpuColorTargetState::new(format)]));
+      fragment.entry_point(entry);
+      let mut descriptor = GpuRenderPipelineDescriptor::new(&"auto".into(), &vertex);
+      descriptor.label("Tone mapping pipeline").fragment(&fragment);
+      device.create_render_pipeline(&descriptor)
+    });
+    let sampler = device.create_sampler_with_descriptor(
+      GpuSamplerDescriptor::new().mag_filter(GpuFilterMode::Linear).min_filter(GpuFilterMode::Linear),
+    );
     let buffer = |size: usize, usage| device.create_buffer(&GpuBufferDescriptor::new(size as f64, usage));
-    let uniform = buffer(16, gpu_buffer_usage::UNIFORM | gpu_buffer_usage::COPY_DST);
+    let uniform = buffer(32, gpu_buffer_usage::UNIFORM | gpu_buffer_usage::COPY_DST);
     let bins = buffer(4 * BINS, gpu_buffer_usage::STORAGE | gpu_buffer_usage::COPY_SRC | gpu_buffer_usage::COPY_DST);
     let readback = buffer(4 * BINS, gpu_buffer_usage::MAP_READ | gpu_buffer_usage::COPY_DST);
-    let (texture, view, groups) = Self::target(device, depth, &uniform, &bins, &measure, &show);
+    let (texture, view, groups) = Self::target(device, depth, &uniform, &bins, &sampler, &measure, [&show, &show_waterline]);
     let (reading, pending) = (Rc::default(), Rc::default());
-    Self { eyes: Eyes::default(), last: 0., texture, view, uniform, bins, readback, measure, show, groups, reading, pending }
+    Self { eyes: Eyes::default(), last: 0., texture, view, uniform, bins, readback, measure, show, show_waterline, sampler, groups, reading, pending }
   }
 
   fn target(
@@ -149,9 +159,10 @@ impl Exposure {
     depth: &GpuTexture,
     uniform: &GpuBuffer,
     bins: &GpuBuffer,
+    sampler: &GpuSampler,
     measure: &GpuComputePipeline,
-    show: &GpuRenderPipeline,
-  ) -> (GpuTexture, GpuTextureView, [GpuBindGroup; 2]) {
+    [show, show_waterline]: [&GpuRenderPipeline; 2],
+  ) -> (GpuTexture, GpuTextureView, [GpuBindGroup; 3]) {
     let texture = device.create_texture(&GpuTextureDescriptor::new(
       Self::FORMAT,
       &iter_to_array([depth.width(), depth.height()]),
@@ -165,14 +176,28 @@ impl Exposure {
     };
     let mut measured = Vec::from(light());
     measured.push(GpuBindGroupEntry::new(3, &GpuBufferBinding::new(bins)));
-    let groups = [group(&measure.get_bind_group_layout(0), measured), group(&show.get_bind_group_layout(0), light().into())];
+    let mut near = Vec::from(light());
+    near.push(GpuBindGroupEntry::new(4, sampler));
+    let groups = [
+      group(&measure.get_bind_group_layout(0), measured),
+      group(&show.get_bind_group_layout(0), light().into()),
+      group(&show_waterline.get_bind_group_layout(0), near),
+    ];
     (texture, view, groups)
   }
 
   /// Fits the frame to `depth`.
   pub fn fit(&mut self, device: &GpuDevice, depth: &GpuTexture) {
     self.texture.destroy();
-    (self.texture, self.view, self.groups) = Self::target(device, depth, &self.uniform, &self.bins, &self.measure, &self.show);
+    (self.texture, self.view, self.groups) = Self::target(
+      device,
+      depth,
+      &self.uniform,
+      &self.bins,
+      &self.sampler,
+      &self.measure,
+      [&self.show, &self.show_waterline],
+    );
   }
 
   /// Follows the next few readings at once: the view's of somewhere else.
@@ -187,13 +212,15 @@ impl Exposure {
     }
     self.eyes.adapt(((now - self.last) / 1000.).clamp(0., Self::LONGEST) as f32);
     self.last = now;
-    queue.write_buffer_with_u32_and_u8_array(&self.uniform, 0, as_bytes(&[self.eyes.exposure, 0., 0., 0.]));
+    queue.write_buffer_with_u32_and_u8_array(&self.uniform, 0, as_bytes(&[self.eyes.exposure]));
     self.eyes.exposure
   }
 
-  /// Shows the finished frame on `canvas`, and measures it if the last reading is
-  /// back: then [`Self::fetch`] once `encoder`'s work is under way.
-  pub fn show(&self, encoder: &GpuCommandEncoder, canvas: &GpuTextureView) {
+  /// Shows the finished frame on `canvas`, with the rim of water along `waterline`
+  /// ([`Underwater::waterline`](super::water::Underwater::waterline)), and measures
+  /// it if the last reading is back: then [`Self::fetch`] once `encoder`'s work is
+  /// under way.
+  pub fn show(&self, queue: &GpuQueue, encoder: &GpuCommandEncoder, canvas: &GpuTextureView, waterline: Option<[f32; 5]>) {
     if !self.pending.get() {
       encoder.clear_buffer(&self.bins);
       let pass = encoder.begin_compute_pass();
@@ -206,8 +233,14 @@ impl Exposure {
     }
     let attachment = GpuRenderPassColorAttachment::new(GpuLoadOp::Clear, GpuStoreOp::Store, canvas);
     let pass = encoder.begin_render_pass(&GpuRenderPassDescriptor::new(&iter_to_array([JsValue::from(&attachment)])));
-    pass.set_pipeline(&self.show);
-    pass.set_bind_group(0, Some(&self.groups[1]));
+    if let Some(line) = waterline {
+      queue.write_buffer_with_u32_and_u8_array(&self.uniform, Self::WATERLINE_AT, as_bytes(&line));
+      pass.set_pipeline(&self.show_waterline);
+      pass.set_bind_group(0, Some(&self.groups[2]));
+    } else {
+      pass.set_pipeline(&self.show);
+      pass.set_bind_group(0, Some(&self.groups[1]));
+    }
     pass.draw(3);
     pass.end();
   }

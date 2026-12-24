@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use genmesh::generators::IcoSphere;
-use nalgebra::{Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
+use nalgebra::{Matrix3, Point3, Similarity3, Translation3, UnitQuaternion, Vector3};
 use noise::{Fbm, MultiFractal, NoiseFn, OpenSimplex, SuperSimplex};
 use rapier3d::geometry::{Collider, ColliderBuilder, Group as CollisionGroup, InteractionGroups};
 use serde::{Deserialize, Serialize};
@@ -35,11 +35,11 @@ mod open_sea;
 mod surroundings;
 mod underfoot;
 pub use jobs::{run_leaf_worker, worker_memory};
-pub use lod::{LodOutlook, LodParams};
+pub use lod::LodParams;
 pub use underfoot::Underfoot;
 use color_map::{ColorMap, Painted};
 pub use grading::{Grading, Plot};
-pub use grass::Clearing;
+pub use grass::{Clearing, Vegetation};
 use grass::GrassField;
 use jobs::LeafWorkers;
 use lod::LodRule;
@@ -149,6 +149,13 @@ impl Default for Finish {
   }
 }
 
+impl Finish {
+  /// Its color, linear.
+  pub fn linear(&self) -> [f32; 3] {
+    srgb_u8_to_linear(self.color)
+  }
+}
+
 /// A kind of ground found where the land has a certain shape. See [`Biomes`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -244,7 +251,7 @@ impl Biomes {
   /// Names, in the order of [`Self::by_climate`].
   pub const CLIMATE_NAMES: [&'static str; 8] =
     ["Rainforest", "Savanna", "Desert", "Grassland", "Forest", "Taiga", "Tundra", "Snow"];
-  /// How thick grass grows in each, in the order of [`Self::by_climate`]:
+  /// How thick grass grows in each by default ([`Vegetation::thickness`]), in the order of [`Self::by_climate`]:
   /// carpets of it on grassland and savanna, tufts under the trees of the
   /// forests (the trees will have the rest), little in the desert, short and
   /// sparse on the tundra, none in the snow. Bare rock, cliffs, beaches and
@@ -399,10 +406,11 @@ impl Default for Biomes {
 /// 2. **Boundary noise** — OpenSimplex noise applied only inside that mask,
 ///    relative to the planet's displacement strength (`ridge`,
 ///    `mountain_height`, `rift_depth`): ridged multifractal noise for the
-///    mountains (convergent belts, arcs, mid-ocean ridges), billow noise for
-///    the canyons cut into rifts and trenches, whose walls step down in
-///    terraces. Both are bent by one domain warp, so ridges and canyons curve and
-///    fork. See [`Ridges`].
+///    mountains (convergent belts and arcs; see [`Ridges`]).
+///    Rifts and trenches get their depth from the distance to the boundary
+///    instead, and noise only bends and roughens them (see [`Rifts`]). One
+///    domain warp bends both. Mid-ocean ridges are smooth swells with a crack along
+///    them, and small hills cover the ocean floor (see [`SeaFloor`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TectonicParams {
@@ -425,7 +433,7 @@ pub struct TectonicParams {
   pub tilt: f32,
 
   // --- Tier 2: Boundary noise (OpenSimplex inside the boundary mask) ---
-  /// Mountain and canyon noise (`Seed`, `Size` = the spacing of the largest
+  /// Mountain noise (`Seed`, `Size` = the spacing of the largest
   /// ridges, `Details`, `Persistence`, `Lacunarity`).
   pub ridge: NoiseParams,
   /// How strongly the boundary noise shapes the belts (`0.0..=`[`Self::MAX_CONTRAST`]):
@@ -434,22 +442,30 @@ pub struct TectonicParams {
   /// Saves from before this setting load as `0.0`, so their terrain is unchanged.
   #[serde(default)]
   pub ridge_contrast: f32,
-  /// Convergent mountain belt, volcanic arc, and mid-ocean ridge bump amplitude (`0.0..=1.0`).
+  /// Height of mountain belts, volcanic arcs, and mid-ocean ridges (`0.0..=1.0`).
   pub mountain_height: f32,
-  /// Divergent rift valley and subduction trench hole depth (`0.0..=1.0`).
+  /// Depth of rifts and trenches along their middle (`0.0..=1.0`), where the
+  /// plates part or collide at full speed.
   pub rift_depth: f32,
-  /// How sharp mountain crests and canyon floors are (`0.0` rounded ..
-  /// `1.0` knife-edged).
+  /// How sharp mountain crests are (`0.0` rounded .. `1.0` knife-edged).
   pub sharpness: f32,
-  /// Plain noise over the mountains, breaking up their smooth slopes and
-  /// clean crests (`0.0` none .. `1.0` rugged).
+  /// Plain noise over the mountains and the walls of rifts, breaking up their
+  /// smooth slopes and clean crests (`0.0` none .. `1.0` rugged).
   pub roughness: f32,
-  /// How far ridges and canyons are bent, so they curve and fork (`0.0`
-  /// straight noise .. `1.0` about a ridge spacing).
+  /// How far ridges are bent, so they curve and fork, and rifts and trenches,
+  /// so they wind (`0.0` straight .. `1.0` about a ridge spacing).
   pub warp: f32,
-  /// Steps the walls of rifts and trenches come down in (`0` smooth ..
-  /// [`Self::MAX_TERRACES`]).
+  /// Steps the walls of rifts on land come down in, as ledges along the valley
+  /// (`0` smooth .. [`Self::MAX_TERRACES`]). The valley is as deep with any number.
   pub terraces: u32,
+
+  // --- Ocean floor ---
+  /// Spacing of the hills on the ocean floor across their length, in the units of
+  /// [`NoiseParams::size`].
+  pub hill_size: f64,
+  /// How high these hills are (`0.0` none .. [`Self::MAX_HILL_HEIGHT`]), as a share
+  /// of the displacement strength.
+  pub hill_height: f32,
 }
 
 impl TectonicParams {
@@ -457,7 +473,11 @@ impl TectonicParams {
   pub const MAX_CONTRAST: f32 = 5.0;
   /// Most that [`Self::terraces`] can be.
   pub const MAX_TERRACES: u32 = 8;
-  /// Default mountain/canyon ridge noise: ~860 m cells (ridges roughly 300–600 m
+  /// Most that [`Self::hill_size`] can be.
+  pub const MAX_HILL_SIZE: f64 = 12.0;
+  /// Most that [`Self::hill_height`] can be.
+  pub const MAX_HILL_HEIGHT: f32 = 0.4;
+  /// Default mountain noise: ~860 m cells (ridges roughly 300–600 m
   /// apart), branching down to ~7 m over 8 octaves.
   const RIDGES: NoiseParams = NoiseParams { seed: 1, size: 1.3, details: 8, persistence: 0.5, lacunarity: 2.0 };
   /// Default [`Self::ridge_contrast`].
@@ -511,6 +531,10 @@ impl Default for TectonicParams {
       roughness: 0.8,
       warp: 0.5,
       terraces: 4,
+
+      // Hills about 1.7 km apart and 30 m high, gentle enough to drive over.
+      hill_size: 2.5,
+      hill_height: 0.2,
     }
   }
 }
@@ -585,6 +609,10 @@ impl Default for BumpParams {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(remote = "Self", default)]
 pub struct TerrainParams {
+  /// How grass grows on it.
+  #[serde(default)]
+  pub vegetation: Vegetation,
+
   // --- Spherical Tectonics (boundaries → ridges) ---
   /// Two-tier terrain shape: Voronoi boundary mask and boundary ridges.
   pub tectonics: TectonicParams,
@@ -666,10 +694,13 @@ impl TerrainParams {
   ///   elevation stops): see [`Biomes::migrate`].
   /// - **Eroded mountains** (with `erosion` settings): the mountain noise and
   ///   contrast, if they were the defaults then, become the defaults now.
+  /// - **Grass thinned, not bare** (with a `bare` for its vegetation): see
+  ///   [`Vegetation::migrate`].
   ///
   /// Strength is then kept within [`Self::STRENGTH`].
   pub fn migrate(&mut self, raw: &serde_json::Value) {
     self.biomes.migrate(raw);
+    self.vegetation.migrate(raw);
     let tectonics = raw.get("tectonics");
     let number = |key: &str| tectonics.and_then(|t| t.get(key)).and_then(serde_json::Value::as_f64);
     if tectonics.is_some_and(|t| t.get("erosion").is_some()) {
@@ -719,8 +750,8 @@ impl TerrainParams {
   }
 
   /// Range of the Strength (metres): from 100 m to 2 km, above the cloud tops
-  /// (1 km) but under the top of the air (4 km), which taller peaks would
-  /// push the orbit up past.
+  /// (1 km) but well under the top of the air (8 km by default, 3 km at least), which
+  /// taller peaks would push the orbit up past.
   pub const STRENGTH: (f64, f64) = (100.0, 2_000.0);
 
   /// [`Self::band_transition`] wide enough that every band blends across its
@@ -745,6 +776,7 @@ impl TerrainParams {
 impl Default for TerrainParams {
   fn default() -> Self {
     Self {
+      vegetation: Vegetation::default(),
       tectonics: TectonicParams::default(),
 
       // Peaks up to about 300 m: 3.4 times Everest's share of Earth's radius,
@@ -976,6 +1008,11 @@ trait SurfaceSampler {
   /// Linear color and `[roughness, metallic]` at `dir`, given its shape and how
   /// steep the mesh is there (degrees).
   fn paint(&self, dir: Vector3<f32>, shape: (f32, f32), steepness: f32, spacing: f32) -> ([f32; 3], [f32; 2]);
+
+  /// How grass grows on it.
+  fn vegetation(&self) -> Vegetation {
+    Vegetation::default()
+  }
 
   /// [`Self::paint`], and how thick grass grows there (`0..=1`).
   fn paint_with_grass(&self, dir: Vector3<f32>, shape: (f32, f32), steepness: f32, spacing: f32) -> ([f32; 3], [f32; 2], f32) {
@@ -1312,8 +1349,8 @@ fn hash_cell(x: i32, y: i32, z: i32, seed: u32) -> u32 {
   h
 }
 
-/// Mountains and canyons inside the plate boundaries: OpenSimplex noise of
-/// two kinds, bent by one domain warp so ridges and canyons curve and fork.
+/// Mountains inside the plate boundaries: OpenSimplex noise bent by a domain
+/// warp, so ridges curve and fork.
 ///
 /// - **Mountains: ridged multifractal** (Musgrave). Each octave is
 ///   `(1 − |n|)²`, so the noise's zero lines become crests, and is weighted
@@ -1323,20 +1360,17 @@ fn hash_cell(x: i32, y: i32, z: i32, seed: u32) -> u32 {
 /// - **Roughness.** Plain fBm over the mountains, from a third of the ridges'
 ///   size down, so their slopes and crests aren't all smooth and clean
 ///   ([`TectonicParams::roughness`]).
-/// - **Canyons: billow.** Each octave is the soft `|n|`, which is lowest along
-///   the zero lines: rifts and trenches are cut deepest there, and their walls
-///   step down in [`TectonicParams::terraces`].
+///
+/// The warp and the roughness also shape the [`Rifts`].
 ///
 /// Octaves finer than the mesh sampling them give way to their average, so a
 /// coarse patch has the height the finer ones average to.
 struct Ridges {
-  /// Ridged multifractal octaves for convergent belts, arcs, and mid-ocean ridges.
+  /// Ridged multifractal octaves for convergent belts and arcs.
   mountains: Vec<ContinuousOpenSimplex>,
-  /// Billowed octaves for rifts and subduction trenches.
-  canyons: Vec<ContinuousOpenSimplex>,
   /// Plain fBm octaves roughening mountain slopes and crests.
   rough: Vec<ContinuousOpenSimplex>,
-  /// Mountain roughness weight (`0.0..=1.0`, from [`TectonicParams::roughness`]).
+  /// Roughness weight (`0.0..=1.0`, from [`TectonicParams::roughness`]).
   roughness: f64,
   /// Cells per radian of the first octave.
   freq: f64,
@@ -1347,13 +1381,10 @@ struct Ridges {
   /// Soft `|1|` normalization factor (`√(1 + k²) − k`).
   soft_one: f64,
   warp: WarpField,
-  terraces: u32,
-  /// What an octave too fine for the mesh adds on average, before weighting:
-  /// `[mountains, canyons]`.
-  means: [f64; 2],
-  /// Usual extremes (5th and 95th percentile) of the mountains' and the
-  /// canyons' sums, mapped to `0..1`.
-  spans: [(f64, f64); 2],
+  /// What an octave too fine for the mesh adds on average, before weighting.
+  mean: f64,
+  /// Usual extremes (5th and 95th percentile) of the sum, mapped to `0..1`.
+  span: (f64, f64),
 }
 
 /// What [`TerrainSampler::landform`] finds at a point.
@@ -1368,14 +1399,12 @@ struct Landform {
 impl Ridges {
   /// Each mountain octave's weight on the next, as the signal grows.
   const GAIN: f64 = 2.0;
-  /// Points over the sphere that [`Self::means`] and [`Self::spans`] are
+  /// Points over the sphere that [`Self::mean`] and [`Self::span`] are
   /// measured on.
   const SAMPLES: usize = 1500;
   /// Vertices across an octave's cell below which it fades out, and at which
   /// it's whole.
   const FADE: (f64, f64) = (1.5, 4.0);
-  /// Share of a terrace step taken by the wall between treads.
-  const TERRACE_WALL: f32 = 0.35;
   /// Number of octaves in [`Self::rough`].
   const ROUGH_OCTAVES: usize = 6;
   /// Base frequency multiple of [`Self::rough`] relative to [`Self::freq`].
@@ -1383,7 +1412,7 @@ impl Ridges {
   /// Most the roughness moves the mountains (in their `0..1` range).
   const ROUGH_HEIGHT: f64 = 0.3;
 
-  /// Builds and calibrates mountain/canyon noise from `t`.
+  /// Builds and calibrates the noise from `t`.
   fn new(t: &TectonicParams) -> Self {
     let p = &t.ridge;
     let count = p.details.clamp(1, NoiseParams::MAX_DETAILS);
@@ -1392,7 +1421,6 @@ impl Ridges {
     let soft = 0.25 * (1.0 - t.sharpness.clamp(0.0, 1.0) as f64).powi(2);
     Self {
       mountains: seeds(p.seed),
-      canyons: seeds(p.seed.wrapping_add(50_021)),
       rough: (0..Self::ROUGH_OCTAVES).map(|i| ContinuousOpenSimplex::new(p.seed.wrapping_add(90_001 + i as u32 * 1013))).collect(),
       roughness: t.roughness.clamp(0.0, 1.0) as f64,
       freq: SPHERE_NOISE_SPAN / size,
@@ -1402,15 +1430,14 @@ impl Ridges {
       soft_one: (1.0 + soft * soft).sqrt() - soft,
       // Bends a few ridge spacings long, up to about one spacing deep.
       warp: WarpField::new(p.seed.wrapping_add(7), 4.0 * size, (t.warp.clamp(0.0, 1.0) as f64 * size / SPHERE_NOISE_SPAN) as f32),
-      terraces: t.terraces.min(TectonicParams::MAX_TERRACES),
-      means: [0.5, 0.25],
-      spans: [(0.0, 1.0); 2],
+      mean: 0.5,
+      span: (0.0, 1.0),
     }
     .measured()
   }
 
-  /// With [`Self::means`] and [`Self::spans`] measured: they change with the
-  /// sharpness and the octaves, so both noises stay `0..1` whatever those are.
+  /// With [`Self::mean`] and [`Self::span`] measured: they change with the
+  /// sharpness and the octaves, so the mountains stay `0..1` whatever those are.
   fn measured(mut self) -> Self {
     let points: Vec<[f64; 3]> = (0..Self::SAMPLES)
       .map(|k| {
@@ -1420,21 +1447,12 @@ impl Ridges {
         [r * turn.cos(), y, r * turn.sin()]
       })
       .collect();
-    let first = |octaves: &[ContinuousOpenSimplex], p: &[f64; 3]| octaves[0].get(p.map(|c| c * self.freq));
-    let mean = |v: Vec<f64>| v.iter().sum::<f64>() / v.len() as f64;
-    self.means = [
-      mean(points.iter().map(|p| (1.0 - self.soft_abs(first(&self.mountains, p))).powi(2)).collect()),
-      mean(points.iter().map(|p| self.soft_abs(first(&self.canyons, p))).collect()),
-    ];
-    let span = |mut v: Vec<f64>| {
-      v.sort_by(f64::total_cmp);
-      let (low, high) = (v[v.len() / 20], v[v.len() * 19 / 20]);
-      (low, high.max(low + 1e-6))
-    };
-    self.spans = [
-      span(points.iter().map(|p| self.mountain_sum(*p, 0.0).0).collect()),
-      span(points.iter().map(|p| self.canyon_sum(*p, 0.0).0).collect()),
-    ];
+    let signals = points.iter().map(|p| self.ridged(self.mountains[0].get(p.map(|c| c * self.freq))));
+    self.mean = signals.sum::<f64>() / points.len() as f64;
+    let mut sums: Vec<f64> = points.iter().map(|p| self.mountain_sum(*p, 0.0).0).collect();
+    sums.sort_by(f64::total_cmp);
+    let (low, high) = (sums[sums.len() / 20], sums[sums.len() * 19 / 20]);
+    self.span = (low, high.max(low + 1e-6));
     self
   }
 
@@ -1443,39 +1461,35 @@ impl Ridges {
     ((n * n + self.soft * self.soft).sqrt() - self.soft) / self.soft_one
   }
 
-  /// Share (`0` faded out .. `1` whole) of octave `i`, for a mesh with
-  /// `spacing` (radians) between vertices.
-  fn fade(&self, i: usize, spacing: f32) -> f64 {
+  /// A ridged octave's signal: `1` on crests, along the zero lines of the noise `n`.
+  fn ridged(&self, n: f64) -> f64 {
+    (1.0 - self.soft_abs(n)).powi(2)
+  }
+
+  /// Share (`0` faded out .. `1` whole) of a feature `cell` radians across, for
+  /// a mesh with `spacing` (radians) between vertices.
+  fn fade(cell: f64, spacing: f32) -> f64 {
     if spacing <= 0.0 {
       return 1.0;
     }
-    let cell = 1.0 / (self.freq * self.lacunarity.powi(i as i32));
     smooth_step(((cell / spacing as f64 - Self::FADE.0) / (Self::FADE.1 - Self::FADE.0)) as f32) as f64
   }
 
-  /// Sums `octaves` at `p`: each octave's `signal` of the noise, faded towards
-  /// `mean` past the mesh's detail, then weighted by `weight` of what came
-  /// before. Returns the sum in `0..1` and the first octave's signal.
-  fn sum(
-    &self,
-    octaves: &[ContinuousOpenSimplex],
-    p: [f64; 3],
-    spacing: f32,
-    mean: f64,
-    signal: impl Fn(f64) -> f64,
-    weight: impl Fn(f64) -> f64,
-  ) -> (f64, f64) {
+  /// Sums the mountains' octaves at `p`: each octave's signal, faded towards
+  /// its mean past the mesh's detail, then weighted by the octave before.
+  /// Returns the sum in `0..1` and the first octave's signal.
+  fn mountain_sum(&self, p: [f64; 3], spacing: f32) -> (f64, f64) {
     let (mut freq, mut amp, mut sum, mut norm, mut carry, mut first) = (self.freq, 1.0, 0.0, 0.0, 1.0, 0.0);
-    for (i, noise) in octaves.iter().enumerate() {
-      let share = self.fade(i, spacing);
-      let s = if share > 0.0 { signal(noise.get(p.map(|c| c * freq))) } else { mean };
-      let s = (mean + (s - mean) * share) * carry;
+    for (i, noise) in self.mountains.iter().enumerate() {
+      let share = Self::fade(1.0 / (self.freq * self.lacunarity.powi(i as i32)), spacing);
+      let s = if share > 0.0 { self.ridged(noise.get(p.map(|c| c * freq))) } else { self.mean };
+      let s = (self.mean + (s - self.mean) * share) * carry;
       if i == 0 {
         first = s;
       }
       sum += s * amp;
       norm += amp;
-      carry = weight(s);
+      carry = (s * Self::GAIN).clamp(0.0, 1.0);
       freq *= self.lacunarity;
       amp *= self.persistence;
     }
@@ -1487,12 +1501,7 @@ impl Ridges {
   fn roughness(&self, p: [f64; 3], spacing: f32) -> f64 {
     let (mut freq, mut amp, mut sum, mut norm) = (self.freq * Self::ROUGH_SCALE, 1.0, 0.0, 0.0);
     for noise in &self.rough {
-      let cell = 1.0 / freq;
-      let share = if spacing > 0.0 {
-        smooth_step(((cell / spacing as f64 - Self::FADE.0) / (Self::FADE.1 - Self::FADE.0)) as f32) as f64
-      } else {
-        1.0
-      };
+      let share = Self::fade(1.0 / freq, spacing);
       if share > 0.0 {
         sum += noise.get(p.map(|c| c * freq)) * amp * share;
       }
@@ -1504,22 +1513,11 @@ impl Ridges {
     (sum / norm / 0.6).clamp(-1.5, 1.5)
   }
 
-  /// The ridged sum at `p` (see [`Self::sum`]).
-  fn mountain_sum(&self, p: [f64; 3], spacing: f32) -> (f64, f64) {
-    let ridged = |n: f64| (1.0 - self.soft_abs(n)).powi(2);
-    self.sum(&self.mountains, p, spacing, self.means[0], ridged, |s| (s * Self::GAIN).clamp(0.0, 1.0))
-  }
-
-  /// The billowed sum at `p` (see [`Self::sum`]).
-  fn canyon_sum(&self, p: [f64; 3], spacing: f32) -> (f64, f64) {
-    self.sum(&self.canyons, p, spacing, self.means[1], |n| self.soft_abs(n), |_| 1.0)
-  }
-
   /// The mountains at `p` (a warped direction): `0..1` across their usual
   /// range, and how much of a crest this is (`0..1`).
   fn mountains(&self, p: [f64; 3], spacing: f32) -> (f32, f32) {
     let (m, first) = self.mountain_sum(p, spacing);
-    let (low, high) = self.spans[0];
+    let (low, high) = self.span;
     let mut m = (m - low) / (high - low);
     if self.roughness > 0.0 {
       m += self.roughness * Self::ROUGH_HEIGHT * self.roughness(p, spacing);
@@ -1527,25 +1525,267 @@ impl Ridges {
     (m as f32, smooth_step(((first - 0.8) / 0.15) as f32))
   }
 
-  /// The canyons at `p`: how deep (`0..1` across their usual range, deepest
-  /// on the canyon floors), and how much of a canyon floor this is (`0..1`).
-  fn canyons(&self, p: [f64; 3], spacing: f32) -> (f32, f32) {
-    let (b, first) = self.canyon_sum(p, spacing);
-    let (low, high) = self.spans[1];
-    let depth = (1.0 - (b - low) / (high - low)) as f32;
-    (depth, 1.0 - smooth_step((first / 0.08) as f32))
+}
+
+/// The cross-sections of rifts and trenches. How deep they are goes by the
+/// distance to the plate boundary alone, so they're valleys along it that reach
+/// their full depth all along the middle. Noise adds only detail.
+///
+/// - **Rifts on land** have a gorge along a wide valley, whose walls step down in
+///   [`TectonicParams::terraces`]. The steps are a function of the valley's
+///   depth, so ledges run along it, as fault blocks do.
+/// - **Trenches** are smooth and V-shaped.
+/// - **Noise** bends the middle ([`Ridges::warp`]), makes the valley deeper here
+///   and shallower there along its length, and makes the walls and the gorge of
+///   rifts on land ragged ([`Ridges::roughness`]).
+///
+/// What's too narrow for the mesh gives way: the gorge gets wider and shallower,
+/// and ledges turn into the slope that they follow.
+struct Rifts {
+  /// [`TectonicParams::rift_depth`].
+  depth: f32,
+  terraces: f32,
+  /// How the depth changes along the length.
+  lengthwise: ContinuousOpenSimplex,
+  /// Cells per radian of [`Self::lengthwise`].
+  freq: f64,
+}
+
+impl Rifts {
+  /// Half-width of a rift on land, as a share of [`TectonicParams::boundary_width`].
+  const VALLEY: f32 = 1.0 / 2.2;
+  /// Half-width of the gorge as a share of the valley's (~160 m by default).
+  const GORGE: f32 = 0.035;
+  /// Share of the full depth that the gorge adds.
+  const GORGE_DEPTH: f32 = 0.3;
+  /// Depth of a trench where ocean floor goes under, as a share of a rift's: as on
+  /// Earth, the sea's deepest is deeper than the highest peak is high.
+  const TRENCH: f32 = 1.35;
+  /// Most the depth changes along the length.
+  const VARIATION: f32 = 0.2;
+  /// Ridge sizes from one change of depth to the next, about.
+  const LENGTH: f64 = 3.0;
+  /// Share of a terrace taken by its wall: up to about 40° steep by default.
+  const WALL: f32 = 0.08;
+  /// How gently treads slope, as a share of the slope that they follow.
+  const TREAD: f32 = 0.15;
+  /// How far the roughness moves the walls and the gorge aside (half-widths).
+  const RAGGED: f32 = 0.035;
+  /// How much it lifts and lowers the ground, as a share of the full depth.
+  const BUMPS: f32 = 0.02;
+  /// Most the middle is bent off the boundary, as a share of
+  /// [`TectonicParams::boundary_width`].
+  const BEND: f32 = 0.25;
+  /// Rounding of the bottom of a trench, as a share of its half-width.
+  const ROUNDING: f32 = 0.06;
+  /// Steepest slope of a [`bell`].
+  const STEEPEST: f32 = 1.72;
+
+  fn new(t: &TectonicParams) -> Self {
+    Self {
+      depth: t.rift_depth.clamp(0.0, 1.0),
+      terraces: t.terraces.min(TectonicParams::MAX_TERRACES) as f32,
+      lengthwise: ContinuousOpenSimplex::new(t.ridge.seed.wrapping_add(50_021)),
+      freq: SPHERE_NOISE_SPAN / (t.ridge.size.max(1.0) as f64 * Self::LENGTH),
+    }
   }
 
-  /// `depth` (`0..1`) in [`Self::terraces`] steps: flat treads, steep walls.
-  fn terrace(&self, depth: f32) -> f32 {
-    if self.terraces == 0 {
+  /// `u` (distance from the boundary over its width) once the boundary is bent by
+  /// `shift`. Soft-limited, and none at the belt's edge, so that nothing leaves it.
+  fn bend(u: f32, shift: f32) -> f32 {
+    u + shift / (1.0 + (shift / Self::BEND).powi(2)).sqrt() * smooth_fade(u.abs())
+  }
+
+  /// How much deeper or shallower it is at `p` (a warped direction) than on average.
+  fn variation(&self, p: [f64; 3], spacing: f32) -> f32 {
+    let share = Ridges::fade(1.0 / self.freq, spacing);
+    1.0 + Self::VARIATION * (self.lengthwise.get(p.map(|c| c * self.freq)) * share) as f32
+  }
+
+  /// `[depth, floor]` (`0..1`) of a rift on land `x` (`-1..1`) half-widths from
+  /// its middle: how deep it is and how much of its canyon floor this is. `open`
+  /// closes the valley (`0`) where the boundary ends, `rough` is the roughness
+  /// (about `-1..1`), and the mesh has `spacing` half-widths between vertices.
+  fn valley(&self, x: f32, open: f32, rough: f32, spacing: f32) -> [f32; 2] {
+    let x = x + Self::RAGGED * rough * (1.0 - x.powi(4));
+    let smooth = bell(x) * open;
+    let wide = self.terrace(smooth, spacing) + Self::BUMPS * rough * smooth;
+    // At least three vertices across, and as much shallower as it's wider.
+    let width = Self::GORGE.hypot(1.5 * spacing);
+    let (gorge, kept) = (bell(x / width.min(1.0)) * open, Self::GORGE / width);
+    [((1.0 - Self::GORGE_DEPTH) * wide + Self::GORGE_DEPTH * kept * gorge).max(0.0), kept * gorge]
+  }
+
+  /// `[depth, floor]` (`0..1`) of a trench `x` half-widths from its middle, for a
+  /// mesh with `spacing` half-widths between vertices.
+  fn trench(x: f32, spacing: f32) -> [f32; 2] {
+    let k = Self::ROUNDING;
+    let off = (x.hypot(k.hypot(spacing)) - k) / (1.0f32.hypot(k) - k);
+    [(1.0 - off).max(0.0).powi(3), bell(off / 0.1)]
+  }
+
+  /// `depth` (`0..1`) in terraces: gentle treads and steep walls. Treads are centred
+  /// on the smooth slope, half of one at the rim and half of one on the floor, so
+  /// the valley is as wide and as deep as without them.
+  fn terrace(&self, depth: f32, spacing: f32) -> f32 {
+    if self.terraces == 0.0 {
       return depth;
     }
-    let x = depth.clamp(0.0, 1.0) * self.terraces as f32;
+    // Where the slope is steepest, and so the terraces narrowest.
+    let vertices = 1.0 / (self.terraces * Self::STEEPEST * spacing.max(1e-6));
+    let share = Ridges::fade(vertices as f64, 1.0) as f32;
+    if share <= 0.0 {
+      return depth;
+    }
+    let wall = Self::WALL.hypot(1.5 / vertices).min(1.0);
+    let x = depth * self.terraces;
     let step = x.floor();
-    let wall = smooth_step((x - step - (1.0 - Self::TERRACE_WALL)) / Self::TERRACE_WALL);
-    (step + wall) / self.terraces as f32
+    let stepped = (step + smooth_step((x - step - 0.5) / wall + 0.5)) / self.terraces;
+    depth + (stepped - depth) * share * (1.0 - Self::TREAD)
   }
+}
+
+/// The floor of the oceans, away from trenches and coasts:
+///
+/// - **Mid-ocean ridges** are wide, smooth swells. New ocean floor is hot and
+///   high, and sinks as it cools and moves off, by the square root of its age: so
+///   the swell falls off by the square root of the distance to where it's made.
+///   A narrow crack with raised lips runs along the crest.
+/// - **Hills** are billow noise (`|n|`: round mounds, narrow creases), drawn out
+///   along the nearest ridge, as the floor cracks along it when it's made. They're
+///   highest by the ridges.
+///
+/// Both go by the plates' edges with only [`Self::TWIST`] of the twist: a wide
+/// shape that follows every fold of an edge is all loops. The hills themselves
+/// have none of it, or they'd swirl.
+struct SeaFloor {
+  hills: [ContinuousOpenSimplex; 3],
+  /// Cells per radian of the first of [`Self::hills`], across their length.
+  freq: f64,
+  /// Height of the hills from their creases to their tops.
+  height: f32,
+  /// Height of a swell at its ridge.
+  rise: f32,
+  /// How far off a ridge its swell ends (chord units).
+  reach: f32,
+  /// Half-width of the crack (chord units), and how deep it is.
+  crack: (f32, f32),
+  /// Row-major `n × n`: how much of a ridge the middle of each edge between ocean
+  /// plates is (`0..=1`).
+  ridges: Vec<f32>,
+}
+
+impl SeaFloor {
+  /// Share of the edges' twist kept.
+  const TWIST: f32 = 0.25;
+  /// Height of a swell at a high [`TectonicParams::mountain_height`]. It levels off,
+  /// or ridges would rise out of the sea.
+  const RISE: f32 = 0.4;
+  /// How fast plates must part for a whole swell. Faster ones have no higher ridge,
+  /// as on Earth.
+  const SLOW: f32 = 0.35;
+  /// Half-width of the crack, as a share of [`TectonicParams::boundary_width`]
+  /// (~450 m by default).
+  const CRACK: f32 = 0.045;
+  /// Its depth, as a share of [`TectonicParams::rift_depth`].
+  const CRACK_DEPTH: f32 = 0.22;
+  /// Height of its lips, as a share of its depth.
+  const LIPS: f32 = 0.25;
+  /// Rounding of the crest, as a share of [`Self::reach`].
+  const CREST: f32 = 0.03;
+  /// How much longer hills are than wide.
+  const STRETCH: f32 = 3.5;
+  /// Height of hills far off any ridge, as a share of those beside one.
+  const FAR: f32 = 0.35;
+  /// Distance (chord units) over which hills turn from one ridge's direction to
+  /// another's.
+  const TURN: f32 = 0.06;
+  /// How much farther (chord units) an edge that's no ridge counts as, for the
+  /// direction of the hills.
+  const NO_RIDGE: f32 = 0.2;
+  /// `|n|` of [`ContinuousOpenSimplex`]: its mean, and what it mostly stays below.
+  const BILLOW: (f64, f64) = (0.26, 0.6);
+
+  fn new(t: &TectonicParams, plates: &[Plate]) -> Self {
+    let n = plates.len().min(MAX_PLATES);
+    let mountains = t.mountain_height.clamp(0.0, 1.0);
+    let ridge = |i: usize, j: usize| match (&plates[i], &plates[j]) {
+      (a, b) if i != j && !a.continental && !b.continental => {
+        (-TerrainSampler::convergence(a, b, TerrainSampler::edge_middle(a, b))).max(0.0)
+      }
+      _ => 0.0,
+    };
+    Self {
+      hills: [0, 1, 2].map(|i| ContinuousOpenSimplex::new(t.ridge.seed.wrapping_add(70_003 + i * 1013))),
+      freq: SPHERE_NOISE_SPAN / t.hill_size.clamp(1.0, TectonicParams::MAX_HILL_SIZE),
+      height: t.hill_height.clamp(0.0, TectonicParams::MAX_HILL_HEIGHT),
+      rise: Self::RISE * mountains / (mountains + 0.25),
+      // Most of the usual distance between plates.
+      reach: 0.75 * (4.0 * std::f32::consts::PI / n as f32).sqrt(),
+      crack: (
+        Self::CRACK * t.boundary_width.clamp(0.04, 0.45),
+        Self::CRACK_DEPTH * t.rift_depth.clamp(0.0, 1.0),
+      ),
+      ridges: (0..n * n).map(|k| ridge(k / n, k % n)).collect(),
+    }
+  }
+
+  /// How much of a ridge an edge is whose plates' convergence is `c`.
+  fn parting(c: f32) -> f32 {
+    smooth_step(-c / Self::SLOW)
+  }
+
+  /// Depth of the crack `d` (chord units) from its middle, less the height of its
+  /// lips, for a mesh with `spacing` (radians) between vertices.
+  fn crack(&self, d: f32, spacing: f32) -> f32 {
+    let (half, depth) = self.crack;
+    // At least three vertices across, and as much shallower as it's wider.
+    let width = half.hypot(1.5 * spacing);
+    let x = d / width;
+    depth * half / width * (bell(x) - Self::LIPS * bell((x.abs() - 1.4) / 1.2))
+  }
+
+  /// Share of a swell's height `d` (chord units) from its ridge.
+  fn swell(&self, d: f32) -> f32 {
+    let x = d / self.reach;
+    if x.abs() >= 1.0 {
+      return 0.0;
+    }
+    let root = |x: f32| x.hypot(Self::CREST).sqrt();
+    let sunk = (root(x) - root(0.0)) / (root(1.0) - root(0.0));
+    (1.0 - sunk) * (1.0 - sunk)
+  }
+
+  /// Hills at `p` drawn out along an edge whose plates' centres lie along
+  /// `across`: about `-0.4..0.6`, `0` on average, for a mesh with `spacing`
+  /// (radians) between vertices.
+  fn hills(&self, p: Vector3<f32>, across: Vector3<f32>, spacing: f32) -> f32 {
+    // Shrinking space along the edge's plane draws the noise out along it.
+    let q = p / Self::STRETCH + across * (p.dot(&across) * (1.0 - 1.0 / Self::STRETCH));
+    let (mut freq, mut amp, mut sum, mut norm) = (self.freq, 1.0, 0.0, 0.0);
+    for noise in &self.hills {
+      let share = Ridges::fade(1.0 / freq, spacing);
+      if share > 0.0 {
+        sum += (noise.get([q.x as f64 * freq, q.y as f64 * freq, q.z as f64 * freq]).abs() - Self::BILLOW.0) * amp * share;
+      }
+      norm += amp;
+      freq *= 2.0;
+      amp *= 0.5;
+    }
+    (sum / norm / Self::BILLOW.1) as f32
+  }
+}
+
+/// What [`TerrainSampler::sea_floor_at`] finds at a point.
+#[derive(Default)]
+struct OceanBed {
+  /// Height above the plates' own.
+  height: f32,
+  /// The nearest plate with the edges twisted as the ridges are.
+  plate: usize,
+  /// [`TectonicField::div_debug`] and [`TectonicField::trans_debug`] of the ridges.
+  div_debug: f32,
+  trans_debug: f32,
 }
 
 /// Output of the tier-1 Voronoi boundary mask evaluation at a unit-sphere direction.
@@ -1556,10 +1796,16 @@ struct TectonicField {
   land_mask: f32,
   /// Softmax-blended plate base elevation plus plate tilt.
   base_elev: f32,
-  /// Convergent mountain belt, volcanic arc, and mid-ocean ridge uplift weight.
+  /// Convergent mountain belt and volcanic arc uplift weight.
   uplift: f32,
-  /// Divergent rift valley and subduction trench carve weight.
+  /// Depth cut by rifts and trenches (see [`Rifts`]).
   rift_carve: f32,
+  /// The part of [`Self::rift_carve`] that's canyon floor.
+  canyon_floor: f32,
+  /// The direction bent by [`Ridges::warp`], if it was needed.
+  warped: Option<Vector3<f32>>,
+  /// Height added by the [`SeaFloor`] (`0` on land).
+  sea_floor: f32,
   /// Raised shoulder weight flanking continental rifts.
   shoulder_uplift: f32,
   /// Transform fault scarp weight along shearing boundaries.
@@ -1587,7 +1833,7 @@ impl Surface {
   /// single uniform value when layered roughness is off.
   fn new(finish: &Finish, t: &TerrainParams) -> Self {
     Self {
-      color: srgb_u8_to_linear(finish.color),
+      color: finish.linear(),
       pbr: [if t.roughness_layered { finish.roughness } else { t.roughness }.clamp(0.04, 1.0), 0.0],
       grass: 0.0,
     }
@@ -1638,7 +1884,7 @@ impl BiomeMap {
       biomes: std::array::from_fn(|i| {
         let b = t.biomes.by_climate()[i];
         let place = Conditions { temperature: b.temperature, precipitation: b.precipitation };
-        (place, Surface::new(&b.finish, t).with_grass(Biomes::GRASS[i]))
+        (place, Surface::new(&b.finish, t).with_grass(t.vegetation.thickness[i]))
       }),
       // The way to the nearest grows while that to the next one shrinks.
       blend: (2.0 * Self::BLEND * t.band_transition).clamp(0.01, Self::WIDEST),
@@ -1737,8 +1983,8 @@ impl WarpField {
 /// thickness, and [`Surroundings`] sky occlusion):
 ///
 /// 1. **Plate boundaries** — warped spherical Voronoi plates form the boundary mask.
-/// 2. **Boundary noise** — ridged mountains and terraced canyons inside the
-///    mask ([`Ridges`]).
+/// 2. **Boundary noise** — mountains inside the mask ([`Ridges`]), and valleys
+///    along it ([`Rifts`]).
 struct TerrainSampler {
   plates: Vec<Plate>,
 
@@ -1752,19 +1998,21 @@ struct TerrainSampler {
   /// distance from plate `i`'s edge with `j`.
   edge_scale: Vec<f32>,
 
-  // --- Tier 2: Boundary Ridges ---
+  // --- Tier 2: Boundary Ridges and Rifts ---
   ridges: Ridges,
+  rifts: Rifts,
+  sea_floor: SeaFloor,
   /// Share of the uplift kept where the boundary noise is lowest (`r = 0`).
   ridge_floor: f32,
   /// Uplift added per unit of boundary noise `r`.
   ridge_gain: f32,
   mountain_height: f32,
-  rift_depth: f32,
 
   amp: f64,
   /// Levelled for what's built on it.
   grading: Option<Grading>,
   climate: Climate,
+  vegetation: Vegetation,
   biomes: BiomeMap,
   /// The seabed and the beach, and where they begin, lowest first.
   seabed: [(f32, Surface); Biomes::BY_DEPTH],
@@ -1897,6 +2145,7 @@ impl TerrainSampler {
     let ridge_gain = 0.75 + 0.65 * contrast;
     let ridge_floor = 0.625 + 0.125 * contrast.min(1.0) - 0.5 * ridge_gain;
     let t = &p.tectonics;
+    let sea_floor = SeaFloor::new(t, &plates);
     let (edge_offsets, edge_scale) = Self::plate_tilt(&plates, t.tilt.clamp(0.0, 1.0));
     let by_shape = |biome: &Biome| (biome.start, Surface::new(&biome.finish, p));
     let mut seabed = [&p.biomes.ocean_deep, &p.biomes.underwater, &p.biomes.shoreline].map(by_shape);
@@ -1913,14 +2162,16 @@ impl TerrainSampler {
       boundary_width: t.boundary_width.clamp(0.04, 0.45),
 
       ridges: Ridges::new(t),
+      rifts: Rifts::new(t),
+      sea_floor,
       ridge_floor,
       ridge_gain,
       mountain_height: t.mountain_height.clamp(0.0, 1.0),
-      rift_depth: t.rift_depth.clamp(0.0, 1.0),
 
       amp: p.displacement_amp,
       grading: None,
       climate: Climate::new(&ClimateParams::default(), p.highest()),
+      vegetation: p.vegetation.clone(),
       biomes: BiomeMap::new(p),
       seabed,
       shore: Surface::new(&p.biomes.shoreline.finish, p),
@@ -1948,20 +2199,7 @@ impl TerrainSampler {
   /// | ocean / land | sinks `-0.15` | rises to shelf `+0.25` | rises to shelf `+0.25` |
   /// | ocean / ocean | sinks `-0.10` | `0` | ridge rise `+0.20` |
   fn edge_offset(a: &Plate, b: &Plate) -> f32 {
-    // Edge midpoint; antipodal plates share a whole great circle, so take any point on it.
-    let sum = a.center + b.center;
-    let m = if sum.norm_squared() > 1e-8 {
-      sum.normalize()
-    } else {
-      let helper = if a.center.x.abs() < 0.9 { Vector3::x() } else { Vector3::y() };
-      a.center.cross(&helper).normalize()
-    };
-    let raw = b.center - a.center;
-    let tang = raw - m * raw.dot(&m);
-    if tang.norm_squared() <= 1e-10 {
-      return 0.0;
-    }
-    let c = (a.spin_axis - b.spin_axis).cross(&m).dot(&tang.normalize()).clamp(-1.0, 1.0);
+    let c = Self::convergence(a, b, Self::edge_middle(a, b));
     let (conv, quiet, div) = match (a.continental, b.continental) {
       (true, true) => (0.45, -0.06, -0.32),
       (true, false) => (0.40, -0.30, -0.32),
@@ -1969,6 +2207,36 @@ impl TerrainSampler {
       (false, false) => (-0.10, 0.0, 0.20),
     };
     conv * c.max(0.0) + div * (-c).max(0.0) + quiet * (1.0 - c.abs())
+  }
+
+  /// The middle of the edge between plates `a` and `b`.
+  fn edge_middle(a: &Plate, b: &Plate) -> Vector3<f32> {
+    let sum = a.center + b.center;
+    if sum.norm_squared() > 1e-8 {
+      return sum.normalize();
+    }
+    // Antipodal plates share a whole great circle, so take any point on it.
+    let helper = if a.center.x.abs() < 0.9 { Vector3::x() } else { Vector3::y() };
+    a.center.cross(&helper).normalize()
+  }
+
+  /// How fast plates `a` and `b` collide (`0..=1`) or part (`-1..=0`) at `dir`.
+  fn convergence(a: &Plate, b: &Plate, dir: Vector3<f32>) -> f32 {
+    let raw = b.center - a.center;
+    let across = raw - dir * raw.dot(&dir);
+    if across.norm_squared() <= 1e-10 {
+      return 0.0;
+    }
+    (a.spin_axis - b.spin_axis).cross(&dir).dot(&across.normalize()).clamp(-1.0, 1.0)
+  }
+
+  /// How fast plates `i` and `j` slide past each other at `dir` (`0..=1`).
+  fn shear(&self, i: usize, j: usize, dir: Vector3<f32>) -> f32 {
+    let (a, b) = (&self.plates[i], &self.plates[j]);
+    let raw = b.center - a.center;
+    let across = (raw - dir * raw.dot(&dir)).normalize();
+    let moved = (a.spin_axis - b.spin_axis).cross(&dir);
+    (moved - across * moved.dot(&across)).norm().min(1.0)
   }
 
   /// Precomputes [`Self::edge_offsets`] and [`Self::edge_scale`] for `plates`.
@@ -2012,8 +2280,9 @@ impl TerrainSampler {
   /// Tier 1: evaluates the warped spherical Voronoi boundary mask at unit direction
   /// `dir` — smooth plate blend weights and base elevation, plus the 3-pair tectonic
   /// boundary matrix (Land–Land, Land–Ocean, Ocean–Ocean + Transform) deciding
-  /// where bumps (ridges, arcs) and holes (rifts, trenches) form.
-  fn eval_tectonic_field(&self, dir: Vector3<f32>) -> TectonicField {
+  /// where bumps (ridges, arcs) form, and the depth of the [`Rifts`], for a mesh
+  /// with `spacing` (radians) between vertices.
+  fn eval_tectonic_field(&self, dir: Vector3<f32>, spacing: f32) -> TectonicField {
     let p_w = self.boundary_warp.apply(dir);
     let n = self.plates.len().min(MAX_PLATES);
 
@@ -2069,7 +2338,18 @@ impl TerrainSampler {
 
     // 3. 3-pair tectonic boundary matrix over active unordered pairs `(i, j)`.
     let mut uplift = 0.0_f32;
-    let mut rift_carve = 0.0_f32;
+    // Of `[depth, floor]`: where rifts and trenches meet, the sum of the fourth
+    // powers makes a smooth maximum. Their plain sum would dig a pit.
+    let mut cuts = [0.0_f32; 2];
+    let mut cut = |full: f32, shape: [f32; 2]| {
+      for (sum, share) in cuts.iter_mut().zip(shape) {
+        *sum += (full * share).powi(4);
+      }
+    };
+    let mut warped = None;
+    let mut roughness = None;
+    let mut colliding = 0.0_f32;
+    let mut variation = None;
     let mut shoulder_uplift = 0.0_f32;
     let mut transform_weight = 0.0_f32;
     let mut conv_debug = 0.0_f32;
@@ -2114,6 +2394,8 @@ impl TerrainSampler {
 
         // Debug seam highlight intensities (crisp band along the plate boundary).
         let seam_hl = bell(u * 2.8) * fade;
+        // Ridges in the ocean are drawn where the sea floor has them.
+        let seam_hl = if pi.continental || pj.continental { seam_hl } else { seam_hl * (1.0 - SeaFloor::parting(c)) };
         if c > 0.0 {
           conv_debug = conv_debug.max((c * 1.4).min(1.0) * seam_hl);
         } else if c < 0.0 {
@@ -2122,11 +2404,20 @@ impl TerrainSampler {
         let trans = s * (1.0 - c.abs()).max(0.0);
         trans_debug = trans_debug.max((trans * 1.4).min(1.0) * seam_hl);
 
-        // Transform fault scarp / ridge texture (all plate pairs).
-        if trans > 1e-4 {
+        // Transform fault scarp / ridge texture (all plate pairs with land).
+        // (The noise would draw every fold of an edge on the smooth ocean floor.)
+        if trans > 1e-4 && (pi.continental || pj.continental) {
           let fault_band = bell(u * 2.4) * fade;
           transform_weight += trans * fault_band;
         }
+
+        // `u` for the rifts, which wind: how far the warp moves the point across
+        // the boundary, which `raw_n` points across.
+        let bent = |warped: &mut Option<Vector3<f32>>| {
+          let moved = *warped.get_or_insert_with(|| self.ridges.warp.apply(dir)) - dir;
+          Rifts::bend(u, -moved.dot(&raw_n) * 2.0 * self.edge_scale[i * n + j] / bw)
+        };
+        let warped_at = |warped: Option<Vector3<f32>>| warped.map_or([0.0; 3], |w| [w.x as f64, w.y as f64, w.z as f64]);
 
         // --- Land–Land ---
         if pi.continental && pj.continental {
@@ -2136,21 +2427,29 @@ impl TerrainSampler {
             uplift += self.mountain_height * c * b;
           } else if c < 0.0 {
             // Continental rift valley with subtle raised shoulders.
-            let div = -c;
-            let narrow = bell(u * 2.2) * fade;
-            let shoulder = bell((u.abs() - 0.50) * 2.2) * fade;
-            rift_carve += self.rift_depth * div * narrow;
-            shoulder_uplift += 0.14 * self.rift_depth * div * shoulder;
+            let full = self.rifts.depth * -c;
+            let u = bent(&mut warped);
+            shoulder_uplift += 0.14 * full * bell((u.abs() - 0.50) * 2.2) * fade;
+            let x = u / Rifts::VALLEY;
+            if x.abs() < 1.0 {
+              let p = warped_at(warped);
+              let rough = *roughness.get_or_insert_with(|| (self.ridges.roughness * self.ridges.roughness(p, spacing)) as f32);
+              let deeper = *variation.get_or_insert_with(|| self.rifts.variation(p, spacing));
+              cut(full * deeper, self.rifts.valley(x, fade, rough, spacing / (bw * Rifts::VALLEY)));
+            }
           }
         }
+
+        // How far on the overriding side of its middle the boundary is, and its
+        // half-width.
+        let mut trench = None;
 
         // --- Land–Ocean subduction: ocean trench + coastal volcanic arc on the land side ---
         if pi.continental != pj.continental && c > 0.0 {
           let s_land = if pi.continental { u } else { -u };
-          let trench = bell((s_land + 0.32) / 0.48) * fade;
           let arc = bell((s_land - 0.42) / 0.58) * fade;
           uplift += self.mountain_height * 0.85 * c * arc;
-          rift_carve += self.rift_depth * 0.90 * c * trench;
+          trench = Some((if pi.continental { 0.32 } else { -0.32 }, 0.48));
         }
 
         // --- Ocean–Ocean ---
@@ -2163,28 +2462,47 @@ impl TerrainSampler {
               pi.id < pj.id
             };
             let s_override = if i_overrides { u } else { -u };
-            let trench = bell((s_override + 0.30) / 0.45) * fade;
             let arc = bell((s_override - 0.38) / 0.50) * fade;
             uplift += self.mountain_height * 0.72 * c * arc;
-            rift_carve += self.rift_depth * 0.95 * c * trench;
-          } else if c < 0.0 {
-            // Broad mid-ocean ridge rise with narrow central axial rift.
-            let div = -c;
-            let ridge = bell(u) * fade;
-            let axial = bell(u * 3.0) * fade;
-            uplift += 0.32 * self.mountain_height * div * ridge;
-            rift_carve += 0.40 * self.rift_depth * div * axial;
+            trench = Some((if i_overrides { 0.30 } else { -0.30 }, 0.45));
+          }
+        }
+
+        if let Some((offset, width)) = trench {
+          colliding += c * bell(u) * fade;
+          let x = (bent(&mut warped) + offset).abs() / width;
+          if x < 1.0 {
+            let deeper = *variation.get_or_insert_with(|| self.rifts.variation(warped_at(warped), spacing));
+            cut(Rifts::TRENCH * self.rifts.depth * c * deeper * fade, Rifts::trench(x, spacing / (bw * width)));
           }
         }
       }
     }
 
+    let [rift_carve, canyon_floor] = cuts.map(|sum| sum.sqrt().sqrt());
+    // Neither coasts nor what rises and sinks where plates collide.
+    let open_sea = smooth_fade(land_mask / 0.3) * smooth_fade(1.5 * colliding);
+    let mut sea_floor = 0.0;
+    if open_sea > 0.0 {
+      let floor = self.sea_floor_at(dir, p_w, base_elev, spacing);
+      sea_floor = open_sea * floor.height;
+      div_debug = div_debug.max(open_sea * floor.div_debug);
+      trans_debug = trans_debug.max(open_sea * floor.trans_debug);
+      // Ocean plates meet where the sea floor has their ridge.
+      let [a, b] = [a_idx, floor.plate].map(|k| &self.plates[k]);
+      if !a.continental && !b.continental && Self::convergence(a, b, dir) < 0.0 {
+        a_idx = floor.plate;
+      }
+    }
     TectonicField {
       primary_plate: a_idx,
       land_mask,
       base_elev,
       uplift,
       rift_carve,
+      canyon_floor,
+      warped,
+      sea_floor,
       shoulder_uplift,
       transform_weight,
       conv_debug,
@@ -2193,32 +2511,116 @@ impl TerrainSampler {
     }
   }
 
-  /// Tier 2: plate base elevation plus the [`Ridges`] inside the boundary mask
-  /// (from field `ts` at `dir`), for a mesh with `spacing` (radians) between
-  /// vertices: ridged mountains on convergent belts, arcs and mid-ocean ridges,
-  /// terraced canyons in rifts and trenches, a scarp along transform faults.
+  /// The [`SeaFloor`] at `dir` (`twisted` by the plates' edges), where the plates
+  /// are `base` high.
+  fn sea_floor_at(&self, dir: Vector3<f32>, twisted: Vector3<f32>, base: f32, spacing: f32) -> OceanBed {
+    let floor = &self.sea_floor;
+    let n = self.plates.len().min(MAX_PLATES);
+    let p = (dir + (twisted - dir) * SeaFloor::TWIST).normalize();
+    let mut d2 = [0.0_f32; MAX_PLATES];
+    let mut bed = OceanBed::default();
+    for (i, plate) in self.plates.iter().take(n).enumerate() {
+      d2[i] = (2.0 * (1.0 - p.dot(&plate.center))).max(0.0);
+      if d2[i] < d2[bed.plate] {
+        bed.plate = i;
+      }
+    }
+    let nearest = d2[bed.plate].sqrt();
+
+    let (mut swell, mut crack, mut share_sum) = (0.0_f32, 0.0_f32, 0.0_f32);
+    // `(i, j, weight)` of the edges that hills run along.
+    let mut edges = [(0usize, 0usize, 0.0_f32); 24];
+    let mut len = 0;
+    for i in 0..n {
+      // Each plate has the ridges on its edges. Where plates meet, they blend.
+      let di = d2[i].sqrt();
+      let share = smooth_fade((di - nearest) / self.boundary_width);
+      if share <= 0.0 {
+        continue;
+      }
+      share_sum += share;
+      if self.plates[i].continental {
+        continue;
+      }
+      let mut highest = 0.0_f32;
+      // How far each edge counts as, for the direction of the hills.
+      let mut away = [f32::INFINITY; MAX_PLATES];
+      let mut closest = f32::INFINITY;
+      for j in 0..n {
+        let k = i * n + j;
+        if j == i {
+          continue;
+        }
+        let d = ((d2[j] - d2[i]) * self.edge_scale[k]).abs();
+        if d < floor.reach && !self.plates[j].continental {
+          let c = Self::convergence(&self.plates[i], &self.plates[j], dir);
+          let parting = SeaFloor::parting(c);
+          highest += (parting * floor.swell(d)).powi(4);
+          // The crack ends where a third plate gets nearer than both.
+          let off = 0.5 * (di + d2[j].sqrt()) - nearest;
+          if i < j && parting > 0.0 && off < self.boundary_width {
+            crack += (parting * smooth_fade(off / (0.3 * self.boundary_width))).powi(2) * floor.crack(d, spacing);
+            let tint = parting * bell(d / self.boundary_width * 2.8) * smooth_fade(off / (0.6 * self.boundary_width));
+            bed.div_debug = bed.div_debug.max((-c * 1.4).clamp(0.0, 1.0) * tint);
+            bed.trans_debug = bed.trans_debug.max(1.4 * (1.0 - c.abs()) * self.shear(i, j, dir) * tint);
+          }
+        }
+        away[j] = d + (1.0 - floor.ridges[k]) * SeaFloor::NO_RIDGE;
+        closest = closest.min(away[j]);
+      }
+      let weights = away.map(|away| (1.0 - (away - closest) / SeaFloor::TURN).max(0.0).powi(2));
+      let sum: f32 = weights[..n].iter().sum();
+      for (j, weight) in weights[..n].iter().enumerate().filter(|(_, w)| **w > 0.0) {
+        let weight = share * weight / sum;
+        // From the other plate it's the same edge, with the same hills.
+        if let Some(edge) = edges[..len].iter_mut().find(|e| (e.0, e.1) == (j, i)) {
+          edge.2 += weight;
+        } else if len < edges.len() {
+          edges[len] = (i, j, weight);
+          len += 1;
+        }
+      }
+      swell += share * highest.sqrt().sqrt();
+    }
+    swell /= share_sum;
+    bed.height = floor.rise * swell;
+
+    // Hills stay below the sea.
+    let deep = smooth_step((-(base + bed.height) - 0.08) / (0.12 + 0.6 * floor.height));
+    bed.height -= crack;
+    let height = floor.height * deep * (SeaFloor::FAR + (1.0 - SeaFloor::FAR) * (2.0 * swell).min(1.0));
+    if height > 1e-5 {
+      // Two directions' hills blend by height: turning one into the other would swirl.
+      for &(i, j, weight) in &edges[..len] {
+        let across = (self.plates[i].center - self.plates[j].center) * 2.0 * self.edge_scale[i * n + j];
+        bed.height += height * weight / share_sum * floor.hills(dir, across, spacing);
+      }
+    }
+    bed
+  }
+
+  /// Tier 2: plate base elevation plus the [`Ridges`] inside the boundary mask,
+  /// less the [`Rifts`] (from field `ts` at `dir`), for a mesh with `spacing`
+  /// (radians) between vertices: ridged mountains on convergent belts and arcs, a
+  /// scarp along transform faults.
   fn landform(&self, dir: Vector3<f32>, ts: &TectonicField, spacing: f32) -> Landform {
     let relief = ts.uplift + ts.shoulder_uplift + ts.rift_carve;
+    let base = ts.base_elev + ts.sea_floor;
     if relief < 1e-5 && ts.transform_weight < 1e-5 {
-      return Landform { height: ts.base_elev, ridge: 0.0 };
+      return Landform { height: base, ridge: 0.0 };
     }
-    let warped = self.ridges.warp.apply(dir);
-    let p = [warped.x as f64, warped.y as f64, warped.z as f64];
-    let (mut height, mut crests, mut floors) = (ts.base_elev + ts.shoulder_uplift, 0.0, 0.0);
+    let (mut height, mut crests) = (base + ts.shoulder_uplift, 0.0);
     let mut mountains = 0.5;
     if ts.uplift > 1e-5 || ts.transform_weight > 1e-5 {
+      let warped = ts.warped.unwrap_or_else(|| self.ridges.warp.apply(dir));
       let crest;
-      (mountains, crest) = self.ridges.mountains(p, spacing);
+      (mountains, crest) = self.ridges.mountains([warped.x as f64, warped.y as f64, warped.z as f64], spacing);
       height += ts.uplift * self.mountain(mountains);
       crests = ts.uplift * crest;
     }
-    if ts.rift_carve > 1e-5 {
-      let (depth, floor) = self.ridges.canyons(p, spacing);
-      height -= ts.rift_carve * (0.35 + 0.65 * self.ridges.terrace(depth));
-      floors = ts.rift_carve * floor;
-    }
+    height -= ts.rift_carve;
     height += ts.transform_weight * 0.12 * self.mountain_height * (mountains - 0.45);
-    let ridge = if relief > 1e-5 { (crests - floors) / relief * smooth_step(relief / 0.15) } else { 0.0 };
+    let ridge = if relief > 1e-5 { (crests - ts.canyon_floor) / relief * smooth_step(relief / 0.15) } else { 0.0 };
     Landform { height, ridge }
   }
 
@@ -2233,17 +2635,17 @@ impl TerrainSampler {
   /// Roughly the height at `dir`, without detail under [`Self::COARSE`]: good
   /// enough to tell land from sea by.
   fn coarse_height(&self, dir: Vector3<f32>) -> f32 {
-    self.landform(dir, &self.eval_tectonic_field(dir), Self::COARSE).height
+    self.landform(dir, &self.eval_tectonic_field(dir, Self::COARSE), Self::COARSE).height
   }
 
   /// Detail (radians, about 600 m) that a coast hardly moves for.
   const COARSE: f32 = 0.01;
 
   /// Evaluates the normalized soft-clamped terrain elevation in `(-1.0, 1.0)` at `dir`
-  /// by running both tiers in order: boundary mask → mountains and canyons.
+  /// by running both tiers in order: boundary mask → mountains and rifts.
   #[cfg(test)]
   fn evaluate_height(&self, dir: Vector3<f32>) -> f32 {
-    self.height_from_field(dir, &self.eval_tectonic_field(dir), 0.0)
+    self.height_from_field(dir, &self.eval_tectonic_field(dir, 0.0), 0.0)
   }
 
   /// [`Self::evaluate_height`] from an already evaluated tectonic field `ts` at
@@ -2347,21 +2749,24 @@ impl TerrainSampler {
   /// Teal (divergent), and Red (transform) tectonic seam highlights.
   #[cfg(test)]
   fn debug_color(&self, dir: Vector3<f32>) -> [f32; 3] {
-    self.debug_color_from_field(&self.eval_tectonic_field(dir))
+    self.debug_color_from_field(&self.eval_tectonic_field(dir, 0.0), 0.0)
   }
 
   /// Linear-RGB [`GroundView::Plates`] color from an already evaluated tectonic
-  /// field: per-plate muted tints (green land, blue ocean) with white
-  /// (convergent), teal (divergent), and red (transform) seam highlights.
-  fn debug_color_from_field(&self, ts: &TectonicField) -> [f32; 3] {
+  /// field: per-plate muted tints (green land, blue ocean, darker the deeper it is
+  /// at elevation percentage `altitude`) with white (convergent), teal
+  /// (divergent), and red (transform) seam highlights.
+  fn debug_color_from_field(&self, ts: &TectonicField, altitude: f32) -> [f32; 3] {
+    /// Elevations (%) of the darkest and the lightest ocean floor.
+    const DEPTHS: [f32; 2] = [-65.0, -22.0];
     let plate = &self.plates[ts.primary_plate];
+    let shallow = ((altitude - DEPTHS[0]) / (DEPTHS[1] - DEPTHS[0])).clamp(0.0, 1.0);
+    let shade = 0.15 + 2.6 * shallow * shallow;
+    let ocean = plate.ocean_debug_color.map(|c| c * shade);
     let base = [
-      plate.ocean_debug_color[0]
-        + (plate.land_debug_color[0] - plate.ocean_debug_color[0]) * ts.land_mask,
-      plate.ocean_debug_color[1]
-        + (plate.land_debug_color[1] - plate.ocean_debug_color[1]) * ts.land_mask,
-      plate.ocean_debug_color[2]
-        + (plate.land_debug_color[2] - plate.ocean_debug_color[2]) * ts.land_mask,
+      ocean[0] + (plate.land_debug_color[0] - ocean[0]) * ts.land_mask,
+      ocean[1] + (plate.land_debug_color[1] - ocean[1]) * ts.land_mask,
+      ocean[2] + (plate.land_debug_color[2] - ocean[2]) * ts.land_mask,
     ];
     let total = ts.conv_debug + ts.div_debug + ts.trans_debug;
     if total > 1e-4 {
@@ -2371,7 +2776,9 @@ impl TerrainSampler {
         (0.95 * ts.conv_debug + 0.01 * ts.div_debug + 0.90 * ts.trans_debug) * inv,
         (0.95 * ts.conv_debug + 0.60 * ts.div_debug + 0.05 * ts.trans_debug) * inv,
         (0.95 * ts.conv_debug + 0.50 * ts.div_debug + 0.04 * ts.trans_debug) * inv,
-      ];
+      ]
+      // The ocean floor's shape shows through.
+      .map(|c| c * (1.0 + (shade.min(1.0) - 1.0) * 0.6 * (1.0 - ts.land_mask)));
       let blend = total.clamp(0.0, 1.0);
       [
         (base[0] + (seam_col[0] - base[0]) * blend).clamp(0.0, 1.0),
@@ -2407,10 +2814,14 @@ impl TerrainSampler {
 }
 
 impl SurfaceSampler for TerrainSampler {
+  fn vegetation(&self) -> Vegetation {
+    self.vegetation.clone()
+  }
+
   /// Elevation (m above [`Planet::RADIUS`]) and ridge map value (`-1..=1`).
   fn elevation_for(&self, dir: Vector3<f32>, spacing: f32) -> (f32, f32) {
     let max_disp = (Planet::RADIUS as f64 * self.amp) as f32;
-    let ground = self.shape(dir, &self.eval_tectonic_field(dir), spacing);
+    let ground = self.shape(dir, &self.eval_tectonic_field(dir, spacing), spacing);
     let height = (ground.height * max_disp).max(1.0 - Planet::RADIUS);
     (self.grading.as_ref().map_or(height, |g| g.apply(dir, height, spacing)), ground.ridge)
   }
@@ -2433,7 +2844,10 @@ impl SurfaceSampler for TerrainSampler {
     const MATTE: [f32; 2] = [0.92, 0.0];
     match self.view {
       GroundView::Biomes => {}
-      GroundView::Plates => return (self.debug_color_from_field(&self.eval_tectonic_field(dir)), MATTE, 0.),
+      GroundView::Plates => {
+        let altitude = Self::elevation_percent(radius, max_disp);
+        return (self.debug_color_from_field(&self.eval_tectonic_field(dir, spacing), altitude), MATTE, 0.);
+      }
       GroundView::Temperature => {
         let altitude = Self::elevation_percent(radius, max_disp) / 100. * max_disp;
         return (GroundView::temperature_color(self.climate.at(dir, altitude).temperature), MATTE, 0.);
@@ -2520,6 +2934,9 @@ impl WaterSampler {
   const CREST_SHARE: f32 = 0.6;
   /// Share of the depth a trough may sink, keeping the seabed covered.
   const TROUGH_SHARE: f32 = 0.45;
+  /// How far (m) anything is seen under water: only a hundredth of its bluest light is left
+  /// there (`exp(-4.6)`), where the water's clearest (`DEEP_MURK` in `water.wgsl`, per m).
+  const SEEN: f32 = 4.6 / 0.012;
   /// Distance (m) over which [`Self::coast_distance`] measures the seabed's
   /// slope.
   const COAST_STEP: f32 = 50.0;
@@ -2585,20 +3002,22 @@ impl WaterSampler {
   /// sea is `open` (see [`OpenSea::at`]), on a mesh `spacing` radians apart.
   /// The depth is the land's on a mesh as fine: a coarse water patch fades its
   /// waves by the seabed its vertices would see, not by bumps between them.
-  fn rise(&self, dir: Vector3<f32>, open: f32, spacing: f32) -> f32 {
+  /// With it comes the land's height (m) there, or 0 if there was no need to look.
+  fn rise(&self, dir: Vector3<f32>, open: f32, spacing: f32) -> (f32, f32) {
     let wave = (self.amp * Planet::RADIUS as f64) as f32 * open;
     // Without waves there's nothing to mask (the land is costly to sample).
     if wave <= 0. {
-      return 0.;
+      return (0., 0.);
     }
-    let depth = -self.land.elevation_for(dir, spacing).0;
+    let land = self.land.elevation_for(dir, spacing).0;
+    let depth = -land;
     if depth <= 0. {
-      return 0.;
+      return (0., land);
     }
     let deep = Self::DEEP_WAVES * wave;
     let distance = if depth < deep { self.coast_distance(dir) } else { f32::INFINITY };
     let n = self.noise.get([dir.x as f64, dir.y as f64, dir.z as f64]) / self.amp_norm;
-    Self::shore_mask(wave * n as f32, depth, distance, self.shore_fade, deep)
+    (Self::shore_mask(wave * n as f32, depth, distance, self.shore_fade, deep), land)
   }
 
   /// Roughly how far (m) the coast is from `dir`: the depth over the
@@ -2633,21 +3052,39 @@ impl WaterSampler {
 }
 
 impl SurfaceSampler for WaterSampler {
-  /// Wave elevation (m above [`Planet::RADIUS`]) and open-sea factor (`0..=1`, `0` on ice/lakes).
+  /// Wave elevation (m above [`Planet::RADIUS`]), and the land's below if it was looked up
+  /// (see [`Self::rise`]).
   fn elevation_for(&self, dir: Vector3<f32>, spacing: f32) -> (f32, f32) {
     let open = self.open_sea().at(dir) * (1. - self.land.sea_ice(dir));
-    (self.rise(dir, open, spacing), open)
+    self.rise(dir, open, spacing)
   }
 
-  fn paint(&self, dir: Vector3<f32>, (_, open): (f32, f32), _steepness: f32, _spacing: f32) -> ([f32; 3], [f32; 2]) {
-    let water = self.water(dir, open);
+  fn paint(&self, dir: Vector3<f32>, _shape: (f32, f32), _steepness: f32, _spacing: f32) -> ([f32; 3], [f32; 2]) {
+    let water = self.water(dir, self.open_sea().at(dir) * (1. - self.land.sea_ice(dir)));
     (water.color, water.pbr)
   }
 
   /// Takes all water for open sea until something needs to know better, rather
   /// than hold up a frame: the workers do, for the patches.
   fn rough_radius(&self, dir: Vector3<f32>) -> f32 {
-    Planet::RADIUS + self.rise(dir, self.open_sea.get().map_or(1., |sea| sea.at(dir)) * (1. - self.land.sea_ice(dir)), 0.)
+    Planet::RADIUS + self.rise(dir, self.open_sea.get().map_or(1., |sea| sea.at(dir)) * (1. - self.land.sea_ice(dir)), 0.).0
+  }
+
+  /// The floor under the water, for the mirror its surface is from below: its color, and
+  /// its height (m) less one, which stays under 0 as the shader asks of all but land.
+  /// `land` is its height if that's known (see [`Self::rise`]).
+  ///
+  /// Patches come about as near as half their edge before they split (`LodEye::RING`).
+  /// Where that's out of sight, the floor's left out, and as deep as can be.
+  fn surroundings(&self, dir: Vector3<f32>, spacing: f32, land: f32) -> [f32; 4] {
+    let edge = spacing * Planet::RADIUS * (1 << Planet::LEAF_SUBDIVISIONS) as f32;
+    if 0.5 * edge > Self::SEEN {
+      return [0., 0., 0., -Planet::RADIUS];
+    }
+    let height = if land == 0. { self.land.elevation_for(dir, spacing).0 } else { land }.min(0.5);
+    let altitude = TerrainSampler::elevation_percent(Planet::RADIUS + height, self.land.highest());
+    let [r, g, b] = self.land.seabed(altitude).color.map(|c| c * self.land.albedo);
+    [r, g, b, height - 1.]
   }
 
   /// Under land: waves stop at the coast, so water lies at sea level there and
@@ -3199,6 +3636,39 @@ impl QuadNode {
   /// Whether `rule` wants this leaf split into 4 children.
   fn should_split(&self, rule: &LodRule) -> bool {
     !self.buried && rule.should_split(self.center, self.depth)
+  }
+
+  /// How much each corner counts towards `dir`: all positive inside the triangle.
+  fn weights(&self, dir: Vector3<f64>) -> Option<Vector3<f64>> {
+    Some(Matrix3::from_columns(&self.corners.map(|c| c.cast())).try_inverse()? * dir)
+  }
+
+  /// Which of `nodes` is in direction `dir`: on the line between two, either.
+  fn nearest(nodes: &[QuadNode], dir: Vector3<f64>) -> Option<&QuadNode> {
+    let inside = |node: &QuadNode| node.weights(dir).map_or(f64::NEG_INFINITY, |w| w.min());
+    nodes.iter().max_by(|a, b| inside(a).total_cmp(&inside(b)))
+  }
+
+  /// The triangle in direction `dir` of the leaf that's there, cut `subdivisions`
+  /// times as by [`Planet::subdivide_leaf`].
+  fn facet<S: SurfaceSampler>(&self, dir: Vector3<f64>, sampler: &S, subdivisions: usize) -> Option<[Vector3<f64>; 3]> {
+    let mut leaf = self;
+    while let Some(children) = &leaf.children {
+      leaf = Self::nearest(&children[..], dir)?;
+    }
+    let n = 1usize << subdivisions;
+    let weights = leaf.weights(dir)?;
+    // Rows go towards the last corner, and along them towards the second.
+    let [row, along] = [weights.z, weights.y].map(|w| (w / weights.sum() * n as f64).max(0.));
+    let i = (row as usize).min(n - 1);
+    let j = (along as usize).min(n - 1 - i);
+    let upper = row - i as f64 + along - j as f64 > 1. && i + j + 1 < n;
+    let corners = if upper { [(i, j + 1), (i + 1, j + 1), (i + 1, j)] } else { [(i, j), (i, j + 1), (i + 1, j)] };
+    let spacing = (leaf.corners[1] - leaf.corners[0]).norm() / n as f32;
+    Some(corners.map(|(i, j)| {
+      let dir = Planet::lattice_dir(leaf.corners, n, i as isize, j as isize);
+      dir * (Planet::RADIUS as f64 + sampler.elevation_for(dir.cast(), spacing).0 as f64)
+    }))
   }
 
   /// Scene node id for this quadtree patch.
@@ -3873,6 +4343,13 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
       (point, offset.norm() - sampler.rough_radius(up).max(Planet::RADIUS))
     });
     LodRule::new(lod, config.max_relief, eyes)
+  }
+
+  /// The triangle that's drawn in direction `dir`, from the planet's centre in its
+  /// own frame, like its corners.
+  fn facet(&self, dir: Vector3<f64>) -> Option<[Vector3<f64>; 3]> {
+    let root = QuadNode::nearest(&self.roots, dir)?;
+    root.facet(dir, &self.sampler, self.config.leaf_subdivisions)
   }
 
   /// Patches the surface is made of.
@@ -4613,11 +5090,22 @@ impl Planet {
   }
 
   /// The sea around an eye at world-space `point`, `seconds` into the waves, if
-  /// it's under them.
+  /// any of the view starts under them.
   pub fn sea_around(&self, point: Point3<f64>, seconds: f64) -> Option<Underwater> {
     let offset = point.coords - Self::center();
-    let depth = Self::RADIUS as f64 + self.water_rise(offset) as f64 - offset.norm();
-    (depth > 0.).then(|| Underwater::new(self.rotation.inverse() * offset, depth as f32, self.water.sampler.color, seconds))
+    let mut depth = Self::RADIUS as f64 + self.water_rise(offset) as f64 - offset.norm();
+    let at = self.rotation.inverse() * offset;
+    let mut facing = at.normalize();
+    // Near the surface it's the one that's drawn that counts, its triangles cutting
+    // the waves' corners: a millimetre off is ten pixels on the near plane.
+    if depth.abs() < 10. + self.water.config.max_relief as f64 {
+      if let Some([a, b, c]) = self.water.facet(at) {
+        facing = (b - a).cross(&(c - a)).normalize();
+        depth = facing.dot(&(a - at));
+      }
+    }
+    let facing = (self.rotation * facing).cast();
+    (depth > -Underwater::REACH as f64).then(|| Underwater::new(at, depth as f32, facing, self.water.sampler.color, seconds))
   }
 
   /// Height (m) of the water's surface above sea level, `offset` from the centre.
@@ -5703,6 +6191,32 @@ mod tests {
   }
 
   #[test]
+  fn the_facet_by_the_eye_is_one_of_the_mesh() {
+    let params = PlanetParams::default();
+    let sampler = WaterSampler::from_params(&params.water, &params.terrain);
+    let mut roots = QuadtreeLayer::build_roots(&Geometry::from_genmesh(&IcoSphere::new()), &sampler);
+    let config = Planet::water_config(&params.water, LodParams::default());
+    // A leaf far down, by the way to it.
+    let way = [3usize, 1, 0, 2, 3, 3, 1, 2, 0, 3];
+    let mut leaf = &mut roots[7];
+    for &child in &way {
+      leaf.children = Some(leaf.make_children(&sampler));
+      leaf = &mut leaf.children.as_mut().unwrap()[child];
+    }
+    let data = LeafJob::new(leaf, &config).run(&sampler);
+    let mut missed = 0f64;
+    for tri in &data.collider_indices {
+      let corners = tri.map(|i| data.centred(data.geometry.vertices[i as usize]));
+      let middle = (corners[0] + corners[1] + corners[2]) / 3.;
+      let root = QuadNode::nearest(&roots, middle).unwrap();
+      let facet = root.facet(middle, &sampler, config.leaf_subdivisions).unwrap();
+      let off = |i: usize, j: usize| (facet[i] - corners[j]).norm();
+      missed = missed.max((0..3).map(|i| (0..3).map(|j| off(i, j)).fold(f64::MAX, f64::min)).fold(0., f64::max));
+    }
+    assert!(missed < 1e-3, "corners {missed} m off");
+  }
+
+  #[test]
   fn neighbouring_patches_are_at_most_two_levels_apart() {
     // The skirts are sized for three (see `LeafJob::new`).
     struct Ball;
@@ -5935,7 +6449,7 @@ mod tests {
     ]
   }
 
-  /// The default mountains and canyons over two antipodal plates (seam on the
+  /// The default mountains and rifts over two antipodal plates (seam on the
   /// `x = 0` great circle), colliding (a mountain belt) or `apart` (a rift),
   /// with the ridges bent by `warp`.
   fn belt_sampler(apart: bool, warp: f32) -> TerrainSampler {
@@ -5992,7 +6506,7 @@ mod tests {
   }
 
   #[test]
-  fn ridges_and_canyons_are_continuous_and_stay_inside_the_boundaries() {
+  fn ridges_and_rifts_are_continuous_and_stay_inside_the_boundaries() {
     for apart in [false, true] {
       let s = belt_sampler(apart, 0.5);
       // Another seed changes the belt, not the plate interiors beyond it.
@@ -6010,11 +6524,12 @@ mod tests {
         }
       }
       // No jumps: at 0.1 m apart, the surface moves smoothly (terrace walls
-      // and crests included).
+      // and crests included). A quarter turn on, where the plates move fastest.
+      const FASTEST: usize = 1_000_000;
       for x in [0.0, 0.03, 0.08, 0.15] {
         let mut max_step = 0.0_f32;
-        let mut prev = s.evaluate_height(along_belt(x, 0, 1.5e-6));
-        for k in 1..20_000 {
+        let mut prev = s.evaluate_height(along_belt(x, FASTEST, 1.5e-6));
+        for k in FASTEST + 1..FASTEST + 20_000 {
           let h = s.evaluate_height(along_belt(x, k, 1.5e-6));
           assert!(h.is_finite());
           max_step = max_step.max((h - prev).abs());
@@ -6026,33 +6541,25 @@ mod tests {
   }
 
   #[test]
-  fn mountains_have_crests_and_rifts_have_canyon_floors() {
-    for apart in [false, true] {
-      let s = belt_sampler(apart, 0.5);
-      let ridges: Vec<f32> = (0..4000)
-        .map(|k| {
-          let dir = along_belt(0.02, k, 2e-4);
-          s.shape(dir, &s.eval_tectonic_field(dir), 0.0).ridge
-        })
-        .collect();
-      let share = |test: fn(f32) -> bool| ridges.iter().filter(|r| test(**r)).count() as f32 / ridges.len() as f32;
-      let (crests, floors) = (share(|r| r > 0.5), share(|r| r < -0.5));
-      if apart {
-        assert!(floors > 0.01 && crests == 0.0, "rift: {floors} canyon floor, {crests} crest");
-      } else {
-        assert!(crests > 0.01 && floors == 0.0, "belt: {crests} crest, {floors} canyon floor");
-      }
-      // Along the belt the height goes up and down.
-      let heights: Vec<f32> = (0..4000).map(|k| s.evaluate_height(along_belt(0.02, k, 2e-4))).collect();
-      let (lo, hi) = heights.iter().fold((f32::MAX, f32::MIN), |(a, b), &h| (a.min(h), b.max(h)));
-      assert!(hi - lo > 0.05, "apart={apart}: the belt is flat ({lo}..{hi})");
-    }
+  fn mountains_have_crests_and_go_up_and_down_along_the_belt() {
+    let s = belt_sampler(false, 0.5);
+    let shapes: Vec<Landform> = (0..4000)
+      .map(|k| {
+        let dir = along_belt(0.02, k, 2e-4);
+        s.shape(dir, &s.eval_tectonic_field(dir, 0.0), 0.0)
+      })
+      .collect();
+    let share = |test: fn(f32) -> bool| shapes.iter().filter(|l| test(l.ridge)).count() as f32 / shapes.len() as f32;
+    let (crests, floors) = (share(|r| r > 0.5), share(|r| r < -0.5));
+    assert!(crests > 0.01 && floors == 0.0, "{crests} crest, {floors} canyon floor");
+    let (lo, hi) = shapes.iter().fold((f32::MAX, f32::MIN), |(a, b), l| (a.min(l.height), b.max(l.height)));
+    assert!(hi - lo > 0.05, "the belt is flat ({lo}..{hi})");
   }
 
   #[test]
   fn ridge_noise_spans_its_usual_range() {
     // Whatever the sharpness and octaves, the 5th and 95th percentiles of
-    // both noises land near 0 and 1, on many more points than they're
+    // the mountains land near 0 and 1, on many more points than they're
     // measured on.
     let mut settings = Vec::new();
     for (sharpness, persistence, details) in [(0.8, 0.4, 8), (0.0, 0.4, 8), (1.0, 0.7, 8), (0.5, 0.2, 3)] {
@@ -6062,24 +6569,21 @@ mod tests {
     }
     for t in settings {
       let ridges = Ridges::new(&t);
-      let (mut mountains, mut canyons) = (Vec::new(), Vec::new());
+      let mut mountains = Vec::new();
       for k in 0..20_000 {
         let y = 1.0 - 2.0 * (k as f64 + 0.5) / 20_000.0;
         let (r, turn) = ((1.0 - y * y).sqrt(), k as f64 * 2.399_963);
         let p = [r * turn.cos(), y, r * turn.sin()];
         mountains.push(ridges.mountains(p, 0.0).0);
-        canyons.push(1.0 - ridges.canyons(p, 0.0).0);
       }
-      for (name, mut v) in [("mountains", mountains), ("canyons", canyons)] {
-        v.sort_by(f32::total_cmp);
-        let (low, high) = (v[v.len() / 20], v[v.len() * 19 / 20]);
-        assert!(
-          low.abs() < 0.06 && (high - 1.0).abs() < 0.06,
-          "{name} at sharpness {}, persistence {}: 5% at {low}, 95% at {high}",
-          t.sharpness,
-          t.ridge.persistence
-        );
-      }
+      mountains.sort_by(f32::total_cmp);
+      let (low, high) = (mountains[mountains.len() / 20], mountains[mountains.len() * 19 / 20]);
+      assert!(
+        low.abs() < 0.06 && (high - 1.0).abs() < 0.06,
+        "sharpness {}, persistence {}: 5% at {low}, 95% at {high}",
+        t.sharpness,
+        t.ridge.persistence
+      );
     }
   }
 
@@ -6092,15 +6596,15 @@ mod tests {
     let mut worst = 0f32;
     for k in 0..40 {
       let dir = along_belt(0.03, k, 3e-3);
-      let ts = s.eval_tectonic_field(dir);
-      let coarse = s.landform(dir, &ts, 60.0 / Planet::RADIUS).height;
+      let spacing = 60.0 / Planet::RADIUS;
+      let coarse = s.landform(dir, &s.eval_tectonic_field(dir, spacing), spacing).height;
       // The fine surface averaged over about one coarse triangle.
       let (t1, t2) = tangent_frame(dir);
       let mut sum = 0.0;
       for i in -15..=15 {
         for j in -15..=15 {
           let d = (dir + (t1 * i as f32 + t2 * j as f32) * fine_step * 2.0).normalize();
-          sum += s.landform(d, &s.eval_tectonic_field(d), 0.0).height;
+          sum += s.landform(d, &s.eval_tectonic_field(d, 0.0), 0.0).height;
         }
       }
       worst = worst.max((coarse - sum / 961.0).abs());
@@ -6110,23 +6614,152 @@ mod tests {
   }
 
   #[test]
-  fn terraces_step_rift_walls_and_keep_their_ends() {
-    let mut t = TectonicParams::default();
-    t.terraces = 4;
-    let ridges = Ridges::new(&t);
-    assert_eq!(ridges.terrace(0.0), 0.0);
-    assert_eq!(ridges.terrace(1.0), 1.0);
-    // Treads are flat, walls steep, and it never goes back up.
-    assert!((ridges.terrace(0.30) - ridges.terrace(0.40)).abs() < 1e-6, "tread");
-    assert!(ridges.terrace(0.49) - ridges.terrace(0.42) > 0.15, "wall");
-    let mut prev = 0.0;
-    for k in 0..=1000 {
-      let v = ridges.terrace(k as f32 / 1000.0);
-      assert!(v >= prev - 1e-6);
-      prev = v;
+  fn rifts_are_as_deep_as_set_all_along_with_ledges_and_trenches_are_smooth() {
+    // Two plates parting (land) or colliding (sea), around where they're fastest.
+    let sampler = |land: bool, terraces: u32, warp: f32| {
+      let mut params = two_plate_params();
+      params.tectonics.ridge = TectonicParams::default().ridge;
+      (params.tectonics.terraces, params.tectonics.warp) = (terraces, warp);
+      let spin = if land { 0.5 } else { -0.5 };
+      let spins = [spin, -spin].map(|s| Vector3::new(0.0, s, 0.0));
+      TerrainSampler::from_params_and_plates(&params, two_plates(land, 0.0, spins[0], land, 0.0, spins[1]))
+    };
+    let at = |s: &TerrainSampler, x: f32, phi: f32, spacing: f32| {
+      s.eval_tectonic_field(Vector3::new(x, phi.sin(), phi.cos()).normalize(), spacing)
+    };
+    const ACROSS: usize = 1200;
+    let across = |k: usize| (k as f32 / ACROSS as f32 - 0.5) * 0.24;
+    let profile = |s: &TerrainSampler, phi: f32| -> Vec<f32> { (0..=ACROSS).map(|k| at(s, across(k), phi, 0.0).rift_carve).collect() };
+    let deepest = |v: &[f32]| v.iter().copied().fold(0.0, f32::max);
+
+    for warp in [0.0, 0.5] {
+      let samplers = [0, 4, 8].map(|n| sampler(true, n, warp));
+      let depth = samplers[0].rifts.depth;
+      for phi in (0..60).map(|k| (k as f32 - 30.0) * 8e-3) {
+        let [smooth, rest @ ..] = samplers.each_ref().map(|s| deepest(&profile(s, phi)) / (depth * phi.cos()));
+        assert!((smooth - 1.0).abs() < Rifts::VARIATION, "{smooth} of the full depth at {phi}");
+        assert!(rest.iter().all(|d| (d - smooth).abs() < 5e-3), "terraces change the depth at {phi}: {smooth}, {rest:?}");
+      }
     }
-    t.terraces = 0;
-    assert_eq!(Ridges::new(&t).terrace(0.37), 0.37);
+
+    // Gentle treads on most of the wall, which go on along the rift: the terraces
+    // are the same shares of the depth in every cross-section.
+    let level = |s: &TerrainSampler, phi: f32| {
+      let v = profile(s, phi);
+      let full = deepest(&v);
+      let wall: Vec<usize> = (1..ACROSS).filter(|&k| (0.15..0.66).contains(&(v[k] / full))).collect();
+      wall.iter().filter(|&&k| (v[k + 1] - v[k - 1]).abs() < 1.5e-3 * full).count() as f32 / wall.len() as f32
+    };
+    let (smooth, stepped) = (sampler(true, 0, 0.0), sampler(true, 4, 0.0));
+    for phi in [-0.2, 0.0, 0.1] {
+      assert!(level(&smooth, phi) < 0.35 && level(&stepped, phi) > 0.65, "{} {}", level(&smooth, phi), level(&stepped, phi));
+    }
+    let on_ledge = |phi: f32| at(&stepped, 0.073, phi, 0.0).rift_carve / deepest(&profile(&stepped, phi));
+    // The tread halfway down the valley (0.073 off its middle), above the gorge.
+    let halfway = 0.5 * (1.0 - Rifts::GORGE_DEPTH);
+    let ledge: Vec<f32> = (0..100).map(|k| on_ledge(k as f32 * 2e-3) - halfway).collect();
+    // The next one is 0.15 higher.
+    assert!(ledge.iter().all(|off| off.abs() < 0.06), "the ledge breaks off: {ledge:?}");
+
+    // The canyon floor is the gorge, and nothing else.
+    let ridge = |x: f32| {
+      let dir = Vector3::new(x, 0.0, 1.0).normalize();
+      stepped.shape(dir, &stepped.eval_tectonic_field(dir, 0.0), 0.0).ridge
+    };
+    assert!(ridge(0.0) < -0.95 && [-0.09, -0.02, 0.02, 0.09].iter().all(|&x| ridge(x).abs() < 1e-3));
+
+    // Coarse meshes get what the fine ones average to.
+    let spacing = 0.01;
+    for x in [0.0, 0.03, 0.06] {
+      let mean = (0..=100).map(|k| at(&stepped, x + (k as f32 / 100.0 - 0.5) * 2.0 * spacing, 0.0, 0.0).rift_carve).sum::<f32>() / 101.0;
+      let coarse = at(&stepped, x, 0.0, spacing).rift_carve;
+      assert!((coarse - mean).abs() < 0.06 * stepped.rifts.depth, "{coarse} at {x}, {mean} on average");
+    }
+
+    // Trenches: no terraces, off the boundary, narrower than a bell.
+    let (plain, asked) = (sampler(false, 0, 0.5), sampler(false, 8, 0.5));
+    for phi in [-0.2, 0.0, 0.1] {
+      let v = profile(&plain, phi);
+      assert_eq!(v, profile(&asked, phi));
+      let middle = (0..=ACROSS).max_by(|a, b| v[*a].total_cmp(&v[*b])).unwrap();
+      let full = Rifts::TRENCH * plain.rifts.depth * phi.cos();
+      assert!(across(middle).abs() > 0.05 && (v[middle] / full - 1.0).abs() < Rifts::VARIATION, "{} at {}", v[middle] / full, across(middle));
+    }
+
+    // Where rifts meet they dig hardly any deeper than one does.
+    let planet = TerrainSampler::from_params(&TerrainParams::default());
+    let points = (0..40_000).map(|k| {
+      let (y, turn) = (1.0 - (k as f32 + 0.5) / 20_000.0, k as f32 * 2.399_963);
+      Vector3::new((1.0 - y * y).sqrt() * turn.cos(), y, (1.0 - y * y).sqrt() * turn.sin())
+    });
+    let most = points.map(|dir| planet.eval_tectonic_field(dir, 0.0).rift_carve).fold(0.0, f32::max);
+    let one = Rifts::TRENCH * (1.0 + Rifts::VARIATION) * planet.rifts.depth;
+    assert!(most < 1.1 * one, "{most} where one trench digs up to {one}");
+  }
+
+  #[test]
+  fn mid_ocean_ridges_are_smooth_swells_with_a_crack_and_hills_along_them() {
+    // Two ocean plates parting along the `x = 0` great circle.
+    let sampler = |hill_height: f32| {
+      let mut params = two_plate_params();
+      params.tectonics.hill_height = hill_height;
+      let spins = [0.5, -0.5].map(|s| Vector3::new(0.0, s, 0.0));
+      TerrainSampler::from_params_and_plates(&params, two_plates(false, 0.0, spins[0], false, 0.0, spins[1]))
+    };
+    let at = |x: f32, phi: f32| Vector3::new(x, phi.sin(), phi.cos()).normalize();
+    let bare = sampler(0.0);
+    let height = |x: f32| bare.evaluate_height(at(x, 0.0));
+
+    // Beyond the crack's lips the floor sinks all the way, on both sides alike, most
+    // by the ridge and with no edge where a belt would end.
+    let slopes: Vec<f32> = (6..60).map(|k| (height(k as f32 * 0.01) - height((k + 1) as f32 * 0.01)) / 0.01).collect();
+    assert!(slopes.iter().all(|s| *s > 0.0), "{slopes:?}");
+    assert!(slopes[0] > 3.0 * slopes[slopes.len() - 1], "{slopes:?}");
+    assert!(slopes.windows(2).all(|w| (w[1] - w[0]).abs() < 0.2), "{slopes:?}");
+    assert!((height(0.3) - height(-0.3)).abs() < 0.01);
+    // A crack, with lips above the swell and a floor below it.
+    let lip = (0..40).map(|k| height(k as f32 * 1e-3)).fold(f32::MIN, f32::max);
+    assert!(height(0.0) < height(0.06) - 0.05 && lip > height(0.06) + 0.01, "{} {lip} {}", height(0.0), height(0.06));
+
+    // Hills are longer along the ridge than across, and don't lift the floor.
+    let hilly = sampler(0.1);
+    let hill = |x: f32, phi: f32| hilly.eval_tectonic_field(at(x, phi), 0.0).sea_floor - bare.eval_tectonic_field(at(x, phi), 0.0).sea_floor;
+    let (mut across, mut along, mut mean) = (0.0, 0.0, 0.0);
+    for k in 0..4000 {
+      let (x, phi) = (0.1 + 0.2 * (k as f32 * 0.618).fract(), 0.4 * (k as f32 * 0.414).fract());
+      let here = hill(x, phi);
+      across += (hill(x + 5e-3, phi) - here).abs() / 4000.0;
+      along += (hill(x, phi + 5e-3) - here).abs() / 4000.0;
+      mean += here / 4000.0;
+    }
+    assert!(across > 2.0 * along && across > 0.01, "across {across}, along {along}");
+    assert!(mean.abs() < 0.01, "{mean}");
+
+    // On a whole planet they leave the land as it is and the sea a sea.
+    let planet = |hill_height: f32| {
+      let mut params = TerrainParams::default();
+      params.tectonics.hill_height = hill_height;
+      TerrainSampler::from_params(&params)
+    };
+    let (plain, hills) = (planet(0.0), planet(TectonicParams::MAX_HILL_HEIGHT));
+    let mut rough = 0;
+    for k in 0..20_000 {
+      let (y, turn) = (1.0 - (k as f32 + 0.5) / 10_000.0, k as f32 * 2.399_963);
+      let dir = Vector3::new((1.0 - y * y).sqrt() * turn.cos(), y, (1.0 - y * y).sqrt() * turn.sin());
+      let (a, b) = (plain.evaluate_height(dir), hills.evaluate_height(dir));
+      if plain.eval_tectonic_field(dir, 0.0).land_mask > 0.3 {
+        assert_eq!(a, b, "land changed at {dir:?}");
+      }
+      assert_eq!(a > 0.0, b > 0.0, "a coast moved at {dir:?}");
+      rough += usize::from((a - b).abs() > 1e-3);
+      // No seams where plates and the hills' directions meet, 0.1 m apart.
+      let next = hills.evaluate_height((dir + tangent_frame(dir).0 * 1.5e-6).normalize());
+      assert!((next - b).abs() < 2e-3, "a step of {} at {dir:?}", next - b);
+    }
+    assert!(rough > 4000, "hills on {rough} of 20000 points");
+    // Worlds saved before there were hills get the usual ones.
+    let old: TectonicParams = serde_json::from_str(r#"{"seed": 5}"#).unwrap();
+    assert_eq!((old.hill_size, old.hill_height), (TectonicParams::default().hill_size, TectonicParams::default().hill_height));
   }
 
   #[test]
@@ -6243,7 +6876,7 @@ mod tests {
       "subduction profile must cross the seam smoothly without step discontinuity, max_step={max_step}"
     );
 
-    // 4. Ocean–Ocean Divergent: broad mid-ocean ridge rise with narrow central axial rift.
+    // 4. Ocean–Ocean Divergent: broad mid-ocean ridge rise (its crack has a test of its own).
     let div_oo = two_plate_sampler(
       false,
       0.0,
@@ -6254,14 +6887,9 @@ mod tests {
     );
     let h_oo_int = div_oo.evaluate_height(ocean_interior);
     let h_ridge_flank = div_oo.evaluate_height(Vector3::new(0.14_f32.sin(), 0.0, 0.14_f32.cos()));
-    let h_axial = div_oo.evaluate_height(seam);
     assert!(
       h_ridge_flank > h_oo_int + 0.03,
       "mid-ocean ridge flank ({h_ridge_flank}) should rise above abyssal plain ({h_oo_int})"
-    );
-    assert!(
-      h_axial < h_ridge_flank,
-      "mid-ocean axial rift ({h_axial}) should dip relative to ridge flank ({h_ridge_flank})"
     );
   }
 
@@ -6383,7 +7011,7 @@ mod tests {
         let r = (1.0 - y * y).sqrt();
         let th = golden * k as f32;
         let dir = Vector3::new(r * th.cos(), y, r * th.sin());
-        let ts = s.eval_tectonic_field(dir);
+        let ts = s.eval_tectonic_field(dir, 0.0);
         if !s.plates[ts.primary_plate].continental {
           continue;
         }
@@ -7068,7 +7696,7 @@ mod relief {
     let (mut high, mut high_plain) = (0usize, 0usize);
     for k in 0..count {
       let dir = fib(k, count);
-      let ts = s.eval_tectonic_field(dir);
+      let ts = s.eval_tectonic_field(dir, 0.0);
       let h = s.height_from_field(dir, &ts, 0.0);
       if h <= 0.0 {
         continue;
@@ -7115,7 +7743,7 @@ mod relief {
         })
         .collect();
       let prof: Vec<f32> = pts.iter().map(|&d| r_of(d)).collect();
-      let inside: Vec<bool> = pts.iter().map(|&d| s.eval_tectonic_field(d).uplift > 0.2).collect();
+      let inside: Vec<bool> = pts.iter().map(|&d| s.eval_tectonic_field(d, 0.0).uplift > 0.2).collect();
       km += (n - 1) as f32 * spacing / 1000.0;
       for i in 2..n - 2 {
         let h = prof[i];
@@ -7354,8 +7982,8 @@ mod relief {
     // The most mountainous place that's land.
     let up = (0..20_000)
       .map(|k| fib(k, 20_000))
-      .filter(|d| s.eval_tectonic_field(*d).base_elev > 0.05)
-      .max_by(|a, b| s.eval_tectonic_field(*a).uplift.total_cmp(&s.eval_tectonic_field(*b).uplift))
+      .filter(|d| s.eval_tectonic_field(*d, 0.0).base_elev > 0.05)
+      .max_by(|a, b| s.eval_tectonic_field(*a, 0.0).uplift.total_cmp(&s.eval_tectonic_field(*b, 0.0).uplift))
       .unwrap();
     let (t1, t2) = tangent_frame(up);
     const N: usize = 640;
@@ -7426,7 +8054,7 @@ mod relief {
       let mut cliffs = [0., 0.];
       for k in 0..20_000 {
         let dir = fib(k, 20_000);
-        let ts = s.eval_tectonic_field(dir);
+        let ts = s.eval_tectonic_field(dir, 0.0);
         let shape = s.shape_for(dir, spacing);
         if ts.uplift < 0.1 || shape.0 < Planet::RADIUS + 5. {
           continue;

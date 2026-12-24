@@ -52,12 +52,12 @@ types, fields, and functions, see the [API reference](api/wgpu_test/index.html).
 | `W` `S` | Move forward / back, relative to camera | Drive forward / brake, then reverse once stopped | Throttle up / down; at zero throttle, `S` fires reverse thrust |
 | `A` `D` | Move left / right, relative to camera | Steer left / right (rocks upright if on its side) | Yaw nose left / right |
 | `↑` `↓` / `←` `→` | — | — | Pitch nose down / up; roll left / right |
-| `Shift` | Sprint | — | RCS strafe down (off ground) |
+| `Shift` | Sprint | — | RCS strafe down (`Left Shift`, off ground) |
 | `Space` | Jump | Handbrake (locks rear wheels) | Wheel brakes (ground) / RCS strafe up (off ground) |
-| `Q` `E` | `E`: flip car, [stow/drop car](movement.md#taking-the-car-along), or [hangar door](airfield.md#the-hangar-door) | `E`: [hangar door](airfield.md#the-hangar-door) | `Q` `E`: RCS strafe left / right (off ground); `E` parked: car or hangar door |
+| `Q` `E` | `E`: flip car, [stow/drop car](movement.md#taking-the-car-along), or [hangar door](airfield.md#the-hangar-door) | `E`: [hangar door](airfield.md#the-hangar-door) | `Q` `E`: RCS strafe left / right (off ground); `E`: [hangar door](airfield.md#the-hangar-door) (within 150 m) or parked car stow/drop |
 | `C` | Crouch / stand up | Regen / Coast mode | — |
 | `F` | Enter car or shuttle you're looking at | Exit left door | Exit beside shuttle (EVA in flight) |
-| `G` | [Customize car](movement.md#customizing-the-car) while looking at it | — | Landing gear down / up |
+| `G` | [Customize car](movement.md#customizing-the-car) while looking at an upright car (or exit) | — | Landing gear down / up |
 | `H` / `T` | — | Drive mode (`FWD`/`RWD`/`AWD`) / Traction control | Attitude hold / Auto or Hold throttle |
 | `L` / `M` | — | — | Predicted path / [airfield marker](airfield.md#lines-to-fly-along): Off, Orbit, Air |
 | `N` / `B` | — | — | [Orbit note](flight.md#reaching-orbit) / [orbit guide](flight.md#the-guide) |

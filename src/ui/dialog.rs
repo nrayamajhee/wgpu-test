@@ -116,7 +116,7 @@ impl ConfirmDialog {
           aria-modal="true"
           aria-labelledby="confirm-dialog-title"
           aria-describedby="confirm-dialog-message"
-          class="flex w-72 max-w-[calc(100vw-32px)] flex-col rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 text-white backdrop-blur-[10px]"
+          class="flex w-72 max-w-[calc(100vw-32px)] flex-col rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 text-white frost-menu"
         {
           div id="confirm-dialog-title" class="py-2 text-xs font-semibold uppercase tracking-wide text-white/55" {
             { move || title() }
@@ -135,7 +135,7 @@ impl ConfirmDialog {
       listen::<Event>(&panel, "click", ListenerOptions::new(), |e| e.stop_propagation()).owned();
       let root = html! {
         div
-          class="fixed inset-0 z-[70] place-items-center bg-black/20 backdrop-blur-[3px]"
+          class="fixed inset-0 z-[70] place-items-center bg-black/20 frost-dialog"
           class:grid={ move || show.with(Option::is_some) }
           class:hidden={ move || hide.with(Option::is_none) }
         {

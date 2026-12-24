@@ -22,7 +22,7 @@ pub enum MaterialType {
 pub enum TextureSource {
   /// Image URL to fetch.
   Url(String),
-  /// Encoded image bytes (PNG, JPEG, …), e.g. embedded in a glTF.
+  /// Encoded image bytes (PNG, JPEG, WebP, …), e.g. embedded in a glTF.
   Bytes(Rc<[u8]>),
   /// Raw RGBA8 pixel buffer `(width, height, pixels)` uploaded synchronously
   /// with a full GPU mip chain (e.g. procedural normal maps).

@@ -223,6 +223,13 @@ fn collect_node(
   }
 }
 
+/// The image `texture` shows: WebP ones are named in an extension of their own
+/// (`EXT_texture_webp`), as glTF itself knows only PNG and JPEG.
+fn image_index(texture: &gltf::Texture<'_>) -> Option<usize> {
+  let webp = texture.extension_value("EXT_texture_webp").and_then(|webp| webp.get("source")?.as_u64());
+  webp.map(|index| index as usize).or_else(|| Some(texture.source()?.index()))
+}
+
 /// Reads one primitive's vertex data and material. `None` if it has no positions.
 fn load_primitive(primitive: &gltf::Primitive<'_>, sources: &Sources) -> Option<(Geometry, Material)> {
   let gltf_material = primitive.material();
@@ -239,7 +246,10 @@ fn load_primitive(primitive: &gltf::Primitive<'_>, sources: &Sources) -> Option<
 
   let pbr = gltf_material.pbr_metallic_roughness();
   let normal_info = gltf_material.normal_texture();
-  let texture = |index: usize| TextureSource::Bytes(sources.images[index].clone());
+  let texture = |texture: gltf::Texture<'_>| {
+    let bytes = image_index(&texture).and_then(|index| sources.images.get(index)).cloned();
+    TextureSource::Bytes(bytes.unwrap_or_default())
+  };
 
   let uv_set = pbr
     .base_color_texture()
@@ -275,18 +285,18 @@ fn load_primitive(primitive: &gltf::Primitive<'_>, sources: &Sources) -> Option<
     .unwrap_or_default();
   material.base_color_texture = pbr
     .base_color_texture()
-    .map(|t| texture(t.texture().source().index()));
+    .map(|t| texture(t.texture()));
   if let Some(t) = pbr.metallic_roughness_texture() {
-    material = material.with_metallic_roughness_texture(texture(t.texture().source().index()));
+    material = material.with_metallic_roughness_texture(texture(t.texture()));
   }
   if let Some(t) = normal_info {
-    material = material.with_normal_texture(texture(t.texture().source().index()), t.scale());
+    material = material.with_normal_texture(texture(t.texture()), t.scale());
   }
   if let Some(t) = gltf_material.occlusion_texture() {
-    material = material.with_occlusion_texture(texture(t.texture().source().index()), t.strength());
+    material = material.with_occlusion_texture(texture(t.texture()), t.strength());
   }
   if let Some(t) = gltf_material.emissive_texture() {
-    material = material.with_emissive_texture(texture(t.texture().source().index()));
+    material = material.with_emissive_texture(texture(t.texture()));
   }
   material.double_sided = gltf_material.alpha_mode() != gltf::material::AlphaMode::Opaque;
   let [r, g, b] = gltf_material.emissive_factor();

@@ -596,7 +596,7 @@ mod tests {
   const RADIUS: f32 = crate::world::Planet::RADIUS;
 
   /// The weather's size: the setting's default (any would do for these tests).
-  const WAVELENGTH: f32 = 14_000.0;
+  const WAVELENGTH: f32 = 6_000.0;
   const OCTAVES: u32 = 5;
   const LACUNARITY: f32 = 2.03;
   const PERSISTENCE: f32 = 0.55;

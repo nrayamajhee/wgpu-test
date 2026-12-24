@@ -21,7 +21,7 @@
 //! **Scatter.** A [`GrassJob`] samples the land on a small lattice over its
 //! tile (on a worker, like the land's own patches), then scatters clumps of
 //! grass over its triangles: as many as the biomes there grow
-//! ([`Biomes::GRASS`]), thinned into patches by a noise, each with its own
+//! ([`Biomes::GRASS`]), but none in the bare patches a noise leaves, each with its own
 //! height, the color of the ground under it and how much of the sky the land
 //! around hides from it. They're stored in a random order, so the renderer
 //! thins them by drawing only the first so many.
@@ -31,9 +31,7 @@ use std::collections::{HashMap, HashSet};
 use nalgebra::{UnitQuaternion, Vector3};
 use serde::{Deserialize, Serialize};
 
-use super::{LeafWorkers, Planet, QuadNode, SurfaceSampler};
-#[cfg(doc)]
-use super::Biomes;
+use super::{Biomes, LeafWorkers, Planet, QuadNode, SurfaceSampler};
 use crate::renderer::{pack_clump, Floats, Renderer, GRASS_FLOATS, GRASS_LAYER, GRASS_TILE_CAPACITY};
 
 /// Quadtree depth of the smallest tiles: triangles about 8.2 m on a side, 29 m².
@@ -55,15 +53,130 @@ const LATTICE: usize = 3;
 const MOST_LATTICE: usize = 5;
 /// Clumps per m² where grass grows thickest.
 pub(super) const DENSITY: f32 = 44.;
-/// Feature size (m) of the density patchiness noise.
-const PATCHES: f64 = 3.;
 /// Feature size (m) of the clump height variation noise.
 const STANDS: f64 = 9.;
+/// Cells of the patches' noise in a patch's width: with a quarter of the ground bare, a
+/// bare patch is 1.4 cells wide, measured along lines across a wide field.
+const PATCH_CELL: f64 = 0.7;
 /// Builds made here each frame when there are no workers.
 const INLINE_PER_FRAME: usize = 2;
 /// Marks a grass tile's key, so it never matches a land patch's in the workers'
 /// bookkeeping. Under 2⁵³: keys travel as JS numbers.
 pub(super) const KEY_BIT: u64 = 1 << 52;
+
+/// How grass grows on a world.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Vegetation {
+  /// How thick (`0..=1`) in each biome, in the order of [`Biomes::CLIMATE_NAMES`].
+  pub thickness: [f32; Biomes::CLIMATE_NAMES.len()],
+  /// How tall, against the usual: about a metre where it's thick.
+  pub height: f32,
+  /// How far its height strays from that, clump to clump and place to place: at 1, from
+  /// about half to one and a half times.
+  pub uneven: f32,
+  /// Share of the ground left bare, in patches, in every biome. Saved under a name of its
+  /// own, as `bare` once meant less: see [`Self::migrate`].
+  #[serde(rename = "bare_share")]
+  pub bare: f32,
+  /// How wide (m) the bare patches usually are.
+  pub patch_size: f32,
+}
+
+impl Default for Vegetation {
+  fn default() -> Self {
+    Self { thickness: Biomes::GRASS, height: 1., uneven: 1., bare: Self::BARE, patch_size: 3. }
+  }
+}
+
+impl Vegetation {
+  /// Ranges: any taller and clumps would be cut short ([`pack_clump`]).
+  pub const HEIGHT: (f32, f32) = (0.3, 1.5);
+  pub const SHARE: (f32, f32) = (0., 1.);
+  pub const PATCH: (f32, f32) = (1., 20.);
+  /// Bare share by default: leaves about as much grass on grassland as the thinning it
+  /// replaced ([`Self::migrate`]) did at its default.
+  const BARE: f32 = 0.2;
+
+  /// Takes `raw`'s (the land's saved JSON) old `bare`, if that's what it has. That only
+  /// thinned the grass between patches, and thick grass hardly, so it becomes a share
+  /// that leaves about as much: its default, 0.65, the default now.
+  pub(super) fn migrate(&mut self, raw: &serde_json::Value) {
+    let saved = |key: &str| raw.get("vegetation").and_then(|v| v.get(key)).and_then(serde_json::Value::as_f64);
+    if let (Some(thinned), None) = (saved("bare"), saved("bare_share")) {
+      self.bare = Self::BARE * thinned as f32 / 0.65;
+    }
+  }
+
+  /// How tall (m) a clump is where grass is `thick`, by the chances (`0..=1`) of its own
+  /// and of the stand it's in.
+  fn tall(&self, thick: f32, own: f32, stand: f32) -> f32 {
+    let stray = |chance: f32| 1. + self.uneven * (chance - 0.5) * 0.5;
+    self.height * (0.55 + 0.45 * thick) * stray(own) * stray(stand)
+  }
+
+  /// Where `place` (m) is in the patches' noise.
+  fn patch_at(&self, place: Vector3<f64>) -> Vector3<f64> {
+    place / (PATCH_CELL * self.patch_size.max(0.1) as f64)
+  }
+
+  /// Share (`0..=1`) of the grass that grows `at` a place in the patches' noise: none in a
+  /// bare patch, all of it outside, and some at its rim. Over the land it's `1 - bare` on
+  /// average, and under a half on `bare` of it.
+  fn cover(&self, at: Vector3<f64>) -> f32 {
+    let bare = self.bare.clamp(0., 1.);
+    // Half the rim, as a share of the ground: about half a metre from side to side, or a
+    // sixth of a small patch. Even about `bare`, so as much is lost outside as is won inside.
+    let rim = (0.29 / self.patch_size).min(0.095).min(bare).min(1. - bare);
+    if rim <= 0. {
+      return 1. - bare;
+    }
+    ((even(value_noise(at, job_seed(1))) - bare) / (2. * rim) + 0.5).clamp(0., 1.)
+  }
+
+  /// How tall (m) the clump at `place` (from the planet's centre), `patch_at` in the
+  /// patches' noise, is where grass is `thick`, if it's kept, of ones scattered as thick
+  /// as `most`. Takes as many of `rng` either way, so the rest stay put as patches grow.
+  fn grow(&self, place: Vector3<f64>, patch_at: Vector3<f64>, thick: f32, most: f32, rng: &mut Rng) -> Option<f32> {
+    let (chance, own) = (rng.next(), rng.next());
+    let cover = self.cover(patch_at);
+    if chance * most >= thick * cover {
+      return None;
+    }
+    let stand = value_noise(place / STANDS, job_seed(2));
+    // Shorter at a patch's rim.
+    Some(self.tall(thick, own, stand) * (0.6 + 0.4 * cover))
+  }
+
+  /// The clumps of a flat square `side` (m) wide in biome `i`, on ground of `color`: where
+  /// each is from its middle, and its look ([`pack_clump`]), in a random order. It's
+  /// `tile` squares along X and Z from the middle one of a bigger plot, whose patches
+  /// carry on from one to the next.
+  pub fn plot(&self, i: usize, tile: [i32; 2], side: f64, color: [f32; 3]) -> Vec<(Vector3<f64>, f32)> {
+    /// Where the plot's middle is in the patches' noise, for every size of them, so they
+    /// grow and shrink about it. Picked so that 25 m about it has its share of bare
+    /// ground, within a few hundredths, even of the widest patches.
+    const MIDDLE: Vector3<f64> = Vector3::new(1027., 0., 0.);
+    /// The plot's X and Z in the noise: askew, as the land is, as a level cut through its
+    /// cells has more bare ground at one height and less at another.
+    const ASKEW: [Vector3<f64>; 2] = [Vector3::new(2. / 3., 2. / 3., -1. / 3.), Vector3::new(2. / 3., -1. / 3., 2. / 3.)];
+    let thick = self.thickness[i];
+    let [x, z] = tile;
+    let mut rng = Rng::new(i as u64 | (x as u8 as u64) << 8 | (z as u8 as u64) << 16);
+    let middle = Vector3::new(x as f64, 0., z as f64) * side;
+    let count = (DENSITY as f64 * side * side * thick as f64) as usize;
+    let mut clumps = Vec::new();
+    for _ in 0..count.min(GRASS_TILE_CAPACITY) {
+      let at = Vector3::new(rng.next() as f64 - 0.5, 0., rng.next() as f64 - 0.5) * side;
+      let place = middle + at;
+      let patch_at = MIDDLE + self.patch_at(ASKEW[0] * place.x + ASKEW[1] * place.z);
+      if let Some(height) = self.grow(place, patch_at, thick, thick, &mut rng) {
+        clumps.push((at, pack_clump(height, color, 1.)));
+      }
+    }
+    clumps
+  }
+}
 
 /// A rectangle of land grass keeps off, in the planet's frame.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -134,23 +247,32 @@ pub(super) fn scatter<S: SurfaceSampler>(job: &GrassJob, sampler: &S) -> GrassTi
   let land = Planet::subdivide_leaf(corners, axes, 0., sampler, lattice, 0., true);
   let origin = land.origin;
   let share = GrassJob::share(job.depth);
+  let vegetation = sampler.vegetation();
   let mut rng = Rng::new(job.key);
   let mut out: Vec<f32> = Vec::new();
   if land.grass.iter().all(|g| *g < 0.01) {
     return GrassTile { instances: Floats::Rust(out), origin: origin.into(), share };
   }
   let at = |i: u32| Vector3::from(land.geometry.vertices[i as usize]);
+  // A triangle's area (m²), and how thick grass is where it's thickest on it.
+  let grown = |[i0, i1, i2]: [u32; 3]| {
+    let most = [i0, i1, i2].map(|i| land.grass[i as usize]).into_iter().fold(0f32, f32::max);
+    (0.5 * (at(i1) - at(i0)).cross(&(at(i2) - at(i0))).norm(), most)
+  };
+  // No thicker than the tile holds with no patches in it: cut short after, a tile full of
+  // grass would be thinner than the one beside it with a patch.
+  let full: f32 = land.collider_indices.iter().map(|&t| grown(t)).map(|(area, most)| area * most).sum();
+  let density = (DENSITY * share).min(GRASS_TILE_CAPACITY as f32 / full);
   // How much of the sky the land around leaves open.
   let open = |i: u32| 1. - land.geometry.tangents[i as usize][3].clamp(0., 1.);
   for &[i0, i1, i2] in &land.collider_indices {
     let grass = [i0, i1, i2].map(|i| land.grass[i as usize]);
-    let most = grass.into_iter().fold(0f32, f32::max);
+    let (area, most) = grown([i0, i1, i2]);
     if most < 0.01 {
       continue;
     }
     let (p0, p1, p2) = (at(i0), at(i1), at(i2));
-    let area = 0.5 * (p1 - p0).cross(&(p2 - p0)).norm();
-    let expected = DENSITY * share * area * most;
+    let expected = density * area * most;
     let count = expected as usize + usize::from(rng.next() < expected.fract());
     let opens = [i0, i1, i2].map(open);
     for _ in 0..count {
@@ -163,13 +285,7 @@ pub(super) fn scatter<S: SurfaceSampler>(job: &GrassJob, sampler: &S) -> GrassTi
       if job.cleared.iter().any(|c| c.holds(place)) {
         continue;
       }
-      let patchy = value_noise(place / PATCHES, job_seed(1));
-      // Thick grass has fewer bare patches than thin.
-      if rng.next() * most > thick * (0.35 + 0.65 * patchy).max(thick * thick * 0.8) {
-        continue;
-      }
-      let stand = value_noise(place / STANDS, job_seed(2));
-      let height = (0.55 + 0.45 * thick) * (0.75 + 0.5 * rng.next()) * (0.75 + 0.5 * stand);
+      let Some(height) = vegetation.grow(place, vegetation.patch_at(place), thick, most, &mut rng) else { continue };
       let c = [i0, i1, i2].map(|i| land.colors[i as usize]);
       let color: [f32; 3] = std::array::from_fn(|k| c[0][k] * w[0] + c[1][k] * w[1] + c[2][k] * w[2]);
       let open = opens[0] * w[0] + opens[1] * w[1] + opens[2] * w[2];
@@ -199,19 +315,23 @@ fn job_seed(n: u64) -> u64 {
 fn value_noise(p: Vector3<f64>, seed: u64) -> f32 {
   let cell = p.map(f64::floor);
   let f = (p - cell).map(|t| t * t * (3. - 2. * t));
-  let at = |dx: i64, dy: i64, dz: i64| {
-    let mut h = seed;
-    for c in [cell.x as i64 + dx, cell.y as i64 + dy, cell.z as i64 + dz] {
-      h = mix64(h ^ c as u64);
-    }
-    (h >> 40) as f64 / (1u64 << 24) as f64
-  };
+  // Each corner's hash of its place, the parts of it corners share worked out once.
+  let next = |h: u64, c: f64| [mix64(h ^ c as i64 as u64), mix64(h ^ (c as i64 + 1) as u64)];
+  let hashes = next(seed, cell.x).map(|h| next(h, cell.y).map(|h| next(h, cell.z)));
+  let at = |dx: usize, dy: usize, dz: usize| (hashes[dx][dy][dz] >> 40) as f64 / (1u64 << 24) as f64;
   let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
   let x00 = lerp(at(0, 0, 0), at(1, 0, 0), f.x);
   let x10 = lerp(at(0, 1, 0), at(1, 1, 0), f.x);
   let x01 = lerp(at(0, 0, 1), at(1, 0, 1), f.x);
   let x11 = lerp(at(0, 1, 1), at(1, 1, 1), f.x);
   lerp(lerp(x00, x10, f.y), lerp(x01, x11, f.y), f.z) as f32
+}
+
+/// [`value_noise`]'s `noise` spread evenly over `0..=1`, so that a share `s` of the land is
+/// under `s`: a curve through its distribution, measured, within 0.01 of it.
+fn even(noise: f32) -> f32 {
+  let t = ((noise - 0.025) / 0.95).clamp(0., 1.);
+  t * t * t * (t * (6. * t - 15.) + 10.)
 }
 
 /// SplitMix64's finalizer: a good 64-bit hash.
@@ -543,7 +663,7 @@ mod tests {
       let ground = Planet::RADIUS as f64 + sampler.elevation_for(dir.cast(), 0.).0 as f64;
       worst = worst.max((p.norm() - ground).abs());
       let (height, color, open) = crate::renderer::unpack_clump(clump[3]);
-      assert!((0.25..1.8).contains(&height), "height {height}");
+      assert!((0.2..1.8).contains(&height), "height {height}");
       assert!(color.iter().all(|c| (0.0..=1.0).contains(c)) && color.iter().any(|c| *c > 0.01), "color {color:?}");
       assert!((0.0..=1.0).contains(&open), "open to the sky {open}");
     }
@@ -656,5 +776,85 @@ mod tests {
     // Every clump drawn at the same thickness, wherever the tile is.
     assert_eq!(GrassJob::share(DEPTH), 1.);
     assert_eq!(GrassJob::share(DEPTH - 2), 1. / 16.);
+  }
+
+  #[test]
+  fn grass_grows_as_its_settings_say() {
+    let usual = Vegetation::default();
+    let grown = |v: &Vegetation| {
+      let clumps = v.plot(3, [0, 0], 5., [0.1; 3]);
+      let tall = clumps.iter().map(|(_, look)| crate::renderer::unpack_clump(*look).0).sum::<f32>() / clumps.len().max(1) as f32;
+      (clumps.len(), tall)
+    };
+    let (count, tall) = grown(&usual);
+    assert!(count > 100 && (0.5..1.5).contains(&tall), "{count} clumps {tall} m tall");
+    let short = grown(&Vegetation { height: 0.5, ..usual.clone() });
+    assert!(short.0 == count && (short.1 / tall - 0.5).abs() < 0.05, "{short:?}");
+    assert_eq!(grown(&Vegetation { thickness: [0.; 8], ..usual }).0, 0);
+  }
+
+  #[test]
+  fn bare_patches_have_their_share_of_the_ground_and_stay_put() {
+    let v = |bare: f32, patch_size: f32| Vegetation { bare, patch_size, ..Default::default() };
+    // Over a wide field on the planet, on ground at an angle to the noise's cells.
+    let (up, across) = (Vector3::new(0.5, 0.7, 0.51).normalize(), Vector3::new(1., 0., 0.));
+    let along = up.cross(&across).normalize();
+    let across = along.cross(&up);
+    const N: usize = 400;
+    for (bare, size) in [(0., 3.), (0.1, 3.), (0.25, 1.), (0.25, 3.), (0.25, 20.), (0.6, 3.), (0.9, 8.), (1., 3.)] {
+      let v = v(bare, size);
+      // About 170 patches across.
+      let step = 170. * size as f64 / N as f64;
+      let covers: Vec<f32> = (0..N * N)
+        .map(|i| v.cover(v.patch_at(up * Planet::RADIUS as f64 + (across * (i % N) as f64 + along * (i / N) as f64) * step)))
+        .collect();
+      let share = covers.iter().filter(|c| **c < 0.5).count() as f32 / covers.len() as f32;
+      let mean = covers.iter().sum::<f32>() / covers.len() as f32;
+      assert!((share - bare).abs() < 0.02 && (1. - mean - bare).abs() < 0.02, "{share} bare and {mean} covered at {bare}, {size} m");
+      assert!((bare != 0. && bare != 1.) || share == bare, "{share} bare at {bare}");
+    }
+
+    // The World Builder's square, and in each biome as many clumps fewer.
+    let square = |v: &Vegetation, i: usize| {
+      let tiles = (-2..=2).flat_map(|z| (-2..=2).map(move |x| [x, z]));
+      tiles.flat_map(|[x, z]| v.plot(i, [x, z], 5., [0.1; 3]).into_iter().map(move |(at, _)| (at + Vector3::new(x as f64, 0., z as f64) * 5.).map(f64::to_bits)))
+        .collect::<HashSet<_>>()
+    };
+    for i in [0, 1, 3, 5] {
+      for size in [1., 5., 20.] {
+        let full = square(&v(0., size), i);
+        let mut last = full.clone();
+        for bare in [0.25, 0.6, 1.] {
+          let now = square(&v(bare, size), i);
+          assert!(now.is_subset(&last), "a clump moved as patches grew to {bare}");
+          let share = 1. - now.len() as f32 / full.len() as f32;
+          assert!((share - bare).abs() < 0.09, "{share} fewer clumps in biome {i} at {bare}, {size} m");
+          last = now;
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn grass_saved_as_thinned_keeps_about_as_much() {
+    let land = |vegetation: &str| serde_json::from_str::<super::super::TerrainParams>(&format!("{{\"vegetation\":{vegetation}}}")).unwrap();
+    let usual = Vegetation::default();
+    assert_eq!(land(r#"{"bare":0.65,"patch_size":3.0}"#).vegetation, usual);
+    assert_eq!(land(r#"{"bare":0.0}"#).vegetation.bare, 0.);
+    assert_eq!(land("{}").vegetation, usual);
+    // Saved now, it's kept, whatever it is.
+    let kept = super::super::TerrainParams { vegetation: Vegetation { bare: 0.65, ..usual }, ..Default::default() };
+    let again: super::super::TerrainParams = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
+    assert_eq!(again.vegetation, kept.vegetation);
+  }
+
+  #[test]
+  #[ignore]
+  fn time_plot() {
+    let v = Vegetation { bare: 0.2, ..Default::default() };
+    let t = std::time::Instant::now();
+    let mut n = 0;
+    for _ in 0..20 { for i in 0..26 { n += v.plot(3, [i % 5 - 2, i / 5 - 2], 5., [0.1; 3]).len(); } }
+    println!("{n} {:?} a square", t.elapsed() / 20);
   }
 }

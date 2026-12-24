@@ -537,6 +537,13 @@ impl Scene {
     Some(world)
   }
 
+  /// Switches the lamp of node `key` on or off, if it has one.
+  pub fn switch_lamp(&mut self, key: &str, on: bool) {
+    if let Some(Light::Lamp(lamp)) = self.lights.get_mut(key) {
+      lamp.lit = on;
+    }
+  }
+
   /// Mutable light of node `key`, e.g. to change its strength.
   pub fn light_mut(&mut self, key: &str) -> Option<&mut Light> {
     self.lights.get_mut(key)

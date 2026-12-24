@@ -23,6 +23,19 @@ Each biome assigns a grass thickness from `0` to `1`:
 Bare rock, cliffs, beaches, sand-washed canyon floors, and seabed grow no
 grass. Thickness blends smoothly across biome borders alongside terrain color.
 
+### Bare patches
+
+Grass leaves bare patches, in every biome. **Bare Patches** is the share of the
+ground they take: at 0 % grass grows everywhere, at 100 % nowhere, and by
+default they take 20 %. **Patch Size** is how wide they usually are, 1–20 m
+(3 m by default). At a patch's rim the grass gets thinner and shorter over
+about half a metre. Thickness only sets how dense grass is where it does grow.
+Both are in the World Builder's [Vegetation](world-builder.md#vegetation) tab.
+
+Worlds saved before patches were really bare keep about as much grass as they
+had: their old setting is turned into a share on loading (the old default
+becomes 20 %).
+
 ### Clearings
 
 Placed [airfields](airfield.md) pass rectangular
@@ -62,11 +75,11 @@ scatters at a quarter the density so every tile holds roughly the same count—a
 most 1,280 clumps.
 
 [`GrassField`](api/wgpu_test/world/planet/grass/struct.GrassField.html) keeps
-tiles out to 500 m (the maximum **Custom** reach, ~1,000 tiles on flat ground;
-zero above 500 m altitude) with a 15 m drop hysteresis to prevent edge
-thrashing. Moving closer or farther swaps a tile with its four children (or
-merges four into a parent) only after all replacement tiles finish scattering,
-so ground is never bare.
+tiles out to the active **Grass** quality **Reach** (250 m on High, up to 500 m
+on Custom; none above that altitude, and none when Grass is Off) with a 15 m
+drop hysteresis to prevent edge thrashing. Moving closer or farther swaps a
+tile with its four children (or merges four into a parent) only after all
+replacement tiles finish scattering, so ground is never bare.
 
 ## Scatter
 
@@ -78,7 +91,7 @@ tile key:
 |---|---|
 | Sampling lattice | Edge cuts of 8, 16, 32 (~1 m spacing) up to 32 max (~2 m); clumps interpolate on flat lattice triangles (≤ 25 cm height error in Layer 0). |
 | Clump density | Up to 44 clumps/m² × biome thickness × tile tier share. |
-| Patch & height noise | 3 m noise thins sparser grass into natural patches; 9 m noise varies stand height. |
+| Patch & height noise | Bare patches come from a noise 0.7 × **Patch Size** to a cell, evened out so its lowest 20 % is 20 % of the ground; 9 m noise varies stand height. |
 | Packed layout | 16 bytes/clump: tile-local position + 1 packed word (`√RGB` in 8 bits/channel, 5-bit height for 0.2–2.0 m, 3-bit sky openness). Yaw hashes from pool slot. |
 | Distance shuffling | Clumps shuffle randomly on workers so the GPU thins smoothly by drawing only a prefix of each tile. |
 | Wind & player push | Planet-frame gust noise plus per-blade flutter bend blades while keeping arc length; blades within 1.1 m of the player push aside. |
@@ -110,8 +123,9 @@ One compute pass filters every active tile:
 - **Frustum & horizon fade:** discards off-screen clumps and shrinks the rest
   into the ground over the last two-fifths of reach.
 
-Kept clumps append into two indirect draw buffers (131,072 clumps each),
-followed by a tiny clamp pass capping overflows.
+Kept clumps append into two 131,072-clump slices of one shared draw buffer,
+driven by two indirect draw commands, followed by a tiny clamp pass capping
+overflows.
 
 ## Look
 
@@ -121,7 +135,8 @@ followed by a tiny clamp pass capping overflows.
   every mip from geometry. Clumps widen without leaning further so distant
   grass still stands upright.
 - **Color & contact shading:** clumps lighten their underlying terrain color
-  (compensating for baked soil/shadow tones). Layer 0 (≤ 50 m) writes into the
+  (compensating for baked soil/shadow tones). Layer 0 (out to active **Full
+  Detail** distance, 50 m on High) writes into the
   [contact shading](rendering.md#contact-shading) depth pass so clumps shade
   the ground and lower blades like the player's feet.
 - **Lighting:** lit like terrain (cascaded and cloud shadows, sky, ground
@@ -152,14 +167,14 @@ Land** is active or when viewing **Plates** or climate Ground Views.
 kept in [saved games](world-builder.md#saving-games), with live-editable
 **Custom** values:
 
-| | Low | Medium | High (default) |
-|---|---:|---:|---:|
-| Every clump drawn within | 6 m | 10 m | 12.5 m |
-| Full clumps to | 12 m | 25 m | 50 m |
-| Widened at most | 4× | 4× | 4× |
-| Grass reaches | 120 m | 180 m | 250 m |
-| Shadow samples at most | 1, not softened | 4 | 4 |
-| Whole frame, GPU | ~12 ms | ~16 ms | ~20 ms |
+| | Low | Medium | High (default) | Custom |
+|---|---:|---:|---:|---:|
+| Every clump drawn within | 6 m | 10 m | 12.5 m | 2–12.5 m |
+| Full clumps to | 12 m | 25 m | 50 m | 5–50 m |
+| Widened at most | 4× | 4× | 4× | 1–8× |
+| Grass reaches | 120 m | 180 m | 250 m | 50–500 m |
+| Shadow samples at most | 1, not softened | 4 | 4 | 1–16 |
+| Whole frame, GPU | ~12 ms | ~16 ms | ~20 ms | — |
 
 **Off** grows none and frames take about as long as **Low** since the ground
 underneath must be shaded instead (timed on an Apple GPU at 1600×900 with MSAA
@@ -173,6 +188,6 @@ terrain.
 - Placed airfields clear grass via [`Clearing`](api/wgpu_test/world/planet/grass/struct.Clearing.html),
   but movable craft like the shuttle and car have no dynamic footprint cutout
   yet.
-- Grass casts no directional shadows, and only Layer 0 (≤ 50 m) enters the
-  contact-shading depth pass.
+- Grass casts no directional shadows, and only Layer 0 (up to active **Full
+  Detail** distance, 50 m on High) enters the contact-shading depth pass.
 - Trees and bushes are planned next.

@@ -40,7 +40,7 @@ Five terms combine to produce local air temperature:
 | **Sun strength** | Scales kelvins by `sunlight^(1/4)` | Matches thermal radiation (`T⁴`); 30 % less sun drops the 15 °C global mean to −10 °C. |
 | **Axial tilt** | 23.4° (Earth) | Equator-to-pole contrast scales with `3 cos²(tilt) − 1`: zero at 55°, warmer poles above 55°. Global mean stays fixed; there are no seasons so the sun path does not shift. |
 | **Variation** | ±5 °C noise | Breaks straight latitude bands into regional warm and cool zones. |
-| **Altitude** | **45 °C** cooler at maximum peak | Replaces Earth's 6.5 °C/km lapse (which would be <1 °C over ~100 m relief) regardless of Strength. Less than Everest's 57 °C because more of the planet's land sits high. |
+| **Altitude** | **45 °C** cooler at maximum peak | Replaces Earth's 6.5 °C/km lapse (which would be ~2 °C over 319 m default relief) regardless of Strength. Less than Everest's 57 °C because more of the planet's land sits high. |
 
 <div class="shots">
 <figure><a href="screenshots/04-ground-view-temperature.png"><img src="screenshots/04-ground-view-temperature.png" alt="Globe colored by temperature" loading="lazy"></a><figcaption>The Temperature view: warm lowlands, with the high mountain range standing out in blue.</figcaption></figure>
@@ -56,8 +56,8 @@ capacity:
 | Parameter | Default | Effect |
 |---|---|---|
 | **Equator** | 2,500 mm/yr | Peak tropical rainfall at 0° latitude. |
-| **Desert belt** | 80 mm/yr at 25° N/S | Driest subtropical bands on both sides of the equator. |
-| **Recovery** | 1,000 mm/yr at +20° (45° N/S) | Temperate rainfall rebound poleward of the desert belts. |
+| **Desert Belts** / **Desert Latitude °** | 80 mm/yr at 25° N/S | Driest subtropical bands on both sides of the equator. |
+| **Beyond** / **Recovers Within °** | 1,000 mm/yr at +20° (45° N/S) | Temperate rainfall rebound poleward of the desert belts. |
 | **Variation** | ±600 mm/yr noise | Carves wetter edges and gaps across the desert bands. |
 | **Cold-air cap** | Below 10 °C → 1/5 at −15 °C | Scales rain down smoothly as cold air holds less moisture. |
 

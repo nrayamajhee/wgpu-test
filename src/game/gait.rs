@@ -130,6 +130,8 @@ pub struct Gait {
   grounded: Eased,
   /// The model's parts that are on its head.
   head: Vec<usize>,
+  /// The part that closes the neck while those aren't seen.
+  stump: Option<usize>,
   /// The bones of the two eyes.
   eyes: [usize; 2],
   /// The motion shown by [`Self::show`] and its time (s), the one before, and
@@ -222,15 +224,21 @@ impl Gait {
       speed: Eased::default(),
       grounded: Eased::at(1.),
       head: Vec::new(),
+      stump: None,
       eyes,
       shown: None,
       shown_weight: Eased::at(1.),
     })
   }
 
-  /// Notes that the model's parts `head` are on its head.
-  pub fn with_head(self, head: Vec<usize>) -> Self {
-    Self { head, ..self }
+  /// Notes that the model's parts `head` are on its head, and that `stump` closes the
+  /// neck without them.
+  pub fn with_head(self, head: Vec<usize>, stump: Option<usize>) -> Self {
+    Self { head, stump, ..self }
+  }
+
+  pub fn stump(&self) -> Option<usize> {
+    self.stump
   }
 
   pub fn head(&self) -> &[usize] {

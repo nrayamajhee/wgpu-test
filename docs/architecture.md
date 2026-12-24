@@ -35,7 +35,7 @@ the four modes shown on the [overview](introduction.md):
 
 | State | Active systems | Physics & colliders | Transitions |
 |---|---|---|---|
-| **Main Menu** | Builds skybox, water, terrain, clouds (up to 8 s), and moon from black, sweeps 2 s from backlit globe to front, then fades in the menu | Off | **Create / Edit** → World Builder; **Load** → Playing (skips Spawn Select) |
+| **Main Menu** | Builds skybox, water, terrain, clouds (up to 8 s), and moon from black, sweeps 2 s from backlit globe to front, fading in the menu over the second half | Off | **Create / Edit** → World Builder; **Load** → Playing (skips Spawn Select) |
 | **World Builder** | Same land/water quadtrees and LOD rule as gameplay; edits resample patches in place; showcase tabs fly to **Moon**, **Shuttle**, **Vehicle**, or **Player** | Off | **Main Menu** → Main Menu; **Launch** → Spawn Select |
 | **Spawn Select** | Keeps existing planet, loads player, car, shuttle, and airfield preview, and flies camera 1.5 s down to the hovering shuttle | Terrain colliders enabled; simulation paused | Orbit to pick spot, **Place runway** (`Enter`); **Hangar**, **Runway**, or **Orbit** (`Tab`), then **Spawn** (`Enter`); **Back / `Esc`** → step back, then World Builder; **Spawn** → 1.5 s flight into Playing |
 | **Playing** | Full quadtree planet, airfield, player on foot, car, shuttle, atmosphere, clouds, and grass | 60 Hz Rapier physics + terrain colliders active | **`P` → Main Menu** tears down and rebuilds preview with same settings; **`P` → Load** launches saved game directly |
@@ -59,8 +59,8 @@ touch always match the terrain on screen:
 | Step | Work performed |
 |---|---|
 | **1. Refine LOD** | Update planet quadtree patches and [`GrassField`](api/wgpu_test/world/planet/grass/struct.GrassField.html) tiles around the player, active craft, and camera |
-| **2. Step physics (60 Hz)** | Apply walking, driving, or [`Flight`](api/wgpu_test/game/flight/struct.Flight.html) controls and forces ([Movement](movement.md), [Flight](flight.md)), hold bodies while nearby colliders load, advance Rapier, and rescue any body caught below a refined surface |
-| **3. Update world & camera** | Advance sun/moon (time of day), interpolate transforms between the last two physics steps, update character animation and hangar door, compute flight telemetry and predicted trajectory, and follow the active body with [`Chase`](api/wgpu_test/game/chase/struct.Chase.html) |
+| **2. Step physics (60 Hz)** | Apply walking, driving, or [`Flight`](api/wgpu_test/game/flight/struct.Flight.html) controls and forces ([Movement](movement.md), [Flight](flight.md)), move the hangar door, hold bodies while nearby colliders load, advance Rapier, and rescue any body caught below a refined surface |
+| **3. Update world & camera** | Advance sun/moon (time of day), interpolate transforms between the last two physics steps, update character animation, compute flight telemetry and predicted trajectory, and follow the active body with [`Chase`](api/wgpu_test/game/chase/struct.Chase.html) |
 | **4. Render** | Submit eye-relative [`Viewport`](api/wgpu_test/renderer/viewport/struct.Viewport.html) transforms and draw the frame |
 
 ## Scene and physics

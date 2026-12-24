@@ -102,7 +102,7 @@ impl Group {
     self
   }
 
-  /// Attaches a light ([`Sun`](crate::lights::Sun), [`PointLight`](crate::lights::PointLight), ...).
+  /// Attaches a light ([`Sun`](crate::lights::Sun), [`Lamp`](crate::lights::Lamp), ...).
   pub fn with_light(mut self, light: impl Into<Light>) -> Self {
     self.light = Some(light.into());
     self

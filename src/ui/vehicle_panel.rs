@@ -95,6 +95,20 @@ impl VehiclePanel {
         })),
       );
       let _ = traction.set_attribute("title", "Traction control: keeps the driven tyres from spinning");
+      let lights = {
+        let (ask, setup) = (asked.clone(), watch(t, |t| t.setup));
+        compact_button(
+          || "Lights".to_owned(),
+          "K",
+          lit(|t| t.setup.lights),
+          || true,
+          Some(Box::new(move |_| {
+            let setup = setup();
+            ask.set(Some(Setup { lights: !setup.lights, ..setup }));
+          })),
+        )
+      };
+      let _ = lights.set_attribute("title", "Headlights");
       let release = {
         let (ask, setup) = (asked.clone(), watch(t, |t| t.setup));
         let modes = [("Regen", true), ("Coast", false)];
@@ -121,7 +135,7 @@ impl VehiclePanel {
                 { speed }
                 div class="transition-colors" class:text-emerald-400={ move || charging() } { { range } }
               }
-              div class="flex gap-2" { { release } { traction } }
+              div class="flex gap-2" { { release } { traction } { lights } }
             }
           }
           div class={ format!("{CARD} items-stretch") } {

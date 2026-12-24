@@ -27,6 +27,7 @@
 //! color and the GPU encodes it.
 
 mod atmosphere;
+mod caustics;
 mod clouds;
 mod collision;
 mod contact;
@@ -60,11 +61,13 @@ pub use grass::unpack_clump;
 pub use material::{Material, MaterialType, ProceduralBump, TextureSource, Wear};
 #[allow(unused_imports)]
 pub use mesh::{bounding_sphere, interleave_pbr, Floats, Indices, Mesh, CUBEMAP_UNIFORM_SIZE, PBR_UNIFORM_SIZE, PBR_VERTEX_FLOATS};
-pub use quality::{CloudQuality, Detail, Graded, GrassQuality, Level, Quality, ShadowQuality};
+pub use quality::{CloudQuality, Detail, Frost, Graded, GrassQuality, Level, Quality, ShadowQuality};
 pub use rig::{blend_rotations, Layer, Model, Part, Rig};
 pub use signs::Sign;
 pub use target_flight::TargetFlight;
 pub use trajectory::TrajectoryLines;
+#[cfg(test)]
+pub use trajectory::MAX_ARROWS;
 pub use textures::{Mipmapper, TextureCache, GROUND_MAP_SIZE};
 pub use viewport::{EyeView, Viewport, ViewportFlight};
 pub use water::Underwater;
@@ -73,6 +76,7 @@ use std::cell::RefCell;
 
 use crate::scene::Scene;
 use atmosphere::{with_atmosphere, AtmosphereTables, Sunlight};
+use caustics::Caustics;
 use clouds::{CloudView, Clouds};
 use contact::ContactShading;
 use exposure::Exposure;
@@ -82,7 +86,7 @@ use msaa::Msaa;
 use shadows::Shadows;
 use skin::Skin;
 use water::Murk;
-use crate::lights::{Light, MAX_POINT_LIGHTS, MAX_SUNS};
+use crate::lights::{Light, MAX_LAMPS, MAX_SUNS};
 use crate::utils::iter_to_array;
 use gloo_utils::format::JsValueSerdeExt;
 use gloo_utils::window;
@@ -109,14 +113,17 @@ use web_sys::{
 
 /// Size in bytes of the per-frame uniform block (`Frame` in `pbr.wgsl`):
 /// view-projection, camera position, ambient, counts, [`MAX_SUNS`] suns and
-/// [`MAX_POINT_LIGHTS`] point lights (two `vec4`s each), camera forward, then
+/// [`MAX_LAMPS`] lamps (two and four `vec4`s each), camera forward, then
 /// the shadow cascades (a matrix each, four `vec4`s of cascade data) and the
 /// [`NearbyGround`], the [`Room`] and [`Underwater`].
 const FRAME_UNIFORM_SIZE: usize =
-  4 * (16 + 4 * 3 + 8 * (MAX_SUNS + MAX_POINT_LIGHTS) + 4 + 16 * shadows::CASCADES + 16 + 8 + 24 + 12);
+  4 * (16 + 4 * 3 + 8 * MAX_SUNS + 16 * MAX_LAMPS + 4 + 16 * shadows::CASCADES + 16 + 8 + 24 + 16);
 
 /// `pbr.wgsl` with all it needs.
 const PBR_SHADER: &str = concat!(with_atmosphere!("pbr.wgsl"), include_str!("water.wgsl"));
+
+/// Its entry points for [`Renderer::create_depth_pipeline`].
+const PBR_DEPTH: (&str, &str) = ("vs_depth", "fs_depth");
 
 /// A building's inside, where the light of the sky and the ground only comes in by
 /// its doorway: an arched hall with the doorway in one end.
@@ -149,6 +156,12 @@ impl Room {
     let inside = (2. * half + round) * length + 4. * half * (eaves + top) / 2.;
     let share = door / inside;
     (share * WHITE / (1. - WHITE * (1. - share))).max(LEAK)
+  }
+
+  /// Whether `at`, from its sill, is in it.
+  fn holds(&self, at: &Point3<f32>) -> bool {
+    let [half, _, top, length] = self.size.map(|m| m as f32);
+    (-length..0.).contains(&at.x) && at.z.abs() < half && (-1. ..top).contains(&at.y)
   }
 
   /// As `Frame` in `pbr.wgsl` has it, seen from `view`.
@@ -216,6 +229,10 @@ struct Pipelines {
   transparent_depth: GpuRenderPipeline,
   /// Depth-only pipeline for the back faces of double-sided transparent meshes.
   transparent_back_depth: GpuRenderPipeline,
+  /// The same two for a view that's partly under water: each only where it's
+  /// seen from its own side. Apart, as they cost the GPU its early depth test.
+  split_depth: GpuRenderPipeline,
+  split_back_depth: GpuRenderPipeline,
 }
 
 /// Owns the canvas, GPU device, pipelines, render targets and shared GPU state.
@@ -257,10 +274,11 @@ pub struct Renderer {
   msaa: Option<Msaa>,
   /// Largest canvas side (px) the GPU takes.
   most_pixels: u32,
-  /// Whether pass 2 draws the back faces (and underside seam skirts) of
-  /// double-sided transparent meshes; see [`Renderer::set_underwater`].
+  /// The sea around the eye, if any of the view may be under it; see
+  /// [`Renderer::set_underwater`].
   underwater: Option<Underwater>,
   murk: Murk,
+  caustics: Caustics,
   /// Group 0 for `pipeline_wireframe` (frame uniforms only).
   frame_bind_group_wireframe: GpuBindGroup,
   /// Whether PBR meshes get a wireframe overlay;
@@ -448,13 +466,14 @@ impl Renderer {
     device.create_render_pipeline(&descriptor)
   }
 
-  /// Depth-only pipeline for `shader`'s `vs_depth`: writes the depth of the
-  /// nearest face `cull` leaves. With a color `target` in the pass, `fs_depth`
-  /// runs too, its writes masked off.
+  /// Depth-only pipeline for `shader`'s `entries` (vertex and fragment): writes the
+  /// depth of the nearest face `cull` leaves. The fragment one only runs with a
+  /// color `target` in the pass, its writes masked off.
   fn create_depth_pipeline(
     device: &GpuDevice,
     label: &str,
     shader: &str,
+    (vertex_entry, fragment_entry): (&str, &str),
     buffers: &[BufferLayout],
     target: Option<GpuTextureFormat>,
     cull: GpuCullMode,
@@ -463,7 +482,7 @@ impl Renderer {
   ) -> GpuRenderPipeline {
     let module = device.create_shader_module(&GpuShaderModuleDescriptor::new(shader));
     let mut vertex = GpuVertexState::new(&module);
-    vertex.entry_point("vs_depth");
+    vertex.entry_point(vertex_entry);
     vertex.buffers(&iter_to_array(buffers.iter().map(|(stride, attributes)| {
       GpuVertexBufferLayout::new(
         *stride,
@@ -480,7 +499,7 @@ impl Renderer {
       let mut color_target = GpuColorTargetState::new(target);
       color_target.write_mask(0);
       let mut fragment = GpuFragmentState::new(&module, &iter_to_array([color_target]));
-      fragment.entry_point("fs_depth");
+      fragment.entry_point(fragment_entry);
       descriptor.fragment(&fragment);
     }
     descriptor
@@ -547,6 +566,7 @@ impl Renderer {
       device,
       "PBR transparent depth pre-pass pipeline",
       PBR_SHADER,
+      PBR_DEPTH,
       PBR_BUFFERS,
       Some(format),
       GpuCullMode::Back,
@@ -570,12 +590,19 @@ impl Renderer {
       device,
       "PBR transparent back depth pipeline",
       PBR_SHADER,
+      PBR_DEPTH,
       PBR_BUFFERS,
       Some(format),
       GpuCullMode::Front,
       &layouts.depth,
       samples,
     );
+    let split = |label, cull| {
+      let entries = ("vs_split", "fs_split");
+      Self::create_depth_pipeline(device, label, PBR_SHADER, entries, PBR_BUFFERS, Some(format), cull, &layouts.depth, samples)
+    };
+    let split_depth = split("Waterline depth pipeline", GpuCullMode::Back);
+    let split_back_depth = split("Waterline back depth pipeline", GpuCullMode::Front);
     // Skybox sits at depth 0 (Reversed-Z far plane): drawn wherever nothing else
     // is, in any order, without writing depth.
     let cubemap = Self::create_pipeline(
@@ -592,7 +619,7 @@ impl Renderer {
       samples,
     );
     let wireframe = Self::create_wireframe_pipeline(device, format, &layouts.wireframe, samples);
-    Pipelines { pbr, double_sided, transparent, transparent_back, transparent_depth, transparent_back_depth, cubemap, wireframe }
+    Pipelines { pbr, double_sided, transparent, transparent_back, transparent_depth, transparent_back_depth, split_depth, split_back_depth, cubemap, wireframe }
   }
 
   /// Creates a window-sized canvas (not yet attached to the DOM), requests a
@@ -653,6 +680,7 @@ impl Renderer {
       &device,
       "Near depth pipeline",
       PBR_SHADER,
+      PBR_DEPTH,
       PBR_BUFFERS,
       None,
       GpuCullMode::Back,
@@ -685,8 +713,10 @@ impl Renderer {
     let murk = Murk::new(&device, &layouts, Exposure::FORMAT, &depth_texture);
     let mut clouds = Clouds::new(&device, Exposure::FORMAT);
     clouds.bind(&device, &atmosphere, &depth_texture);
-    let frame_group =
-      |pipeline| Self::frame_bind_group(&device, pipeline, &frame_buffer, &sampler, &atmosphere, &shadows, &contact, &clouds);
+    let caustics = Caustics::new(&device);
+    let frame_group = |pipeline| {
+      Self::frame_bind_group(&device, pipeline, &frame_buffer, &sampler, &atmosphere, &shadows, &contact, &clouds, &caustics)
+    };
     let frame_bind_group = frame_group(&pipelines.pbr);
     let frame_bind_group_double_sided = frame_group(&pipelines.double_sided);
     let frame_bind_group_transparent = frame_group(&pipelines.transparent);
@@ -754,6 +784,7 @@ impl Renderer {
       most_pixels,
       underwater: None,
       murk,
+      caustics,
       frame_bind_group_wireframe,
       wireframe: false,
       trajectory,
@@ -800,6 +831,7 @@ impl Renderer {
     shadows: &Shadows,
     contact: &ContactShading,
     clouds: &Clouds,
+    caustics: &Caustics,
   ) -> GpuBindGroup {
     let mut entries = vec![
       GpuBindGroupEntry::new(0, &GpuBufferBinding::new(frame_buffer)),
@@ -811,6 +843,7 @@ impl Renderer {
     entries.extend(atmosphere.surface_entries());
     entries.push(GpuBindGroupEntry::new(14, &contact.map));
     entries.push(GpuBindGroupEntry::new(15, &clouds.shade_cube));
+    entries.push(GpuBindGroupEntry::new(16, &caustics.view));
     device.create_bind_group(&GpuBindGroupDescriptor::new(
       &iter_to_array(entries.iter().map(JsValue::from)),
       &pipeline.get_bind_group_layout(0),
@@ -833,7 +866,7 @@ impl Renderer {
     let frame_group = |pipeline| {
       Self::frame_bind_group(
         &self.device, pipeline, &self.frame_buffer, &self.sampler, &self.atmosphere, &self.shadows, &self.contact,
-        &self.clouds,
+        &self.clouds, &self.caustics,
       )
     };
     self.frame_bind_group = frame_group(&self.pipelines.pbr);
@@ -846,9 +879,15 @@ impl Renderer {
 
   /// Puts grass tile `key` in: [`GRASS_FLOATS`] floats a clump, positioned from
   /// `origin`, which is from the planet's centre in its frame (see
-  /// [`Self::set_grass_frame`]), scattered with `share` of the grass's thickest.
+  /// [`Self::set_grass_frame`]), scattered with `share` of the grass's thickest;
+  /// below 0, with all of it, to be drawn as it is from `-share` m off, wherever it is.
   pub fn put_grass(&self, key: u64, origin: [f64; 3], share: f32, clumps: &Floats) {
     self.grass.borrow_mut().put(&self.device.queue(), key, origin, share, clumps);
+  }
+
+  /// Whether grass tile `key` is in.
+  pub fn has_grass(&self, key: u64) -> bool {
+    self.grass.borrow().has(key)
   }
 
   /// Takes grass tile `key` out.
@@ -1108,11 +1147,12 @@ impl Renderer {
     self.occlusion_view = on;
   }
 
-  /// The sea around the camera while it's under water: the view's then through
-  /// it, and the back faces of double-sided transparent meshes are drawn. From
-  /// above, the ocean's are its far side (with a second sun glint) and the
-  /// undersides of seam skirts, which shade dark. Also switches to the skirts
-  /// that hide seams from that side ([`Mesh::with_skirts_both_ways`]).
+  /// The sea around the camera while it's under water, or right at its surface:
+  /// what's seen from inside it is then seen through it, and the back faces of
+  /// double-sided transparent meshes are drawn there. From above, the ocean's are
+  /// its far side (with a second sun glint) and the undersides of seam skirts,
+  /// which shade dark. Also switches to the skirts that hide seams from that side
+  /// ([`Mesh::with_skirts_both_ways`]). At the surface that's all by the pixel.
   pub fn set_underwater(&mut self, sea: Option<Underwater>) {
     self.underwater = sea;
   }
@@ -1186,6 +1226,16 @@ impl Renderer {
       .map(|(direction, _)| {
         self.shadows.advance(shadows::fit_cascades(&view.frustum, *direction, near, far, view.origin, self.shadows.map_size(), self.shadow_quality.maps as usize), view.origin)
       });
+    // The web of light under waves, if it can be seen, and there's a sun or moon up.
+    let up = view.eye_position() - self.atmosphere.air.center;
+    let shines = suns.iter().any(|(direction, s)| direction.dot(&up) < 0. && s.intensity > 0.);
+    let webbed = self.underwater.filter(|sea| shines && sea.shows_caustics());
+    if let Some(sea) = webbed {
+      if self.caustics.make(&self.device) {
+        self.renew_frame_groups();
+      }
+      self.caustics.follow(sea.at, self.air.turn);
+    }
     self.write_frame_uniforms(&lights, &view, cascades.as_ref().map(|(c, _)| c), caster);
 
     // Which meshes the camera can see: inside the view, and not hidden
@@ -1278,6 +1328,9 @@ impl Renderer {
       }
       pass.end();
     }
+    if let Some(sea) = webbed {
+      self.caustics.draw(&queue, &command_encoder, sea.seconds);
+    }
     // Shadow maps next; the main pass reads them.
     if let Some((cascades, fresh)) = &cascades {
       stats.shadow_draws = self.shadows.render(&command_encoder, cascades, *fresh, &meshes);
@@ -1344,9 +1397,19 @@ impl Renderer {
       pass.set_index_buffer(&mesh.index_buffer, GpuIndexFormat::Uint32);
       pass.draw_indexed(mesh.index_count);
     };
-    // Only the seam skirts for the side the camera is on.
+    // Which sides of the sea are in view. Each has its own seam skirts: seen from
+    // the other they're walls, so with both in view the depth passes sort them out.
     let below = self.underwater.is_some();
-    let draw_seen = |mesh: &Mesh, skirts: bool| {
+    let above = self.underwater.is_none_or(|sea| !sea.is_below());
+    let split = self.underwater.is_some_and(|sea| sea.is_split());
+    let from_above = above || split;
+    let depth_of = |back: bool| match (split, back) {
+      (false, false) => &self.pipelines.transparent_depth,
+      (false, true) => &self.pipelines.transparent_back_depth,
+      (true, false) => &self.pipelines.split_depth,
+      (true, true) => &self.pipelines.split_back_depth,
+    };
+    let draw_seen = |mesh: &Mesh, below: bool, skirts: bool| {
       for (slot, buffer) in mesh.vertex_buffers.iter().enumerate() {
         pass.set_vertex_buffer(slot as u32, Some(buffer));
       }
@@ -1393,7 +1456,7 @@ impl Renderer {
     // pass 2b shades only their nearest layer.
     let back_faces = || shown().filter(|(m, _)| below && m.transparent && m.double_sided && m.bind_groups.len() > 1);
     for (mesh, _) in back_faces() {
-      bind(&self.pipelines.transparent_back_depth, Some(&self.frame_bind_group_transparent_back_depth));
+      bind(depth_of(true), Some(&self.frame_bind_group_transparent_back_depth));
       let group = mesh.back_depth_bind_group.get_or_init(|| {
         self.create_bind_group(
           &self.pipelines.transparent_back_depth.get_bind_group_layout(1),
@@ -1401,22 +1464,22 @@ impl Renderer {
         )
       });
       pass.set_bind_group(1, Some(group));
-      draw_seen(mesh, true);
+      draw_seen(mesh, true, true);
     }
 
     // Pass 2b: Back faces of double-sided transparent meshes.
     for (mesh, _) in back_faces() {
       bind(&self.pipelines.transparent_back, Some(&self.frame_bind_group_transparent_back));
       pass.set_bind_group(1, Some(&mesh.bind_groups[1]));
-      draw_seen(mesh, true);
+      draw_seen(mesh, true, true);
     }
 
     // Pass 3a: Depth of the front faces of double-sided transparent meshes, so
     // pass 3b shades only their nearest layer (no skirts seen through the sea).
     for (mesh, _) in shown().filter(|(m, _)| m.transparent && m.double_sided && m.bind_groups.len() > 2) {
-      bind(&self.pipelines.transparent_depth, Some(&self.frame_bind_group_transparent_depth));
+      bind(depth_of(false), Some(&self.frame_bind_group_transparent_depth));
       pass.set_bind_group(1, Some(&mesh.bind_groups[2]));
-      draw_seen(mesh, !below);
+      draw_seen(mesh, false, from_above);
     }
 
     // Pass 3b: Front faces of all transparent meshes. From below, the back
@@ -1424,7 +1487,7 @@ impl Renderer {
     for (mesh, _) in shown().filter(|(m, _)| m.transparent) {
       bind(&self.pipelines.transparent, Some(&self.frame_bind_group_transparent));
       pass.set_bind_group(1, Some(&mesh.bind_groups[0]));
-      draw_seen(mesh, !below);
+      draw_seen(mesh, false, from_above);
       stats.drawn += 1;
     }
 
@@ -1445,7 +1508,7 @@ impl Renderer {
         });
         pass.set_bind_group(1, Some(group));
         // Two line ends for each index.
-        let (first, count) = mesh.indices_seen(below, true);
+        let (first, count) = mesh.indices_seen(!above, true);
         pass.draw_with_instance_count_and_first_vertex(count * 2, 1, first * 2);
       }
       if self.grass_quality.on() {
@@ -1466,7 +1529,8 @@ impl Renderer {
     if below && !self.occlusion_view {
       self.murk.draw(&command_encoder, &self.exposure.view, &self.frame_bind_group);
     }
-    self.exposure.show(&command_encoder, &canvas_view);
+    let waterline = self.underwater.filter(|_| !self.occlusion_view).and_then(|sea| sea.waterline(&view.frustum, size));
+    self.exposure.show(&queue, &command_encoder, &canvas_view, waterline);
     // Over the clouds, which would hide what's there to fly by.
     self.trajectory.draw(&command_encoder, &canvas_view, &self.depth_texture);
     self.signs.draw(&command_encoder, &canvas_view);
@@ -1481,7 +1545,7 @@ impl Renderer {
 
   /// Packs camera, lights, shadow cascades, debug/contact flags and nearby
   /// ground into `frame_buffer` (layout of `Frame` in `pbr.wgsl`). Lights
-  /// beyond [`MAX_SUNS`] / [`MAX_POINT_LIGHTS`] are dropped.
+  /// beyond [`MAX_SUNS`] / [`MAX_LAMPS`] are dropped.
   fn write_frame_uniforms(
     &self,
     lights: &[(&Light, Similarity3<f32>)],
@@ -1490,7 +1554,8 @@ impl Renderer {
     caster: usize,
   ) {
     let mut suns = Vec::with_capacity(MAX_SUNS * 8);
-    let mut points = Vec::with_capacity(MAX_POINT_LIGHTS * 8);
+    let mut lamps = Vec::with_capacity(MAX_LAMPS * 16);
+    let indoors = |at: Vector3<f32>| self.room.is_some_and(|room| room.holds(&(view.pose(&Similarity3::from_isometry(room.at, 1.)).inverse() * Point3::from(at))));
     for (light, transform) in lights {
       match light {
         Light::Sun(s) if suns.len() < MAX_SUNS * 8 => {
@@ -1499,11 +1564,10 @@ impl Renderer {
           suns.extend([d.x, d.y, d.z, 0.]);
           suns.extend([c.r * s.intensity, c.g * s.intensity, c.b * s.intensity, 0.]);
         }
-        Light::Point(p) if points.len() < MAX_POINT_LIGHTS * 8 => {
-          let pos = transform.isometry.translation.vector;
-          let c = p.color;
-          points.extend([pos.x, pos.y, pos.z, p.range]);
-          points.extend([c.r * p.intensity, c.g * p.intensity, c.b * p.intensity, 0.]);
+        // One this many times as far as it reaches lights but a speck.
+        Light::Lamp(lamp) if lamp.lit && lamps.len() < MAX_LAMPS * 16 && transform.isometry.translation.vector.norm() < 40. * lamp.range => {
+          let at = transform.isometry.translation.vector;
+          lamps.extend(lamp.uniforms(at, transform.isometry.rotation, indoors(at)));
         }
         _ => {}
       }
@@ -1515,11 +1579,11 @@ impl Renderer {
     data.extend_from_slice(view.view_proj.as_slice());
     data.extend([eye.x, eye.y, eye.z, if self.antialiased() { 1. } else { 0. }]);
     data.extend([0., 0., 0., if self.occlusion_view { 1. } else { 0. }]);
-    data.extend([(suns.len() / 8) as f32, (points.len() / 8) as f32, max_mip, caster as f32]);
+    data.extend([(suns.len() / 8) as f32, (lamps.len() / 16) as f32, max_mip, caster as f32]);
     suns.resize(MAX_SUNS * 8, 0.);
-    points.resize(MAX_POINT_LIGHTS * 8, 0.);
+    lamps.resize(MAX_LAMPS * 16, 0.);
     data.extend(suns);
-    data.extend(points);
+    data.extend(lamps);
     let forward = view.forward;
     data.extend([forward.x, forward.y, forward.z, if self.contact_shading { 1. } else { 0. }]);
     data.extend(self.shadows.frame_uniforms(cascades, self.shadow_quality));
@@ -1531,7 +1595,7 @@ impl Renderer {
       None => data.extend([0.; 8]),
     }
     data.extend(self.room.map_or([0.; 24], |room| room.uniforms(view)));
-    data.extend(Underwater::uniforms(self.underwater));
+    data.extend(Underwater::uniforms(self.underwater, self.caustics.axes));
     debug_assert_eq!(data.len() * 4, FRAME_UNIFORM_SIZE);
     self.device.queue().write_buffer_with_u32_and_buffer_source(
       &self.frame_buffer,

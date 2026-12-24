@@ -108,7 +108,9 @@ impl PerfOverlay {
     let shown_text = text.clone();
     let root = ctx.run(|| {
       html! {
-        pre class="pointer-events-none fixed right-5 top-[72px] z-50 hidden select-none rounded-[8px] bg-black/60 p-3 font-mono text-[12px] leading-[1.45] text-white backdrop-blur-[10px]" {
+        // A fixed width, so changing numbers never resize it: the longest line
+        // is 56 characters with 5-digit mesh counts, plus the padding.
+        pre class="pointer-events-none fixed right-5 top-[72px] z-50 hidden w-[calc(57ch+24px)] max-w-[calc(100vw-40px)] select-none whitespace-pre-wrap break-words rounded-[8px] bg-black/60 p-3 font-mono text-[12px] leading-[1.45] tabular-nums text-white frost-menu" {
           #text{ |shown_text| shown_text.cloned() }
         }
       }

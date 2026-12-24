@@ -163,6 +163,7 @@ fn grass_uses_the_frame() {
   _ = ground_colors;
   _ = contact_map;
   _ = cloud_shade;
+  _ = caustic_web;
 }
 
 fn grass_shade(in: GrassOut, front_facing: bool, albedo_sample: vec3<f32>, normal_sample: vec3<f32>) -> vec3<f32> {
@@ -224,6 +225,14 @@ fn grass_shade(in: GrassOut, front_facing: bool, albedo_sample: vec3<f32>, norma
     // Light through the blade, towards the eye.
     let through = pow(saturate(dot(-v, l)), 4.0) * saturate(dot(-n, l) + 0.5);
     color += sunlight * sun.color.rgb * albedo * GRASS_THROUGH * through * in.rise;
+  }
+
+  for (var i = 0u; i < min(u32(frame.counts.y), MAX_LAMPS); i++) {
+    let radiance = lamp_light(frame.lamps[i], in.world_position, 0.0) * mix(open, 1.0, 0.5);
+    if radiance.g > 0.0 {
+      let l = normalize(frame.lamps[i].position.xyz - in.world_position);
+      color += direct(n, v, l, radiance, albedo, 0.0, GRASS_ROUGHNESS, vec3(0.04));
+    }
   }
 
   let full_sun = atmosphere.sun_light.rgb;

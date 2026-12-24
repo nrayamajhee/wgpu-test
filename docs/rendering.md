@@ -83,15 +83,18 @@ The main render pass executes in five steps:
 
 After the main pass, cloud ray-march, temporal resolve, and fullscreen
 composite draw [clouds](clouds.md#drawing-them) against the frame's depth
-buffer, followed by histogram measurement and ACES tone mapping. Finally, the
-**trajectory & airfield lines** (`L`/`M`), **key prompts**, and **runway labels**
-(`M`) draw last, over the clouds and tone-mapped image. Clouds stay visible in
-wireframe and ambient occlusion views.
+buffer. While underwater (outside AO view), a fullscreen fog pass dims the
+image by distance and adds water glow. Histogram measurement and ACES tone
+mapping then convert real light to screen colors, and finally the **trajectory
+& airfield lines** (`L`/`M`), **key prompts**, and **runway labels** (`M`) draw
+last over the tone-mapped image. Clouds stay visible in wireframe and ambient
+occlusion views.
 
 Water is double-sided so it reads cleanly from underwater; hiding back faces
 above water prevents a second sun glint off the far side of the ocean. Its
 depth pre-pass shades only the nearest surface so hanging seam skirts stay
-hidden unless plugging a real crack; upward skirts handle the underwater view,
+hidden unless plugging a real crack; upward skirts handle the underwater view (at
+the surface, each half of the picture gets its own),
 and opaque seabed draws first so it shows through.
 
 ![Double-sided water depth pre-pass above and underwater](diagrams/rendering-water-depth.svg)
@@ -107,20 +110,48 @@ head-on (`F0`), while water overrides this to 2 %.
 | Source | Details | Where computed |
 |---|---|---|
 | Direct sun / moon | Up to 4 suns; strength 8 above air (sunlit grass and sand sit in mid-tones); casts shadows | Main pass (with atmosphere transmittance) |
-| Point lights | Up to 8 local lights; unshadowed | Main pass |
+| [Lamps](#lamps) | Up to 16 spot and point lights near the camera; unshadowed | Main pass |
 | Sky irradiance & environment cube | Sky, ground, and stars around the camera; rough reflections sample blurred mips with an analytic split-sum BRDF fit | [`Atmosphere`](api/wgpu_test/renderer/atmosphere/struct.Atmosphere.html) compute passes |
 | Ground color cube & underfoot blend | 256²/face ([`ColorMap`](api/wgpu_test/world/planet/color_map/struct.ColorMap.html), ~390 m/texel) for non-land objects and reflections; altitude picks blurrier mips; near player queries exact ground underfoot and mountain shade | Idle workers (~0.2 s on terrain/climate change) |
 | Horizon AO & canyon darkening | 8-direction ray check on a shared 3-triangle-wide globe grid + up to 35 % extra canyon-floor occlusion; stored in vertex tangent (≤ 15 % patch build cost) | Workers, per land vertex |
 | Contact shading | Screen-space GTAO (2 m radius) darkening corners, feet, and grass bases | [`ContactShading`](api/wgpu_test/renderer/contact/struct.ContactShading.html) half-res GPU compute (2 passes) |
 
 Aerial haze blends over each shaded surface. The result is real light, which
-[exposure](#exposure) turns into colors on screen. The World Builder and gameplay
-are lit alike.
+[exposure](#exposure) turns into colors on screen. The World Builder is lit like
+the game, but its moonlight and starlight are 100 times as strong: a full moon there
+is a quarter of the noon sun, so the night side can be seen to work on.
+**Moonlight** and **Starlight** on its Atmosphere tab make either stronger or
+weaker, there and in the game.
+
+### Lamps
+
+Lamps shine an oval beam, a rectangular one with crisp edges, or all round, and
+fade to nothing at their reach:
+
+| Where | Lamps | Switch |
+|---|---|---|
+| Shuttle | Two very wide, strong ovals ahead, for 1.2 km in clear air; rectangular floods along both sides and at the tail, which light the hull and the ground beside it | `K` or **Lights**, aboard |
+| Car | Two wide oval headlights, dipped a little | `K` or **Lights**, driving |
+| Hangar | Three rectangular lamps in the roof, four round ones on the walls | Always on |
+
+They cast no shadows, but the hangar's walls stop them: lamps inside only reach out
+through the open door, and lamps outside only shine in through it. Under water their
+light fades along its way like any other, so they show what's near when the deep is dark.
 
 ## Underwater
 
-Below the waves, three things change how everything looks. None of them costs
-anything while the camera is above water.
+During gameplay, crossing below the waves enables
+[`Underwater`](api/wgpu_test/renderer/water/struct.Underwater.html), changing
+four things about how the scene looks. None of them costs anything while the
+camera is well above water.
+
+Right at the surface the view is split: every pixel that starts below the water
+gets all of this, those above it none. The line between them follows the slope of
+the wave the camera's in. Water climbs the lens along it, and that rim bends the
+view like a small lens: under the line it shows what's above, upside down and half
+as high, and that blurs and melts into the water further down. It's drawn while
+[tone mapping](#exposure), which reads the finished picture anyway, and only
+while the line is in view.
 
 ![Light dimmed by depth, the sky's window overhead, and light gathered by waves](diagrams/rendering-underwater.svg)
 
@@ -129,22 +160,39 @@ anything while the camera is above water.
   for the finished picture from each pixel's distance, so everything fades the
   same way. The water's own light falls off with depth too: it glows when you
   look up, and goes dark when you look down.
-- **Depth:** sun, moon and sky light dim the same way on their way down, so by
-  30 m the seabed is blue-green, and by 100 m a deep blue. Shadows soften as the
-  water scatters light around what casts them.
+- **Depth:** sun, moon and sky light dim on their way down too, losing their red in
+  the first few metres and the rest more evenly after. A tenth is left at 50 m and a
+  thirtieth at 100 m, so the deep is nearly black: turn the lamps on (`K`).
+  Forward-scattered water light fills in shadows with depth (up to 35 % of
+  direct light, over a ~6 m depth scale).
 - **Caustics:** waves gather sunlight into a moving web of bright lines. Each
-  lit point is traced back up the bent sunbeam to the surface, where two drifting
-  noise patterns make the lines. The web multiplies the sunlight itself, so
-  shadows and clouds switch it off, and the moon makes a faint one. It's sharpest
-  a few metres down, blurs out over about 25 m of depth, and is left out more
-  than 60 m from the camera, where it would only flicker. It repeats every 80 m.
-- **The surface from below:** water bends the whole sky into a round window about
-  97° wide. Outside it, the surface mirrors the deep.
+  frame a grid of sunbeams goes down through a 10 m piece of waves, bent by their
+  slopes, and is drawn where it lands: the more its cells shrink, the brighter
+  they are, and where the light folds over itself it adds up. That's done for four
+  depths, and each lit point looks up the web for its own, along the sunbeam that
+  reaches it. The web multiplies the sunlight itself, so shadows and clouds switch
+  it off, and the moon makes a faint one. The lines are sharpest 4 to 6 m down,
+  split in two below, and blur out over about 25 m. They fade out between 35 m and
+  90 m from the camera, where they'd only flicker. The piece is laid out twice, the
+  second time turned, in patches, so it doesn't look tiled. It takes about 0.3 ms of
+  GPU time a frame on the Mac it was measured on, and is skipped when the camera is
+  out of the water, no sun or moon is up, or it's more than 200 m deep.
+- **The surface from below:** water bends the whole sky into a round window
+  about 97° wide, with the sun and moon spread by fine ripples and Fresnel
+  reflection brightening toward the rim. Outside the window, the surface is a
+  mirror. Over shallows it shows the sand below with the light the waves gather on
+  it, broken up by the ripples; the farther down the floor is, or the flatter you
+  look, the more of it the water swallows, down to its own dark blue. Only the
+  ground is mirrored, not you, your car or its lights. Under polar sea ice, the
+  surface becomes an opaque lid that blocks the sky and lets only a dim tinted glow
+  (~15 % of surface light) through.
 
 | | Red | Green | Blue |
 |---|---|---|---|
-| Lost toward the eye, per metre | 0.2 | 0.085 | 0.065 |
-| Lost on the way down, per metre | 0.11 | 0.042 | 0.03 |
+| Lost toward the eye, per metre, near the surface | 0.05 | 0.02 | 0.016 |
+| Lost toward the eye, per metre, in the deep | 0.017 | 0.013 | 0.012 |
+| Lost on the way down, per metre, in the first ~15 m | 0.14 | 0.072 | 0.06 |
+| Lost on the way down, per metre, below that | 0.03 | 0.03 | 0.03 |
 
 The fog takes its color from the water color set in the World Builder. Seen from
 above, water keeps one fixed transparency, and what's under it shows no caustics.
@@ -152,12 +200,13 @@ above, water keeps one fixed transparency, and what's under it shows no caustics
 ## Exposure
 
 Noon is ~3,000 times brighter than a moonless night, far more than a display
-can show. The scene renders in real light into 16-bit floats, and virtual eyes
-adapt how much light to let in:
+can show. The scene renders in real light into 16-bit floats, and
+[`Exposure`](api/wgpu_test/renderer/exposure/struct.Exposure.html) adapts how
+much light virtual eyes let in:
 
 ```mermaid
 flowchart LR
-  A["Scene & clouds<br/>in real light"] --> B["Measure 128 × 72 points<br/>into a histogram"]
+  A["Scene, clouds &<br/>underwater fog"] --> B["Measure 128 × 72 points<br/>into a histogram"]
   B -- "a frame or two later" --> C["Eyes open or close<br/>toward target"]
   C -- "exposure" --> A
   A --> D["Fade colors in the dark,<br/>tone map (ACES)"] --> E["Flight lines<br/>& labels"] --> F["Screen"]
@@ -170,8 +219,8 @@ flowchart LR
   would make night look like a gray day.
 - **Speed:** ~0.5 s adapting into light, ~4 s into darkness (walk into the
   hangar and close the door to see it).
-- **Dark vision:** colors desaturate toward cool gray—fully under starlight,
-  partly under moonlight.
+- **Dark vision:** surface colors desaturate up to 80 % toward cool gray under
+  starlight and partly under moonlight, leaving the sky and stars untouched.
 - **In space:** locked to day exposure since sunlit hulls are always at full
   brightness; at night the moon is capped well below the ground's exposure, so it's
   bright white but keeps its darker seas.
@@ -213,13 +262,14 @@ measures how much geometry within 2 m blocks each pixel. Two half-resolution
 compute passes trace 2 rotated directions per pixel (5 steps each way) through
 depth, then average over same-surface neighbors to hide the pattern.
 
-Solid meshes within 120 m and Layer 0 [grass](grass.md) (≤ 50 m) render
-depth-only ahead of the main pass; the main pass reuses that depth to avoid
-shading hidden pixels (making dense grass cheaper). Cutout meshes like hair are
-skipped, and unmatched pixels default to open. Contact shading dims indirect
-light only (bright surfaces darken less to approximate multi-bounce light),
-costs 1–1.5 ms GPU at 1470 × 700, and turns off above 300 m in the World
-Builder.
+Solid meshes within 120 m and Layer 0 [grass](grass.md) (out to active Full
+Detail distance, 50 m on High) render depth-only ahead of the main pass; with
+MSAA off, the main pass reuses that depth to avoid shading hidden pixels (under
+MSAA 4x, the main pass uses its own 4-sample depth buffer). Cutout meshes like
+hair are skipped, and unmatched pixels default to open. Contact shading dims
+indirect light only (bright surfaces darken less to approximate multi-bounce
+light), costs 1–1.5 ms GPU at 1470 × 700, and turns off above 300 m in the
+World Builder.
 
 ## Keeping the main thread free
 
@@ -230,11 +280,11 @@ the renderer minimizes state changes and work:
 | Technique | How it saves work |
 |---|---|
 | Interleaved vertex buffers | One buffer per mesh (17 floats/vertex: position, normal, tangent, UV, color, surface) — one bind per draw, not six |
-| Dirty-checked uniforms | Each mesh tracks last uploaded values and writes straight from wasm memory; static patches write almost nothing |
+| Packed uniform blocks | Meshes pack into shared 1,024-slot uniform blocks uploaded in contiguous dirty spans, skipping writes when camera and meshes are still |
 | Pipeline sorting | Opaque meshes sort by pipeline; pipelines and frame bind groups rebind only on change |
 | Nearest-first opaque order | Draws closest meshes first so occluded mountains fail depth testing early |
 | Frustum & planet culling | Skips spheres outside side/near planes or hidden behind the planet's horizon cone |
-| Idle freeze & far-shadow caching | Halts drawing after ~1 s when paused/menu-idle and alternates far shadow cascades ([Performance](performance.md#gpu-and-idle-savings)) |
+| Idle freeze & far-shadow caching | Halts drawing after ~1 s when paused/menu-idle and throttles far shadow cascades ([Performance](performance.md#gpu-and-idle-savings)) |
 
 ## Shadows
 
@@ -256,8 +306,8 @@ from the light's viewpoint.
 |---|---:|---:|---|---|
 | 0 | ~9 m | ~1 cm / ~0.7 cm | PCSS (16 + 16 taps) | Every frame (holds player at default zoom) |
 | 1 | ~27 m | ~4 cm / ~2.8 cm | PCSS (16 + 16 taps) | Every frame |
-| 2 | ~155 m | ~22 cm / ~15 cm | Fixed 1.5-texel PCF | Alternate frames (instant on big move or motion) |
-| 3 | ~1.5 km | ~2 m / ~1.4 m | Fixed 1.5-texel PCF | Alternate frames (instant on big move or motion) |
+| 2 | ~155 m | ~22 cm / ~15 cm | Fixed 1.5-texel PCF | Every 4th frame quiet (2nd if a moving caster overlaps; every frame if moving inside or drifted) |
+| 3 | ~1.5 km | ~2 m / ~1.4 m | Fixed 1.5-texel PCF | Every 4th frame quiet (2nd if a moving caster overlaps; every frame if moving inside or drifted) |
 
 Gameplay's narrower 20 mm lens produces texels ~30 % finer than the wide view.
 Shadow reach grows with altitude by 2 m per metre of height (up to 400 km from
@@ -268,9 +318,11 @@ orbit), pushing the near bound out as terrain recedes below.
 - **Off-screen casters & culling:** each map extends 6 km toward the sun so
   mountains behind you still shade valleys ahead; meshes draw only if their
   bounding sphere overlaps the cascade.
-- **Far-cascade triggers:** alternating far cascades re-render immediately if a
-  camera shift exceeds 5 % of slice size, or if the player or shuttle moves
-  (> 0.5 m/s) or turns inside that slice.
+- **Far-cascade triggers:** cascades 2 and 3 stagger updates every 4th frame
+  when quiet, step up to every 2nd frame when a moving body casts into the map
+  from outside the slice, and re-render immediately if the cascade shifts > 5 %
+  or resizes > 1 %, or if the player, car, or shuttle moves (> 0.5 m/s) or turns
+  inside that slice.
 - **Seams:** the last 10 % of each cascade blends into the next, and the far
   cascade fades smoothly to fully lit.
 
@@ -331,8 +383,8 @@ camera to prevent flicker, and draw after water so water hides seabed lines.
 
 World prompts by the car, shuttle, and hangar door—plus airfield runway labels
 —are rendered by [`Signs`](api/wgpu_test/renderer/signs/struct.Signs.html) in
-the post-pass so they stay legible over clouds and terrain. Prompts scale up
-past ~6 m to stay readable across the shuttle's wing.
+the post-pass so they stay legible over clouds and terrain. Prompts hold a
+constant 14 px screen size at every distance so they stay readable near or far.
 
 Text uses a startup signed-distance-field font atlas generated from browser
 2D canvas glyphs, keeping edges and drop shadows sharp at any scale, with key
@@ -359,19 +411,23 @@ draws the edges of the exact shapes in Rapier at the end of the main pass:
 | Shuttle | Orange | Nine convex hull pieces (terrain is felt by ~100 separate feeler rays) |
 | Airfield & terrain | Green | Runway, taxiway, hangar walls, sliding door panels, flanking buildings, plus terrain triangles within 300 m of focus |
 
-Orange moving-body lines show faintly through foreground geometry since most
-sit slightly inside the visual model. Works alongside wireframe.
+Moving-body lines (orange, plus the player's blue leg post) show faintly
+through foreground geometry since most sit slightly inside the visual model.
+Works alongside wireframe.
 
 ## Ambient occlusion view
 
 The top bar's AO toggle replaces color and lighting with grayscale occlusion
 (`white` = open, `black` = occluded) across all PBR meshes while sky and clouds
 draw normally. It shows the product of horizon AO, mesh AO maps, and
-[contact shading](#contact-shading), and works alongside wireframe.
+[contact shading](#contact-shading)—and inside the hangar, the open doorway's
+light share plus its 5 % bounce floor—and works alongside wireframe.
 
-Hills and valleys block up to 17 % of the sky, while canyon floors add up to
-35 % darkening. Water and grass draw plain white so shade underneath shows
-through—ground under grass reads gray to 50 m (Layer 0) and white beyond.
+Hills and valleys block up to ~17 % of the sky on default terrain, while canyon
+floors add up to 35 % darkening. Grass and above-water sea draw plain white so
+shade underneath shows through—ground under grass reads gray to Layer 0's reach
+and white beyond. Underwater, AO view skips the fog pass while the ocean
+underside still renders from below.
 
 <div class="shots">
 <figure><a href="screenshots/21-ambient-occlusion.png"><img src="screenshots/21-ambient-occlusion.png" alt="Grayscale ambient occlusion view of the player in grass" loading="lazy"></a><figcaption>The ambient occlusion view: grass is white, and the ground shaded beneath it shows through.</figcaption></figure>
@@ -445,8 +501,9 @@ drives the camera everywhere—around the planet, moon, player, car, or shuttle:
   into the shadow maps.
 - **Drag & collision:** drags turn 0.002 rad/px (scaled down near globes so
   ground tracks the cursor). A sphere cast pulls the camera in front of
-  blocking terrain, and a downward ray from 5 m above lifts it at least 0.6 m
-  off slopes even if that overrides min zoom.
+  blocking geometry, wall clearance swings it up or closer to stay on the
+  target's side of walls (such as inside the hangar), and a downward ray from
+  5 m above lifts it at least 0.6 m off slopes even if that overrides min zoom.
 
 ![Chase camera terrain sphere cast and slope clearance](diagrams/rendering-camera-collision.svg)
 
@@ -457,14 +514,16 @@ drives the camera everywhere—around the planet, moon, player, car, or shuttle:
 ## Anti-aliasing
 
 With **MSAA 4x** the main pass draws into 4-sample color and depth textures,
-shading each pixel once and averaging samples into the canvas. Cut-out
-materials use alpha-to-coverage so textured edges smooth cleanly.
+shading each pixel once and resolving samples into the 16-bit HDR buffer before
+clouds, underwater fog, and tone mapping onto the canvas. Cut-out materials use
+alpha-to-coverage so textured edges smooth cleanly.
 
 ```mermaid
 flowchart LR
   Near["Near depth (1 sample)"] --> Contact["Contact shading"] --> Main
-  Main["Main pass (4 samples)"] -- average --> Canvas
-  Main -- "depth, first sample" --> Depth["Plain depth"] --> Clouds --> Canvas
+  Main["Main pass (4 samples)"] -- resolve --> HDR["16-bit HDR buffer"]
+  Main -- "depth, first sample" --> Depth["Plain depth"] --> Post["Clouds, underwater fog & exposure"]
+  HDR --> Post --> Canvas
 ```
 
 WebGPU has no 2x MSAA. Switching rebuilds the main pass pipelines while keeping

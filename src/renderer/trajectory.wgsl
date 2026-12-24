@@ -1,6 +1,7 @@
 // The shuttle's predicted path: lines a few pixels wide that keep their width
-// at any distance, and round markers on them (highest, lowest, impact). Both
-// are drawn from storage, six vertices (two triangles) to a segment or marker,
+// at any distance, round markers on them (highest, lowest, impact), and arrows
+// along them. All are drawn from storage, six vertices (two triangles) to a
+// segment, marker or piece of an arrow's outline,
 // in eye-relative positions; depth tested so the planet hides what's behind it.
 
 // Only the leading view-projection of the PBR `Frame` block is read.
@@ -26,10 +27,19 @@ struct Mark {
   color: vec4<f32>,
 };
 
+// An arrow: where the middle of its cone's foot is (eye-relative; w: radius in m),
+// the way it points, and its color.
+struct Arrow {
+  at: vec4<f32>,
+  along: vec4<f32>,
+  color: vec4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(1) @binding(0) var<uniform> line: Uniform;
 @group(1) @binding(1) var<storage, read> segments: array<Segment>;
 @group(1) @binding(2) var<storage, read> marks: array<Mark>;
+@group(1) @binding(3) var<storage, read> arrows: array<Arrow>;
 
 struct LineOut {
   @builtin(position) clip: vec4<f32>,
@@ -55,8 +65,50 @@ fn corner(v: u32) -> vec2<f32> {
 @vertex
 fn vs_line(@builtin(vertex_index) v: u32) -> LineOut {
   let s = segments[v / 6u];
-  var a = frame.view_proj * vec4(s.a.xyz, 1.0);
-  var b = frame.view_proj * vec4(s.b.xyz, 1.0);
+  return stroke(s.a.xyz, s.b.xyz, s.color, line.screen.z, corner(v));
+}
+
+// An arrow is a cone drawn as its outline: the circle at its foot, of so many
+// pieces, and the two edges from there to its point. Must match `trajectory.rs`.
+const SIDES: u32 = 24u;
+const EDGES: u32 = 2u;
+// Its length, in radii of its foot.
+const LONG: f32 = 3.0;
+
+@vertex
+fn vs_arrow(@builtin(vertex_index) v: u32) -> LineOut {
+  let arrow = arrows[v / 6u / (SIDES + EDGES)];
+  let piece = v / 6u % (SIDES + EDGES);
+  let along = arrow.along.xyz;
+  let right = normalize(cross(along, select(vec3(0.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), abs(along.y) > 0.7)));
+  let over = cross(right, along);
+  let point = arrow.at.xyz + along * arrow.at.w * LONG;
+  var turn = f32(piece) * 6.2831853 / f32(SIDES);
+  var end = point;
+  if (piece < SIDES) {
+    let next = f32(piece + 1u) * 6.2831853 / f32(SIDES);
+    end = arrow.at.xyz + arrow.at.w * (right * cos(next) + over * sin(next));
+  } else {
+    // The edges are where the cone's side turns away from the eye: its normal, here
+    // `LONG` parts outward and one along, is square to the way to its point. Seen from
+    // within its own angle, there are none, only the circle.
+    let seen = vec2(dot(point, right), dot(point, over));
+    let away = -dot(point, along) / (LONG * max(length(seen), 1e-6));
+    if (abs(away) >= 1.0) {
+      var none: LineOut;
+      none.clip = vec4(0.0, 0.0, -2.0, 1.0);
+      return none;
+    }
+    turn = atan2(seen.y, seen.x) + select(-1.0, 1.0, piece == SIDES) * acos(away);
+  }
+  let start = arrow.at.xyz + arrow.at.w * (right * cos(turn) + over * sin(turn));
+  return stroke(start, end, arrow.color, 0.5 * line.screen.z, corner(v));
+}
+
+// Corner `c` of a line from `start` to `end`, `width` pixels wide.
+fn stroke(start: vec3<f32>, end: vec3<f32>, color: vec4<f32>, width: f32, c: vec2<f32>) -> LineOut {
+  var a = frame.view_proj * vec4(start, 1.0);
+  var b = frame.view_proj * vec4(end, 1.0);
   var out: LineOut;
   // Wholly behind the eye: nothing.
   if (a.w < NEAREST && b.w < NEAREST) {
@@ -69,17 +121,16 @@ fn vs_line(@builtin(vertex_index) v: u32) -> LineOut {
   } else if (b.w < NEAREST) {
     b = mix(b, a, (NEAREST - b.w) / (a.w - b.w));
   }
-  let c = corner(v);
   let size = line.screen.xy;
   let dir = normalize(((b.xy / b.w) - (a.xy / a.w)) * size + vec2(1e-6, 0.0));
   let normal = vec2(-dir.y, dir.x);
   var clip = mix(a, b, c.x);
   // Out by half the width, in pixels, whatever the distance.
-  clip = vec4(clip.xy + normal * c.y * line.screen.z / size * clip.w, clip.z * (1.0 + LIFT), clip.w);
+  clip = vec4(clip.xy + normal * c.y * width / size * clip.w, clip.z * (1.0 + LIFT), clip.w);
   out.clip = clip;
   // Fading with distance.
-  let far = length(mix(s.a.xyz, s.b.xyz, c.x));
-  out.color = vec4(s.color.rgb, s.color.a * clamp(1.5 - far / line.screen.w, 0.25, 1.0));
+  let far = length(mix(start, end, c.x));
+  out.color = vec4(color.rgb, color.a * clamp(1.5 - far / line.screen.w, 0.25, 1.0));
   out.across = vec2(0.0, c.y);
   return out;
 }

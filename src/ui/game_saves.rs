@@ -189,7 +189,7 @@ mod tests {
   use crate::game::{BodyState, FlightState, Settings, ThrottleMode};
   use crate::renderer::{CloudQuality, Graded, GrassQuality, Level, Quality, ShadowQuality};
   use crate::ui::Units;
-  use crate::world::PlanetParams;
+  use crate::world::{PlanetParams, SkyParams};
 
   fn game(saved_at: f64) -> GameSave {
     let still = BodyState { position: [0., 1., 0.], velocity: [0.; 3], rotation: [0., 0., 0., 1.], spin: [0.; 3] };
@@ -212,6 +212,8 @@ mod tests {
       battery: 1.,
       setup: Default::default(),
       settings: None,
+      time: None,
+      air: None,
     }
   }
 
@@ -255,8 +257,9 @@ mod tests {
   fn saves_keep_their_settings_and_older_ones_still_load() {
     let quality = Quality { shadows: ShadowQuality { resolution: 4096., ..ShadowQuality::default().at(Level::Custom) }, scale: 1.5, grass: GrassQuality { reach: 80., ..GrassQuality::default().at(Level::Custom) }, clouds: CloudQuality::default().at(Level::Off), ..Quality::default() };
     let own = Settings { lens: 35., quality, units: Units::Metric, throttle_mode: ThrottleMode::Hold, path: true, marker: crate::game::Marker::Orbit, orbit_note: true, orbit_guide: false };
-    let save = game(1.).with_settings(own);
+    let save = game(1.).with_settings(own).under(&SkyParams { sun_hours: 13.5, moon_days: 3., height: 6_000., ..Default::default() });
     assert_eq!(serde_json::from_str::<GameSave>(&serde_json::to_string(&save).unwrap()).unwrap(), save);
+    assert_eq!((save.air_height(9_000.), save.time.unwrap().sun_hours), (6_000., 13.5));
     // A setting it doesn't have is the default, and doesn't stop it loading.
     assert_eq!(serde_json::from_str::<Settings>(r#"{"quality": {"shadows": {}}}"#).unwrap(), Settings::default());
 
@@ -277,7 +280,10 @@ mod tests {
     fields.remove("battery");
     fields.remove("setup");
     fields.remove("settings");
+    fields.remove("air");
     old["moveset"] = serde_json::json!({ "Walk": "Walk Formal" });
-    assert_eq!(serde_json::from_value::<GameSave>(old).unwrap(), game(1.));
+    let old = serde_json::from_value::<GameSave>(old).unwrap();
+    assert_eq!(old, game(1.));
+    assert_eq!((old.air_height(8_000.), old.air_height(5_000.)), (4_000., 5_000.), "flown in the air there was by default, or that was set");
   }
 }

@@ -46,7 +46,7 @@ use ui::{
   yield_frame, AppMode, AppState, BuilderTab, FpsCounter, FrameSample, LoadingScreen, LoadingState, MainMenu,
   ConfirmDialog, FlightPanel, GameSaves, PerfOverlay, SpawnPrompt, VehiclePanel, WorldGeneratorState, WorldGeneratorUI,
 };
-use world::{take_upload_stats, GroundView, LodParams, Moon, Planet, PlanetPreview, SkyParams, Underfoot};
+use world::{take_upload_stats, Garden, GroundView, LodParams, Moon, Planet, PlanetPreview, SkyParams, Underfoot};
 
 use fluid::{on_animation_frame, Context};
 use gloo_console::log;
@@ -114,20 +114,26 @@ struct WorldRuntime {
   phase: WorldPhase,
 }
 
+/// How much brighter moonlight and starlight are in the World Builder than in the
+/// game, to see the night side by: from orbit the eye stays set for daylight, where a
+/// full moon then gives a quarter of the noon sun.
+const BUILDER_NIGHT: f32 = 100.;
+
 /// Puts the planet's air, sun, and moon where `sky` says, all rotated by
 /// `turn` with the planet ([`Planet::rotation`]), and fades moonlight out as
-/// the camera approaches the moon.
-fn apply_sky(sky: &SkyParams, turn: UnitQuaternion<f64>, viewport: &Viewport, scene: &mut Scene, renderer: &mut Renderer) {
+/// the camera approaches the moon. Moonlight and starlight are both `night` times as
+/// bright as set in `sky`.
+fn apply_sky(sky: &SkyParams, night: f32, turn: UnitQuaternion<f64>, viewport: &Viewport, scene: &mut Scene, renderer: &mut Renderer) {
   let frame = Planet::frame(turn);
   let (air, moon) = (sky.atmosphere(), frame * sky.moon_transform().cast());
-  renderer.set_atmosphere(Atmosphere { turn: turn.cast(), moon: ((frame * air.moon.0.cast()).cast(), air.moon.1), ..air });
+  renderer.set_atmosphere(Atmosphere { turn: turn.cast(), moon: ((frame * air.moon.0.cast()).cast(), air.moon.1), night: night * sky.starlight, ..air });
   scene.set_local_transform(Planet::SUN, frame * sky.sun_transform().cast());
   scene.set_local_transform(Moon::NODE, moon);
   if let Some(Light::Sun(light)) = scene.light_mut(Moon::NODE) {
     // The light comes from all over the sky's side of the moon, the moon's own
     // far side included: fade it out on the way there.
     let distance = (viewport.eye_position().coords - moon.isometry.translation.vector).norm();
-    light.intensity = Moon::light(sky.moon_lit()) * (2. * distance / (Moon::DISTANCE as f64)).min(1.) as f32;
+    light.intensity = night * sky.moonlight * Moon::light(sky.moon_lit()) * (2. * distance / (Moon::DISTANCE as f64)).min(1.) as f32;
   }
 }
 
@@ -182,7 +188,7 @@ async fn async_main() -> Result<(), JsValue> {
     viewport.fit(size);
     scene.sync_transforms();
     let sky = world_gen.sky();
-    apply_sky(&sky, UnitQuaternion::identity(), viewport, scene, renderer);
+    apply_sky(&sky, BUILDER_NIGHT, UnitQuaternion::identity(), viewport, scene, renderer);
     renderer.set_clouds(sky.cloud_layer(), 0.);
     renderer.render(scene, viewport);
   };
@@ -190,7 +196,7 @@ async fn async_main() -> Result<(), JsValue> {
   loading.reveal_scene();
 
   loading.step("Loading Water").await;
-  let mut preview = PlanetPreview::new(&world_gen.params(), world_gen.lod());
+  let mut preview = PlanetPreview::new(&world_gen.params(), app_state.quality().terrain.lod());
   preview.preload_water(&mut scene, &renderer, &focus);
   render(&mut scene, &mut renderer, &mut viewport);
 
@@ -418,36 +424,53 @@ impl Visit {
     Self { planet_view: viewport.clone(), place, at: None, flight: None, aim: None, showing: None, pace: 1., moon_view, moon }
   }
 
-  /// The view of the shuttle (50 m off), the car (8.5 m) or the player's head (5 m),
-  /// `tab`: from behind, a little above (as the game's chase camera rests),
-  /// or, once the camera's by them, from where it is, so going from one to
-  /// the other only zooms. It orbits about the ground's up, as the chase
-  /// camera does.
+  /// On the way back to `planet_view` from `viewport`, which looks at `planet` from
+  /// above where the shuttle hovers; with the `shuttle` there, or not.
+  fn back(viewport: &Viewport, planet_view: &Viewport, planet: &Planet, sky: &SkyParams, shuttle: bool) -> Self {
+    let mut visit = Self::new(planet_view, Some(planet), sky);
+    visit.at = shuttle.then_some(BuilderTab::Shuttle);
+    visit.flight = Some((None, planet_view.clone(), visit.orbit(viewport, true, planet_view, true)));
+    visit
+  }
+
+  /// A flight from `start` to `view`, near the planet, each at the planet view or not.
+  fn orbit(&self, start: &Viewport, from_planet_view: bool, view: &Viewport, to_planet_view: bool) -> Leg {
+    let (from, to) = (self.pivot(start, from_planet_view), self.pivot(view, to_planet_view));
+    let ratio = ((from - start.eye_position()).norm() / (to - view.eye_position()).norm().max(1e-3)).ln().abs();
+    Leg::Orbit(OrbitFlight::new(start, from, view, to, 1.2 + 0.35 * ratio))
+  }
+
+  /// The view of `tab`. The shuttle (50 m off) and the car (8.5 m) are seen from behind,
+  /// a little above (as the game's chase camera rests), or, once the camera's by one of
+  /// them, from where it is, so going to the other only zooms. The player's in profile,
+  /// level with the middle of the body, and the [`Garden`] from straight above. It orbits
+  /// about the ground's up, as the chase camera does.
   fn model_view(&self, base: &Viewport, tab: BuilderTab) -> Option<Viewport> {
-    /// The player's head above the body's centre (m).
-    const HEAD: f64 = 0.82;
     /// How far above behind it looks from (rad).
     const ABOVE: f64 = std::f64::consts::PI * 15. / 180.;
     let place = self.place?;
     let (at, up) = (Point3::from(place.translation.vector), place.rotation * Vector3::y());
-    let ((distance, closest, farthest), look_at) = match tab {
-      BuilderTab::Shuttle => ((50., 25., 600.), at),
-      BuilderTab::Vehicle => ((8.5, 4., 60.), at),
-      _ => ((5., 1.5, 60.), at + up * HEAD),
+    let (distance, closest, farthest) = match tab {
+      BuilderTab::Shuttle => (50., 25., 600.),
+      BuilderTab::Vehicle => (8.5, 4., 60.),
+      BuilderTab::Vegetation => (Garden::DISTANCE, 4., 100.),
+      _ => (3.5, 1.5, 60.),
     };
-    let by_them = self.flight.is_none() && matches!(self.at, Some(BuilderTab::Shuttle | BuilderTab::Vehicle | BuilderTab::Player));
-    let toward_eye = if by_them {
-      (base.eye_position() - base.target_position()).normalize()
-    } else {
-      // Behind: the nose points along −Z.
-      place.rotation * Vector3::z() * ABOVE.cos() + up * ABOVE.sin()
+    let craft = |tab| matches!(tab, BuilderTab::Shuttle | BuilderTab::Vehicle);
+    // Behind: the nose points along −Z.
+    let behind = |above: f64| place.rotation * Vector3::z() * above.cos() + up * above.sin();
+    let toward_eye = match tab {
+      BuilderTab::Player => place.rotation * Vector3::x(),
+      BuilderTab::Vegetation => behind(Garden::ABOVE),
+      _ if self.flight.is_none() && self.at.is_some_and(craft) => (base.eye_position() - base.target_position()).normalize(),
+      _ => behind(ABOVE),
     };
     let mut view = base.clone();
     view.set_max_distance(farthest);
     view.set_min_distance(closest);
     view.set_surface(0.);
-    view.lock_axis(Some(Chase::LIMIT));
-    view.set_look_at(look_at + toward_eye * distance, look_at, up);
+    view.lock_axis(Some(if tab == BuilderTab::Vegetation { Garden::ABOVE } else { Chase::LIMIT }));
+    view.set_look_at(at + toward_eye * distance, at, up);
     Some(view)
   }
 
@@ -461,15 +484,27 @@ impl Visit {
   }
 
   /// The point `view` turns about near the planet: what it looks at, but for
-  /// the planet view, which looks at the planet's centre through the shuttle.
+  /// the planet view, which looks at the planet's centre through the shuttle, and for
+  /// one on its way from the moon, which looks at anything as if it was as far as that
+  /// was: turning about a point in the ground, the camera would go through it too.
   fn pivot(&self, view: &Viewport, at_planet: bool) -> Point3<f64> {
-    match (at_planet, self.place) {
-      (true, Some(place)) => {
-        let along = (place.translation.vector - view.eye_position().coords).norm();
-        view.eye_position() + view.forward() * along
-      }
-      _ => view.target_position(),
+    let (eye, target) = (view.eye_position(), view.target_position());
+    let Some(place) = self.place else {
+      return target;
+    };
+    if at_planet {
+      return eye + view.forward() * (place.translation.vector - eye.coords).norm();
     }
+    let (center, height) = (Point3::from(Planet::center()), (place.translation.vector - Planet::center()).norm());
+    // Less than a millimetre under it is only rounding.
+    if (target - center).norm() > height - 1e-3 {
+      return target;
+    }
+    // Where its line of sight gets down to the shuttle's height.
+    let ahead = (center - eye).dot(&view.forward());
+    let aside = (center - eye).norm_squared() - ahead * ahead;
+    let along = ahead - (height * height - aside).max(0.).sqrt();
+    if along > 0. { eye + view.forward() * along } else { target }
   }
 
   /// The body the camera is by at `eye`: the moon's centre or the planet's,
@@ -504,10 +539,7 @@ impl Visit {
       // Already by the moon.
       return None;
     } else {
-      let start = self.pivot(viewport, resting && self.at.is_none());
-      let end = self.pivot(&view, want.is_none());
-      let ratio = ((start - viewport.eye_position()).norm() / (end - view.eye_position()).norm().max(1e-3)).ln().abs();
-      Leg::Orbit(OrbitFlight::new(viewport, start, &view, end, 1.2 + 0.35 * ratio))
+      self.orbit(viewport, resting && self.at.is_none(), &view, want.is_none())
     };
     Some((want, view, leg))
   }
@@ -567,7 +599,7 @@ impl Visit {
   fn shown(&mut self, eye: Point3<f64>) -> Option<BuilderTab> {
     /// How far from the shuttle's centre the camera's clear of its hull (m).
     const CLEAR: f64 = Shuttle::LENGTH * 0.75;
-    let model = |t: &BuilderTab| matches!(t, BuilderTab::Shuttle | BuilderTab::Vehicle | BuilderTab::Player);
+    let model = |t: &BuilderTab| matches!(t, BuilderTab::Shuttle | BuilderTab::Vehicle | BuilderTab::Player | BuilderTab::Vegetation);
     let heading = self.flight.as_ref().and_then(|(to, ..)| *to);
     let next = heading.filter(model).or(self.at.filter(model));
     let inside = self.place.is_some_and(|p| (eye - Point3::from(p.translation.vector)).norm() < CLEAR);
@@ -613,7 +645,9 @@ impl Leg {
 /// A camera move that turns about what it looks at, as an orbit does: the
 /// point looked at (the pivot) slides from one to the other, the camera turns
 /// about it, and its distance changes evenly on a log scale, all eased over
-/// the same time. What it turns about stays in the middle of the screen.
+/// the same time. What it turns about stays in the middle of the screen, unless the
+/// camera would come closer to the planet than it is at both ends, as it might turning
+/// back from a flight to the moon: then it goes round at that height.
 struct OrbitFlight {
   /// Start `(pivot, rotation, distance)` with `+Z` facing the pivot and
   /// distance in metres.
@@ -625,6 +659,8 @@ struct OrbitFlight {
   duration: f64,
   /// Elapsed time along the flight (s).
   elapsed: f64,
+  /// How near (m) to the planet's centre it may come.
+  nearest: f64,
 }
 
 impl OrbitFlight {
@@ -635,7 +671,8 @@ impl OrbitFlight {
       let toward = pivot - v.eye_position();
       (pivot, UnitQuaternion::face_towards(&toward, &v.up()), toward.norm().max(1e-3))
     };
-    Self { from: pose(start, start_pivot), to: pose(end, end_pivot), duration, elapsed: 0. }
+    let nearest = [start, end].map(|v| (v.eye_position().coords - Planet::center()).norm());
+    Self { from: pose(start, start_pivot), to: pose(end, end_pivot), duration, elapsed: 0., nearest: nearest[0].min(nearest[1]) }
   }
 
   /// Moves `viewport` to where the flight is now.
@@ -649,7 +686,10 @@ impl OrbitFlight {
     // Its limits mustn't hold it back on the way.
     viewport.set_max_distance(f64::INFINITY);
     viewport.set_min_distance(0.);
-    viewport.set_look_at(pivot - turn * Vector3::z() * distance, pivot, turn * Vector3::y());
+    let forward = turn * Vector3::z();
+    let out = pivot.coords - forward * distance - Planet::center();
+    let eye = Point3::from(Planet::center() + out * (self.nearest / out.norm().max(1.)).max(1.));
+    viewport.set_look_at(eye, eye + forward * distance, turn * Vector3::y());
   }
 }
 
@@ -744,8 +784,14 @@ impl Showcase {
     match tab {
       BuilderTab::Shuttle => Shuttle::NODE,
       BuilderTab::Vehicle => Vehicle::NODE,
+      BuilderTab::Vegetation => Garden::NODE,
       _ => Player::NODE,
     }
+  }
+
+  /// Whether `tab`'s has been loaded.
+  fn has(&self, tab: BuilderTab) -> bool {
+    self.shelf.iter().any(|(on, _)| *on == tab)
   }
 
   /// Paints the car in `paint`, if it's shown.
@@ -810,6 +856,7 @@ impl Showcase {
               group
             }),
             BuilderTab::Vehicle => Vehicle::group(&renderer).await,
+            BuilderTab::Vegetation => Garden::group(&renderer).await,
             _ => Player::group(&renderer).await.map(|(group, gait)| {
               *player_gait.borrow_mut() = gait;
               group
@@ -830,20 +877,24 @@ impl Showcase {
 /// rebuilds the builder [`PlanetPreview`] from `params` and `lod`.
 ///
 /// Called when returning from gameplay or spawn choice via **Create**,
-/// **Back**, **Load**, or **Main Menu**. When `keep_view` is `true` (backing
-/// out of spawn choice), the current orbit angles and distance are preserved.
+/// **Back**, **Load**, or **Main Menu**. With a `distance` (m), backing out of spawn
+/// choice, the camera flies from its view out to there, turning about where the shuttle
+/// hovered, as it does from the **Shuttle** tab (with the shuttle there, `shuttle`, if
+/// it's loaded).
 fn return_to_builder(
   scene: &mut Scene,
   viewport: &mut Viewport,
   phase: &mut WorldPhase,
   renderer: &Renderer,
   params: &world::PlanetParams,
+  sky: &SkyParams,
   lod: LodParams,
-  keep_view: bool,
+  distance: Option<f64>,
+  shuttle: bool,
 ) {
   // Where the camera looks at the planet from, to come back to the same view.
   let center = Point3::from(Planet::center());
-  let (from, distance) = (viewport.eye_position() - center, (viewport.eye_position() - center).norm());
+  let (start, from) = (viewport.clone(), viewport.eye_position() - center);
   let previous = std::mem::replace(
     phase,
     WorldPhase::Builder {
@@ -860,23 +911,21 @@ fn return_to_builder(
   let _ = scene.take_group(Vehicle::NODE);
   let _ = scene.take_group(Player::NODE);
   configure_builder_camera(viewport);
-  if keep_view {
+  if let Some(distance) = distance {
     // Not quite over a pole, as the builder's drags stop short of them.
     let (around, elevation) = viewport.angles_of(-from);
     viewport.set_angles(around, elevation.clamp(-89.5f64.to_radians(), 89.5f64.to_radians()));
     viewport.set_distance(distance);
   }
-  *phase = WorldPhase::Builder {
-    preview: Some({
-      let focus = [viewport.eye_position().coords];
-      let mut preview = PlanetPreview::new(params, lod);
-      preview.preload_water(scene, renderer, &focus);
-      preview.preload_land(scene, renderer, &focus);
-      preview
-    }),
-    launching: false,
-    visit: None,
-  };
+  let mut preview = PlanetPreview::new(params, lod);
+  let visit = distance.map(|_| Visit::back(&start, viewport, preview.planet(), sky, shuttle));
+  if visit.is_some() {
+    *viewport = start;
+  }
+  let focus = [viewport.eye_position().coords];
+  preview.preload_water(scene, renderer, &focus);
+  preview.preload_land(scene, renderer, &focus);
+  *phase = WorldPhase::Builder { preview: Some(preview), launching: false, visit };
 }
 
 /// Collects world-space positions that require high-detail terrain sectors
@@ -889,11 +938,18 @@ fn focus_points(scene: &Scene, viewport: &Viewport) -> Vec<Vector3<f64>> {
   pts
 }
 
-/// Marks the page as shown to someone driving or flying, or not.
+/// Marks the page as shown to someone driving or flying, or not: `tailwind.css` then
+/// blurs only if the **Flight & Car Panels** are to.
 fn show_piloting(on: bool) {
   if let Some(page) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.document_element()) {
     let _ = page.class_list().toggle_with_force("piloting", on);
   }
+}
+
+/// The air that slows things: that of `sky`, which is what's seen.
+fn environment_in(sky: &SkyParams) -> Environment {
+  let air = sky.atmosphere();
+  Environment::with_air(air.height as f64, air.scale_height() as f64)
 }
 
 /// Async transition from the World Builder into gameplay: loads the player
@@ -937,13 +993,11 @@ async fn launch_world(
     (player_group, gait, shuttle_group, feelers, gear, surfaces, vehicle, airfield)
   };
 
-  // The air that slows things is the air that's seen.
-  let air = sky.atmosphere();
   let player = Player::new(
     Player::NODE,
     Gravity::new(Planet::center(), Planet::RADIUS as f64),
   )
-  .with_environment(Environment::with_air(air.height as f64, air.scale_height() as f64))
+  .with_environment(environment_in(&sky))
   .with_gait(gait)
   .with_shuttle_start(player_group)
   .with_shuttle_feelers(feelers)
@@ -959,7 +1013,7 @@ async fn launch_world(
       phase,
     } = &mut *rt;
     scene.add_group(shuttle_group)?;
-    spawn::hover_below_camera(scene, viewport, &planet);
+    spawn::hover_below_camera(scene, viewport, &planet, 0.);
     // Move straight in to the spawn view above the shuttle.
     let end = spawn::spawn_view(viewport, &planet);
     let mut flight = ViewportFlight::new(
@@ -1027,7 +1081,11 @@ fn run_loop(
   // whether the land's been levelled for it.
   let mut planned: Option<Result<Isometry3<f64>, Unfit>> = None;
   let mut laid = false;
-  // Whether the panels are without their blur, for the speed (`.piloting` in tailwind.css).
+  // How far (rad) the shuttle's been turned while choosing where to land, and how far
+  // out the World Builder's camera was before, to go back there.
+  let mut spawn_turn = 0.;
+  let mut planet_distance = 0.;
+  // Whether the page is marked so (`show_piloting`).
   let mut piloting = false;
   let mut last_time_ms = fluid::now();
   let mut underfoot = Underfoot::default();
@@ -1038,6 +1096,8 @@ fn run_loop(
   let mut paused_frames = 0u32;
   let mut drawn = ((0, 0), (false, false, false, false));
   let mut showcase = Showcase::default();
+  let mut garden = Garden::default();
+  let mut signs = Vec::new();
   // Looking at the car in the game, and the camera on its way there or back.
   let mut looking = false;
   // Where the camera was round the player before.
@@ -1104,7 +1164,8 @@ fn run_loop(
         let choosing = !loading_game
           && !leaving
           && matches!(phase, WorldPhase::Playing { launch: Some(LaunchStage::ToSpawnView(_) | LaunchStage::ChoosingSpawn), .. });
-        return_to_builder(scene, viewport, phase, &r, &world_gen.params(), world_gen.lod(), choosing);
+        return_to_builder(scene, viewport, phase, &r, &world_gen.params(), &world_gen.sky(), app_state.quality().terrain.lod(), choosing.then_some(planet_distance), showcase.has(BuilderTab::Shuttle));
+        world_gen.show_sky(None, None);
         app_state.discard_world();
         // A new scene: draw it (the paused game's frames don't count toward
         // halting), without the game's instruments.
@@ -1135,7 +1196,7 @@ fn run_loop(
               orbit_note: flight_panel.coach().note_open(),
               orbit_guide: flight_panel.coach().guiding(),
             };
-            games.store(game.seen_from(viewport).with_settings(settings));
+            games.store(game.seen_from(viewport).with_settings(settings).under(&world_gen.sky()));
           }
         }
       }
@@ -1154,7 +1215,7 @@ fn run_loop(
         _ => false,
       };
       let views = (
-        world_gen.show_wireframe(app_state.viewing(BuilderTab::Lod)),
+        world_gen.show_wireframe(),
         world_gen.show_occlusion(),
         world_gen.show_grass_lod(),
         world_gen.show_collision(),
@@ -1178,7 +1239,7 @@ fn run_loop(
       app_state.set_camera_away(matches!(phase, WorldPhase::Builder { visit: Some(_), .. }));
 
       // Debug wireframe overlay (top bar), in any mode.
-      let wireframe = world_gen.show_wireframe(app_state.viewing(BuilderTab::Lod));
+      let wireframe = world_gen.show_wireframe();
       let occlusion = world_gen.show_occlusion();
       match phase {
         // While launching, the builder scene keeps rendering but stops updating.
@@ -1193,6 +1254,7 @@ fn run_loop(
             *visit = Some(Visit::new(viewport, preview.as_ref().map(|p| p.planet()), &world_gen.sky()));
           }
           let mut flying = false;
+          signs.clear();
           if let Some(there) = visit.as_mut() {
             flying = there.update(viewport, away, frame_dt.clamp(0., MAX_FRAME_DT));
             if there.home() && away.is_none() {
@@ -1204,6 +1266,16 @@ fn run_loop(
           showcase.paint(scene, world_gen.paint());
           showcase.animate(scene, world_gen.motion(), frame_dt.clamp(0., MAX_FRAME_DT) as f32);
           showcase.swing_gear(scene, world_gen.gear_down(), frame_dt.clamp(0., MAX_FRAME_DT));
+          // The grass plots, and the camera going from one to another.
+          let garden_place = visit.as_ref().and_then(|v| v.place).filter(|_| showcase.shown == Some(BuilderTab::Vegetation));
+          let turn = preview.as_ref().map_or(UnitQuaternion::identity(), |p| p.planet().rotation());
+          garden.update(scene, &r, garden_place, turn, &world_gen.params().terrain, world_gen.plot());
+          if let (Some(place), Some(BuilderTab::Vegetation)) = (garden_place, away) {
+            if !flying {
+              garden.look(viewport, place, world_gen.plot(), frame_dt.clamp(0., MAX_FRAME_DT));
+            }
+            signs = garden.signs(viewport, place, |m| app_state.units().away(m));
+          }
           // The camera steers itself in flight.
           let ((dx, dy), zoom) = world_gen.take_preview_orbit();
           if !flying && (dx != 0. || dy != 0.) {
@@ -1231,7 +1303,7 @@ fn run_loop(
             let creating = app_state.mode() == AppMode::Create;
             // A climate map covers the sea too, so the water hides while it's up.
             let view = if app_state.generating() {
-              world_gen.ground_view(app_state.viewing(BuilderTab::Lod))
+              world_gen.ground_view()
             } else {
               GroundView::Biomes
             };
@@ -1241,7 +1313,7 @@ fn run_loop(
             preview.set_terrain_visible(scene, !creating || !world_gen.hide_land());
             let params = world_gen.params();
             preview.sync(&params, view);
-            preview.set_lod(world_gen.lod());
+            preview.set_lod(app_state.quality().terrain.lod());
             preview.set_grass_reach(app_state.quality().grass_reach());
             // Land detail follows the orbit camera.
             let started = fluid::now();
@@ -1263,7 +1335,8 @@ fn run_loop(
               *viewport = there.planet_view;
             }
             *launching = true;
-            (planned, laid) = (None, false);
+            (planned, laid, spawn_turn) = (None, false, 0.);
+            planet_distance = viewport.distance();
             trigger_launch = true;
           }
         }
@@ -1282,6 +1355,8 @@ fn run_loop(
               if let Some(save) = games.take_restore() {
                 // A saved game: straight down to where it was.
                 let end = spawn::restore(scene, viewport, planet, player, airfield, &save);
+                world_gen.show_sky(save.time, Some(save.air_height(world_gen.air_set())));
+                *player.environment_mut() = environment_in(&world_gen.sky());
                 if let Some(settings) = save.settings {
                   app_state.set_lens(settings.lens);
                   app_state.set_quality(settings.quality.offered());
@@ -1303,7 +1378,7 @@ fn run_loop(
               } else {
                 flight.advance(frame_dt.clamp(0., MAX_FRAME_DT));
                 flight.apply(viewport);
-                let site = *planned.get_or_insert_with(|| spawn::plan_airfield(scene, planet, airfield));
+                let site = *planned.get_or_insert_with(|| spawn::plan_airfield(scene, planet, airfield, spawn_turn != 0.));
                 app_state.block_spawn(site.err());
                 if flight.done() {
                   next = Some(Some(LaunchStage::ChoosingSpawn));
@@ -1313,16 +1388,21 @@ fn run_loop(
             Some(LaunchStage::ChoosingSpawn) => {
               // As in the builder; the shuttle comes along, till the runway's placed.
               let ((dx, dy), zoom) = world_gen.take_preview_orbit();
-              if (dx != 0. || dy != 0.) && !app_state.runway_placed() {
+              let turning = input.is_held("KeyR");
+              if (dx != 0. || dy != 0. || turning) && !app_state.runway_placed() {
                 viewport.orbit_by(dx as f64, dy as f64);
-                spawn::hover_below_camera(scene, viewport, planet);
+                if turning {
+                  let way = if input.shift() { -1. } else { 1. };
+                  spawn_turn += way * spawn::TURN_RATE * frame_dt.clamp(0., MAX_FRAME_DT);
+                }
+                spawn::hover_below_camera(scene, viewport, planet, spawn_turn);
                 planned = None;
               }
               // Taken up again to be moved.
               if laid && !app_state.runway_placed() {
                 (planned, laid) = (None, false);
               }
-              let site = *planned.get_or_insert_with(|| spawn::plan_airfield(scene, planet, airfield));
+              let site = *planned.get_or_insert_with(|| spawn::plan_airfield(scene, planet, airfield, spawn_turn != 0.));
               app_state.block_spawn(site.err());
               if let (Ok(at), true, false) = (site, app_state.runway_placed(), laid) {
                 spawn::lay_airfield(scene, planet, airfield, at);
@@ -1367,6 +1447,7 @@ fn run_loop(
             focus = focus_points(scene, viewport);
           }
           let started = fluid::now();
+          planet.set_lod(app_state.quality().terrain.lod());
           planet.set_grass_reach(app_state.quality().grass_reach());
           planet.update(scene, &r, &focus);
           sample.lod_ms = fluid::now() - started;
@@ -1415,6 +1496,7 @@ fn run_loop(
           // landing freezes the spawn view's wide patch of fine triangles.
           let focus = focus_points(scene, viewport);
           let started = fluid::now();
+          planet.set_lod(app_state.quality().terrain.lod());
           planet.set_grass_reach(app_state.quality().grass_reach());
           planet.update(scene, &r, &focus);
           sample.lod_ms = fluid::now() - started;
@@ -1533,6 +1615,9 @@ fn run_loop(
           if let Some(asked) = flight_panel.take_asked_attitude() {
             player.flight_mut().set_attitude(asked);
           }
+          if let Some(on) = flight_panel.take_asked_lights() {
+            player.flight_mut().lights = on;
+          }
           // The pilot's instruments and the predicted path.
           let watch_started = fluid::now();
           let sea = Planet::RADIUS as f64;
@@ -1554,7 +1639,11 @@ fn run_loop(
           }
           let mut lines = if flight_panel.shows_path() { lines } else { Default::default() };
           if app_state.mode() == AppMode::Game && player.in_shuttle() {
-            lines.lines.extend(airfield.guide(planet, flight_panel.marker(), player.surroundings().1.top));
+            if let Some(pose) = player.shuttle_pose(scene) {
+              let guide = airfield.guide(planet, flight_panel.marker(), player.surroundings().1.top, &pose, viewport.eye_position().coords);
+              lines.lines.extend(guide.lines);
+              lines.arrows.extend(guide.arrows);
+            }
           }
           r.set_trajectory(lines);
           sample.sim_ms += fluid::now() - watch_started;
@@ -1567,7 +1656,7 @@ fn run_loop(
         vehicle_panel.show(None);
         flight_panel.coach().update(None, 0.);
         r.set_trajectory(Default::default());
-        r.set_signs(Vec::new());
+        r.set_signs(std::mem::take(&mut signs));
       }
       r.set_underwater(match &*phase {
         WorldPhase::Playing { planet, .. } => planet.sea_around(viewport.eye_position(), fluid::now() / 1000.),
@@ -1636,7 +1725,8 @@ fn run_loop(
       );
       r.set_grass_quality(quality.grass);
       r.set_shadow_quality(quality.shadows);
-      apply_sky(&sky, turn, viewport, scene, &mut r);
+      let night = if matches!(&*phase, WorldPhase::Builder { .. }) { BUILDER_NIGHT } else { 1. };
+      apply_sky(&sky, night, turn, viewport, scene, &mut r);
       // Looking down on the planet from among the clouds, as when choosing where
       // to land or zoomed in on it, those between the camera and the ground are
       // left out.
@@ -1651,10 +1741,9 @@ fn run_loop(
       clear_around += (wanted - clear_around) * (1. - (-dt / 0.5).exp());
       // The builder can hide them, as it can the water.
       // A climate map is shown without them.
-      let in_lod = app_state.viewing(BuilderTab::Lod);
       let map_up = app_state.generating()
-        && matches!(world_gen.ground_view(in_lod), GroundView::Temperature | GroundView::Rain | GroundView::Clouds);
-      let hidden = app_state.mode() == AppMode::Create && (world_gen.hide_clouds(in_lod) || map_up);
+        && matches!(world_gen.ground_view(), GroundView::Temperature | GroundView::Rain | GroundView::Clouds);
+      let hidden = app_state.mode() == AppMode::Create && (world_gen.hide_clouds() || map_up);
       let clouds = sky.cloud_layer().filter(|_| quality.clouds.on() && !hidden);
       r.set_clouds(clouds, clear_around as f32);
       r.set_cloud_quality(quality.clouds);
@@ -1728,23 +1817,26 @@ mod tests {
     // The moon above the spot's horizon, and below it.
     for moon in [Point3::new(0., 300_000., 50_000.), Point3::new(0., -300_000., 50_000.)] {
     let (mut visit, mut view) = visit(moon);
-    for want in [Some(BuilderTab::Shuttle), Some(BuilderTab::Player), Some(BuilderTab::Vehicle), Some(BuilderTab::Moon), Some(BuilderTab::Shuttle), None, Some(BuilderTab::Moon), None] {
+    for want in [Some(BuilderTab::Shuttle), Some(BuilderTab::Player), Some(BuilderTab::Vehicle), Some(BuilderTab::Vegetation), Some(BuilderTab::Moon), Some(BuilderTab::Shuttle), None, Some(BuilderTab::Moon), None] {
       let seconds = fly(&mut visit, &mut view, want);
       assert!(seconds < 29., "{want:?} never lands");
       assert_eq!(visit.at, want);
       let looked_at = match want {
         Some(BuilderTab::Moon) => moon,
         None => Point3::origin(),
-        Some(BuilderTab::Player) => Point3::new(0., 6450.82, 0.),
         _ => Point3::new(0., 6450., 0.),
       };
       let off = view.forward().angle(&(looked_at - view.eye_position()));
       assert!(off < 0.01, "{want:?}: looks {off} rad off");
-      if want == Some(BuilderTab::Shuttle) {
-        // From behind, a little above: not down from the top.
-        let down = view.forward().angle(&-Vector3::y()).to_degrees();
-        assert!((70.0..80.).contains(&down), "{down}° from straight down");
-      }
+      // The craft from behind, a little above, the player level, and the grass from the top.
+      let down = view.forward().angle(&-Vector3::y()).to_degrees();
+      let expected = match want {
+        Some(BuilderTab::Shuttle | BuilderTab::Vehicle) => 70.0..80.,
+        Some(BuilderTab::Player) => 89.0..91.,
+        Some(BuilderTab::Vegetation) => 0.0..2.,
+        _ => 0.0..180.,
+      };
+      assert!(expected.contains(&down), "{want:?}: {down}° from straight down");
     }
     }
   }
@@ -1771,18 +1863,33 @@ mod tests {
   #[test]
   fn changing_tabs_midway_still_lands() {
     for moon in [Point3::new(0., 300_000., 50_000.), Point3::new(0., -300_000., 50_000.)] {
-      let (mut visit, mut view) = visit(moon);
+      let (mut midway, mut view) = visit(moon);
       // Partway to each, then on to the next.
       for (want, after) in [(Some(BuilderTab::Moon), 2.), (Some(BuilderTab::Shuttle), 1.), (None, 0.5), (Some(BuilderTab::Player), 0.7), (Some(BuilderTab::Moon), 3.)] {
         let mut seconds = 0.;
         while seconds < after {
-          visit.update(&mut view, want, 0.05);
+          midway.update(&mut view, want, 0.05);
           seconds += 0.05;
         }
       }
       for want in [Some(BuilderTab::Shuttle), None] {
-        assert!(fly(&mut visit, &mut view, want) < 29., "{want:?} never lands");
-        assert_eq!(visit.at, want);
+        assert!(fly(&mut midway, &mut view, want) < 29., "{want:?} never lands");
+        assert_eq!(midway.at, want);
+      }
+      // Whenever it's changed, and between whichever, it never goes under the ground.
+      let tabs = [None, Some(BuilderTab::Moon), Some(BuilderTab::Shuttle), Some(BuilderTab::Player)];
+      for (start, first, then) in (0..64).map(|i| (tabs[i / 16], tabs[i / 4 % 4], tabs[i % 4])) {
+        for after in (1..30).map(|i| i as f64 * 0.3) {
+          let (mut visit, mut view) = visit(moon);
+          fly(&mut visit, &mut view, start);
+          let mut seconds = 0.;
+          while seconds < 20. {
+            visit.update(&mut view, if seconds < after { first } else { then }, 0.05);
+            seconds += 0.05;
+            let height = view.eye_position().coords.norm() - 6400.;
+            assert!(height > 45., "{height} m up, {seconds} s from {start:?} to {first:?}, then after {after} s to {then:?}");
+          }
+        }
       }
     }
   }

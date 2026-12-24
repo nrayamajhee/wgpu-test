@@ -11,8 +11,9 @@ use rapier3d::{
 use wasm_bindgen::JsValue;
 
 use crate::game::{ControlSurfaces, LandingGear};
-use crate::renderer::{Mesh, Model, Part, Renderer};
-use crate::scene::Group;
+use crate::lights::{Beam, Lamp};
+use crate::renderer::{Color, Mesh, Model, Part, Renderer};
+use crate::scene::{Group, Scene};
 use crate::world::Planet;
 
 /// Builder for the space shuttle.
@@ -121,7 +122,45 @@ impl Shuttle {
       .build();
 
     let group = Group::new(Self::NODE).with_body(body).with_collider(collider).with_child(visuals);
+    let group = Self::lamps().into_iter().fold(group, Group::with_child);
     Ok((group, feelers, gear, surfaces))
+  }
+
+  /// Its lamps: two landing lights by the nose, ovals ahead and down, and on either
+  /// side floodlights over the wing, one along the cabin and the cargo bay's side and
+  /// one on the engine pod and the fin.
+  fn lamps() -> Vec<Group> {
+    let white = Color::rgb(1., 0.96, 0.9);
+    // Very wide, and over half as strong as the noon sun 100 m off: deep down, water
+    // takes four fifths of it on the way there, and as much again on the way back.
+    let ahead = Lamp::new(white.clone(), (5., 100.), 1_200., Beam::Oval([1.15, 0.9]));
+    let side = Lamp::new(white.clone(), (0.22, 6.), 26., Beam::Rectangle([1.05, 0.6]));
+    let tail = Lamp::new(white, (0.2, 9.), 30., Beam::Rectangle([0.5, 0.62]));
+    // Each where it is, and what it's pointed at.
+    let lamps = [(ahead, [1.4, -3.4, -15.5], [2.6, -9.4, -75.]), (side, [9., -2.6, 1.5], [2.9, -1.2, -2.]), (tail, [7.5, -2.6, 9.5], [0., 4., 14.])];
+    let mut nodes = Vec::new();
+    for (lamp, at, to) in lamps {
+      for side in [-1., 1.] {
+        let [at, to] = [at, to].map(|[x, y, z]: [f64; 3]| Vector3::new(side * x, y, z));
+        let turn = UnitQuaternion::face_towards(&(at - to), &Vector3::y());
+        let at = Similarity3::from_parts(at.into(), turn, 1.);
+        nodes.push(Group::new(Self::lamp_node(nodes.len())).with_transform(at).with_light(lamp.clone()));
+      }
+    }
+    nodes
+  }
+
+  const LAMPS: usize = 6;
+
+  fn lamp_node(i: usize) -> String {
+    format!("shuttle_lamp_{i}")
+  }
+
+  /// Switches its lamps on or off.
+  pub fn switch_lamps(scene: &mut Scene, on: bool) {
+    for i in 0..Self::LAMPS {
+      scene.switch_lamp(&Self::lamp_node(i), on);
+    }
   }
 
   /// Builds the simplified hull the player, the camera and the car touch:

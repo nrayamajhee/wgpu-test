@@ -7,6 +7,7 @@
 
 mod backdrop;
 mod climate;
+mod garden;
 mod moon;
 mod planet;
 mod sky;
@@ -14,12 +15,13 @@ mod sky;
 pub use backdrop::Backdrop;
 #[allow(unused_imports)]
 pub use climate::{Climate, ClimateParams, Conditions, UsualClouds};
+pub use garden::Garden;
 pub use moon::Moon;
-pub use sky::{CloudParams, SkyParams};
+pub use sky::{CloudParams, SkyParams, SkyTime};
 // The `leaf-worker` binary's entry point (unused by the app itself).
 #[allow(unused_imports)]
 pub use planet::run_leaf_worker;
 pub use planet::{
   Clearing, Grading, Plot,
-  take_upload_stats, worker_memory, Biomes, BumpParams, ClimateBiome, Finish, GroundView, LodOutlook, LodParams, NoiseParams, Planet, PlanetParams, PlanetPreview, TectonicParams, TerrainParams, Underfoot, WaterParams,
+  take_upload_stats, worker_memory, Biomes, BumpParams, ClimateBiome, Finish, GroundView, LodParams, NoiseParams, Planet, PlanetParams, PlanetPreview, TectonicParams, TerrainParams, Underfoot, Vegetation, WaterParams,
 };

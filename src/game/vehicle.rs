@@ -11,6 +11,7 @@ use wasm_bindgen::JsValue;
 use super::flight::SEA_AIR;
 use crate::game::{Environment, Gravity};
 use crate::input::InputState;
+use crate::lights::{Beam, Lamp};
 use crate::renderer::{Color, Mesh, Model, Part, Renderer};
 use crate::scene::{Group, Scene};
 use crate::world::Planet;
@@ -140,11 +141,13 @@ pub struct Setup {
   /// Letting go slows it with the motor, which charges the battery. Otherwise it
   /// rolls on freely, and only the brakes charge.
   pub regen: bool,
+  /// Whether the headlights are on.
+  pub lights: bool,
 }
 
 impl Default for Setup {
   fn default() -> Self {
-    Self { wheels: Wheels::default(), traction_control: true, regen: true }
+    Self { wheels: Wheels::default(), traction_control: true, regen: true, lights: true }
   }
 }
 
@@ -459,7 +462,29 @@ impl Vehicle {
       .linear_damping(0.)
       .additional_mass_properties(MassProperties::new(Point3::origin(), Self::MASS, vector![x, y, z]))
       .build();
-    Group::new(Self::NODE).with_body(body).with_collider(Self::collider())
+    let group = Group::new(Self::NODE).with_body(body).with_collider(Self::collider());
+    Self::headlights().into_iter().fold(group, Group::with_child)
+  }
+
+  /// The headlights: wide ovals that turn out a little to either side and down to the
+  /// road.
+  fn headlights() -> [Group; 2] {
+    const AT: [f64; 3] = Vehicle::scaled([[0.72, 0.68, -2.15]])[0];
+    const OUT: f64 = 0.12;
+    const DOWN: f64 = 0.06;
+    let [x, y, z] = AT;
+    [-1., 1.].map(|side: f64| {
+      let toward = Vector3::new(side * OUT, -DOWN, -1.);
+      let lamp = Lamp::new(Color::rgb(1., 0.97, 0.9), (0.35, 25.), 110., Beam::Oval([0.62, 0.2]));
+      let turn = UnitQuaternion::face_towards(&-toward, &Vector3::y());
+      Group::new(Self::headlight_node((side > 0.) as usize))
+        .with_transform(Similarity3::from_parts(Translation3::new(side * x, y - Self::HEIGHT, z), turn, 1.))
+        .with_light(lamp)
+    })
+  }
+
+  fn headlight_node(i: usize) -> String {
+    format!("vehicle_headlight_{i}")
   }
 
   /// The lower body and the cabin. Terrain is left to [`Self::step`].
@@ -701,6 +726,9 @@ impl Vehicle {
     if input.is_some_and(|input| input.just_pressed("KeyC")) {
       self.setup.regen = !self.setup.regen;
     }
+    if input.is_some_and(|input| input.just_pressed("KeyK")) {
+      self.setup.lights = !self.setup.lights;
+    }
     let held = |key| input.is_some_and(|input| input.is_held(key));
     let axis_of = |plus, minus| held(plus) as i8 as f64 - held(minus) as i8 as f64;
     let (go, side) = (axis_of("KeyW", "KeyS"), axis_of("KeyD", "KeyA"));
@@ -897,6 +925,9 @@ impl Vehicle {
   /// last frame.
   pub fn animate(&mut self, scene: &mut Scene, dt: f64) {
     scene.set_local_transform(Self::STEERING_NODE, Self::steering_pose(self.steered()));
+    for i in 0..2 {
+      scene.switch_lamp(&Self::headlight_node(i), self.setup.lights);
+    }
     for (i, wheel) in self.wheels.iter_mut().enumerate() {
       wheel.turn = (wheel.turn + wheel.speed / Self::WHEEL_RADIUS * dt) % std::f64::consts::TAU;
       wheel.shown += (wheel.lift - wheel.shown) * (1. - (-30. * dt).exp());
@@ -1066,7 +1097,7 @@ mod tests {
     /// the way it goes under power in a turn (deg).
     fn drive(wheels: Wheels, traction_control: bool) -> (f64, f64, f64) {
       let mut rig = Rig::new(0.);
-      rig.car.setup = Setup { wheels, traction_control, regen: true };
+      rig.car.setup = Setup { wheels, traction_control, ..Setup::default() };
       rig.run(1., |_| {});
       let (mut time, mut spin, mut swing) = (0., 0f64, 0f64);
       rig.hold(&["KeyW"]).run(8., |r| {
@@ -1075,7 +1106,7 @@ mod tests {
       });
       assert!(time < 6., "{wheels:?} {traction_control}: {time} s");
       let mut turning = Rig::new(0.);
-      turning.car.setup = Setup { wheels, traction_control, regen: true };
+      turning.car.setup = Setup { wheels, traction_control, ..Setup::default() };
       turning.run(1., |_| {}).hold(&["KeyW"]).run(1., |_| {});
       turning.hold(&["KeyW", "KeyD"]).run(3., |r| {
         let nose = r.pose() * -Vector3::z();
@@ -1224,13 +1255,13 @@ mod tests {
   fn h_t_and_r_change_how_it_drives() {
     let mut rig = Rig::new(0.);
     let mut seen = vec![rig.car.setup];
-    for key in ["KeyH", "KeyH", "KeyH", "KeyT", "KeyT", "KeyC"] {
+    for key in ["KeyH", "KeyH", "KeyH", "KeyT", "KeyT", "KeyC", "KeyC", "KeyK"] {
       rig.hold(&[key]).run(DT * 1.5, |_| {});
       seen.push(rig.car.setup);
     }
-    let setup = |wheels, traction_control| Setup { wheels, traction_control, regen: true };
+    let setup = |wheels, traction_control| Setup { wheels, traction_control, regen: true, lights: true };
     let all = setup(Wheels::All, true);
-    assert_eq!(seen, [all, setup(Wheels::Front, true), setup(Wheels::Rear, true), all, setup(Wheels::All, false), all, Setup { regen: false, ..all }]);
+    assert_eq!(seen, [all, setup(Wheels::Front, true), setup(Wheels::Rear, true), all, setup(Wheels::All, false), all, Setup { regen: false, ..all }, all, Setup { lights: false, ..all }]);
   }
 
   #[test]

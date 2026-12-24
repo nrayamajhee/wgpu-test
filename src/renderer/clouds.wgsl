@@ -66,6 +66,9 @@ const WEATHER_LOGISTIC: f32 = 1.702;
 // of the time it grows from nothing to as much as it gets.
 const WEATHER_EDGE: f32 = 0.2;
 const WEATHER_SOFT: f32 = 0.5;
+// Most of the sky the shapes may fill: less than all of it, so there are gaps
+// between them even where it's cloudiest.
+const WEATHER_MOST: f32 = 0.65;
 // Swirls: the pattern flows along the contours of a noise in a few short steps,
 // which curls it into eddies. Their wavelength and how far each step moves it,
 // both relative to the weather's size, and how much further it goes with the
@@ -188,7 +191,7 @@ fn weather(@builtin(global_invocation_id) id: vec3<u32>) {
   // Two patterns blended keep the spread of one.
   pattern /= sqrt(a.y * a.y + b.y * b.y);
   let share = 1.0 / (1.0 + exp(-WEATHER_LOGISTIC * pattern));
-  let amount = saturate(WEATHER_EDGE + (cover - share) / WEATHER_SOFT) * smoothstep(0.0, 0.05, cover);
+  let amount = clamp(WEATHER_EDGE + (cover - share) / WEATHER_SOFT, 0.0, WEATHER_MOST) * smoothstep(0.0, 0.05, cover);
   let top = mix(FLAT_TOP, 1.0, usual.g * saturate(amount * 1.5));
   textureStore(weather_out, id.xy, face, vec4(amount, top, usual.b, 1.0));
 }
@@ -196,8 +199,8 @@ fn weather(@builtin(global_invocation_id) id: vec3<u32>) {
 // --- What the clouds are made of -----------------------------------------
 
 // Width (m) of the tiles of the shapes' noise and of the detail's.
-const SHAPE_TILE: f32 = 6400.0;
-const DETAIL_TILE: f32 = 900.0;
+const SHAPE_TILE: f32 = 3200.0;
+const DETAIL_TILE: f32 = 600.0;
 // How much the detail wears away of the edges.
 const DETAIL: f32 = 0.3;
 // From how far up a cloud (a share of its height) less and less of the sky is

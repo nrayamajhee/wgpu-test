@@ -23,11 +23,13 @@ flowchart TD
     W --> P["Plates (Voronoi weights & crust type)"]
     P --> T["Plate base + Tilt"]
     P --> B["Boundaries (uplift, rift, shoulder, transform)"]
+    P --> OF["Ocean floor: ridge swell & crack + 3-oct billow hills"]
     B --> RW["Ridge warp (2-oct SuperSimplex)"]
-    RW --> M["Mountains: 8-oct weighted ridged + 5-oct fBm roughness + Contrast"]
-    RW --> CYN["Rifts & trenches: 8-oct billow + Terraces"]
+    RW --> M["Mountains: 8-oct weighted ridged + 6-oct fBm roughness + Contrast"]
+    RW --> CYN["Rifts & trenches: depth from distance to the boundary + Terraces, gorge, roughness"]
     M --> H["Sum height + Transform scarp"]
     CYN --> H
+    OF --> H
     T --> H
     H --> SC["Soft clamp, then × Strength (metres)"]
     SC --> GR["Optional airfield grading (cut & fill)"]
@@ -84,7 +86,7 @@ determine the resulting landform:
 |---|---|---|---|
 | **Land / land** | Wide mountain belt (Himalayas) | Rift valley with raised shoulders | Fault scarp texture |
 | **Land / ocean** | Offshore trench + inland volcanic arc (Andes) | Quiet margin | Fault scarp texture |
-| **Ocean / ocean** | Trench + volcanic island arc on overriding plate | Mid-ocean ridge with central rift | Fault scarp texture |
+| **Ocean / ocean** | Trench + volcanic island arc on overriding plate | [Mid-ocean ridge](#the-ocean-floor): wide swell with a crack along its crest | Nothing but the hills of the ocean floor |
 
 Each belt follows a smooth cross-section scaled by **Boundary Size** (0.16),
 **Mountain Height** (0.25), and **Rift Depth** (0.6; see
@@ -97,42 +99,93 @@ floored at the belt's foot (constant mean above 1).
 
 ![Tectonic boundaries and plate tilt](diagrams/tectonic-boundaries.svg)
 
-## 5. Mountains and canyons: ridged and billow noise
+## 5. Mountains and rifts
 
-Mountains form sharp branching ridges over smooth valleys, whereas rifts and
-trenches form flat canyon floors with stepped walls. Both evaluate per point in
+Mountains form sharp branching ridges over smooth valleys. Noise shapes them,
+evaluated per point in
 [`Ridges`](api/wgpu_test/world/planet/struct.Ridges.html) using continuous
 OpenSimplex (summing all 26 kernel-reachable lattice points to avoid
-cell-boundary steps).
+cell-boundary steps). Rifts and trenches are the other way round: the plate
+boundary shapes them and noise adds only detail
+([below](#rifts-and-trenches)).
 
 | Component | Default / Formula | Role |
 |---|---|---|
 | **Ridged multifractal** | `(1 − |n|)²` per octave (Musgrave) | Zero-lines form crests; each octave weights by the prior one so fine ridges branch along crests over smooth valleys. |
-| **Billow & Rift Terraces** | `|n|` per octave; **Rift Terraces** 4 (0 = off) | Cuts canyons along zero-lines and steps walls into flat treads and steep drops. |
-| **Roughness** | 0.8 (fBm from 1/3 ridge spacing down) | Breaks overly clean slopes and crests like rockfall and weathering. |
+| **Roughness** | 0.8 (fBm from 1/3 ridge spacing down) | Breaks overly clean slopes and crests like rockfall and weathering, and makes rift walls ragged. |
 | **Sharpness** | 0.8 (`√(n² + k²) − k`) | Softens `|n|`: 1 = knife edges, 0 = rounded hills. |
-| **Warp** | 0.5 (shared low-frequency warp) | Shifts lookups up to ~1 ridge spacing (at Warp 1) so ridges curve and fork. |
+| **Warp** | 0.5 (shared low-frequency warp) | Shifts lookups up to ~1 ridge spacing (at Warp 1) so ridges curve and fork and rifts wind. |
 | **Size / Details / Persistence** | ~860 m (863 m) / 8 octaves (~7 m) / 0.5 | Largest ridge spacing, finest octave scale, and octave decay. |
 | **Mesh-aware octave fade** | Fades < 4 vertices/cell, gone at 1.5 | Blends sub-mesh octaves to their mean so coarse patches don't jump on split or lump up from afar. |
 | **Percentile normalization** | 5th–95th pct over 1,500 samples → 0..1 | Keeps **Contrast** consistent regardless of sharpness or octave count. |
 
-The noise also emits a **ridge map** (+1 on crests, −1 on canyon floors, 0
-elsewhere) that packs snow on crests and sand in canyons (see
+Mountains and rifts also emit a **ridge map** (+1 on crests, −1 on the floor of
+a gorge or trench, 0 elsewhere) that packs snow on crests and sand in canyons (see
 [Surface](#8-surface-biomes-and-finish)).
 
 ![Tier-2 noise layers comparison](diagrams/terrain-noise-layers.svg)
+
+### Rifts and trenches
+
+A rift's depth depends on the distance to the plate boundary, so it's one valley
+along the boundary that reaches its full depth everywhere along the middle:
+**Rift Depth** times how fast the plates part.
+
+![Cross-sections of a rift on land and an ocean trench](diagrams/terrain-rift-profile.svg)
+
+| Part | Default | What it does |
+|---|---|---|
+| **Valley** | ±4.6 km (45 % of Boundary Size) | Smooth fall from the rim to 70 % of the depth. |
+| **Ledges** | **Rift Terraces** 4 (0 = smooth) | Splits each wall into steep faults and gentle treads. They follow the valley's own depth, so they run along it for kilometres like real fault blocks. Treads sit half above and half below the smooth slope, so more of them never make a rift shallower. |
+| **Gorge** | ±160 m, the last 30 % of the depth | Winding canyon down the middle, with a sandy floor. |
+| **Trench** | ±4.7 km, 1.35 × Rift Depth | Smooth, narrow V where ocean floor goes under, on the side of the plate that sinks. No ledges. |
+
+Noise does three things: **Warp** bends the middle by up to a ridge spacing, a
+slow noise makes the valley up to 20 % deeper or shallower along its length, and
+**Roughness** shifts walls and gorge from side to side.
+
+Where rifts meet, the deeper one wins with a smooth transition, so junctions are
+no pits. From afar, details narrower than a few mesh triangles give way: the
+gorge gets wider and shallower, and ledges turn into the slope they follow.
+
+Most rifts on land lie below sea level, because tilt already sinks the plates
+there (see [Tilt](#6-tilt-coastlines-inside-plates)). For dry rift valleys, lower
+both **Tilt** and Rift Depth (to about 0.1).
+
+### The ocean floor
+
+Away from coasts and trenches, two more shapes make up the ocean floor
+([`SeaFloor`](api/wgpu_test/world/planet/struct.SeaFloor.html)):
+
+![Cross-sections of a mid-ocean ridge](diagrams/terrain-ocean-ridge.svg)
+
+| Part | Default | What it does |
+|---|---|---|
+| **Ridge** | Up to 30 km to each side, ~65 m high | Smooth swell where ocean plates part. New floor is hot and high, then cools and sinks, so height falls with the square root of the distance: fast at first, then ever more slowly, with no edge where it ends. **Mountain Height** sets how high it is, and levels off so that no ridge reaches the surface. |
+| **Crack** | ±460 m, 0.22 × Rift Depth | Narrow valley along the crest, with raised lips. |
+| **Hills** | **Ocean Hills**: Size ~1.7 km, Height 0.2 (0 = none) | Three octaves of billow noise (`|n|`: round tops, narrow creases), stretched 3.5 times along the nearest ridge, as real floor cracks along the ridge where it forms. About 30 m high beside a ridge, a third of that far away. |
+
+A ridge follows only a quarter of the plates' **Edge Twist**: something this wide
+would turn every small bend into a loop. Where the nearest ridge changes, hills of
+both directions blend by height, because turning one direction into the other would
+make swirls. Hills fade out in shallow water, so they never make islands or move
+a coast.
+
+From afar, the crack gets wider and shallower like the gorge of a rift, and hills
+smaller than a few mesh triangles are left out.
 
 ### Mountain defaults
 
 Because peaks stand only ~300 m tall (see [Height to metres](#7-height-to-metres)),
 ridges sit ~300 m apart (branching to ~7 m) so slopes stay dramatic while
-lowlands remain walkable (no lowland ground steeper than 35°):
+lowlands remain walkable (< 1 % of lowland ground steeper than 35°):
 
 | Metric / Setting | Default |
 |---|---|
 | Mountain noise | Ridged, ~860 m (863 m), 8 octaves, persistence 0.5, contrast 1.7 |
 | Sharpness, Roughness, Warp, Rift Terraces | 0.8, 0.8, 0.5, 4 |
 | Boundary Size, Mountain Height, Rift Depth | 0.16, 0.25, 0.6 |
+| Ocean Hills: Size, Height | ~1.7 km, 0.2 |
 | Ridge slope (~38 m baseline), median / 90th pct | 12° / 31° |
 | Mountain slope (~3 m baseline), median / 90th pct | 20° / 40° |
 | Ridges per km across a belt | 3.2 |
@@ -169,34 +222,35 @@ Strength, one slider rescales planet relief without altering shape.
 
 When an [airfield](airfield.md) is placed, a
 [`Grading`](api/wgpu_test/world/planet/grading/struct.Grading.html) override is
-attached to the terrain sampler. Inside the runway, taxiway, and hangar-apron
-rectangles (plus a 4 m level shoulder), natural terrain is cut or filled flush
-with the airfield's planet-curved elevation. Beyond the shoulder, the height
-clamps smoothly back to natural ground along a progressively steepening slope
-(starting at 20 % grade and reaching at most 300 m out), so cars can drive off
-the edge cleanly without carving into distant mountains. Coarser LOD meshes
-extend the flat margin by one triangle width so distant triangles never poke up
-through the pavement.
+attached to the terrain sampler. Inside the rounded runway, taxiway, and
+hangar-apron plots (joined with filleted inner corners so slopes never crease)
+plus a 12 m level shoulder, natural terrain is cut or filled flush with the
+airfield—tangent-plane flat around the hangar and planet-curved along the
+runway. Beyond the shoulder, the grade eases smoothly from 0 % up to 20 % over
+24 m, then steepens progressively out to at most 300 m and rounds into natural
+ground in an S-curve, so cars can drive off cleanly without carving into
+distant mountains. Coarser LOD meshes extend the flat margin by one triangle
+width so distant triangles never poke up through the pavement.
 
 ### Earth-like proportions
 
 | Feature | Earth real | At 1:100 | Default planet |
 |---|---|---|---|
 | Highest peak (Everest) | 8.85 km | 88 m | ~290 m |
-| Deepest trench (Challenger Deep) | 10.9 km | 109 m | ~295 m |
+| Deepest trench (Challenger Deep) | 10.9 km | 109 m | ~290 m |
 | Mean ocean depth | 3.7 km | 37 m | ~120 m |
 
 Default **Strength** of **319 m** (0.005 R) exaggerates relief ~3× at 1:100
 while keeping lowlands gently sloped (median 0.5°, 90th pct 4°) and mountains
-steep (median 20°). Trenches slightly exceed peaks (Rift Depth 0.6 reaches
-~0.93 of Strength vs. Mountain Height 0.25 at ~0.92), and only the top 1 % of
+steep (median 20°). Trenches go about as deep as peaks go high (Rift Depth 0.6
+reaches ~0.91 of Strength, Mountain Height 0.25 ~0.92), and only the top 1 % of
 land exceeds 64 % of Strength.
 
 ### Earth-like settings
 
 Default settings (32 plates, 50 % continental, wide belts) favor a varied,
-explorable world. An Earth-like preset instead fits Earth's bimodal *hypsometric
-curve* (low continents, deep ocean floors, thin peak/trench tails):
+explorable world. An Earth-like tuning instead fits Earth's bimodal
+*hypsometric curve* (low continents, deep ocean floors, thin peak/trench tails):
 
 | Parameter | Earth-like fit | Rationale |
 |---|---|---|
@@ -276,11 +330,11 @@ Each layer handles the scale band finer than the layer above it:
 
 | Layer | Scales | Carries |
 |---|---|---|
-| Land mesh | ~4.2 km → ~25 cm (~6 cm at max subdivisions) | Plates, mountains, ridges, and canyons |
+| Land mesh | ~2.1 km → ~25 cm (~6 cm at max subdivisions) | Plates, mountains, ridges, and canyons |
 | Albedo texture | 240 m → 5 m | Patchy soil and vegetation (640 m tile, 5 m texels) |
 | Land normal map | 10 m → ~8 cm | Clods, stones, and ruts below mesh scale |
 | Land roughness | < 8 cm | Grain and grass blades (matte) |
-| Water mesh | ~4.2 km → ~25 cm (~6 cm at max subdivisions) | Ocean curvature and long swell |
+| Water mesh | ~2.1 km → ~25 cm (~6 cm at max subdivisions) | Ocean curvature and long swell |
 | Water normal map | 12.5 m → ~10 cm | Wind waves and ripples |
 | Water roughness | < 10 cm & distant waves | Sun glitter spread |
 
@@ -378,7 +432,7 @@ the albedo texture and normal map so data colors read cleanly.
 | Color | Meaning |
 |---|---|
 | **Green** | Continental plates |
-| **Blue** | Oceanic plates |
+| **Blue** | Oceanic plates: dark where deep, light where shallow |
 | **White** | Converging boundaries |
 | **Teal** | Diverging boundaries |
 | **Red** | Sliding boundaries |

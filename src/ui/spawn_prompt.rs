@@ -12,7 +12,7 @@ use crate::ui::{key_chip, keyed_button, toggle, AppState, SpawnPlace, HINT_CARD}
 /// steps: placing the runway, then picking where to start from
 /// ([`SpawnPlace`], or Tab). A hint at the top says what to do, or why the runway
 /// can't go there; at the bottom are **Back** (or Escape), and past a divider what
-/// goes on (or Enter), with their keys on them. They're there because the
+/// goes on (or Enter), with their keys on them, and for the runway, those that turn it. They're there because the
 /// mouse isn't captured by the player controls yet.
 pub struct SpawnPrompt;
 
@@ -29,7 +29,7 @@ impl SpawnPrompt {
       let app_state = app_state.clone();
       move || app_state.runway_placed()
     };
-    let (first, second, unplaced, picking) = (placed(), placed(), placed(), placed());
+    let (first, second, unplaced, picking, turnable) = (placed(), placed(), placed(), placed(), placed());
     ctx.run(|| {
       let back = keyed_button("Back", "Esc", move |_| on_back.back_from_spawn());
       let place = toggle(
@@ -68,6 +68,13 @@ impl SpawnPrompt {
           span class="pointer-events-auto flex items-center gap-3" {
             { back }
             span class="h-6 w-px bg-white/25" aria-hidden="true" {}
+            span
+              class="select-none text-sm font-medium text-white/90"
+              title="Hold R to turn the runway clockwise, or Shift and R to turn it the other way"
+              class:hidden={ move || turnable() }
+            {
+              "Turn" { key_chip("R") } { key_chip("⇧R") }
+            }
             span class:hidden={ move || first() } class:"pointer-events-none opacity-40"={ move || blocked.spawn_blocked().is_some() } { { place_runway } }
             span class="items-center gap-2" class:flex={ move || second() } class:hidden={ move || !unplaced() } { { place } { key_chip("Tab") } }
             span class:hidden={ move || !picking() } { { spawn } }

@@ -20,14 +20,14 @@ preserving momentum in vacuum.
 | **Gravity** | 25 m/s² at sea level, inverse-square `g·(R/r)²` |
 | **Shuttle contact** ([`Shuttle`](api/wgpu_test/game/shuttle/struct.Shuttle.html)) | 9 convex hull pieces (player/camera/car), ~100 feeler rays (terrain), 5 m ride height, 45° settle limit |
 | **EVA disembark** | Exits 14 m right, standing on ground if present, inheriting shuttle velocity |
-| **Orbit spawn** | +250 m above air top (or tallest peak), ~1.2 km/s circular speed, ~5.8 min period |
+| **Orbit spawn** | +250 m above air top (or tallest peak), ~1.2 km/s circular speed, ~6.3 min period |
 
 ## The medium
 
 Medium density is measured relative to Earth's sea-level air:
 
 - **Air** syncs its top and scale height from **Atmosphere Height** (default
-  4 km top, 500 m scale height; vacuum above; see [Atmosphere](atmosphere.md)).
+  8 km top, 1 km scale height; vacuum above; see [Atmosphere](atmosphere.md)).
   Sea-level density stays 1× Earth regardless of the visual **Air** slider.
 - **Water** below sea level is 25× denser than sea-level air, keeping swimming
   slow and braking a ditched shuttle quickly.
@@ -43,7 +43,7 @@ up, engines off, and half a tank of fuel, 250 m above the atmosphere or tallest
 peaks over [the airfield](airfield.md).
 
 In vacuum, sideways speed prevents falling back: a circular orbit at radius *r*
-needs √(g·R²/r) (~1.2 km/s above 4 km air, ~5.8 min per lap). See
+needs √(g·R²/r) (~1.2 km/s above 8 km air, ~6.3 min per lap). See
 [Flight](flight.md) for engines, fuel, wings, attitude hold, and telemetry.
 
 ![Circular orbit, suborbital arc, and escape velocity around the planet](diagrams/movement-orbit.svg)
@@ -60,14 +60,14 @@ behaviors:
 - **Jumping (`Space`)** launches at 12 m/s on level ground or when wedged
   against a steep slope or wall.
 - **Crouching (`C`)** toggles a 1.9 m/s walk (overriding `Shift`) and ends when
-  boarding the shuttle; the collision capsule stays full height.
+  entering the car or shuttle; the collision capsule stays full height.
 - **Boarding (`F`)** enters the car within 4.5 m or the shuttle within 25 m.
   Exiting the shuttle places you 14 m to its right, inheriting its velocity even
   in flight or orbit (EVA).
 - **World prompts:** within reach of the car, shuttle, or hangar door, a
-  floating prompt (`F` Enter, `G` Customize, `E` Use) marks what is available.
-  Actions fire only on the highlighted prompt you are looking at; dim prompts
-  are in range but out of view.
+  floating prompt (`F` Enter, `G` Customize, `E` Open/Close door, Stow/Drop car,
+  or Flip) marks what is available. Actions fire only on the highlighted prompt
+  you are looking at; dim prompts are in range but out of view.
 
 <div class="shots grid">
 <figure><a href="screenshots/18-jumping.png"><img src="screenshots/18-jumping.png" alt="Player in mid-air above grass" loading="lazy"></a><figcaption>Jumping with <code>Space</code>.</figcaption></figure>
@@ -113,10 +113,10 @@ resistance absorb all 300 kW of motor power:
 - **Ground** resists by 5 % of weight under 2.5× Earth gravity; hills help or
   hinder accordingly.
 - **Parking & rollovers:** releasing throttle slows and holds the car on slopes
-  up to ~40° (steeper ground is loose). On its side, steer toward the ground
-  (`A` or `D`) so the front wheel pushes it upright. On its roof, exit (`F`),
-  look at it once still, and press `E` to flip it; overturned cars cannot be
-  entered.
+  up to ~40° (grip softens past 35°, so steeper ground is loose). On its side,
+  steer toward the ground (`A` or `D`) so the front wheel pushes it upright. On
+  its roof, exit (`F`), look at it once still, and press `E` to flip it;
+  overturned cars cannot be entered.
 
 [`Vehicle`](api/wgpu_test/game/vehicle/struct.Vehicle.html) shares terrain
 ray-casting with the shuttle, with dynamics driven by four wheels:
@@ -163,7 +163,7 @@ persist in saved games.
 
 The electric car has no gears. While driving, the bottom-left card shows power,
 speed, range, and mode switches (`H`, `C`, `T` or click); the bottom-right card
-shows compass heading and battery:
+shows compass heading and battery. `K` turns the two wide headlights off and on:
 
 | Reading | What it shows |
 |---|---|
@@ -187,11 +187,11 @@ door instead.
 
 ### Customizing the car
 
-Pressing `G` beside the car focuses the camera on it with a free mouse (drag to
-orbit, `Cmd`/`Ctrl` + scroll or pinch to zoom) and opens the **Car** paint card
-(five presets plus a **Custom color** picker, identical to the World Builder's
-**Vehicle** tab). The world keeps running while walking/driving keys pause until
-`G` exits. Paint persists for new games and per saved game.
+Pressing `G` beside an upright car focuses the camera on it with a free mouse
+(drag to orbit, `Cmd`/`Ctrl` + scroll or pinch to zoom) and opens the **Car**
+paint card (five presets plus a **Custom color** picker, identical to the World
+Builder's **Vehicle** tab). The world keeps running while walking/driving keys
+pause until `G` exits. Paint persists for new games and per saved game.
 
 ## The body
 
@@ -207,7 +207,7 @@ eye level on the [`Rig`](api/wgpu_test/renderer/rig/struct.Rig.html).
 | Run | > 5.5 m/s (`Shift`) | Run Female |
 | Crouch | Toggled with `C` | Crouch Idle / Crouch Walk |
 | Jump | Jumping or falling > 0.15 s | Jump Start (standing/walking) or Run Jump (running) |
-| Land | Landing with no direction key held | Jump Land (0.9 s or until input) |
+| Land | Landing uncrouched with no direction key held | Jump Land (0.9 s, or until input or crouch) |
 
 ```mermaid
 stateDiagram-v2

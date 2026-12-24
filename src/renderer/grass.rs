@@ -132,7 +132,8 @@ struct Slot {
   /// The tile's origin, from the planet's centre in the planet's frame.
   origin: [f64; 3],
   count: u32,
-  /// The share of the grass's thickest it was scattered with.
+  /// The share of the grass's thickest it was scattered with, or, below 0, the distance
+  /// (m, negated) it's drawn as if from.
   share: f32,
 }
 
@@ -444,7 +445,7 @@ impl Grass {
 
   /// Uploads tile `key`'s clumps ([`GRASS_FLOATS`] floats each, from `origin`
   /// relative to the planet's centre), scattered with `share` of the thickest
-  /// grass, replacing any existing slot. Empty `clumps` drops the tile, clumps
+  /// grass (or all of it, to be drawn as from `-share` m off), replacing any existing slot. Empty `clumps` drops the tile, clumps
   /// past [`GRASS_TILE_CAPACITY`] are truncated, and tiles past [`MAX_TILES`]
   /// are ignored.
   pub fn put(&mut self, queue: &GpuQueue, key: u64, origin: [f64; 3], share: f32, clumps: &Floats) {
@@ -471,6 +472,11 @@ impl Grass {
       Floats::Js(a) => queue.write_buffer_with_u32_and_buffer_source(&self.pool, offset, &a.subarray(0, length as u32)),
     }
     self.slots.insert(key, Slot { index, origin, count, share });
+  }
+
+  /// Whether tile `key` is in.
+  pub fn has(&self, key: u64) -> bool {
+    self.slots.contains_key(&key)
   }
 
   /// Frees tile `key`'s slot.

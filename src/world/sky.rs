@@ -25,6 +25,9 @@ pub struct SkyParams {
   pub sun_hours: f32,
   /// Days since new moon, of [`SkyParams::MONTH`] (`0..MONTH`).
   pub moon_days: f32,
+  /// How bright moonlight and starlight are, against the usual; range [`Self::NIGHT`].
+  pub moonlight: f32,
+  pub starlight: f32,
   /// Real minutes a whole day takes (`0` pauses the sun and moon); range
   /// [`Self::DAY_MINUTES`].
   pub day_minutes: f32,
@@ -35,17 +38,28 @@ pub struct SkyParams {
 impl Default for SkyParams {
   fn default() -> Self {
     Self {
-      height: 4_000.,
+      height: 8_000.,
       density: 1.,
       haze: 1.5,
       sunset: 1.5,
       sun_hours: 0.,
       moon_days: 12.,
+      moonlight: 1.,
+      starlight: 1.,
       // A game minute each real second: a day in 24 minutes.
       day_minutes: 24.,
       clouds: CloudParams::default(),
     }
   }
+}
+
+/// Where the sun and moon are: [`SkyParams::time`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SkyTime {
+  /// [`SkyParams::sun_hours`].
+  pub sun_hours: f32,
+  /// [`SkyParams::moon_days`].
+  pub moon_days: f32,
 }
 
 /// Cloud settings for the **Clouds** and **Cloud Look** cards on the
@@ -71,21 +85,20 @@ pub struct CloudParams {
   /// climate's map of usual clouds, `1` is Earth-like, `2` stormy); range
   /// [`Self::SWIRL`].
   pub swirl: f32,
-  /// Size (m) of the weather's largest features, and thus the biggest clouds:
-  /// about weather systems' on Earth at the planet's 1:100 scale. Larger values
+  /// Size (m) of the weather's largest features, and thus the biggest clouds: a
+  /// little under half of weather systems' on Earth at the planet's 1:100 scale, so
+  /// it's patchy rather than covered from one horizon to the other. Larger values
   /// follow the climate's map more closely; range [`Self::SIZE`].
   pub size: f32,
 }
 
 impl Default for CloudParams {
   fn default() -> Self {
-    // Placed by how much air is left, as on Earth but kept off the ground:
-    // the base at the height of the highest peaks (55% of sea-level air,
-    // like Earth's 5 km, where mid-level clouds sit), so they rise into
-    // them as real high mountains do, and the tops at 1 km (13.5%, like the
-    // tops of Earth's storms). Below them is room to fly; above them the air
-    // is nearly gone. True to the 1:100 planet they'd be fog 10–30 m up.
-    Self { cover: 1., height: 300., thickness: 700., density: 1., wind: 8., swirl: 1., size: 14_000. }
+    // The base at the height of the highest peaks, so they rise into the clouds as
+    // real high mountains do, and the tops at 1 km, where 37% of the sea-level air is
+    // left. Below them is room to fly. True to the 1:100 planet they'd be fog
+    // 10–30 m up.
+    Self { cover: 1., height: 300., thickness: 700., density: 1., wind: 8., swirl: 1., size: 6_000. }
   }
 }
 
@@ -139,6 +152,8 @@ impl SkyParams {
   pub const HAZE: (f32, f32) = (0., 20.);
   /// Valid range for [`Self::sunset`] (relative to Earth's sunsets).
   pub const SUNSET: (f32, f32) = (0., 3.);
+  /// Range for [`Self::moonlight`] and [`Self::starlight`].
+  pub const NIGHT: (f32, f32) = (0., 10.);
   /// Valid range for [`Self::day_minutes`] (real minutes per day; `0` = paused).
   pub const DAY_MINUTES: (f32, f32) = (0., 60.);
 
@@ -155,6 +170,15 @@ impl SkyParams {
     Self { height: self.height * grow, clouds: self.clouds.grown(grow), ..self }
   }
 
+  /// The same, with the clouds' default size if it's what that was before (14 km):
+  /// any change on the tab remembers all of its settings, so it's hardly ever chosen.
+  pub fn with_smaller_clouds(mut self) -> Self {
+    if self.clouds.size == 14_000. {
+      self.clouds.size = CloudParams::default().size;
+    }
+    self
+  }
+
   /// Clamps every setting to its valid range (wrapping `sun_hours` to `0..24` and
   /// `moon_days` to `0..MONTH`, and replacing non-finite values with defaults).
   pub fn clamped(self) -> Self {
@@ -167,6 +191,8 @@ impl SkyParams {
       sunset: clamp(self.sunset, Self::SUNSET, default.sunset),
       sun_hours: if self.sun_hours.is_finite() { self.sun_hours.rem_euclid(24.) } else { 0. },
       moon_days: if self.moon_days.is_finite() { self.moon_days.rem_euclid(Self::MONTH) } else { default.moon_days },
+      moonlight: clamp(self.moonlight, Self::NIGHT, default.moonlight),
+      starlight: clamp(self.starlight, Self::NIGHT, default.starlight),
       day_minutes: clamp(self.day_minutes, Self::DAY_MINUTES, default.day_minutes),
       clouds: self.clouds.clamped(),
     }
@@ -279,6 +305,16 @@ impl SkyParams {
       "New", "Waxing Crescent", "First Quarter", "Waxing Gibbous", "Full", "Waning Gibbous", "Last Quarter", "Waning Crescent",
     ];
     NAMES[(self.moon_days / Self::MONTH * 8.).round() as usize % 8]
+  }
+
+  /// Where the sun and moon are.
+  pub fn time(&self) -> SkyTime {
+    SkyTime { sun_hours: self.sun_hours, moon_days: self.moon_days }
+  }
+
+  /// The same sky with the sun and moon where they are at `time`.
+  pub fn at(self, time: SkyTime) -> Self {
+    Self { sun_hours: time.sun_hours, moon_days: time.moon_days, ..self }.clamped()
   }
 
   /// Local solar time (hours, 12 = the sun at its highest) at `place`, a point
@@ -441,7 +477,7 @@ mod tests {
   #[test]
   fn stored_settings_are_kept_in_range() {
     let clouds = CloudParams { cover: -1., height: 99_999., thickness: f32::INFINITY, density: 0., wind: 50., swirl: -1., size: 1. };
-    let sky = SkyParams { height: 0., density: f32::NAN, haze: -3., sunset: 9., sun_hours: 25., moon_days: 30.53, day_minutes: 1e9, clouds }.clamped();
+    let sky = SkyParams { height: 0., density: f32::NAN, haze: -3., sunset: 9., sun_hours: 25., moon_days: 30.53, moonlight: -1., starlight: f32::NAN, day_minutes: 1e9, clouds }.clamped();
     let default = SkyParams::default();
     assert_eq!(
       sky,
@@ -452,6 +488,8 @@ mod tests {
         sunset: 3.,
         sun_hours: 1.,
         moon_days: sky.moon_days,
+        moonlight: 0.,
+        starlight: 1.,
         day_minutes: 60.,
         clouds: CloudParams { cover: 0., height: 4_000., thickness: default.clouds.thickness, density: 0.1, wind: 40., swirl: 0., size: 3_000. },
       }

@@ -44,6 +44,10 @@ pub mod icons {
   pub const WIREFRAME_ON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M12 3.5L21 19.5H3z" fill="currentColor" fill-opacity="0.35"/><path d="M7.5 11.5h9M12 19.5L7.5 11.5M12 19.5l4.5-8"/></svg>"#;
   /// Downward chevron (open accordion; rotated `-90°` to point right when closed).
   pub const CHEVRON: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>"#;
+  /// Page with its left side marked off: folds the left panel away.
+  pub const LEFT_PANEL: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M9.5 4.5v15"/></svg>"#;
+  /// As [`LEFT_PANEL`], for the right one.
+  pub const RIGHT_PANEL: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M14.5 4.5v15"/></svg>"#;
   /// Floppy-disk icon used for **Save**.
   pub const SAVE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-4 w-4" aria-hidden="true"><path d="M5 4h11l4 4v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z"/><path d="M8 4v5h7V4"/><path d="M8 20v-6h8v6"/></svg>"#;
   /// Vertical three-dot icon used for a **More** action menu.
@@ -67,7 +71,7 @@ fn popup_element() -> Option<Element> {
     }
     let el = document().create_element("div").ok()?;
     el.set_class_name(
-      "pointer-events-none fixed z-[60] hidden whitespace-nowrap rounded-[var(--radius-ui)] border border-white/15 bg-black/80 px-2 py-1 text-xs font-semibold text-white shadow-lg backdrop-blur-[10px]",
+      "pointer-events-none fixed z-[60] hidden whitespace-nowrap rounded-[var(--radius-ui)] border border-white/15 bg-black/80 px-2 py-1 text-xs font-semibold text-white shadow-lg frost-menu",
     );
     let _ = el.set_attribute("role", "tooltip");
     body().append_child(&el).ok()?;
@@ -168,7 +172,7 @@ pub enum Tone {
 }
 
 /// The compact variant of a button: a small, tight chip for dense panels
-/// (the shuttle's switches), its `label()` beside the `key` it's on, lit by
+/// (the shuttle's switches), its `label()` beside the `key` it's on (if any), lit by
 /// `tone()`, shown while `shown()`. With `on_click` it's a button that takes
 /// clicks; without, an indicator the pointer passes through. All are the
 /// same height.
@@ -187,7 +191,7 @@ pub fn compact_button(
   };
   let (off, on, warn) = (is(Tone::Off), is(Tone::On), is(Tone::Warn));
   let (show, hide) = (shown.clone(), shown);
-  let clickable = on_click.is_some();
+  let (clickable, keyed) = (on_click.is_some(), !key.is_empty());
   let el = html! {
     button
       type="button"
@@ -201,7 +205,7 @@ pub fn compact_button(
       class:"border-rose-400/70 bg-rose-500/45 text-white hover:bg-rose-500/55 focus:bg-rose-500/55"={ move || warn() }
     {
       span { { move || label() } }
-      span class="rounded-[3px] bg-white/15 px-1 py-0.5 font-sans text-[10px] leading-none text-white/70" { { key.to_owned() } }
+      span class="rounded-[3px] bg-white/15 px-1 py-0.5 font-sans text-[10px] leading-none text-white/70" class:hidden={ move || !keyed } { { key.to_owned() } }
     }
   };
   match on_click {
@@ -308,7 +312,7 @@ macro_rules! hint_spot {
 /// How [`HINT_CARD`] looks, as a literal (for `concat!`).
 macro_rules! hint_look {
   () => {
-    "rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/55 backdrop-blur-[10px]"
+    "rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/55 frost-menu"
   };
 }
 
@@ -461,38 +465,6 @@ pub fn toggle<T: Copy + PartialEq + 'static>(
   toggle_group(aria_label, segments)
 }
 
-/// One switch in a [`toggle_buttons`] group.
-pub struct ToggleButton {
-  /// Label displayed while `is_on` returns `false`.
-  pub off_label: &'static str,
-  /// Label displayed (and pressed state applied) while `is_on` returns `true`.
-  pub on_label: &'static str,
-  /// Reactive predicate controlling active state and visible label.
-  pub is_on: Rc<dyn Fn() -> bool>,
-  /// Click handler invoked when the button is activated.
-  pub on_click: Box<dyn FnMut(Event)>,
-}
-
-/// Buttons that each switch something on and off, framed as one [`toggle`]
-/// group. Both labels share one grid cell, the other one invisible, so a
-/// button keeps the wider label's width when it switches.
-pub fn toggle_buttons(aria_label: &str, buttons: Vec<ToggleButton>) -> Element {
-  let segments: Vec<Element> = buttons
-    .into_iter()
-    .map(|b| {
-      let (show_on, show_off, pressed) = (b.is_on.clone(), b.is_on.clone(), b.is_on);
-      let label = html! {
-        span class="grid" {
-          span class="[grid-area:1/1]" class:invisible={ move || show_off() } { { b.off_label } }
-          span class="[grid-area:1/1]" class:invisible={ move || !show_on() } { { b.on_label } }
-        }
-      };
-      segment(label, move || pressed(), b.on_click)
-    })
-    .collect();
-  toggle_group(aria_label, segments)
-}
-
 /// The frame of a [`toggle`]: its segments side by side, equally wide.
 fn toggle_group(aria_label: &str, segments: Vec<Element>) -> Element {
   html! {
@@ -524,21 +496,9 @@ fn segment(label: Element, is_on: impl Fn() -> bool + 'static, on_click: impl Fn
   }
 }
 
-/// Frosted-glass card headed by `title` with `content` always showing, in the
-/// look of an [`accordion`]: for a side with just the one.
-pub fn card(title: &str, content: Element) -> Element {
-  html! {
-    div class="pointer-events-auto shrink-0 divide-y-2 divide-white/10 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]" {
-      div class="select-none py-3 text-sm font-bold tracking-wide text-white" { { title.to_owned() } }
-      { content }
-    }
-  }
-}
-
-/// Collapsible frosted-glass card: a native `<details open>` whose
-/// `<summary>` heading (`title` and a chevron) folds its [`section`]s away.
-/// Always at its full height: put cards in a [`card_stack`] to scroll them
-/// together.
+/// A part of a [panel](crate::ui::Panels) that folds away: a native `<details open>`,
+/// whose `<summary>` is its `title` and a chevron. The panel has the line between it and
+/// the next.
 pub fn accordion(title: &str, children: Vec<Element>) -> Element {
   let title = title.to_owned();
   let chevron = html! {
@@ -546,27 +506,12 @@ pub fn accordion(title: &str, children: Vec<Element>) -> Element {
   };
   chevron.set_inner_html(icons::CHEVRON);
   html! {
-    details
-      open={ true }
-      class="group pointer-events-auto shrink-0 divide-y-2 divide-white/10 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]"
-    {
-      summary class="flex cursor-pointer list-none select-none items-center justify-between py-3 text-sm font-bold tracking-wide text-white [&::-webkit-details-marker]:hidden" {
+    details open={ true } class="group shrink-0" {
+      summary class="flex cursor-pointer list-none select-none items-center justify-between py-3 text-sm font-semibold text-white/90 [&::-webkit-details-marker]:hidden" {
         span { { title } }
         { chevron }
       }
-      { children }
-    }
-  }
-}
-
-/// Invisible column holding [`accordion`] cards at full height, scrolling them
-/// together (styled `.panel-scroll` scrollbar in `src/tailwind.css`) once they
-/// outgrow the space. As tall as its cards, so the space below stays free for
-/// dragging the globe.
-pub fn card_stack(cards: Vec<Element>) -> Element {
-  html! {
-    div class="panel-scroll pointer-events-auto flex min-h-0 flex-col gap-2.5 overflow-y-auto" {
-      { cards }
+      div class="pb-3 -mt-1" { { children } }
     }
   }
 }
@@ -593,20 +538,6 @@ pub fn noise_group(title: &str, kind: &str, children: Vec<Element>) -> Element {
       div class="pb-2" {
         { children }
       }
-    }
-  }
-}
-
-/// Non-collapsible titled group of controls inside an [`accordion`], headed by a
-/// static label and separated from neighboring sections by a divider.
-pub fn section(title: &str, children: Vec<Element>) -> Element {
-  let title = title.to_owned();
-  html! {
-    div class="py-3" {
-      h2 class="select-none text-xs font-semibold uppercase tracking-wider text-white/60" {
-        { title }
-      }
-      { children }
     }
   }
 }
@@ -695,7 +626,7 @@ pub fn more_menu(label: &str, items: Vec<MenuItem>) -> Element {
     div
       role="menu"
       aria-label={ label.to_owned() }
-      class="fixed z-[55] flex min-w-[140px] flex-col gap-0.5 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 p-1.5 shadow-lg backdrop-blur-[10px]"
+      class="fixed z-[55] flex min-w-[140px] flex-col gap-0.5 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 p-1.5 shadow-lg frost-menu"
     {
       { entries }
     }

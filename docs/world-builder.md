@@ -7,10 +7,11 @@ globe as you work.
 
 ```mermaid
 flowchart TD
-    Globe["Planet Globe (Planet, Biomes, LOD, Atmosphere)"] <--> Moon["Moon (4-8 s flight)"]
+    Globe["Planet Globe (Terrain, Ocean, Biomes, Atmosphere)"] <--> Moon["Moon (4-8 s flight)"]
+    Globe <--> Garden["Vegetation (grass plots)"]
     Globe <--> Shuttle["Shuttle (50 m behind)"]
     Shuttle <--> Vehicle["Vehicle (8.5 m behind)"]
-    Vehicle <--> Player["Player (5 m behind)"]
+    Vehicle <--> Player["Player (3.5 m, in profile)"]
     Shuttle <--> Player
     Globe -- "Launch (Enter)" --> Spawn["Spawn Select (place the runway, then Hangar, Runway or Orbit)"]
     Spawn -- "Back (Esc)" --> Globe
@@ -19,54 +20,80 @@ flowchart TD
 
 ## Tabs
 
-Eight top-bar tabs choose what to view and edit. **Planet** and **Biomes**
-settings save with the world, while **LOD** and **Atmosphere** apply globally
-across all worlds and gameplay.
+The top row of tabs picks what to look at: **Planet**, **Moon**, **Shuttle**,
+**Vehicle** or **Player**. Under **Planet**, a second row picks what of it to
+edit. The world's settings save with it, while **Atmosphere** applies to all worlds
+(saved games keep their own [time of day and air height](#saving-games)). How finely the land,
+grass, shadows and clouds are drawn is in [**Settings**](#settings).
 
-| Tab | Left cards | Right cards |
+| Tab | Left panel | Right panel |
 |---|---|---|
-| **Planet** | Land: Displacement (strength, mountain height, rift depth, shading), Plate Boundaries (seed, count, edge twist, boundary size, tilt, land ratio), Mountains & Rifts (ridges/rifts, roughness, warp, rift terraces). Water: Displacement (strength, waves, shore fade, smooth/flat shading) | Land: Normal, Roughness. Water: Normal, Material (color, roughness, Alpha) |
-| **LOD** | — | Level of Detail: Spread, Triangle Size (see [The settings](planet-lod.md#the-settings)) |
-| **Atmosphere** | Sun and Moon (time of day, day length, moon phase). Clouds (cover, density) | Air (Height, Air, Haze, Sunset Color; [The settings](atmosphere.md#the-settings)). Cloud Look (weather size, height, thickness, wind speed, swirl; [The settings](clouds.md#the-settings)) |
-| **Biomes** | Climate: Temperature (sun strength, axial tilt, peak lapse rate, sea-freeze point), Rain & Snow by latitude, Variation (see [Climate](climate.md)) | Biomes by Climate (temperature/rain ranges, color), Biomes by Shape (start threshold, color, drainage), Biome Borders (wander, blend, noise), Albedo Texture (Enabled, noise, Lighten/Darken) |
-| **Moon** | — | — |
-| **Shuttle** | Shuttle: landing gear **Up** or **Down** | — |
-| **Vehicle** | Car: five ready-made paints, or any color | — |
-| **Player** | Animations | — |
+| **Terrain** | Shape: Displacement (strength, mountain height, rift depth, shading), Plate Boundaries (seed, count, edge twist, boundary size, tilt, land ratio), Mountains & Rifts (ridges/rifts, roughness, warp, rift terraces, ocean hills) | Surface: Normal, Roughness |
+| **Ocean** | Shape: Displacement (strength, waves, shore fade, smooth/flat shading) | Surface: Normal, Material (color, roughness, Alpha) |
+| **Biomes** | Climate: Temperature (sun strength, axial tilt, peak lapse rate, sea-freeze point), Rain and Snow by latitude, Variation (see [Climate](climate.md)) | Ground: Biomes by Climate (target temperature/rain, color), Biomes by Shape (start threshold, color, drainage), Biome Borders (wander, blend, noise), Albedo Texture (Enabled, noise, Lighten/Darken) |
+| **Atmosphere** | Sky: Sun (time of day, day length), Moon (phase, moonlight), Stars (starlight), Clouds (cover, density) | Air and Weather: Air (Height, Air), Air Color (Haze, Sunset Color; [The settings](atmosphere.md#the-settings)), Cloud Shape (weather size, swirl, height, thickness), Wind ([The settings](clouds.md#the-settings)) |
+| **Vegetation** | Grass: Blades (height, unevenness), Patches (bare patches, patch size) | Where It Grows: Thickness in each biome |
 
-The **LOD** tab automatically enables wireframe, hides clouds, and shows biomes
-using tab-local switches that leave other tabs untouched. Only **Moon**,
-**Shuttle**, **Vehicle**, and **Player** move the camera.
+Each side has one panel, whose groups fold. The button in its corner, or `T` for the
+left and `N` for the right one, slides it off the page and leaves only the button, to
+bring it back. Saved worlds are at the foot of the left panel.
+
+### Vegetation
+
+![Grass plots by biome and distance](diagrams/wb-grass-plots.svg)
+
+The **Vegetation** tab flies to a garden, seen from above: square tiles of ground, a
+column for each biome, in its color, with its grass on them. Each tile is drawn the way grass is
+from one distance, however near you are: from 10 m (full clumps), 60 m (simple
+ones) and 150 m (fewer and wider, see [Grass](grass.md)). The clumps are the
+same ones in all three, so you can compare them. It follows the **Grass** setting:
+with less **Reach** than that, the far tiles are bare, as they'd be in the game.
+
+The small buttons at the bottom pick one biome, or **All**. One biome gets a square
+25 m wide, room enough for the widest patches, with its three tiles in a row below.
+Look there while you set **Bare Patches** (the share of the ground with no grass) and
+**Patch Size** (how wide the patches usually are): the patches stay where they are and
+grow or shrink. The square is grown as from 10 m, and the tiles are its middle 5 m.
+
+Changes show at once, there and on the planet.
 
 The globe stays north-up with icy poles at top and bottom, and vertical
-dragging stops at the poles. Cards fold as accordions, each side scrolls as one
-column, and every seed field has a die button to roll a fresh seed.
+dragging stops at the poles. Every seed field has a die button to roll a fresh seed.
 
 <div class="shots">
-<figure><a href="screenshots/02-builder-planet.png"><img src="screenshots/02-builder-planet.png" alt="World Builder Planet tab with land settings around the globe" loading="lazy"></a><figcaption>The Planet tab: every slider updates the globe in the middle.</figcaption></figure>
+<figure><a href="screenshots/02-builder-planet.png"><img src="screenshots/02-builder-planet.png" alt="World Builder with land settings around the globe" loading="lazy"></a><figcaption>Editing the planet: every slider updates the globe in the middle.</figcaption></figure>
 </div>
 
 ### Noise settings
 
-Noise parameters fold inside collapsible cards (closed by default) labeled by
+Noise parameters fold inside cards of their own (closed by default) labeled by
 purpose and algorithm, keeping non-noise sliders like heights and colors
 outside.
 
-| Card | Group | Kind | Controls |
+| Tab: group | Noise | Kind | Controls |
 |---|---|---|---|
-| Land: Mountains & Rifts | Ridges & Rifts | Ridged Multifractal + Billow · OpenSimplex | seed, size, details, persistence, lacunarity, contrast, sharpness |
-| Land: Mountains & Rifts | Roughness | fBm · OpenSimplex | roughness |
-| Land: Mountains & Rifts | Warp | Domain warp · SuperSimplex fBm | warp |
-| Water: Displacement | Waves | fBm · OpenSimplex | seed, size, details, persistence, lacunarity |
-| Land and Water: Normal | Bump Noise | Gradient fBm (Perlin) · per pixel | seed, size, details, persistence, lacunarity |
-| Climate: Variation | Variation Noise | fBm · OpenSimplex | seed, size, details, persistence, lacunarity |
+| Terrain: Mountains & Rifts | Ridges & Rifts | Ridged Multifractal · OpenSimplex | seed, size, details, persistence, lacunarity, contrast, sharpness |
+| Terrain: Mountains & Rifts | Roughness | fBm · OpenSimplex | roughness |
+| Terrain: Mountains & Rifts | Warp | Domain warp · SuperSimplex fBm | warp |
+| Terrain: Mountains & Rifts | Ocean Hills | Billow · OpenSimplex | size, height |
+| Ocean: Displacement | Waves | fBm · OpenSimplex | seed, size, details, persistence, lacunarity |
+| Terrain and Ocean: Normal | Bump Noise | Gradient fBm (Perlin) · per pixel | seed, size, details, persistence, lacunarity |
+| Biomes: Variation | Variation Noise | fBm · OpenSimplex | seed, size, details, persistence, lacunarity |
 | Biomes: Biome Borders | Border Noise | fBm · OpenSimplex | seed, size, details, persistence, lacunarity |
 | Biomes: Albedo Texture | Albedo Noise | fBm · OpenSimplex | seed, size, details, persistence, lacunarity |
-| Cloud Look: Shape | Weather | Gradient fBm (Perlin), swirled · per texel | weather size, swirl |
+| Atmosphere: Cloud Shape | Weather | Gradient fBm (Perlin), swirled · per texel | weather size, swirl |
 
-One noise drives both mountains and rifts: its ridged multifractal sum raises
-peaks while its billow sum carves rifts (see [Terrain](terrain.md)). Roughness
-and warp derive their seeds from it.
+The noise raises mountains; rifts and trenches take their shape from the plate
+boundaries instead. Roughness and warp derive their seeds from this noise and
+work on both: they roughen and bend ridges, and make rifts ragged and winding.
+**Rift Terraces** sets how many ledges run along each wall of a rift on land
+(0–8, 0 = smooth slopes); the rift stays as deep with any number (see
+[Terrain](terrain.md#rifts-and-trenches)).
+
+**Ocean Hills** are the long, low hills on the ocean floor, which run along the
+nearest [mid-ocean ridge](terrain.md#the-ocean-floor). **Size** is the distance from
+one to the next, and **Height** 0 leaves the floor smooth. Hide the water to see
+them, or pick the **Plates** view, which shades the ocean by depth.
 
 ### Top-bar debug & view toggles
 
@@ -78,31 +105,31 @@ only while a world is launching:
 | **FPS** | Live frame rate readout | Always shown to the left of the toggle buttons |
 | **Wireframe** | White triangle edges on everything (on land: detail gradient + patch-seam skirts) | Clouds stay visible |
 | **Ambient Occlusion** | Grayscale [ambient occlusion](rendering.md#ambient-occlusion-view) on all meshes | Water and grass render white so shade beneath shows through; clouds stay visible |
-| **Grass Level of Detail** | Colors grass clumps by LOD tier with a top key: red full (≤ 50 m), blue simple (≤ 250 m) | See [Grass](grass.md#level-of-detail-view) |
+| **Grass Level of Detail** | Colors grass clumps by LOD tier with a top key: red full, blue simple (distances follow active Grass settings; ≤ 50 m and ≤ 250 m on High) | See [Grass](grass.md#level-of-detail-view) |
 | **Collision Shapes** | Edges of the physics shapes: player/car/shuttle in orange, terrain/airfield in green ([details](rendering.md#collision-view)) | Empty over the globe (no colliders); shows in **Player**, **Vehicle**, and **Shuttle** tabs |
 | **Fullscreen** | Toggles browser fullscreen mode | — |
 
 ### Bottom bar & Ground View modes
 
-On the four planet-settings tabs, the bottom bar groups persistence, layer
-visibility, diagnostic Ground View modes, and launch. On **Moon**, **Shuttle**,
-**Vehicle**, and **Player**, the builder overlay hides until you return—each
-craft tab keeps only its own small card (**Animations** on Player, **Landing
-Gear** on Shuttle, **Paint** on Vehicle). Hover any button for its full name.
+On the planet's tabs, the bottom bar groups persistence, diagnostic Ground View
+modes, and launch. Three small buttons over it hide and show the layers, on every
+tab: they're blue while shown. On **Moon**, **Shuttle**, **Vehicle**, and
+**Player**, the rest of the bar hides until you return, and each craft has only a small panel of its own
+(**Animations** on Player, **Shuttle** on Shuttle, **Car** on Vehicle).
 
 | Control / Mode | Group | Behavior |
 |---|---|---|
 | **Save** | Persistence (left) | Saves the entire world under the current name |
 | **Reset** | Persistence (left) | Restores defaults on the currently open tab only |
-| **Hide / Show Land** | Layer toggles (builder-only) | Stashes land patches (and grass) so you see the sea and waves alone; restoring is instant |
-| **Hide / Show Water** | Layer toggles (builder-only) | Stashes water patches to inspect the seabed; gameplay always shows all layers |
-| **Hide / Show Clouds** | Layer toggles (builder-only) | Hides volumetric clouds to inspect the surface beneath |
+| **Land** | Layer buttons (builder-only) | Hides the land (and grass) so you see the sea and waves alone; restoring is instant |
+| **Water** | Layer buttons (builder-only) | Hides the water to inspect the seabed; gameplay always shows all layers |
+| **Clouds** | Layer buttons (builder-only) | Hides volumetric clouds to inspect the surface beneath |
 | **Biomes** | Ground View | Standard surface biome colors |
 | **Plates** | Ground View | Tectonic plates with a top color key ([Terrain](terrain.md#plate-debug-view)) |
 | **Temperature** | Ground View | Air temperature at ground altitude; feeds [biomes](climate.md) and [clouds](clouds.md) |
 | **Rain** | Ground View | Annual rain and snow; feeds biomes and clouds |
 | **Clouds** | Ground View | Typical cloud-cover fraction; feeds biomes and clouds |
-| **Launch** (`Enter`) | Launch (right) | Starts the planet (disabled while typing a name) |
+| **Launch** (`Enter`) | Launch (right) | Starts the planet (disabled while editing a field) |
 
 Switching to **Temperature**, **Rain**, or **Clouds** hides water and clouds so
 the entire globe (seabed included) displays the map, shows a top legend, and
@@ -113,8 +140,8 @@ triggers workers to repaint the land.
 Selecting **Moon** flies the camera to the [`Moon`](api/wgpu_test/world/moon/struct.Moon.html)
 ([atmosphere](atmosphere.md#the-moon)) over 4–8 seconds, positioning it between
 the planet-facing and sunlit hemispheres so at least half is illuminated in any
-phase. You can orbit and zoom freely around it; returning to a planet-settings
-tab flies back to your previous planet view.
+phase. You can orbit and zoom freely around it; returning to **Planet**
+flies back to your previous planet view.
 
 ## The shuttle, the car and the player
 
@@ -128,11 +155,11 @@ launching from any showcase tab still spawns below the prior planet view.
 
 | Tab | Target & default framing | Zoom range & orbit rules | Overlay / visibility | Camera flight behavior |
 |---|---|---|---|---|
-| **Planet Globe** (`Planet`, `LOD`, `Atmosphere`, `Biomes`) | Whole globe or surface spot | 96 km (2.5× radius) down to 180 m above hover height (~510 m ASL at default Strength); height-scaled steps; north-up drag stops at poles | Full builder overlay visible | Smooth orbit/zoom; returning from Moon flies back to saved view |
+| **Planet Globe** (`Planet`) | Whole globe or surface spot | 96 km (2.5× radius) down to 180 m above hover height (~510 m ASL at default Strength); height-scaled steps; north-up drag stops at poles | Full builder overlay visible | Smooth orbit/zoom; returning from Moon flies back to saved view |
 | **Moon** | Moon surface, between planet-facing and sunlit sides | Free orbit and zoom around moon | Builder overlay hidden | 4–8 s inter-body flight; switching directly to Shuttle/Vehicle/Player arcs through Planet Globe without stopping |
-| **Shuttle** | Behind shuttle, 15° above, 50 m away | Orbit around local ground-up axis (like chase camera); free zoom | Only the **Shuttle** card | From Planet Globe, swings behind shuttle while zooming in; from Vehicle or Player, zooms out and swaps at ~28 m once clear of the hull |
-| **Vehicle** | Behind the car, 15° above, 8.5 m away | Same as Player | Only the car's **Paint** card (used in gameplay too) | Swaps immediately, then zooms keeping orbit angle |
-| **Player** | Behind player's head, 15° above, 5 m away | Same ground-up orbit | Only the **Animations** card | Same as Vehicle |
+| **Shuttle** | Behind shuttle, 15° above, 50 m away | Orbit around local ground-up axis (like chase camera); free zoom | Only the **Shuttle** panel | From Planet Globe, swings behind shuttle while zooming in; from Vehicle or Player, zooms out and swaps at ~28 m once clear of the hull |
+| **Vehicle** | Behind the car, 15° above, 8.5 m away | Same as Player | Only the **Car** panel (used in gameplay too) | Swaps immediately, then zooms, keeping the orbit angle from the Shuttle |
+| **Player** | In profile, level with the middle of the body, 3.5 m away | Same ground-up orbit | Only the **Animations** panel | Swaps immediately, then turns to the side |
 
 Every tab switch is a single continuous flight, and clicking another tab
 mid-flight redirects immediately. Inter-body flights (Planet ↔ Moon) swing clear
@@ -152,8 +179,9 @@ The builder's [`PlanetPreview`](api/wgpu_test/world/planet/struct.PlanetPreview.
 renders the exact land and water quadtrees and LOD rule used in gameplay (see
 [Planet LOD](planet-lod.md)), just without colliders—every patch is preserved
 on launch. Startup begins on a black screen and reveals pieces as they finish:
-**Loading Skybox**, **Loading Water**, **Loading Terrain**, **Loading Clouds**
-(up to 8 s for climate clouds), and **Loading Moon**.
+**Initializing WebGPU Renderer**, **Loading Skybox**, **Loading Water**,
+**Loading Terrain**, **Loading Clouds** (up to 8 s for climate clouds), and
+**Loading Moon**.
 
 During loading, the camera sits behind the backlit planet (a dark disc with a
 glowing rim) while detail builds for the destination angle. Once ready, an
@@ -185,12 +213,12 @@ flowchart TD
     SW -- "Launch → Play → Save" --> SG["Saved Games (world snapshot + spawn turn + airfield, craft & player state + Settings)"]
     SG -- "Main Menu: Load" --> Play["Resume exact play session (skips Spawn Select)"]
     SG -- "Main Menu: Edit" --> WB
-    Set["Browser Settings (LOD, Atmosphere)"] -. "Global across all worlds & games" .-> Play
+    Set["Browser Settings (Atmosphere, car paint)"] -. "Global across all worlds & games" .-> Play
     Set -. "Global" .-> WB
 ```
 
 Worlds (land, water, and climate settings) are stored by name in browser local
-storage and listed in the builder's saves card (**Load** and **⋮ → Delete**,
+storage and listed at the foot of the builder's left panel (**Load** and **⋮ → Delete**,
 which asks first). The most recently launched world appears behind the main
 menu (or defaults when none exists).
 
@@ -206,13 +234,18 @@ Saved games live separately from worlds in browser local storage via
 [`GameSaves`](api/wgpu_test/ui/game_saves/struct.GameSaves.html) (default names
 like `game-3f9a1c0b`). Each [`GameSave`](api/wgpu_test/game/save/struct.GameSave.html)
 snapshots the world's settings and name (so editing or deleting the world later
-never breaks the save), the planet's spawn rotation, the airfield site, the
-shuttle's pose, velocity, fuel, throttle, gear, and attitude hold, the car's
-state, paint, charge, and drive setup, plus whether the player is in either
-craft or on foot.
+never breaks the save), the planet's spawn rotation, the airfield site and
+hangar door state, the shuttle's pose, velocity, fuel, throttle, gear, and
+attitude hold, the car's state, paint, charge, and drive setup, plus the
+player's on-foot pose or which craft they occupy, camera view, and first-person
+state.
 
 A save also keeps the game's [settings](#settings) and the flight panel's
-throttle mode, path, airfield marker, orbit note, and guide.
+throttle mode, path, airfield marker, orbit note, and guide, its time of
+day and moon phase, and the height of its air, so each game goes on at its own
+hour and an orbit stays above the air it was flown in. New games, and saves from
+before this, start at the time set on the **Atmosphere** tab; such saves also take
+the air height set there, or 4 km (the old default) if that's still the default.
 Reloading the page starts from defaults. Games launched from the builder remain
 unsaved until you save them; when no game is running, the main menu lists saved
 games newest first with their world name and timestamp.
@@ -230,15 +263,16 @@ games newest first with their world name and timestamp.
 | **`Esc` (playing)** | Pauses (browser consumes `Esc` to exit pointer lock or fullscreen, both triggering pause; tab/window switches pause too) |
 | **`Esc` (paused)** | Steps back from Save/Load/Settings to Pause menu; on Pause menu closes to **Click to play** (`Esc` reopens menu). In fullscreen, the first `Esc` exits fullscreen unseen by the page, requiring a second press |
 | **`Esc` (main menu / overlays)** | Backs out of **Settings** on the main menu; closes dialogs, **⋮** menus, and name cards with no other effect |
-| **Chrome pointer cooldown** | Chrome blocks pointer capture for ~1 s after `Esc`; resuming early shows a **Click to play in 0.8 s** countdown (Firefox never counts down) |
+| **Chrome pointer cooldown** | Chrome blocks pointer capture for ~1.5 s after `Esc`; resuming early shows a **Click to play in 0.8 s** countdown (Firefox never counts down) |
 | **Pause Menu** (`Pause / …`) | **Resume**, **Save** (overwrites **Current** immediately, asks for others; **New** opens an inline `game-…` card with `Enter`/Save and `Esc`/✕; shows **Saved as** toast for 2.5 s), **Load** (confirms before discarding unsaved state), **Settings**, **Main Menu** (confirms); clicking **Pause** in the breadcrumb also goes back |
 | **Main Menu** | **Create**, **Settings**, and saved game list: **Load** skips Spawn Select and flies straight to the saved session; **⋮ → Edit** opens the game's world in the builder without touching the game; **⋮ → Delete** confirms and deletes only the game, leaving its world intact |
 
 ## Settings
 
-**Settings** (accessible from both the main menu and `Pause / Settings`) are
+**Settings** (`Main Menu / Settings`, or `Pause / Settings` in a game) are
 kept in each saved game, not in the browser. While open, the paused game
-renders live and clear behind it so changes preview immediately.
+renders live and clear behind it so changes preview immediately. Go back with the
+breadcrumb or `Esc`; `T` and `N` hide the left and right panel.
 
 <div class="shots">
 <figure><a href="screenshots/40-pause-menu.png"><img src="screenshots/40-pause-menu.png" alt="Pause menu over a blurred orbit view" loading="lazy"></a><figcaption>The pause menu; opening Settings clears the blur so changes preview live.</figcaption></figure>
@@ -246,18 +280,20 @@ renders live and clear behind it so changes preview immediately.
 
 ![Full-frame camera lens and aspect-ratio crop](diagrams/wb-fov-lens.svg)
 
-The left panel holds single-choice settings; the right panel holds **Shadows**,
-**Grass**, and **Clouds**. Each quality group has Off, Low, Medium, or High
-presets, with **Details** sliders and number boxes underneath that switch the
-preset to **Custom** when edited directly. Hover any value for its description.
+The left panel holds general settings; the right panel holds **Terrain**,
+**Shadows**, **Grass**, and **Clouds**. Each has Low, Medium, High, and Custom
+presets (and Off, but for the terrain), with its **Detail** sliders and number boxes underneath (editing
+them switches the preset to **Custom**). Hover any value for its description.
 
 | Setting | Default | What it does |
 |---|---|---|
-| **Field of View** | `84° · 20 mm` | Sets camera lens on a 35 mm full-frame (36 × 24 mm, 3:2) sensor from 10–100 mm (122°–20° horizontal on ≥ 3:2 windows). Wider windows keep horizontal FOV (`84° × 54°` at 20 mm on 16:9); narrower keep vertical. Builder/menu keep a fixed 72° vertical view. In-game `Cmd`/`Ctrl` + scroll adjusts lens ~14 % per step and displays a 1.5 s readout at bottom center. |
+| **Field of View** | `84° · 20 mm` | Sets camera lens on a 35 mm full-frame (36 × 24 mm, 3:2) sensor from 10–100 mm (122°–20° horizontal on ≥ 3:2 windows). Wider windows keep horizontal FOV (`84° × 54°` at 20 mm on 16:9); narrower keep vertical. Builder/menu keep a fixed 72° vertical view. In-game `Cmd`/`Ctrl` + scroll or pinch adjusts lens ~14 % per step and displays a 1.5 s readout at bottom center (while customizing the car with `G`, it zooms the car instead). |
 | **Units** | Imperial | Switches readings between mph / ft / mi / lb / °F / in and **Metric** (km/h / m / km / t / °C / mm). Lens mm, motor kW, and g stay metric. Display-only; does not affect worlds or saves. This book uses metric. |
 | **Render Scale** | 1x | Pixels drawn per CSS pixel along each axis (`0.5x`–`2x`). Lower is faster; `2x` matches Retina sharpness at 4× pixel count. |
 | **Anti-Aliasing** | MSAA 4x | Smooth [edges](rendering.md#anti-aliasing), or Off (WebGPU offers 4x only). |
 | **Ambient Occlusion** | On | [Contact shading](rendering.md#contact-shading) where surfaces meet. Off skips two compute passes and the pre-frame depth pass. |
+| **Frosted Glass** | On | Panels and buttons blur what is behind them. Redoing that every frame is costly, so it can be turned off altogether, or under **Frosted Glass Detail** for **Buttons**, **Editor Panels**, **Menus**, **Flight & Car Panels**, and the **Paused Game**. Sections turned off are darker, to stay readable. **Flight & Car Panels** is off by default: the instruments are clear, and nothing else blurs either as you drive or fly. |
+| **Terrain** | High | How [finely the land and sea are divided](planet-lod.md#the-settings): **Sharpness**, **Sharp Area**, **Falloff**, and **Subdivisions**. |
 | **Shadows** | High | Sun and moon [cascaded shadow maps](rendering.md#shadows): **Maps**, **Resolution**, **Distance**, **Softness** (0 = sharp), and **Samples**. Off skips shadow passes; mountains and clouds still shade land. |
 | **Grass** | High | [Grass](grass.md#quality) **Reach**, **Full Thickness**, **Full Detail**, **Widening**, and **Shadow Samples**. Biggest GPU saving in dense fields. |
 | **Clouds** | High | [Cloud](clouds.md#quality) ray-march **Step Length**, **Most Steps**, and **Light Steps**. Off clears the sky and cloud shade. |
@@ -269,8 +305,9 @@ preset to **Custom** when edited directly. Hover any value for its description.
 Pressing **Launch** keeps the existing planet, hides the builder UI, and steps
 through launch stages with status lines over the globe:
 
-1. **Loading Player & Shuttle:** spawns the shuttle along the camera-to-center
-   line, clear of the highest terrain allowed by Strength.
+1. **Loading Player, Shuttle & Vehicle:** loads the player, spawns the shuttle
+   along the camera-to-center line clear of the highest terrain allowed by
+   Strength, and loads the car and airfield preview.
 2. **Approach (1.5 s):** flies the camera straight in to 180 m above the
    shuttle, keeping it centered.
 3. **Spawn Select:** a top prompt guides you while the planet stays fixed in
@@ -279,18 +316,19 @@ through launch stages with status lines over the globe:
    `Cmd`/`Ctrl` + scroll or pinch zooms from 25 m above the shuttle out to
    19 km. It takes two steps:
    - **Place runway** (`Enter`) on [dry, level ground](airfield.md#where-it-fits-and-terrain-grading).
+     Hold `R` to turn it clockwise, or `Shift` + `R` the other way.
    - Choose [where to start](airfield.md#where-to-start): **Hangar**, **Runway**,
      or **Orbit** (`Tab`), then **Spawn** (`Enter`), capturing the mouse.
 
-   **Back** (`Esc`) steps back to runway placement, then back to the builder at
-   the same view.
+   **Back** (`Esc`) steps back to runway placement, then back to the builder: the
+   camera rises from where the shuttle hovers to where it was before launching.
 4. **Handoff to gameplay:**
    - **Hangar:** player stands on foot facing the closed hangar door, shuttle
      and car beside them (`E` at the door opens it, `F` boards).
    - **Runway:** shuttle starts at the runway threshold with player aboard and
      car stowed.
    - **Orbit:** shuttle starts in circular orbit 250 m above the top of the air
-     or highest mountains (4.25 km on default world, ~4,400 km/h, ~5.8 min lap),
+     or highest mountains (8.25 km on default world, ~4,300 km/h, ~6.3 min lap),
      gear up, engines off, half fuel, player aboard, car stowed.
 
 <div class="shots grid">

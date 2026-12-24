@@ -16,6 +16,7 @@ mod game_saves;
 mod loading;
 mod menu;
 mod orbit_guide;
+mod panels;
 mod perf;
 mod spawn_prompt;
 mod units;
@@ -27,8 +28,8 @@ pub use attitude_indicator::attitude_indicator;
 pub use heading_indicator::heading_indicator;
 pub use breadcrumb::breadcrumb;
 pub use components::{
-  accordion, button, card, card_stack, compact_button, compact_toggle, icon_button, icons, key_chip, keyed_button, HINT_CARD, labeled_icon_button, link_button, more_menu, noise_group, section,
-  toggle, toggle_buttons, toggle_icon_button, MenuItem, ToggleButton, Tone,
+  accordion, button, compact_button, compact_toggle, icon_button, icons, key_chip, keyed_button, HINT_CARD, labeled_icon_button, link_button, more_menu, noise_group,
+  toggle, toggle_icon_button, MenuItem, Tone,
 };
 pub use dialog::{confirm, Confirm, ConfirmDialog};
 pub use flight_panel::FlightPanel;
@@ -37,6 +38,7 @@ pub use game_saves::GameSaves;
 pub use loading::{yield_frame, LoadingScreen, LoadingState};
 pub use menu::MainMenu;
 pub use orbit_guide::OrbitCoach;
+pub use panels::{Look, Panels, Side};
 pub use perf::{FrameSample, PerfOverlay};
 pub use spawn_prompt::SpawnPrompt;
 pub use units::Units;

@@ -11,13 +11,13 @@ Sébastien Hillaire's
 
 | Constituent | Effect | Thins out by *e* every |
 |---|---|---|
-| Molecules (Rayleigh) | Scatters blue ~6× more than red: blue skies, red sunsets | 1/8 of air height (500 m) |
-| Haze (Mie) | Scatters all wavelengths mostly forward: solar glow | 1/20 of air height (200 m) |
+| Molecules (Rayleigh) | Scatters blue ~6× more than red: blue skies, red sunsets | 1/8 of air height (1 km) |
+| Haze (Mie) | Scatters all wavelengths mostly forward: solar glow | 1/20 of air height (400 m) |
 | Ozone | Absorbs some green and red, keeping twilight blue | Peak layer ~1/4 of the way up |
 
-Default air height is 4 km (scale height 500 m)—four times taller than strict
+Default air height is 8 km (scale height 1 km)—eight times taller than strict
 1:100 Earth scale (1 km / 85 m). That gives the 1:1 shuttle room to fly on
-wings without pushing orbits too high, and [flight physics](flight.md#wings)
+wings well above the clouds and mountains, and [flight physics](flight.md#wings)
 shares this air profile. Because sky color depends on total air traversed, each
 constituent keeps Earth's total column density regardless of shell height.
 
@@ -68,7 +68,7 @@ handover invisible.
   take local ground color ([Indirect light](rendering.md#indirect-light)),
   replacing skybox lighting.
 - **Reflections:** sampled from the environment cube, blending to the local
-  average sky over 0.8–4 km from the camera.
+  average sky and ground over 0.8–4 km from the camera.
 - **Stars:** Milky Way skybox, never dimmer than its picture, its stars up to 4×
   brighter once eyes are used to the dark; fades out as the sky in front brightens.
 - **Moon & starlight:** moonlight passes through the same air ([The moon](#the-moon));
@@ -83,10 +83,10 @@ handover invisible.
 ![Atmosphere scale heights and small-planet sunset path](diagrams/atmosphere-sunset-curve.svg)
 
 Earth's horizon crosses ~35× more air than straight up, whereas this smaller
-planet curves away so quickly that a 4 km shell crosses only ~14×—producing
+planet curves away so quickly that an 8 km shell crosses only ~10×—producing
 pale yellow sunsets. As the one non-physical tweak, [`Atmosphere`](api/wgpu_test/renderer/atmosphere/struct.Atmosphere.html)
-stretches low-sun paths toward Earth-like optical depth: ~2.5× at the horizon
-for **Sunset Color** `1.0`, and ~3.25× at the default `1.5`, with zero boost
+stretches low-sun paths toward Earth-like optical depth: ~3.5× at the horizon
+for **Sunset Color** `1.0`, and ~4.8× at the default `1.5`, with zero boost
 overhead (`0` gives the planet's true pale sunset).
 
 <div class="shots grid">
@@ -129,8 +129,9 @@ half the planet's radius matches the sun's apparent width—2 % larger overhead 
   the moon so it never lights its own dark side, and takes over directional
   shadows after sunset.
 - **Eclipses:** a new moon crosses the sun, casting a dark spot across the
-  globe and dimming the sky inside it; a full moon rides 5° off the sun's plane,
-  clearing the planet's shadow.
+  globe, dimming the sky inside it, and revealing a faint solar corona around
+  the disc; a full moon rides 5° off the sun's plane, clearing the planet's
+  shadow.
 
 <div class="shots">
 <figure><a href="screenshots/10-moon.png"><img src="screenshots/10-moon.png" alt="The moon filling the view" loading="lazy"></a><figcaption>The moon, seen from the World Builder’s Moon tab.</figcaption></figure>
@@ -147,14 +148,17 @@ across worlds and persist in the browser:
 | Time of Day | Noon at default sun | 0–24 h | Local time under camera (also your landing time if unchanged) |
 | Moon | ~2.8 days before full | 0–29.53 days | Lunar phase from new moon to new moon |
 | Day Length | 24 min | 0–60 min | Real minutes per full day (`0` freezes sun; at 24, 1 game min = 1 real s) |
-| Height | 4 km | 3–30 km | Top of air; sets space boundary for [flight](flight.md#wings) on next launch |
+| Height | 8 km | 3–30 km | Top of air; sets space boundary for [flight](flight.md#wings) on next launch |
 | Air | 1 × Earth | 0–5 | Overhead optical depth (paler days, redder dusks; visual only, no drag change) |
 | Haze | 1.5 × clear day | 0–20 | Solar glow size and aerial visibility |
 | Sunset Color | 1.5 × Earth | 0–3 | Low-sun reddening factor |
+| Moonlight, Starlight | 1 × usual | 0–10 | How bright the night is ([in the World Builder](rendering.md#lighting) both are boosted too) |
 
 During gameplay, hold `[` or `]` to scrub time backward or forward at 1.5 hours
-per second (the moon moves in sync). [Clouds](clouds.md) share the
-**Atmosphere** tab (**Clouds** and **Cloud Look** cards) and reuse these same
+per second (the moon moves in sync). Each
+[saved game](world-builder.md#saving-games) keeps its own time, moon phase and air height;
+the settings here are what new games start at. [Clouds](clouds.md) share the
+**Atmosphere** tab (**Clouds**, **Cloud Shape** and **Wind**) and reuse these same
 lighting and haze tables.
 
 <div class="shots">

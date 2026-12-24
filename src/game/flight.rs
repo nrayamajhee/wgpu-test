@@ -346,6 +346,8 @@ pub struct Flight {
   /// Landing gear extended (G): rolls on wheels when `true`, slides on belly
   /// when `false`.
   pub gear: bool,
+  /// Whether its lamps are on (K).
+  pub lights: bool,
   /// Wheel brakes engaged: `true` when grounded and either Space is held or parked
   /// at idle.
   pub braking: bool,
@@ -379,6 +381,7 @@ impl Default for Flight {
       held: None,
       aiming: false,
       gear: true,
+      lights: true,
       braking: false,
       adrift: false,
       mode: ThrottleMode::Auto,
@@ -407,6 +410,8 @@ pub struct FlightState {
   pub attitude: AttitudeMode,
   /// Whether landing gear is extended.
   pub gear: bool,
+  /// Whether its lamps are on.
+  pub lights: bool,
 }
 
 impl Default for FlightState {
@@ -426,12 +431,13 @@ struct SavedFlight {
   attitude: Option<AttitudeMode>,
   assist: Option<bool>,
   gear: bool,
+  lights: bool,
 }
 
 impl Default for SavedFlight {
   fn default() -> Self {
     let state = FlightState::default();
-    Self { fuel: state.fuel, throttle: state.throttle, attitude: None, assist: None, gear: state.gear }
+    Self { fuel: state.fuel, throttle: state.throttle, attitude: None, assist: None, gear: state.gear, lights: state.lights }
   }
 }
 
@@ -439,7 +445,7 @@ impl From<SavedFlight> for FlightState {
   fn from(saved: SavedFlight) -> Self {
     let old = saved.assist.map(|on| if on { AttitudeMode::Hold } else { AttitudeMode::Off });
     let attitude = saved.attitude.or(old).unwrap_or_default();
-    Self { fuel: saved.fuel, throttle: saved.throttle, attitude, gear: saved.gear }
+    Self { fuel: saved.fuel, throttle: saved.throttle, attitude, gear: saved.gear, lights: saved.lights }
   }
 }
 
@@ -458,7 +464,7 @@ pub struct Grip {
 impl Flight {
   /// Returns the subset of flight state persisted in a saved game.
   pub fn state(&self) -> FlightState {
-    FlightState { fuel: self.fuel, throttle: self.throttle, attitude: self.attitude, gear: self.gear }
+    FlightState { fuel: self.fuel, throttle: self.throttle, attitude: self.attitude, gear: self.gear, lights: self.lights }
   }
 
   /// Restores tanks and switches from `state` (clamped to valid ranges),
@@ -469,6 +475,7 @@ impl Flight {
       throttle: state.throttle.clamp(0., 1.),
       attitude: state.attitude,
       gear: state.gear,
+      lights: state.lights,
       mode: self.mode,
       cargo: self.cargo,
       ..Self::default()
@@ -496,8 +503,8 @@ impl Flight {
   }
 
   /// Applies discrete switch presses from `input`: H cycles [`AttitudeMode`],
-  /// G toggles landing gear (cannot be raised while `grounded`), and T toggles
-  /// [`ThrottleMode`].
+  /// G toggles landing gear (cannot be raised while `grounded`), T toggles
+  /// [`ThrottleMode`], and K the lamps.
   pub fn switch(&mut self, input: &InputState, grounded: bool) {
     if input.just_pressed("KeyH") {
       self.set_attitude(self.attitude.next());
@@ -508,6 +515,9 @@ impl Flight {
     }
     if input.just_pressed("KeyT") {
       self.toggle_mode();
+    }
+    if input.just_pressed("KeyK") {
+      self.lights = !self.lights;
     }
   }
 
@@ -993,6 +1003,8 @@ pub struct Telemetry {
   pub attitude: AttitudeMode,
   /// Whether landing gear is extended.
   pub gear: bool,
+  /// Whether its lamps are on.
+  pub lights: bool,
   /// Whether wheel brakes are engaged.
   pub braking: bool,
   /// Whether the shuttle is on the ground.
@@ -1085,6 +1097,7 @@ impl Telemetry {
       mass: flight.mass(),
       attitude: flight.attitude,
       gear: flight.gear,
+      lights: flight.lights,
       braking: flight.braking,
       grounded: pose.grounded,
       mode: flight.mode,
@@ -1585,7 +1598,7 @@ pub mod tests {
   fn old_saves_with_assist_load_as_hold_or_off() {
     let old = |assist: bool| format!(r#"{{"fuel":1000.0,"throttle":0.5,"assist":{assist},"gear":false}}"#);
     let off: FlightState = serde_json::from_str(&old(false)).unwrap();
-    assert_eq!(off, FlightState { fuel: 1000., throttle: 0.5, attitude: AttitudeMode::Off, gear: false });
+    assert_eq!(off, FlightState { fuel: 1000., throttle: 0.5, attitude: AttitudeMode::Off, gear: false, lights: true });
     let on: FlightState = serde_json::from_str(&old(true)).unwrap();
     assert_eq!(on.attitude, AttitudeMode::Hold);
     // New saves write the mode, not `assist`, and read it back.

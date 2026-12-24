@@ -62,12 +62,12 @@
   <text x="438.0" y="248" text-anchor="middle" class="badge" fill="#facc15">Cascade 2</text>
   <text x="438.0" y="265" text-anchor="middle" class="mono-sm" fill="#e6edf3">27 – 155 m</text>
   <text x="438.0" y="281" text-anchor="middle" class="label-sm">PCF · ~16–22 cm/px</text>
-  <text x="438.0" y="296" text-anchor="middle" class="mono-sm" fill="#facc15">alternating</text>
+  <text x="438.0" y="296" text-anchor="middle" class="mono-sm" fill="#facc15">every 2–4 frames</text>
   <polygon points="540,176 888,140 888,376 540,340" fill="rgba(192,132,252,0.12)" stroke="#c084fc" stroke-width="1.8"/>
   <text x="714.0" y="248" text-anchor="middle" class="badge" fill="#c084fc">Cascade 3</text>
   <text x="714.0" y="265" text-anchor="middle" class="mono-sm" fill="#e6edf3">155 – 1,500 m</text>
   <text x="714.0" y="281" text-anchor="middle" class="label-sm">PCF · ~1.5–2 m/px</text>
-  <text x="714.0" y="296" text-anchor="middle" class="mono-sm" fill="#c084fc">alternating</text>
+  <text x="714.0" y="296" text-anchor="middle" class="mono-sm" fill="#c084fc">every 2–4 frames</text>
   <line x1="142" y1="276" x2="142" y2="338" stroke="#4ade80" stroke-width="1.2" stroke-dasharray="3 2"/>
   <text x="142" y="352" text-anchor="middle" class="label-sm">PCSS soft · ~1 cm/px</text>
   <text x="142" y="366" text-anchor="middle" class="mono-sm" fill="#4ade80">every frame</text>

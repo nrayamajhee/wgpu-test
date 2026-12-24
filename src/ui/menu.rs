@@ -3,15 +3,15 @@
 use std::rc::Rc;
 
 use fluid::{listen, Context, ListenerOptions};
-use gloo_utils::window;
+use gloo_utils::{body, window};
 use fluid_macro::html;
 use wasm_bindgen::JsCast;
 use web_sys::{Element, HtmlInputElement, KeyboardEvent};
 
-use crate::renderer::{Detail, Graded, Level, Quality, Viewport};
+use crate::renderer::{Detail, Frost, Graded, Level, Quality, Viewport};
 use crate::ui::components::HINT_LOOK;
 use crate::ui::{
-  button, confirm, keyed_button, toggle, icon_button, icons, labeled_icon_button, link_button, more_menu, yield_frame, AppState, Confirm,
+  button, confirm, keyed_button, toggle, icon_button, icons, labeled_icon_button, link_button, more_menu, yield_frame, AppState, Confirm, Look, Panels, Side,
   key_chip, GameSaves, LoadingState, MenuItem, Units, WorldGeneratorState, HINT_CARD,
 };
 
@@ -52,8 +52,8 @@ enum View {
 /// - **Book** (`docs/`, the mdBook) and **Docs** (`docs/api/`, rustdoc), built
 ///   by `scripts/build-docs.nu`.
 ///
-/// **Save**, **Load**, and **Settings** open in place of the main stack, with
-/// **Back**. The same overlay doubles as the pause screen with a centered top
+/// **Save** and **Load** open in place of the main stack, with **Back**, and
+/// **Settings** at both sides, with the breadcrumb to go back by. The same overlay doubles as the pause screen with a centered top
 /// breadcrumb (**Paused** or `Pause / …`). Its root also renders the brief
 /// bottom-center **FOV** toast after `Cmd`/`Ctrl` + scroll and the **"Click to
 /// play"** prompt ([`AppState::await_click`]), and registers the global `P`
@@ -91,30 +91,58 @@ fn quality_toggle<T: Copy + PartialEq + 'static>(
 }
 
 /// A [`Graded`] `part` of the [`Quality`]: its level, and under it what that comes
-/// to, which folds away. Changing any of it makes the level **Custom**.
-fn graded<T: Graded>(app: &Rc<AppState>, name: &'static str, part: fn(&mut Quality) -> &mut T) -> Element {
-  let level = quality_toggle(app, name, &Level::ALL, move |q| part(&mut q.clone()).level(), move |q, level| {
+/// to, headed `details`, which folds away. Changing any of it makes the level **Custom**.
+fn graded<T: Graded>(app: &Rc<AppState>, name: &'static str, details: &'static str, part: fn(&mut Quality) -> &mut T) -> Element {
+  let level = quality_toggle(app, name, T::LEVELS, move |q| part(&mut q.clone()).level(), move |q, level| {
     let part = part(q);
     *part = part.at(level);
   });
   let sliders: Vec<Element> = T::DETAILS.iter().map(|detail| detail_slider(app, name, part, detail)).collect();
+  let app = app.clone();
+  folding(name, level, details, move || part(&mut app.quality()).on(), sliders)
+}
+
+/// A [`setting`], and under it, while `shown`, its `rows`, headed `details`, which fold away.
+fn folding(name: &'static str, control: Element, details: &'static str, shown: impl Fn() -> bool + 'static, rows: Vec<Element>) -> Element {
   let chevron = html! {
     span class="-rotate-90 text-white/60 transition-transform group-open/details:rotate-0" {}
   };
   chevron.set_inner_html(icons::CHEVRON);
-  let app = app.clone();
   html! {
     div class="flex flex-col" {
-      { setting(name, level) }
-      details open={ true } class="group/details mb-2" class:hidden={ move || !part(&mut app.quality()).on() } {
+      { setting(name, control) }
+      details open={ true } class="group/details mb-2" class:hidden={ move || !shown() } {
         summary class="flex cursor-pointer list-none select-none items-center justify-between py-1.5 text-sm text-white/90 [&::-webkit-details-marker]:hidden" {
-          span { "Details" }
+          span { { details } }
           { chevron }
         }
-        { sliders }
+        { rows }
       }
     }
   }
+}
+
+/// The **Frosted Glass** settings: the [`Frost`]'s switch, and under it one for each
+/// of its sections, which fold away.
+fn frosted(app: &Rc<AppState>) -> Element {
+  const ON_OFF: [(&str, bool); 2] = [("On", true), ("Off", false)];
+  let switch = quality_toggle(app, "Frosted glass", &ON_OFF, |q| q.frost.on, |q, on| q.frost.on = on);
+  let sections: Vec<Element> = Frost::SECTIONS
+    .iter()
+    .map(|section| {
+      let label = format!("Frosted glass: {}", section.name);
+      let field = section.field;
+      let switch = quality_toggle(app, &label, &ON_OFF, move |q| *field(&mut q.frost.clone()), move |q, on| *field(&mut q.frost) = on);
+      html! {
+        div class="flex items-center justify-between gap-2 py-1.5 text-sm text-white/90" title={ section.about } {
+          span { { section.name } }
+          div class="w-24 shrink-0" { { switch } }
+        }
+      }
+    })
+    .collect();
+  let app = app.clone();
+  folding("Frosted Glass", switch, "Frosted Glass Detail", move || app.quality().frost.on, sections)
 }
 
 /// A slider and a number box for one `detail` of a [`graded`] part.
@@ -286,8 +314,20 @@ impl MainMenu {
         })
       });
     }
+    {
+      let app = app_state.clone();
+      ctx.run(|| {
+        fluid::create_effect(move || {
+          let frost = app.quality().frost;
+          for section in &Frost::SECTIONS {
+            let _ = body().class_list().toggle_with_force(section.off_class, !frost.blurs(section));
+          }
+        })
+      });
+    }
     let (show_busy, hide_busy) = (busy.clone(), busy.clone());
     let (paused_show, paused_hide) = (app_state.clone(), app_state.clone());
+    let (crumb_show, crumb_hide) = ((app_state.clone(), view.clone()), (app_state.clone(), view.clone()));
     // Which stack shows: the main one, Settings, or Save or Load with a world
     // running.
     let shows = |want: View| {
@@ -318,7 +358,9 @@ impl MainMenu {
     let row_games = loader.clone();
     let save_view = Self::save_view(games, &view, ctx.create_signal(false));
     let load_view = Self::load_view(&loader);
-    let settings_view = Self::settings_view(app_state, &view);
+    let shown = app_state.clone();
+    let panels = Panels::new(ctx, move || shown.settings_open());
+    let settings_view = Self::settings_view(app_state, &panels);
 
     let (fov_show, fov_hide, fov_text) = (app_state.clone(), app_state.clone(), app_state.clone());
     let (click_show, click_hide, click_wait, click_hidden) = (app_state.clone(), app_state.clone(), app_state.clone(), app_state.clone());
@@ -365,7 +407,7 @@ impl MainMenu {
           // panel and the notes (z-20) too, not the top bar (z-30). Not on
           // the Settings page, which shows what it changes.
           class:"bg-black/25"={ move || dim_view.value() != View::Settings || !dim_app.world_ready() }
-          class:"backdrop-blur-[3px]"={ move || blur_app.paused() && blur_view.value() != View::Settings }
+          class:frost-pause={ move || blur_app.paused() && blur_view.value() != View::Settings }
           class:grid={ move || show_app.show_menu() && !show_busy.value() }
           class:hidden={ move || !hide_app.show_menu() || hide_busy.value() }
         {
@@ -376,7 +418,15 @@ impl MainMenu {
             class:flex={ move || paused_show.game_paused() }
             class:hidden={ move || !paused_hide.game_paused() }
           {
-            { Self::crumbs(&view) }
+            { Self::crumbs(&view, "Pause") }
+          }
+          // From the main menu, where the World Builder's is.
+          div
+            class="pointer-events-none fixed left-5 top-0 h-16 items-center"
+            class:flex={ move || !crumb_show.0.world_ready() && crumb_show.1.value() == View::Settings }
+            class:hidden={ move || crumb_hide.0.world_ready() || crumb_hide.1.value() != View::Settings }
+          {
+            { Self::crumbs(&view, "Main Menu") }
           }
           div
             class="flex-col items-center gap-2.5 [&>button]:w-40 [&>span>button]:w-40 [&>.button]:w-40"
@@ -399,7 +449,7 @@ impl MainMenu {
               { button("Load", move |_| open_load.set(View::Load)) }
             }
             div
-              class="panel-scroll pointer-events-auto mb-2.5 max-h-[240px] w-72 flex-col divide-y-2 divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]"
+              class="panel-scroll pointer-events-auto mb-2.5 max-h-[240px] w-72 flex-col divide-y-2 divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 frost-menu"
               class:flex={ move || !list_show_app.world_ready() && list_show_games.has_games() }
               class:hidden={ move || list_hide_app.world_ready() || !list_hide_games.has_games() }
             {
@@ -499,9 +549,9 @@ impl MainMenu {
   }
 
   /// Pause header breadcrumb: **Paused**, or `Pause / Save Game`,
-  /// `Pause / Load Game`, or `Pause / Settings`, with **Pause** linking back
+  /// `Pause / Load Game`, or `Pause / Settings`, with **Pause** (`root`) linking back
   /// (styled like the World Builder breadcrumb).
-  fn crumbs(view: &Rc<fluid::Signal<View>>) -> Element {
+  fn crumbs(view: &Rc<fluid::Signal<View>>, root: &'static str) -> Element {
     let link = "pointer-events-auto border-0 bg-transparent p-0 text-[24px] font-bold tracking-tight text-white/55 backdrop-blur-none hover:bg-transparent hover:text-white focus:bg-transparent focus:text-white active:translate-y-0";
     let separator = "text-[24px] font-light text-white/35";
     let current = "text-[24px] font-bold tracking-tight text-white";
@@ -521,7 +571,7 @@ impl MainMenu {
           class:flex={ move || sub_show.value() != View::Main }
           class:hidden={ move || sub_hide.value() == View::Main }
         {
-          button type="button" class={ link } @click={ move |_| back.set(View::Main) } { "Pause" }
+          button type="button" class={ link } @click={ move |_| back.set(View::Main) } { { root } }
           span class={ separator } { "/" }
           span class={ current } aria-current="page" {
             { move || match page.value() {
@@ -539,12 +589,7 @@ impl MainMenu {
   const SAVED_MS: u32 = 2500;
   /// Shared Tailwind classes for a divided card of rows in the **Save** and
   /// **Load** views.
-  const CARD: &'static str = "panel-scroll pointer-events-auto flex max-h-[min(420px,60vh)] w-80 flex-col divide-y-2 divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 backdrop-blur-[10px]";
-  /// One of the **Settings** view's two panels, at the sides of the page like the
-  /// World Builder's, each scrolling by itself. On a narrow page they stack, and
-  /// scroll as one. Wider than the builder's, with less room around the labels:
-  /// five levels go side by side.
-  const SETTINGS_CARD: &'static str = "panel-scroll pointer-events-auto flex w-[22rem] max-w-full shrink-0 flex-col rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 py-1 backdrop-blur-[10px] md:h-full md:overflow-y-auto [&_button]:px-1";
+  const CARD: &'static str = "panel-scroll pointer-events-auto flex max-h-[min(420px,60vh)] w-80 flex-col divide-y-2 divide-white/10 overflow-y-auto rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 frost-menu";
 
   /// The **Save** view: **New**, which opens a card in its place to name a
   /// new save (offering a fresh name) with **Save**, the saved games to save
@@ -642,7 +687,7 @@ impl MainMenu {
       }
       // The new save's name, a card of its own in New's place.
       div
-        class="pointer-events-auto w-80 items-center gap-2 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 py-2 backdrop-blur-[10px]"
+        class="pointer-events-auto w-80 items-center gap-2 rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/35 px-3 py-2 frost-menu"
         class:flex={ move || row_show.value() }
         class:hidden={ move || !row_hide.value() }
       {
@@ -745,10 +790,10 @@ impl MainMenu {
     }
   }
 
-  /// The **Settings** view, then **Back**. On the left what takes one choice: the
+  /// The **Settings** view, in two `panels`. On the left what takes one choice: the
   /// game camera's **Field of View**, **Units**, and the simple graphics
   /// settings ([`Quality`]). On the right those with a level ([`graded`]).
-  fn settings_view(app: &Rc<AppState>, view: &Rc<fluid::Signal<View>>) -> Element {
+  fn settings_view(app: &Rc<AppState>, panels: &Rc<Panels>) -> Element {
     let row = "flex flex-col gap-1.5 py-3";
     let caption = "flex items-baseline justify-between text-sm text-white/90";
     let (lens_label, lens_get, lens_set) = (app.clone(), app.clone(), app.clone());
@@ -759,12 +804,9 @@ impl MainMenu {
     };
     let on_off = [("On", true), ("Off", false)];
     let (units_get, units_set) = (app.clone(), app.clone());
-    let back = view.clone();
     let (min, max) = AppState::LENS;
-    html! {
-      div {
-        div class="panel-scroll pointer-events-none fixed inset-x-5 top-[72px] bottom-[72px] flex items-start justify-between gap-2.5 max-md:pointer-events-auto max-md:flex-col max-md:items-center max-md:justify-start max-md:overflow-y-auto" {
-          div class={ Self::SETTINGS_CARD } {
+    let general = html! {
+          div class="divide-y-2 divide-white/10" {
             label class={ row } {
               span class={ caption } {
                 span { "Field of View" }
@@ -797,16 +839,21 @@ impl MainMenu {
             { setting("Render Scale", quality_toggle(app, "Render scale", &Quality::SCALES, |q| q.scale, |q, scale| q.scale = scale)) }
             { setting("Anti-Aliasing", quality_toggle(app, "Anti-aliasing (MSAA)", &[("Off", false), ("MSAA 4x", true)], |q| q.antialiased, |q, on| q.antialiased = on)) }
             { setting("Ambient Occlusion", quality_toggle(app, "Ambient occlusion", &on_off, |q| q.occlusion, |q, on| q.occlusion = on)) }
+            { frosted(app) }
           }
-          div class={ Self::SETTINGS_CARD } {
-            { graded(app, "Shadows", |q| &mut q.shadows) }
-            { graded(app, "Grass", |q| &mut q.grass) }
-            { graded(app, "Clouds", |q| &mut q.clouds) }
-          }
-        }
-        div class="pointer-events-auto fixed bottom-5 left-1/2 -translate-x-1/2" {
-          { button("Back", move |_| back.set(View::Main)) }
-        }
+    };
+    let detail = vec![
+      graded(app, "Terrain", "Terrain Detail", |q| &mut q.terrain),
+      graded(app, "Shadows", "Shadow Detail", |q| &mut q.shadows),
+      graded(app, "Grass", "Grass Detail", |q| &mut q.grass),
+      graded(app, "Clouds", "Cloud Detail", |q| &mut q.clouds),
+    ];
+    let left = panels.panel(Side::Left, Look::Settings, || "General".to_owned(), vec![general], Vec::new());
+    let right = panels.panel(Side::Right, Look::Settings, || "Detail".to_owned(), detail, Vec::new());
+    html! {
+      div class="panel-scroll pointer-events-none fixed inset-x-5 top-[72px] bottom-5 flex items-start justify-between gap-2.5 max-md:pointer-events-auto max-md:flex-col max-md:items-center max-md:justify-start max-md:overflow-y-auto" {
+        { left }
+        { right }
       }
     }
   }

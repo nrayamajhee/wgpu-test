@@ -18,6 +18,8 @@ use crate::world::Planet;
 /// view. Also the closest the World Builder's camera comes
 /// ([`builder_closest`]), so flying from it to the spawn view never zooms out.
 pub const VIEW_HEIGHT: f64 = Player::SHUTTLE_ZOOM.1;
+/// How fast (rad/s) the shuttle, and the runway with it, turns while R is held.
+pub const TURN_RATE: f64 = std::f64::consts::FRAC_PI_4;
 /// Closest the spawn view's camera comes to the hovering shuttle (m): as close
 /// as the camera behind it zooms in the game.
 pub const CLOSEST_VIEW: f64 = Player::SHUTTLE_ZOOM.0;
@@ -31,7 +33,7 @@ const CLEARANCE: f64 = 5.0;
 const ORBIT_MARGIN: f64 = 250.0;
 
 /// Altitude (m above sea level) for a shuttle spawned in orbit:
-/// [`ORBIT_MARGIN`] above the higher of `air_top` (4 km by default) and
+/// [`ORBIT_MARGIN`] above the higher of `air_top` (8 km by default) and
 /// [`Planet::max_relief`], just clear of both drag and mountains.
 fn orbit_altitude(planet: &Planet, air_top: f64) -> f64 {
   air_top.max(planet.max_relief() as f64) + ORBIT_MARGIN
@@ -58,10 +60,12 @@ pub fn builder_closest(planet: &Planet) -> f64 {
 }
 
 /// Places the shuttle upright and at rest on the line from `viewport`'s eye to
-/// the planet's centre (screen centre, nose pointing to the top of the screen)
-/// and syncs scene transforms.
-pub fn hover_below_camera(scene: &mut Scene, viewport: &Viewport, planet: &Planet) {
+/// the planet's centre (screen centre, nose pointing `clockwise` (rad) of the top of
+/// the screen) and syncs scene transforms.
+pub fn hover_below_camera(scene: &mut Scene, viewport: &Viewport, planet: &Planet, clockwise: f64) {
   let (at, turn) = hover_point(viewport, planet);
+  // Seen from above, a turn about up goes the other way.
+  let turn = turn * UnitQuaternion::from_axis_angle(&Vector3::y_axis(), -clockwise);
   if let Some(body) = scene.get_body_mut(Shuttle::NODE) {
     body.set_translation(at, true);
     body.set_rotation(turn, true);
@@ -101,16 +105,16 @@ pub fn spawn_view(viewport: &Viewport, planet: &Planet) -> Viewport {
 }
 
 /// Shows `airfield` on the land under the hovering shuttle, its hangar right there,
-/// running as near to the way it points as fits, or takes it away if there can't be
-/// one there. Returns why there can't be. It's shown as high as it clears the land, till
+/// running as near to the way it points as fits ([`Airfield::around`], `chosen` if the
+/// player turned it), or takes it away if there can't be one there. Returns why there can't be. It's shown as high as it clears the land, till
 /// [`lay_airfield`].
-pub fn plan_airfield(scene: &mut Scene, planet: &mut Planet, airfield: &mut Airfield) -> Result<Isometry3<f64>, Unfit> {
+pub fn plan_airfield(scene: &mut Scene, planet: &mut Planet, airfield: &mut Airfield, chosen: bool) -> Result<Isometry3<f64>, Unfit> {
   planet.grade(None);
   // As it's built: shut.
   airfield.set_door(false);
   airfield.work_door(scene, f64::MAX);
   let shuttle = scene.get_body(Shuttle::NODE).map(|body| *body.position()).unwrap_or_default();
-  let fit = Airfield::around(planet, shuttle.translation.vector, shuttle.rotation * -Vector3::z());
+  let fit = Airfield::around(planet, shuttle.translation.vector, shuttle.rotation * -Vector3::z(), chosen);
   let clear = fit.ok().map(|fit| fit.site * Translation3::new(0., fit.over, 0.));
   airfield.place(scene, clear, planet.rotation() * Vector3::y());
   fit.map(|fit| fit.site)
@@ -282,7 +286,7 @@ mod tests {
     let mut view = spawn_view(&camera, &planet);
     for drag in [(0., 0.), (300., 0.), (-40., 900.), (5_000., -300.), (0., 40_000.)] {
       view.orbit_by(drag.0, drag.1);
-      hover_below_camera(&mut scene, &view, &planet);
+      hover_below_camera(&mut scene, &view, &planet, 0.);
       let pose = scene.world_transform(Shuttle::NODE).unwrap().isometry;
       let offset = pose.translation.vector - CENTER;
       assert!(offset.angle(&(view.eye_position().coords - CENTER)) < 1e-3, "in the middle of the screen");
@@ -300,7 +304,7 @@ mod tests {
     for _ in 0..400 {
       view.zoom_log(-0.1);
     }
-    hover_below_camera(&mut scene, &view, &planet);
+    hover_below_camera(&mut scene, &view, &planet, 0.);
     let shuttle = scene.world_transform(Shuttle::NODE).unwrap().isometry.translation.vector - CENTER;
     let eye = view.eye_position().coords - CENTER;
     assert!((eye.norm() - shuttle.norm() - Player::SHUTTLE_ZOOM.0).abs() < 1e-6, "{} m over the shuttle", eye.norm() - shuttle.norm());
@@ -324,7 +328,7 @@ mod tests {
       let (mut scene, mut planet, mut player, camera) = launched();
       let mut view = spawn_view(&camera, &planet);
       orbit_to(&mut view, place);
-      hover_below_camera(&mut scene, &view, &planet);
+      hover_below_camera(&mut scene, &view, &planet, 0.);
       let chosen = (view.eye_position().coords - CENTER).normalize();
       let ground = planet.surface_radius(chosen);
       let heading = view.up();
@@ -379,7 +383,7 @@ mod tests {
       let y = 1. - 2. * (k as f64 + 0.5) / 500.;
       let (r, turn) = ((1. - y * y).sqrt(), k as f64 * 2.399_963);
       let up = Vector3::new(r * turn.cos(), y, r * turn.sin());
-      let kind = match Airfield::around(&planet, CENTER + up * Planet::RADIUS as f64, up.cross(&Vector3::x())) {
+      let kind = match Airfield::around(&planet, CENTER + up * Planet::RADIUS as f64, up.cross(&Vector3::x()), false) {
         Ok(_) => 0,
         Err(Unfit::Water) => 1,
         Err(Unfit::Steep) => 2,
@@ -393,16 +397,29 @@ mod tests {
     let mut view = spawn_view(&camera, &planet);
     for (place, why) in [(wet, Unfit::Water), (steep, Unfit::Steep)] {
       orbit_to(&mut view, place);
-      hover_below_camera(&mut scene, &view, &planet);
+      hover_below_camera(&mut scene, &view, &planet, 0.);
       // The nose may point another way than when looked for: only what's found
       // there has to agree with what's shown.
-      let blocked = plan_airfield(&mut scene, &mut planet, &mut airfield).err();
+      let blocked = plan_airfield(&mut scene, &mut planet, &mut airfield, false).err();
       assert_eq!(blocked.is_none(), scene.contains(Airfield::NODE));
       assert!(why == Unfit::Steep || blocked == Some(why));
     }
     orbit_to(&mut view, good);
-    hover_below_camera(&mut scene, &view, &planet);
-    let at = plan_airfield(&mut scene, &mut planet, &mut airfield).unwrap();
+    // Turned by the player, it runs nearer to the way the shuttle points.
+    let mut off = [0.; 2];
+    for clockwise in (0..8).map(|i| i as f64 * 0.7) {
+      hover_below_camera(&mut scene, &view, &planet, clockwise);
+      let nose = *scene.get_body(Shuttle::NODE).unwrap().rotation() * -Vector3::z();
+      let by = [false, true].map(|chosen| {
+        let site = plan_airfield(&mut scene, &mut planet, &mut airfield, chosen).unwrap();
+        (site * -Vector3::z()).dot(&nose).abs().min(1.).acos()
+      });
+      assert!(by[1] < by[0] + 0.02, "{by:?}");
+      off = [off[0] + by[0], off[1] + by[1]];
+    }
+    assert!(off[1] < off[0] * 0.7, "{off:?}");
+    hover_below_camera(&mut scene, &view, &planet, 0.);
+    let at = plan_airfield(&mut scene, &mut planet, &mut airfield, false).unwrap();
     let natural = [40., 90., 500.].map(|x| { let up = ((at * Point3::new(x, 0., -1_500.)).coords - CENTER).normalize(); planet.surface_radius(up) });
     lay_airfield(&mut scene, &mut planet, &mut airfield, at);
     set_down(&mut scene, &mut view, &mut planet, &mut player, &mut airfield, SpawnPlace::Hangar);
@@ -423,13 +440,13 @@ mod tests {
 
     // From the runway or orbit it starts aboard with the car stowed, and the runway's
     // where it was put.
-    for (place, height) in [(SpawnPlace::Runway, 0. ..12.), (SpawnPlace::Orbit, 4_000. ..4_500.)] {
+    for (place, height) in [(SpawnPlace::Runway, 0. ..12.), (SpawnPlace::Orbit, 8_000. ..8_500.)] {
       let (mut scene, mut planet, mut player, camera) = launched();
       let mut airfield = Airfield::bare();
       let mut view = spawn_view(&camera, &planet);
       orbit_to(&mut view, good);
-      hover_below_camera(&mut scene, &view, &planet);
-      let at = plan_airfield(&mut scene, &mut planet, &mut airfield).unwrap();
+      hover_below_camera(&mut scene, &view, &planet, 0.);
+      let at = plan_airfield(&mut scene, &mut planet, &mut airfield, false).unwrap();
       lay_airfield(&mut scene, &mut planet, &mut airfield, at);
       let put = airfield.site().unwrap().translation.vector - CENTER;
       set_down(&mut scene, &mut view, &mut planet, &mut player, &mut airfield, place);
@@ -551,7 +568,7 @@ mod tests {
   fn spawned_in_orbit_it_goes_round_above_the_air_and_mountains_without_thrust() {
     let (mut scene, mut planet, mut player, camera) = launched();
     let mut view = spawn_view(&camera, &planet);
-    hover_below_camera(&mut scene, &view, &planet);
+    hover_below_camera(&mut scene, &view, &planet, 0.);
     let mut camera = set_down(&mut scene, &mut view, &mut planet, &mut player, &mut Airfield::default(), SpawnPlace::Orbit);
     assert!(player.in_shuttle(), "aboard");
     assert!(!player.flight().gear && player.flight().throttle == 0., "gear up, engines off");
@@ -581,7 +598,7 @@ mod tests {
   fn a_saved_game_faces_and_looks_the_way_it_did() {
     let (mut scene, mut planet, mut player, camera) = launched();
     let mut view = spawn_view(&camera, &planet);
-    hover_below_camera(&mut scene, &view, &planet);
+    hover_below_camera(&mut scene, &view, &planet, 0.);
     let mut camera = set_down(&mut scene, &mut view, &mut planet, &mut player, &mut Airfield::default(), SpawnPlace::Hangar);
     let turn = |scene: &mut Scene, node: &str, angle: f64| {
       let body = scene.get_body_mut(node).unwrap();
@@ -627,11 +644,11 @@ mod tests {
   fn a_saved_drive_goes_on_from_where_it_was() {
     let (mut scene, mut planet, mut player, camera) = launched();
     let mut view = spawn_view(&camera, &planet);
-    hover_below_camera(&mut scene, &view, &planet);
+    hover_below_camera(&mut scene, &view, &planet, 0.);
     set_down(&mut scene, &mut view, &mut planet, &mut player, &mut Airfield::default(), SpawnPlace::Hangar);
     player.ride(&mut scene, Some(Craft::Vehicle));
     player.set_vehicle_battery(0.25);
-    let setup = Setup { wheels: Wheels::Rear, traction_control: false, regen: false };
+    let setup = Setup { wheels: Wheels::Rear, traction_control: false, regen: false, lights: false };
     player.set_up_vehicle(setup);
     let body = scene.get_body_mut(Vehicle::NODE).unwrap();
     body.set_linvel(Vector3::new(3., 0., 4.), true);
@@ -662,7 +679,7 @@ mod tests {
   fn the_camera_stays_level_while_the_shuttle_rolls_and_pitches() {
     let (mut scene, mut planet, mut player, camera) = launched();
     let mut view = spawn_view(&camera, &planet);
-    hover_below_camera(&mut scene, &view, &planet);
+    hover_below_camera(&mut scene, &view, &planet, 0.);
     let mut camera = set_down(&mut scene, &mut view, &mut planet, &mut player, &mut Airfield::default(), SpawnPlace::Hangar);
     let mut input = InputState::default();
     input.apply([Event::KeyDown("KeyF".to_owned())]);

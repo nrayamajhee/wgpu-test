@@ -83,6 +83,8 @@ pub struct Atmosphere {
   pub radius: f32,
   /// Height of the top of the air above sea level (m); space begins there.
   pub height: f32,
+  /// Multiplier on starlight.
+  pub night: f32,
   /// Amount of air and ozone overhead, relative to Earth's.
   pub density: f32,
   /// Amount of dust and droplets, relative to a clear day on Earth.
@@ -107,7 +109,7 @@ pub struct Atmosphere {
 
 impl Default for Atmosphere {
   fn default() -> Self {
-    Self { center: Point3::origin(), radius: 10_000., height: 1_200., density: 1., haze: 1., sunset: 1., moon: (Point3::new(0., 1e6, 0.), 0.), turn: UnitQuaternion::identity(), clouds: None, exposure: 1. }
+    Self { center: Point3::origin(), radius: 10_000., height: 1_200., night: 1., density: 1., haze: 1., sunset: 1., moon: (Point3::new(0., 1e6, 0.), 0.), turn: UnitQuaternion::identity(), clouds: None, exposure: 1. }
   }
 }
 
@@ -200,7 +202,7 @@ impl Atmosphere {
       r, g, b, 1. / rayleigh_height,
       mie(Self::MIE_SCATTERING), mie(Self::MIE_EXTINCTION), 1. / haze_height, Self::MIE_LEAN,
       or, og, ob, self.height * 0.25,
-      self.height, ozone_half, Self::GROUND_ALBEDO, STARLIGHT,
+      self.height, ozone_half, Self::GROUND_ALBEDO, self.night * STARLIGHT,
       self.sunset, Self::horizon_air(self.radius / rayleigh_height), clouds.0, clouds.1,
       s.x, s.y, s.z, SUN_SOFTNESS,
       sr, sg, sb, self.exposure,

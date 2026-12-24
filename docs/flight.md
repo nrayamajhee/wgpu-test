@@ -17,10 +17,11 @@ flowchart TD
 ## Controls & landing gear
 
 See [Controls](introduction.md#controls) for the complete key map (`W`/`S`
-throttle & reverse, `↑`/`↓` pitch, `←`/`→` roll, `A`/`D` yaw, `Q`/`E`/`Space`/`Shift`
-off-ground RCS strafe, `H` attitude hold, `T` throttle mode, `G` gear, `L`
-predicted path, `M` [airfield marker](airfield.md#lines-to-fly-along), `N` orbit note, `B` orbit
-guide, `E` car/door when parked, `F` disembark).
+throttle & reverse, `↑`/`↓` pitch, `←`/`→` roll, `A`/`D` yaw,
+`Q`/`E`/`Space`/`Left Shift` off-ground RCS strafe, `H` attitude hold, `T`
+throttle mode, `G` gear, `L` predicted path, `M`
+[airfield marker](airfield.md#lines-to-fly-along), `N` orbit note, `B` orbit
+guide, `E` car/door near the airfield, `F` disembark).
 
 ### Landing gear
 
@@ -51,8 +52,8 @@ its wheels.
 | Full-throttle burn / Δv | ~80 s / ~3.2 km/s |
 | Fuel warning & refill | Gauge turns amber below 20 %; refills at 5 %/s when stopped at idle within 100 m of [the airfield](airfield.md#refueling). Orbit starts with half a tank |
 
-A tidy gravity turn from lift-off (600 km/h, 200 m) reaches orbit with ~40 %
-fuel (~1.7 km/s) left for re-entry. Climbing straight up wastes most fuel,
+A tidy gravity turn from the runway reaches orbit with ~36 % fuel (~1.5 km/s)
+left for re-entry. Climbing straight up wastes most fuel,
 whereas burning fuel lightens the shuttle and boosts acceleration until dry
 tanks cut the engines. Low orbit needs ~1.2 km/s (4,300 km/h, ~71 % of escape)
 and escape needs 1.8 km/s (or [spawn in **Orbit**](airfield.md#where-to-start)).
@@ -61,14 +62,14 @@ and escape needs 1.8 km/s (or [spawn in **Orbit**](airfield.md#where-to-start)).
 
 Press `N` for a short note of the whole ascent. Its heights follow the world's
 atmosphere in your chosen [units](world-builder.md#settings); for the default
-4 km air in metric:
+8 km air in metric:
 
 1. Hold `W` to 450 km/h, then pitch up (`↓`) to ~12° (steeper than 18° stalls the wings).
 2. Gear up (`G`), then raise the nose to 30° as speed builds.
-3. From 1.2 km, ease the nose down to 10°.
-4. When **Highest** reads 4.5 km, release `W` and tap `S`.
+3. From 2.4 km, ease the nose down to 10°.
+4. When **Highest** reads 8.5 km, release `W` and tap `S`.
 5. `H` to **Pro**, and coast to the top.
-6. Burn (`W`) until **Lowest** is above 4 km; the panel reads **In orbit**.
+6. Burn (`W`) until **Lowest** is above 8 km; the panel reads **In orbit**.
 7. Optional trim: `W` at **Highest** raises Lowest; `S` at **Lowest** lowers Highest.
 
 An orbit is sideways speed, not height: the climb gets you out of the air, and
@@ -82,9 +83,9 @@ the guide from the current moment:
 
 | Phase | Orbit at |
 |---|---|
-| On ground & climbing | Climb target, 500 m above lowest safe orbit (4.5 km default), or **Highest** once higher |
+| On ground & climbing | Climb target, 500 m above lowest safe orbit (8.5 km default), or **Highest** once higher |
 | Coasting & burning | **Highest**, where the circularization burn takes place |
-| In orbit | Actual lowest–highest range, e.g. `4.3–4.6 km` |
+| In orbit | Actual lowest–highest range, e.g. `8.3–8.6 km` |
 | Insufficient fuel, escaping, or returning | Dash (`—`) |
 
 ### The guide
@@ -115,7 +116,7 @@ throttle spool-down. Active warnings replace the step until resolved:
 | Guide warning | Trigger | What to do |
 |---|---|---|
 | **TOO STEEP** / **TOO FLAT** | Nose > 10° off target climb pitch for 5 s | Pitch to the angle shown |
-| **TOO HIGH** | Engines on with **Highest** > 2× lowest safe orbit while climbing | Release `W`, tap `S` |
+| **TOO HIGH** | Engines on with **Highest** > 2× lowest safe orbit + 500 m while climbing/coasting (> 5× + 500 m during the orbit burn) | Release `W`, tap `S` |
 | **WILL FALL BACK** | Goes round, but **Lowest** sits inside air | Burn (`W`) when countdown to **Highest** ends |
 | **FALLING** (red) | Past apogee and sinking short of orbit | Burn (`W`) immediately |
 | **NOT ENOUGH FUEL** (red) | Remaining Δv cannot reach orbit | Land at [the runway](airfield.md#refueling) to refuel |
@@ -125,9 +126,9 @@ throttle spool-down. Active warnings replace the step until resolved:
 <figure><a href="screenshots/50-orbit-guide-warning.png"><img src="screenshots/50-orbit-guide-warning.png" alt="The guide warning Will fall back while the panel reads Decaying" loading="lazy"></a><figcaption>Lowest is still in the air: the panel reads Decaying, and the guide counts down to the burn that fixes it.</figcaption></figure>
 </div>
 
-The guide suppresses normal climb impact warnings and stays quiet when flying
-**Retro** to return. The critical flight warning cards below always show
-(hiding the guide while active):
+Once you reach orbit, the guide stays quiet while flying **Retro** or descending
+back below lowest safe orbit to return. The critical flight warning cards below
+always show (hiding the guide while active):
 
 <div class="shots grid">
 <figure><a href="screenshots/29-takeoff-roll.png"><img src="screenshots/29-takeoff-roll.png" alt="Shuttle rolling through grass at 452 km/h" loading="lazy"></a><figcaption>1. Rolling at full throttle, about to pitch up.</figcaption></figure>
@@ -152,9 +153,9 @@ The guide suppresses normal climb impact warnings and stays quiet when flying
 
 Dynamic pressure scales with density and speed squared (`q = ½ρv²`). Sea-level
 density stays fixed at 1.225 kg/m³ regardless of the visual **Air** slider,
-while height and scale follow **Atmosphere Height** (default 4 km top, 500 m
-scale; see [Atmosphere](atmosphere.md)). Level flight takes ~850 km/h over the
-highest peaks (319 m) and ~1,700 km/h at 1 km; above ~2 km it handles like a
+while height and scale follow **Atmosphere Height** (default 8 km top, 1 km
+scale; see [Atmosphere](atmosphere.md)). Level flight takes ~725 km/h over the
+highest peaks (319 m) and ~1,000 km/h at 1 km; above ~4 km it handles like a
 spacecraft.
 
 | Aerodynamic force | Formula & behavior |
@@ -252,7 +253,7 @@ Altitude / Orbit; right holds Path / Attitude / Status, heading, and fuel.
 | **Speed** | Airspeed (ground-relative), sea-level ground speed, and climb rate |
 | **Altitude** | Height above sea level and above terrain directly underneath |
 | **Attitude** | Angle of attack and amber **RCS** axes (> 10 % authority and ≥ 50 % thruster share, plus **Strafe**) |
-| **Path** | Coasting highest/lowest heights and times, plus outcome: impact time, **In orbit** (green), **Decaying** (amber), or **Escaping** |
+| **Path** | Coasting highest/lowest heights and times, plus outcome: impact time (red), **In orbit** (green), **Decaying** (amber), or **Escaping** (amber) |
 | **Orbit** | Circular orbital speed at current altitude and **Lowest** safe orbital altitude (higher of air top or tallest mountain) |
 | **Status** | Current mass, up-axis g-load (1 g parked), and red **Stall** warning |
 
@@ -275,6 +276,8 @@ Both dials follow Cessna 172 conventions:
 | **Auto Thr** / **Hold Thr** | `T` | Clickable button; blue on **Hold**, gray on **Auto** (saved) |
 | **Path** | `L` | Clickable button; toggles path lines and legend (saved) |
 | **Marker** | `M` | Clickable segmented bar (top of right card): Off / Orbit / Air [runway labels and lines to fly along](airfield.md#lines-to-fly-along) (saved) |
+| **Note** / **Guide** | `N` / `B` | Clickable buttons (bottom of right card): toggle the orbit note and live orbit guide (saved) |
+| **Lights** | `K` | Clickable button: the shuttle's [lamps](rendering.md#lamps), two ahead and four along its sides and tail (saved) |
 | **Gear** / **Brakes** | `G` / `Space` | Read-only status indicators |
 
 Clicking panel controls works when the pointer is unlocked with no pause

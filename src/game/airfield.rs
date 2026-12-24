@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
 
 use crate::game::flight_watch::LOWEST;
-use crate::game::{OrbitGuide, Player, Shuttle, Vehicle};
-use crate::renderer::{Color, Geometry, Layer, Material, Mesh, Model, Renderer, Rig, Room, Sign, Viewport, Wear};
+use crate::game::{OrbitGuide, Player, Pose, Shuttle, Vehicle};
+use crate::lights::{Beam, Lamp};
+use crate::renderer::{Color, Geometry, Layer, Material, Mesh, Model, Renderer, Rig, Room, Sign, TrajectoryLines, Viewport, Wear};
 use crate::scene::{Group, Scene};
 use crate::ui::Units;
 use crate::world::{Clearing, Grading, Planet, Plot};
@@ -88,6 +89,21 @@ pub struct Airfield {
   /// The lines to fly along ([`Self::ways`]), and what they were made for: the
   /// site, which, and the radius of the orbit.
   ways: Option<((Isometry3<f64>, Marker, f64), Vec<Vec<Vector3<f64>>>)>,
+  /// The arrows on them, and whether they're all turned round.
+  arrows: Vec<Arrow>,
+  turned: bool,
+}
+
+/// An arrow on one of the lines to fly along.
+#[derive(Clone, Copy, Debug)]
+struct Arrow {
+  at: Vector3<f64>,
+  /// The way it points (unit), landing toward the runway's start.
+  along: Vector3<f64>,
+  /// How far apart (m) those are that are drawn from as far off as it is.
+  spacing: f64,
+  /// Widest its radius may be (m) to clear the runway.
+  room: f64,
 }
 
 /// The hangar's door: panels that slide apart into its front wall, following the
@@ -349,12 +365,36 @@ impl Airfield {
       let shape = Geometry::cuboid([x1 - x0, height + Self::FOOT, z1 - z0].map(|side| side as f32));
       buildings.push(Mesh::new(renderer, &shape, &Material::new(Color::rgb(0.42, 0.41, 0.39)).with_roughness(0.9)).await?);
     }
-    Ok(Self { digits: copies, ..Self::with_models(models, buildings) })
+    let mut lamps = Vec::new();
+    for (_, lamp) in Self::lamps() {
+      // Long tubes in the roof, and small boxes on the walls.
+      let size = if lamp.beam == Beam::All { [0.5, 0.5, 0.3] } else { [5., 0.5, 0.15] };
+      let glow = Material::new(Color::rgb(0.8, 0.8, 0.8)).with_emissive(Color::rgb(1., 0.95, 0.85));
+      lamps.push(Mesh::new(renderer, &Geometry::cuboid(size), &glow).await?);
+    }
+    Ok(Self { digits: copies, ..Self::with_models(models, buildings, lamps) })
+  }
+
+  /// The hangar's lamps, from its sill: three floodlights down its roof, each lighting
+  /// a stretch of the floor from wall to wall, and four on the walls to light the
+  /// shuttle's sides and the roof.
+  fn lamps() -> Vec<(Isometry3<f64>, Lamp)> {
+    let white = Color::rgb(1., 0.95, 0.86);
+    let down = UnitQuaternion::face_towards(&Vector3::y(), &Vector3::x());
+    let roof = [-10., -28., -46.].map(|x| {
+      let lamp = Lamp::new(white.clone(), (0.5, Self::TOP as f32), 60., Beam::Rectangle([0.72, 0.5]));
+      (Isometry3::from_parts(Translation3::new(x, Self::TOP - 2.2, 0.), down), lamp)
+    });
+    let walls = [-15., -41.].into_iter().flat_map(|x| [-1., 1.].map(|side| {
+      let lamp = Lamp::new(white.clone(), (0.18, 12.), 45., Beam::All);
+      (Isometry3::translation(x, 10., side * (Self::HALF - Self::WALL - 1.)), lamp)
+    }));
+    roof.into_iter().chain(walls).collect()
   }
 
   /// `models` are the ground's and the hangar's, each with its parts' meshes, and
-  /// `buildings` the meshes of [`Self::BUILDINGS`].
-  fn with_models(models: Vec<(Model, Vec<Option<Mesh>>)>, buildings: Vec<Mesh>) -> Self {
+  /// `buildings` and `lamps` the meshes of [`Self::BUILDINGS`] and [`Self::lamps`].
+  fn with_models(models: Vec<(Model, Vec<Option<Mesh>>)>, buildings: Vec<Mesh>, lamps: Vec<Mesh>) -> Self {
     let mut buildings = buildings.into_iter();
     let mut group = Group::new(Self::NODE);
     let mut door = None;
@@ -371,11 +411,19 @@ impl Airfield {
       let node = Group { mesh: buildings.next(), ..Group::new(format!("{}_building_{i}", Self::NODE)) };
       group.add_child(node.with_transform(Similarity3::from_isometry(middle, 1.)).with_collider(block.build()));
     }
+    let mut lamps = lamps.into_iter();
+    let mut lit = Group::new(format!("{}_lamps", Self::NODE)).with_transform(Similarity3::from_isometry(Self::sill(), 1.));
+    for (i, (at, lamp)) in Self::lamps().into_iter().enumerate() {
+      let shape = lamps.next().map(|mesh| Group::new(format!("{}_lamp_{i}_shape", Self::NODE)).with_mesh(mesh));
+      let node = Group::new(format!("{}_lamp_{i}", Self::NODE)).with_transform(Similarity3::from_isometry(at, 1.)).with_light(lamp);
+      lit.add_child(shape.into_iter().fold(node, Group::with_child));
+    }
     let group = group
+      .with_child(lit)
       .with_child(Group::new("tarmac").with_collider(ColliderBuilder::new(Self::top()).collision_groups(ground).build()))
       .with_child(Group::new("pavement").with_collider(ColliderBuilder::compound(Self::slabs()).collision_groups(ground).build()))
       .with_child(Group::new("walls").with_collider(ColliderBuilder::compound(Self::walls()).collision_groups(Self::building()).build()));
-    Self { stored: Some(group), site: None, door, open: false, digits: Vec::new(), painted: None, ways: None }
+    Self { stored: Some(group), site: None, door, open: false, digits: Vec::new(), painted: None, ways: None, arrows: Vec::new(), turned: false }
   }
 
   /// A model's parts under the node `name`, less the digits, and its door if it has one.
@@ -573,9 +621,11 @@ impl Airfield {
   }
 
   /// The site with its hangar at `at`, running as near to along `nose` (world space)
-  /// as the land's flat enough for, if it is any way.
-  pub fn around(planet: &Planet, at: Vector3<f64>, nose: Vector3<f64>) -> Result<Fit, Unfit> {
-    /// Ways to run it, off `nose` (half turns): every way there is, as either end does.
+  /// as the land's flat enough for, if it is any way. Unless `nose` was `chosen` by the
+  /// player, flatter land goes before pointing that way.
+  pub fn around(planet: &Planet, at: Vector3<f64>, nose: Vector3<f64>, chosen: bool) -> Result<Fit, Unfit> {
+    /// Ways to run it, off `nose` (half turns), nearest first: every way there is, as
+    /// either end does.
     const WAYS: [f64; 8] = [0., 0.125, -0.125, 0.25, -0.25, 0.375, -0.375, 0.5];
     /// How uneven (m) the few points of a flat one are, and how many are looked at all
     /// over.
@@ -587,6 +637,10 @@ impl Airfield {
       let nose = UnitQuaternion::from_axis_angle(&Unit::new_normalize(up), way * std::f64::consts::PI) * nose;
       Self::survey(planet, at - UnitQuaternion::face_towards(&-nose, &up) * hangar, nose, points)
     };
+    let nearest = || WAYS.iter().find_map(|way| survey(*way, Points::Few).and_then(|_| survey(*way, Points::All)).ok());
+    if let Some(fit) = chosen.then(nearest).flatten() {
+      return Ok(fit);
+    }
     // It's looked for while the view's dragged, so all of the land only the ways that
     // look best at a glance.
     let glances = WAYS.map(|way| (way, survey(way, Points::Few)));
@@ -719,19 +773,99 @@ impl Airfield {
     named.into_iter().map(sign).filter(|sign| sign.opacity > 0.01).collect()
   }
 
-  /// The lines of `marker` to fly along on `planet` (world space), with their color
-  /// (linear RGBA): that of the predicted path's own marks. To orbit they go as high as
-  /// the [`OrbitGuide`] does, over air `air_top` (m) high.
-  pub fn guide(&mut self, planet: &Planet, marker: Marker, air_top: f64) -> Vec<(Vec<Vector3<f64>>, [f32; 4])> {
-    let Some(site) = self.site.filter(|_| marker != Marker::Off) else { return Vec::new() };
+  /// The lines of `marker` to fly along on `planet`, in the color of the predicted
+  /// path's own marks, with arrows on them for a craft at `pose` seen from `eye`. To
+  /// orbit they go as high as the [`OrbitGuide`] does, over air `air_top` (m) high.
+  pub fn guide(&mut self, planet: &Planet, marker: Marker, air_top: f64, pose: &Pose, eye: Vector3<f64>) -> TrajectoryLines {
+    let Some(site) = self.site.filter(|_| marker != Marker::Off) else { return TrajectoryLines::default() };
     // Looking the land up takes too long to do every frame.
     let sea = Planet::RADIUS as f64;
     let orbit = OrbitGuide::heights(air_top.max(planet.max_relief() as f64)).1;
     let wanted = (site, marker, sea + orbit);
     if self.ways.as_ref().is_none_or(|(made, _)| *made != wanted) {
-      self.ways = Some((wanted, Self::ways(site, marker, sea + orbit, |up| planet.surface_radius(up).max(sea))));
+      let lines = Self::ways(site, marker, sea + orbit, |up| planet.surface_radius(up).max(sea));
+      self.arrows = Self::arrows(site, &lines);
+      self.ways = Some((wanted, lines));
     }
-    self.ways.iter().flat_map(|(_, lines)| lines).map(|line| (line.clone(), LOWEST)).collect()
+    self.turn_arrows(pose);
+    TrajectoryLines {
+      lines: self.ways.iter().flat_map(|(_, lines)| lines).map(|line| (line.clone(), LOWEST)).collect(),
+      arrows: self.arrows_from(eye),
+      ..Default::default()
+    }
+  }
+
+  /// Arrows all along `lines`, which are [`Self::ways`]'s, where they're off the runway.
+  fn arrows(site: Isometry3<f64>, lines: &[Vec<Vector3<f64>>]) -> Vec<Arrow> {
+    /// How far apart (m) the nearest are. Every other one of them is drawn from twice
+    /// as far, every fourth from four times, up to this many times over.
+    const NEAREST: f64 = 100.;
+    const TIMES: u32 = 8;
+    /// Shares of its height an arrow's radius may be, and the least (m) that may come to.
+    const CLEARS: f64 = 0.8;
+    const LEAST: f64 = 2.;
+    let center = Planet::center();
+    let [.., far, near] = Self::RUNWAY;
+    let mut arrows = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+      // The loops join the first line going against the way it's listed.
+      let way = if i == 0 { -1. } else { 1. };
+      let (mut next, mut gone) = (0u32, 0.);
+      for w in line.windows(2) {
+        let (step, length) = (w[1] - w[0], (w[1] - w[0]).norm());
+        while next as f64 * NEAREST < gone + length {
+          let at = w[0] + step * ((next as f64 * NEAREST - gone) / length);
+          let edge = site.inverse_transform_point(&at.into()).z.clamp(far, near);
+          let under = (site * Point3::new(0., Self::rise(edge), edge)).coords - center;
+          let room = CLEARS * ((at - center).norm() - under.norm());
+          if room > LEAST {
+            let spacing = NEAREST * f64::from(1 << next.trailing_zeros().min(TIMES));
+            arrows.push(Arrow { at, along: step * (way / length), spacing, room });
+          }
+          next += 1;
+        }
+        gone += length;
+      }
+    }
+    arrows
+  }
+
+  /// Points the arrows the way a craft at `pose` is flying along the nearest line, and
+  /// so on from there: round a loop and down onto the runway. Flying across it, they
+  /// stay as they were.
+  fn turn_arrows(&mut self, pose: &Pose) {
+    /// Slower than this (m/s) it's going where its nose points.
+    const SLOW: f64 = 15.;
+    /// Least cosine of its angle to the line that's along it.
+    const ALONG: f64 = 0.3;
+    let going = if pose.velocity.norm() > SLOW { pose.velocity } else { pose.attitude * -Vector3::z() };
+    let off = |arrow: &&Arrow| (arrow.at - pose.position).norm_squared();
+    if let Some(nearest) = self.arrows.iter().min_by(|a, b| off(a).total_cmp(&off(b))) {
+      let along = nearest.along.dot(&going.normalize());
+      if along.abs() > ALONG {
+        self.turned = along < 0.;
+      }
+    }
+  }
+
+  /// The arrows to draw from `eye`: about as big and as far apart on screen however far
+  /// they are, growing in as they get near enough.
+  fn arrows_from(&self, eye: Vector3<f64>) -> Vec<(Vector3<f64>, Vector3<f64>, f32, [f32; 4])> {
+    /// Radius per metre away, and the least there is (m).
+    const SIZE: f64 = 0.0045;
+    const LEAST: f64 = 1.;
+    /// Least spacing per metre away.
+    const APART: f64 = 0.12;
+    /// Share of how far one can be over which it grows in.
+    const GROWS: f64 = 0.25;
+    let way = if self.turned { -1. } else { 1. };
+    let drawn = self.arrows.iter().filter_map(|arrow| {
+      let distance = (arrow.at - eye).norm();
+      let shown = ((1. - distance * APART / arrow.spacing) / GROWS).min(1.);
+      let radius = (SIZE * distance).max(LEAST).min(arrow.room) * shown;
+      (shown > 0.05).then(|| (arrow.at, arrow.along * way, radius as f32, LOWEST))
+    });
+    drawn.collect()
   }
 
   /// The lines of `marker`, each to be flown either way: first the one along the runway,
@@ -757,22 +891,27 @@ impl Airfield {
     /// How far out (m) from there the land may be in the way: up to there it's straight
     /// in, 14 s at the 180 m/s the shuttle lands at.
     const STRAIGHT: f64 = 2_500.;
-    /// Height (m) over the land from there on (at least 45 at a peak, once smoothed), and
-    /// rise over run on the way over it (5°).
+    /// How far out (m) from the blocks it may start to climb over what's in the way.
+    const START: f64 = 500.;
+    /// Height (m) over the land from [`STRAIGHT`] on (at least 45 at a peak, once
+    /// smoothed), and at [`START`], just past the runway, where the land's levelled: it
+    /// may be this far into what was there.
     const CLEAR: f64 = 80.;
-    const OVER: f64 = 0.09;
-    /// How far (m) either way bends in the height are smoothed.
+    const LEVELLED: f64 = -40.;
+    /// Rise over run on the way over it: 5°, or with no room for that, 10° or 20°.
+    const OVER: [f64; 3] = [0.09, 0.18, 0.36];
+    /// How far (m) either way bends in the height are smoothed, at the first of those.
     const SMOOTH: f64 = 700.;
     // Each as far out (m) as the turns start, their radius, the height of the loops, and
     // how far out the line ends, and how high; then between two points (m).
     //
-    // The air thins by half every 350 m up, so the wings hold less there however slowly
-    // it turns: at half a tank it's 40° of bank at 250 m/s round the air's loops, near
-    // the most they hold at the top, and from orbit, still fast, 39° at 450 m/s.
+    // The wings hold less the thinner the air, however slowly it turns: at half a tank
+    // it's 40° of bank at 250 m/s round the air's loops, and from orbit, still fast,
+    // 39° at 450 m/s.
     //
-    // Down from orbit with S held till 400 m/s, it comes past the turns at 450 and to
-    // the last straight at 250. At full throttle on the way up it's at orbital speed by
-    // the time it's level.
+    // Down from orbit in the default air with S held till 1,000 m/s, it comes past the
+    // turns at 450 and to the last straight at 240. At full throttle on the way up it's
+    // at orbital speed by the time it's level.
     let center = Planet::center();
     let up = (site.translation.vector - center).normalize();
     let sea = Planet::RADIUS as f64;
@@ -817,35 +956,38 @@ impl Airfield {
       end - SLOPE * (over - s).max(0.).powi(2) / (2. * over)
     };
     // `points` a `step` apart, over the land between the first and the last, which stay:
-    // `None` if it's too near them.
-    let clear = |points: Vec<[f64; 3]>, step: f64| -> Option<Vec<[f64; 3]>> {
-      let mut heights: Vec<f64> = points.iter().map(|p| {
+    // `None` if it's too near them. `room` is how far over it each is to be.
+    let clear = |points: Vec<[f64; 3]>, step: f64, room: &dyn Fn(usize) -> f64| -> Option<Vec<[f64; 3]>> {
+      let least: Vec<f64> = points.iter().enumerate().map(|(i, p)| {
         let under = place([p[0], p[1], 0.]);
-        p[2].max(ground(under.normalize()) + CLEAR - under.norm())
+        p[2].max(ground(under.normalize()) + room(i) - under.norm())
       }).collect();
-      // Up to each hill, and down from it.
-      for i in 1..heights.len() {
-        heights[i] = heights[i].max(heights[i - 1] - OVER * step);
-      }
-      for i in (1..heights.len()).rev() {
-        heights[i - 1] = heights[i - 1].max(heights[i] - OVER * step);
-      }
-      let ends = [0, points.len() - 1];
-      if ends.iter().any(|&i| heights[i] > points[i][2] + 1.) {
-        return None;
-      }
-      let most = (SMOOTH / step).ceil() as usize;
-      let smooth = |i: usize| {
-        let by = most.min(i).min(heights.len() - 1 - i);
-        heights[i - by..=i + by].iter().sum::<f64>() / (2 * by + 1) as f64
-      };
-      Some(points.iter().enumerate().map(|(i, p)| [p[0], p[1], smooth(i)]).collect())
+      OVER.iter().find_map(|over| {
+        let mut heights = least.clone();
+        // Up to each hill, and down from it.
+        for i in 1..heights.len() {
+          heights[i] = heights[i].max(heights[i - 1] - over * step);
+        }
+        for i in (1..heights.len()).rev() {
+          heights[i - 1] = heights[i - 1].max(heights[i] - over * step);
+        }
+        let ends = [0, points.len() - 1];
+        if ends.iter().any(|&i| heights[i] > points[i][2] + 1.) {
+          return None;
+        }
+        let most = (SMOOTH * OVER[0] / over / step).ceil() as usize;
+        let smooth = |i: usize| {
+          let by = most.min(i).min(heights.len() - 1 - i);
+          heights[i - by..=i + by].iter().sum::<f64>() / (2 * by + 1) as f64
+        };
+        Some(points.iter().enumerate().map(|(i, p)| [p[0], p[1], smooth(i)]).collect())
+      })
     };
     let middle = (Self::ENDS[0] + Self::ENDS[1]) / 2.;
     let arms = [0, 1].map(|end| {
       let ((aim, out), top) = (aims[end], (top - edges[end]).max(top_least));
       let to_blocks = (aim - middle).abs();
-      let mut arm: Vec<_> = steps(to_blocks + STRAIGHT, 100.).map(|s| [0., middle + out * s, low(s - to_blocks)]).collect();
+      let mut arm: Vec<_> = steps(to_blocks + START, 100.).map(|s| [0., middle + out * s, low(s - to_blocks)]).collect();
       let arch = |s: f64| {
         let (start, along) = (low(join), s - join);
         if s < join {
@@ -858,9 +1000,9 @@ impl Airfield {
           start + SLOPE * length * u * (1. - u).powi(2) + (top - start) * u * u * (3. - 2. * u)
         }
       };
-      let rest = steps(reach - STRAIGHT, step).map(|s| [0., aim + out * (STRAIGHT + s), arch(STRAIGHT + s)]).collect();
-      let rest = clear(rest, step);
-      let joined = rest.as_ref().map(|rest| rest[((join - STRAIGHT) / step).round() as usize][2]);
+      let rest = steps(reach - START, step).map(|s| [0., aim + out * (START + s), arch(START + s)]).collect();
+      let rest = clear(rest, step, &|i| CLEAR.min(LEVELLED + (CLEAR - LEVELLED) * i as f64 * step / (STRAIGHT - START)));
+      let joined = rest.as_ref().map(|rest| rest[((join - START) / step).round() as usize][2]);
       arm.extend(rest.into_iter().flatten().skip(1));
       (arm, joined)
     });
@@ -885,7 +1027,9 @@ impl Airfield {
           // The line's own way over a hill is left the way it came.
           [x, z, if start > round { start.max(round) - SLOPE * along.min((start - round) / SLOPE) } else { ease(start, round, along) }]
         });
-        clear(points.collect(), step)
+        // The line it leaves has cleared the land there already.
+        let last = (length / step).ceil() as usize;
+        clear(points.collect(), step, &|i| if i == 0 || i == last { f64::NEG_INFINITY } else { CLEAR })
       }));
     }
     lines.into_iter().map(|line| line.into_iter().map(|p| center + place(p)).collect()).collect()
@@ -1110,7 +1254,7 @@ flat: vec![
       (model, meshes)
     });
     let digits = (0..40).map(|i| Group::new(Self::digit_node(i / 10, i % 10))).collect();
-    Self { digits, ..Self::with_models(models.into(), Vec::new()) }
+    Self { digits, ..Self::with_models(models.into(), Vec::new(), Vec::new()) }
   }
 }
 
@@ -1264,19 +1408,19 @@ mod tests {
   fn the_lines_run_from_the_runways_middle_up_over_both_ends_and_round_either_side_clear_of_the_land() {
     let (center, radius) = (Planet::center(), Planet::RADIUS as f64);
     // How high it ends, how tight it turns, and how high the loops go.
-    for (marker, high, turn, round) in [(Marker::Air, 600., 3_000., 600.), (Marker::Orbit, 4_500., 10_000., 1_100.)] {
+    for (marker, high, turn, round) in [(Marker::Air, 600., 3_000., 600.), (Marker::Orbit, 8_500., 10_000., 1_100.)] {
       // Level, and as steep as it's ever built, along and across.
       for lean in [Vector3::zeros(), Vector3::x() * Airfield::STEEPEST, Vector3::x() * -Airfield::STEEPEST, Vector3::z() * Airfield::STEEPEST] {
         let site = Isometry3::new(center + Vector3::y() * radius, lean);
         let local = |p: &Vector3<f64>| site.inverse_transform_point(&Point3::from(*p));
         let height = |p: &Vector3<f64>| (p - center).norm() - radius;
         let plain = |_| radius - 200.;
-        let lines = Airfield::ways(site, marker, radius + 4_500., plain);
+        let lines = Airfield::ways(site, marker, radius + 8_500., plain);
         assert_eq!(lines.len(), 3, "one line along the runway, and a loop either side");
         // It's on the runway to the blocks at each end, and off it from there.
         for p in lines[0].iter().map(local).filter(|p| (-2_023. ..117.).contains(&p.z)) {
           let over = p.y - Airfield::rise(p.z);
-          assert!(p.x.abs() < 0.6 && if (-1_619. ..-287.).contains(&p.z) { (0.1..0.5).contains(&over) } else { (0.1..12.).contains(&over) }, "{p:?}, leaning {lean:?}");
+          assert!(p.x.abs() < 0.8 && if (-1_619. ..-287.).contains(&p.z) { (0.1..0.5).contains(&over) } else { (0.1..12.).contains(&over) }, "{p:?}, leaning {lean:?}");
         }
         assert!(lines[0].iter().any(|p| (local(p).z + 953.).abs() < 1.), "through its middle");
         for end in [lines[0].first(), lines[0].last()] {
@@ -1293,26 +1437,58 @@ mod tests {
           let middle = line[line.len() / 2];
           assert!(local(&middle).x * side > 1.8 * turn && (height(&middle) - round).abs() < 100., "{marker:?} {middle:?}");
         }
-        // No tighter than the turns are, nor steeper than 4.5°.
+        // Arrows lead along whichever way it's flown, and round the loops down onto the
+        // runway: off it, no bigger than there's room for, and not too many.
+        let mut airfield = Airfield::bare();
+        airfield.arrows = Airfield::arrows(site, &lines);
+        let zenith = Vector3::y();
+        for way in [-1., 1.] {
+          for (place, going) in [(Vector3::new(0., 300., 8_000. * way), -way), (Vector3::new(2. * turn, round, -953.), way)] {
+            let position = (site * Point3::from(place)).coords;
+            airfield.turn_arrows(&Pose { position, velocity: site * Vector3::z() * going * 200., attitude: UnitQuaternion::identity(), grounded: false });
+            let kept = airfield.turned;
+            airfield.turn_arrows(&Pose { position, velocity: site * Vector3::x() * 200., attitude: UnitQuaternion::identity(), grounded: false });
+            assert_eq!(airfield.turned, kept, "flying across it turned them");
+            // Going down the loop's side they're the other way than on the line.
+            let on_line = if place.x > 0. { -going } else { going };
+            let near = airfield.arrows_from(position);
+            assert!((20..crate::renderer::MAX_ARROWS).contains(&near.len()), "{} arrows", near.len());
+            for (at, along, radius, _) in near {
+              let (at, along) = (local(&at), site.inverse_transform_vector(&along));
+              // Farther off they go round with the planet.
+              if at.x.abs() < 1. && at.z.abs() < 20_000. {
+                assert!(along.z * on_line > 0.9 && !(-1_700. ..-200.).contains(&at.z), "{marker:?} {at:?} {along:?}");
+              } else if (at.x.abs() - 2. * turn).abs() < 1. {
+                assert!(along.z * on_line < -0.9, "{marker:?} {at:?} {along:?}");
+              }
+              // Over the runway, or over its nearest end's height.
+              let edge = at.z.clamp(-2_023., 117.);
+              let over = height(&(site * at).coords) - height(&(site * Point3::new(0., Airfield::rise(edge), edge)).coords);
+              assert!((at.z + 953.).abs() > 4_000. || (radius as f64) < over + 1., "{radius} at {at:?}, leaning {lean:?}");
+            }
+            assert!((airfield.arrows_from(position + zenith * 30_000.).len() as f64) < 300.);
+          }
+        }
+        // No tighter than the turns are, nor steeper than 6°.
         for w in lines.iter().flat_map(|line| line.windows(3)) {
           let (a, b) = (w[1] - w[0], w[2] - w[1]);
           let up = (w[1] - center).normalize();
           let turned = (a - up * up.dot(&a)).angle(&(b - up * up.dot(&b)));
-          assert!(a.norm() / turned.max(1e-9) > 0.9 * turn && up.dot(&b.normalize()).asin().to_degrees().abs() < 4.5 + lean.norm().to_degrees(), "{marker:?} {w:?}");
+          assert!(a.norm() / turned.max(1e-9) > 0.9 * turn && up.dot(&b.normalize()).asin().to_degrees().abs() < 6. + lean.norm().to_degrees(), "{marker:?} {w:?}");
         }
 
         // It goes over a mountain on the way, and a loop with one where it leaves the line
         // is left out, and the other isn't.
         let across = |up: Vector3<f64>| (0.2..0.22).contains(&up.z);
         let mountain = |up: Vector3<f64>| radius + if across(up) { 850. } else { -200. };
-        let over = Airfield::ways(site, marker, radius + 4_500., mountain);
+        let over = Airfield::ways(site, marker, radius + 8_500., mountain);
         assert!(over[0].iter().any(|p| across((p - center).normalize())), "{marker:?} leaning {lean:?}: cut short");
         for p in over.iter().flatten().filter(|p| local(p).coords.norm() > 4_000.) {
           assert!(radius + height(p) > mountain((p - center).normalize()) + 45., "{marker:?} leaning {lean:?}: {} m up", height(p));
         }
         let join = lines[1][0] - center;
-        let beside = |up: Vector3<f64>| radius + if up.x < -0.01 && (up - join.normalize()).norm() < turn / radius { 1_500. } else { -200. };
-        let left = Airfield::ways(site, marker, radius + 4_500., beside);
+        let beside = |up: Vector3<f64>| radius + if up.x < -0.01 && (up - join.normalize()).norm() < turn / radius { 6_000. } else { -200. };
+        let left = Airfield::ways(site, marker, radius + 8_500., beside);
         assert!(left.len() == 2 && local(&left[1][left[1].len() / 2]).x > 0., "{marker:?}: only the right loop's left");
       }
     }

@@ -34,10 +34,49 @@
   --color-glass-thumb-hover: rgba(255, 255, 255, 0.95);
 }
 
-/* In the car or the shuttle: the browser would blur the moving game behind every panel
-   afresh each frame, which takes longer than drawing the game's own shadows. */
-.piloting * {
-  -webkit-backdrop-filter: none !important;
+/* Frosted glass: all of the page's blur, by section. The Frosted Glass setting puts a
+   section's `no-frost-…` class on <body> while it's off (`Frost` in quality.rs). */
+@layer base {
+  /* In base for utilities to win: `backdrop-blur-none` on buttons within a panel. */
+  body:not(.no-frost-buttons) :is(button, .button) {
+    backdrop-filter: blur(10px);
+  }
+}
+
+@layer components {
+  body:not(.no-frost-editor) .frost-editor,
+  body:not(.no-frost-menu) .frost-menu,
+  body:not(.no-frost-panel) .frost-panel {
+    backdrop-filter: blur(10px);
+  }
+
+  /* Over the whole page: the paused game, and what's behind a dialog. */
+  body:not(.no-frost-pause) .frost-pause,
+  body:not(.no-frost-menu) .frost-dialog {
+    backdrop-filter: blur(3px);
+  }
+
+  /* Clear glass is darker, to stay readable. As an image, so it adds to each one's own
+     colour. The flight and car panels are dark enough already. */
+  .no-frost-editor .frost-editor,
+  .no-frost-menu .frost-menu {
+    background-image: linear-gradient(rgba(0, 0, 0, 0.35) 0 100%);
+  }
+
+  .no-frost-pause .frost-pause,
+  .no-frost-menu .frost-dialog {
+    background-image: linear-gradient(rgba(0, 0, 0, 0.2) 0 100%);
+  }
+}
+
+.no-frost-buttons {
+  --color-glass: rgba(0, 0, 0, 0.55);
+  --color-glass-hover: rgba(0, 0, 0, 0.65);
+}
+
+/* In the car or the shuttle nothing blurs unless its panels are to: the browser would do
+   it afresh each frame, which takes longer than drawing the game's own shadows. */
+.piloting .no-frost-panel * {
   backdrop-filter: none !important;
 }
 
@@ -72,7 +111,7 @@
     touch-action: none;
   }
 
-  /* Canon frosted-glass button styling shared by <button> and .button links. */
+  /* Canon glass button styling shared by <button> and .button links. */
   button,
   .button {
     user-select: none;
@@ -88,7 +127,6 @@
     padding: 8px 16px;
     border: 2px solid var(--color-glass-border);
     background: var(--color-glass);
-    backdrop-filter: blur(10px);
     transition:
       background-color 120ms ease,
       border-color 120ms ease,

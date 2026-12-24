@@ -12,6 +12,8 @@ const CLUMP_REACH: f32 = 0.8;
 // quarter as many is twice as wide. Its origin is its middle, so a ball this
 // wide around it holds it all.
 const FINEST_EDGE: f32 = 8.3;
+// Where full clumps end (m); must match GRASS_LAYER in src/renderer/grass.rs.
+const LAYER: f32 = 50.0;
 // Tallest a clump stands (m), widened included: what a tile's ball adds.
 const TALLEST: f32 = 2.0;
 // Wind gusts: cell size of their noise (m, a whole number of them in the
@@ -32,7 +34,8 @@ struct Cull {
 
 // A tile: xyz its origin (eye-relative), w its clump count; and its origin in
 // the planet's frame, less whole 1024 m, for what moves with the land, w the
-// share of the thickest grass it was scattered with.
+// share of the thickest grass it was scattered with. Below 0, that's all of it, and
+// it's drawn as it is from that far off (m, negated), however near.
 struct Tile {
   origin: vec4<f32>,
   place: vec4<f32>,
@@ -110,9 +113,10 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
   }
   // The whole tile first, the same for all its clumps: passed over if it's
   // out of view or reach, and its clumps past the most any of it draws.
-  let share = max(tile.place.w, 1e-6);
+  let posed = tile.place.w < 0.0;
+  let share = select(max(tile.place.w, 1e-6), 1.0, posed);
   let edge = FINEST_EDGE * inverseSqrt(share);
-  let nearest = max(length(tile.origin.xyz) - edge, 1.0);
+  let nearest = select(max(length(tile.origin.xyz) - edge, 1.0), -tile.place.w, posed);
   if nearest > cull.ranges.x || !in_view(tile.origin.xyz, edge + TALLEST) {
     return;
   }
@@ -126,13 +130,13 @@ fn cull_grass(@builtin(global_invocation_id) id: vec3<u32>) {
   let tall = HEIGHTS.x + f32((bits >> 24u) & 31u) / 31.0 * (HEIGHTS.y - HEIGHTS.x);
   let turn = mat3x3(cull.turn[0].xyz, cull.turn[1].xyz, cull.turn[2].xyz);
   let p = tile.origin.xyz + turn * clump.a.xyz;
-  let d = length(p);
+  let d = select(length(p), -tile.place.w, posed);
   if d > cull.ranges.x {
     return;
   }
   // Clumps of the nearest tiles, scattered with all there are, are drawn full,
   // the rest simple.
-  var layer = select(1u, 0u, share > 0.5);
+  var layer = select(1u, 0u, share > 0.5 && !(posed && d > LAYER));
   // Simple clumps may take over before the nearest tiles end: here and there at
   // first, by a chance of each clump's own, so there's no edge to see.
   if layer == 0u && d > cull.ranges.z * (0.7 + 0.3 * hash(index)) {

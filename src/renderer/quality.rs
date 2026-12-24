@@ -3,6 +3,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{GRASS_LAYER, GRASS_REACH};
+use crate::world::LodParams;
 
 /// Which of its presets a [`Graded`] setting is at.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +53,8 @@ impl<T: Copy> Detail<T> {
 /// A setting with a [`Level`], and the details it comes to.
 pub trait Graded: Copy + Default + 'static {
   const DETAILS: &'static [Detail<Self>];
+  /// The levels it can be at, with their labels.
+  const LEVELS: &'static [(&'static str, Level)] = &Level::ALL;
 
   fn level(&self) -> Level;
 
@@ -181,6 +184,64 @@ impl Graded for GrassQuality {
   }
 }
 
+/// How finely the land and the sea are divided into triangles ([`LodParams`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerrainQuality {
+  pub level: Level,
+  pub detail: f64,
+  pub sharp_area: f64,
+  pub falloff: f64,
+  /// How often the land's faces are divided into the smallest triangles
+  /// ([`LodParams::finest_triangle`]).
+  pub finest: f64,
+}
+
+impl Default for TerrainQuality {
+  fn default() -> Self {
+    let lod = LodParams::default();
+    let round = |v: f32| (v as f64 * 100.).round() / 100.;
+    Self { level: Level::High, detail: round(lod.detail), sharp_area: round(lod.sharp_area), falloff: round(lod.falloff), finest: lod.finest_triangle().0 as f64 }
+  }
+}
+
+impl TerrainQuality {
+  pub fn lod(&self) -> LodParams {
+    LodParams { detail: self.detail as f32, sharp_area: self.sharp_area as f32, falloff: self.falloff as f32, finest: self.finest as u8 - LodParams::SAVED_SUBDIVISIONS as u8 }
+  }
+}
+
+impl Graded for TerrainQuality {
+  const DETAILS: &'static [Detail<Self>] = &[
+    Detail { name: "Sharpness", about: "How small triangles are for how high up you are.", range: (1., 5., 0.1), field: |t| &mut t.detail },
+    Detail { name: "Sharp Area (× height)", about: "How far around you they stay that small.", range: (0.5, 3., 0.1), field: |t| &mut t.sharp_area },
+    Detail { name: "Falloff", about: "How fast they grow past that. Higher is faster and coarser.", range: (1., 4., 0.05), field: |t| &mut t.falloff },
+    // One finer, and someone running would cross patches so often that the ground jolts
+    // as they're swapped.
+    Detail { name: "Subdivisions", about: "How finely the land is divided at most, right beside you.", range: (13., 18., 1.), field: |t| &mut t.finest },
+  ];
+  /// There's always land.
+  const LEVELS: &'static [(&'static str, Level)] = &[
+    ("Low", Level::Low),
+    ("Medium", Level::Medium),
+    ("High", Level::High),
+    ("Custom", Level::Custom),
+  ];
+
+  fn level(&self) -> Level {
+    self.level
+  }
+
+  fn at(self, level: Level) -> Self {
+    match level {
+      Level::Custom => Self { level, ..self },
+      Level::Low => Self { level, detail: 1.8, sharp_area: 1., falloff: 1.6, finest: 17. },
+      Level::Medium => Self { level, detail: 2.4, sharp_area: 1.5, falloff: 1.4, finest: 18. },
+      Level::Off | Level::High => Self::default(),
+    }
+  }
+}
+
 /// How finely the clouds are marched through. Each step along a ray that's in a
 /// cloud takes more steps towards the light, so the two multiply.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -240,6 +301,52 @@ fn graded<'de, D: Deserializer<'de>, T: Graded + Deserialize<'de>>(from: D) -> R
   })
 }
 
+/// One of the [`Frost`]'s sections, as the **Settings** menu shows it.
+pub struct FrostSection {
+  pub name: &'static str,
+  /// What's in it, for the player.
+  pub about: &'static str,
+  /// Class on `<body>` while it doesn't blur: `tailwind.css` does the rest.
+  pub off_class: &'static str,
+  pub field: fn(&mut Frost) -> &mut bool,
+}
+
+/// Which of the page's glass blurs what's behind it. The browser does that afresh
+/// for each frame of a moving game, which can take longer than the game's shadows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Frost {
+  /// Off, no section blurs, whatever its own switch.
+  pub on: bool,
+  pub buttons: bool,
+  pub editor: bool,
+  pub menus: bool,
+  /// Also whether anything blurs at all while driving or flying.
+  pub panels: bool,
+  pub paused: bool,
+}
+
+impl Default for Frost {
+  fn default() -> Self {
+    Self { on: true, buttons: true, editor: true, menus: true, panels: false, paused: true }
+  }
+}
+
+impl Frost {
+  pub const SECTIONS: [FrostSection; 5] = [
+    FrostSection { name: "Buttons", about: "Buttons, such as the menu's and the top bar's.", off_class: "no-frost-buttons", field: |f| &mut f.buttons },
+    FrostSection { name: "Editor Panels", about: "The World Builder's panels.", off_class: "no-frost-editor", field: |f| &mut f.editor },
+    FrostSection { name: "Menus", about: "Settings, saved games, dialogs, popups and notes.", off_class: "no-frost-menu", field: |f| &mut f.menus },
+    FrostSection { name: "Flight & Car Panels", about: "The instruments. Off, nothing blurs while driving or flying, which is fastest.", off_class: "no-frost-panel", field: |f| &mut f.panels },
+    FrostSection { name: "Paused Game", about: "The game behind the pause menu.", off_class: "no-frost-pause", field: |f| &mut f.paused },
+  ];
+
+  /// Whether `section` blurs.
+  pub fn blurs(mut self, section: &FrostSection) -> bool {
+    self.on && *(section.field)(&mut self)
+  }
+}
+
 /// The **Settings** that trade looks for speed, kept in saved games.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -248,6 +355,7 @@ pub struct Quality {
   pub scale: f64,
   /// MSAA 4x: smooth edges.
   pub antialiased: bool,
+  pub terrain: TerrainQuality,
   pub shadows: ShadowQuality,
   #[serde(deserialize_with = "graded")]
   pub grass: GrassQuality,
@@ -255,11 +363,12 @@ pub struct Quality {
   pub clouds: CloudQuality,
   /// Contact shading.
   pub occlusion: bool,
+  pub frost: Frost,
 }
 
 impl Default for Quality {
   fn default() -> Self {
-    Self { scale: 1., antialiased: true, shadows: ShadowQuality::default(), grass: GrassQuality::default(), clouds: CloudQuality::default(), occlusion: true }
+    Self { scale: 1., antialiased: true, terrain: TerrainQuality::default(), shadows: ShadowQuality::default(), grass: GrassQuality::default(), clouds: CloudQuality::default(), occlusion: true, frost: Frost::default() }
   }
 }
 
@@ -272,6 +381,7 @@ impl Quality {
   pub fn offered(self) -> Self {
     Self {
       scale: if Self::SCALES.iter().any(|(_, scale)| *scale == self.scale) { self.scale } else { Self::default().scale },
+      terrain: self.terrain.fitted(),
       shadows: self.shadows.fitted(),
       grass: self.grass.fitted(),
       clouds: self.clouds.fitted(),
@@ -302,16 +412,18 @@ mod tests {
     let usual = Quality::default();
     let mut seen = Vec::new();
     for (_, level) in Level::ALL {
-      let quality = Quality { shadows: usual.shadows.at(level), grass: usual.grass.at(level), clouds: usual.clouds.at(level), ..usual };
+      let quality = Quality { terrain: usual.terrain.at(level), shadows: usual.shadows.at(level), grass: usual.grass.at(level), clouds: usual.clouds.at(level), ..usual };
       assert_eq!((quality.offered(), quality.grass.on()), (quality, level != Level::Off), "{level:?} is one its sliders can show");
       seen.push((quality.shadows.samples, quality.grass.reach, quality.clouds.steps));
+      let lod = quality.terrain.lod();
+      assert_eq!((lod, lod == LodParams::default()), (lod.clamped(), !matches!(level, Level::Low | Level::Medium)), "{level:?}");
     }
     let high = (16., 250., 72.);
     assert_eq!(seen, [high, (4., 120., 24.), (8., 180., 40.), high, high], "off and custom keep what there was");
 
     let shadows = usual.shadows.at(Level::Custom);
     let grass = usual.grass.at(Level::Custom);
-    let own = Quality { shadows: ShadowQuality { resolution: 4096., softness: 0.25, ..shadows }, scale: 1.5, antialiased: false, grass: GrassQuality { reach: 80., ..grass }, clouds: usual.clouds.at(Level::Off), occlusion: true };
+    let own = Quality { shadows: ShadowQuality { resolution: 4096., softness: 0.25, ..shadows }, scale: 1.5, antialiased: false, grass: GrassQuality { reach: 80., ..grass }, clouds: usual.clouds.at(Level::Off), terrain: TerrainQuality { finest: 15., ..usual.terrain.at(Level::Custom) }, occlusion: true, frost: Frost { buttons: false, ..usual.frost } };
     assert_eq!(own.offered(), own);
     let broken = Quality {
       scale: 9.,
@@ -325,6 +437,14 @@ mod tests {
       ..usual
     };
     assert_eq!(broken.offered(), fitted);
+
+    let clear = |saved: &str| {
+      let frost = serde_json::from_str::<Quality>(saved).unwrap().frost;
+      Frost::SECTIONS.iter().filter(|section| !frost.blurs(section)).map(|section| section.off_class).collect::<Vec<_>>()
+    };
+    assert_eq!(clear("{}"), ["no-frost-panel"], "saves from before it blur as they did");
+    assert_eq!(clear(r#"{"frost": {"buttons": false, "panels": true}}"#), ["no-frost-buttons"]);
+    assert_eq!(clear(r#"{"frost": {"on": false, "panels": true}}"#).len(), 5, "off is off everywhere");
 
     let at = |scale, size| Quality { scale, ..Quality::default() }.canvas_size(size, 8192);
     assert_eq!([at(1.5, (1600, 900)), at(0.5, (1, 0)), at(2., (5120, 1440))], [(2400, 1350), (1, 1), (8192, 2304)]);

@@ -206,6 +206,8 @@ impl Player {
   /// (e.g. when a terrain patch changes LOD underneath).
   const SETTLE_RATE: f64 = 15.;
 
+  /// The lowest bone of what isn't seen through the player's own eyes.
+  const NECK: &'static str = "NeckTwist01";
   /// Character glTF asset path and yaw rotation (rad) about `+Y` that aligns
   /// it with the player's forward (`-Z`). Its clips drive [`Gait`];
   /// without them it stands in its rest pose.
@@ -302,7 +304,6 @@ impl Player {
 
   /// The air and water around the planet: change it at any time (thicker
   /// air, a denser ocean) and every body feels it from the next step.
-  #[allow(dead_code)]
   pub fn environment_mut(&mut self) -> &mut Environment {
     &mut self.environment
   }
@@ -743,10 +744,15 @@ impl Player {
   /// fails.
   pub async fn group(renderer: &Renderer) -> Result<(Group, Option<Gait>), JsValue> {
     let bytes = Renderer::fetch_bytes(Self::MODEL.0).await?;
-    let Model { parts, rig } = Model::from_gltf(&bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let Model { mut parts, rig } = Model::from_gltf(&bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
     let fit = Self::fit_model(&parts, Self::MODEL.1);
-    let head = (0..parts.len()).filter(|&i| rig.hangs_from(&parts[i], "NeckTwist01")).collect();
-    let gait = Gait::new(rig, fit.scaling()).map(|gait| gait.with_head(head));
+    let head: Vec<_> = (0..parts.len()).filter(|&i| rig.hangs_from(&parts[i], Self::NECK)).collect();
+    // The skin is what's cut: hair only hangs over it.
+    let skin = head.iter().find(|&&i| parts[i].material_name.contains("Skin"));
+    let closing = skin.and_then(|&i| rig.stump(&parts[i], Self::NECK));
+    let stump = closing.is_some().then_some(parts.len());
+    parts.extend(closing);
+    let gait = Gait::new(rig, fit.scaling()).map(|gait| gait.with_head(head, stump));
     let pose = gait.as_ref().map(Gait::pose);
     let mut model = Group::new(Self::model_node()).with_transform(fit);
     for (i, mut part) in parts.into_iter().enumerate() {
@@ -756,6 +762,7 @@ impl Player {
       }
       part.material.occlusion_strength = Self::OCCLUSION;
       let mut mesh = Mesh::new_skinned(renderer, part).await?;
+      mesh.only_shadow = Some(i) == stump;
       if let (Some(_), Some(pose)) = (&mesh.skin, &pose) {
         // The bones place it.
         mesh.set_pose(pose);
@@ -978,6 +985,10 @@ impl Player {
         mesh.only_shadow = hidden;
       }
     }
+    // At a wide lens the hole at the neck comes into view.
+    if let Some(mesh) = self.gait.as_ref().and_then(Gait::stump).and_then(|i| scene.get_mesh_mut(&Self::part_node(i))) {
+      mesh.only_shadow = !hidden;
+    }
   }
 
   /// Direction keys held as `(right, forward)` from `D`/`A` and `W`/`S`, each
@@ -1070,6 +1081,7 @@ impl Player {
       gear.step(self.flight.gear, (shuttle == Some(true)).then_some(ahead), dt);
     }
     self.surfaces.step(self.flight.steering, dt);
+    Shuttle::switch_lamps(scene, self.flight.lights);
     self.landed = shuttle.is_some_and(|grounded| grounded)
       && scene.get_body(Shuttle::NODE).is_some_and(|body| body.linvel().norm() < 0.5);
     let vehicle = self.vehicle.step(scene, &gravity, &environment, controls(Craft::Vehicle), dt);
@@ -2110,10 +2122,21 @@ mod tests {
   impl Played {
     fn new() -> Self {
       let Model { parts, rig } = Model::from_gltf(&std::fs::read("gltf/Character.glb").unwrap()).unwrap();
-      let head: Vec<_> = (0..parts.len()).filter(|&i| rig.hangs_from(&parts[i], "NeckTwist01")).collect();
+      let head: Vec<_> = (0..parts.len()).filter(|&i| rig.hangs_from(&parts[i], Player::NECK)).collect();
       let named = |i: &usize| parts[*i].material_name.as_str();
       let on_body = ["Std_Skin_Body", "Std_Skin_Arm", "Rolled_sleeves_shirt", "Slim_fit_pants", "Sport_sneakers"];
       assert!(head.iter().map(named).all(|name| !on_body.contains(&name)) && head.len() == 20, "{:?}", head.iter().map(named).collect::<Vec<_>>());
+      // The skin's cut end is closed: the piece round it, all of it no higher than the collar.
+      let skin = head.iter().copied().find(|i| named(i) == "Std_Skin_Head").unwrap();
+      let stump = rig.stump(&parts[skin], Player::NECK).unwrap();
+      let (binding, rest) = (stump.binding.as_ref().unwrap(), rig.pose(&[]));
+      let highest = stump.geometry.indices.iter().map(|&v| {
+        let bones = binding.vertex_joints[v as usize].iter().zip(binding.vertex_weights[v as usize]);
+        let at = Point3::from(stump.geometry.vertices[v as usize]).to_homogeneous();
+        bones.map(|(&j, w)| (rest[binding.joints[j as usize]] * binding.inverse_bind[j as usize] * at).y * w).sum::<f32>()
+      });
+      let (highest, count) = (highest.fold(f32::MIN, f32::max), stump.geometry.indices.len() / 3);
+      assert!((1.36..1.46).contains(&highest) && (20..1000).contains(&count), "{count} triangles up to {highest}");
       let fit = Player::fit_model(&parts, Player::MODEL.1);
       let mut scene = Scene::new();
       let ground = RigidBodyBuilder::fixed().translation(vector![0., -0.5, 0.]).build();

@@ -17,7 +17,7 @@ pub(super) type Reading<T = Telemetry> = Rc<Signal<Option<T>>>;
 
 /// A card of a panel (the shuttle has two, the car one): one 12 px spacing (`p-3`, `gap-3`) round
 /// and between the gauges, dials and key/value columns.
-pub(super) const CARD: &str = "flex select-none gap-3 whitespace-nowrap rounded-[10px] bg-black/55 p-3 text-[13px] leading-tight text-white tabular-nums shadow-lg backdrop-blur-[10px]";
+pub(super) const CARD: &str = "flex select-none gap-3 whitespace-nowrap rounded-[10px] bg-black/55 p-3 text-[13px] leading-tight text-white tabular-nums shadow-lg frost-panel";
 /// Beside a [`CARD`]'s gauge, the same width on both cards: a control on top, what's
 /// read under it, and the buttons at the bottom, all as far apart as the card's edge.
 const COLUMN: &str = "flex w-[332px] flex-col gap-3";
@@ -48,6 +48,8 @@ pub struct FlightPanel {
   asked_mode: Rc<Cell<Option<ThrottleMode>>>,
   /// The attitude hold control asked for this mode.
   asked_attitude: Rc<Cell<Option<AttitudeMode>>>,
+  /// The lights button asked for them to be on or off.
+  asked_lights: Rc<Cell<Option<bool>>>,
   /// The predicted path's lines are drawn (the **Path** switch, L).
   path: Rc<Signal<bool>>,
   /// How the airfield is pointed out (the **Marker** switch, M).
@@ -260,6 +262,7 @@ impl FlightPanel {
     let reading: Reading = ctx.create_signal(None);
     let asked_mode = Rc::new(Cell::new(None));
     let asked_attitude = Rc::new(Cell::new(None));
+    let asked_lights = Rc::new(Cell::new(None));
     let draw_path = ctx.create_signal(false);
     let marker = ctx.create_signal(Settings::default().marker);
     let guide = ctx.create_signal(false);
@@ -464,6 +467,10 @@ impl FlightPanel {
       ];
       let help = vec![
         {
+          let (ask, now) = (asked_lights.clone(), watch(t, |t| t.lights));
+          compact_button(named("Lights"), "K", lit(|t| t.lights, false), || true, Some(Box::new(move |_| ask.set(Some(!now())))))
+        },
+        {
           let (lit, flip) = (coach.clone(), coach.clone());
           compact_button(
             named("Note"),
@@ -585,7 +592,7 @@ impl FlightPanel {
         }
       }
     });
-    Self { root, reading, asked_mode, asked_attitude, path: draw_path, marker, guide, guide_turn: Rc::new(Cell::new(0)), escape, coach }
+    Self { root, reading, asked_mode, asked_attitude, asked_lights, path: draw_path, marker, guide, guide_turn: Rc::new(Cell::new(0)), escape, coach }
   }
 
   /// Root element; append it to the DOM.
@@ -650,6 +657,11 @@ impl FlightPanel {
   /// The throttle mode the button last asked for, once.
   pub fn take_asked_mode(&self) -> Option<ThrottleMode> {
     self.asked_mode.take()
+  }
+
+  /// Whether the lights button last asked for them on, once.
+  pub fn take_asked_lights(&self) -> Option<bool> {
+    self.asked_lights.take()
   }
 
   /// The attitude hold mode the panel's control last asked for, once.

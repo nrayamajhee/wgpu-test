@@ -8,9 +8,12 @@
 // is linear; the sRGB render target encodes it. Follows `atmosphere.wgsl`.
 
 const PI: f32 = 3.14159265;
-// Must match MAX_SUNS / MAX_POINT_LIGHTS in src/lights/mod.rs.
+// Must match MAX_SUNS / MAX_LAMPS in src/lights.rs.
 const MAX_SUNS: u32 = 4u;
-const MAX_POINT_LIGHTS: u32 = 8u;
+const MAX_LAMPS: u32 = 16u;
+// How far behind a lamp its light seems to come from, as a share of its range. Must
+// match `Lamp::SOURCE`.
+const LAMP_SOURCE: f32 = 0.1;
 // Must match CASCADES / PCSS_CASCADES in src/renderer/shadows.rs.
 const CASCADES: u32 = 4u;
 const PCSS_CASCADES: u32 = 2u;
@@ -26,9 +29,11 @@ struct Sun {
   color: vec4<f32>,     // rgb: color * intensity
 };
 
-struct PointLight {
+struct Lamp {
   position: vec4<f32>,  // xyz: world position, w: range
-  color: vec4<f32>,     // rgb: color * intensity
+  color: vec4<f32>,     // rgb: color * intensity, w: 0 = all around, 1 = an oval, 2 = a rectangle; and 4 if it's in the room
+  right: vec4<f32>,     // xyz: across its beam, w: half as wide as that is, a metre ahead
+  up: vec4<f32>,        // the same for up
 };
 
 // Group 0: per frame, owned by the renderer.
@@ -36,9 +41,9 @@ struct Frame {
   view_proj: mat4x4<f32>,
   camera_position: vec4<f32>, // w: 1 = antialiased (MSAA)
   ambient: vec4<f32>,     // w: 1 = show ambient occlusion alone
-  counts: vec4<f32>,      // x: suns, y: point lights, z: environment max mip, w: sun with shadows
+  counts: vec4<f32>,      // x: suns, y: lamps, z: environment max mip, w: sun with shadows
   suns: array<Sun, MAX_SUNS>,
-  points: array<PointLight, MAX_POINT_LIGHTS>,
+  lamps: array<Lamp, MAX_LAMPS>,
   camera_forward: vec4<f32>, // w: 1 = contact shading is on
   cascade_view_proj: array<mat4x4<f32>, CASCADES>, // world → shadow-map clip
   cascade_split: vec4<f32>,  // camera depth where each cascade's slice ends
@@ -50,8 +55,9 @@ struct Frame {
   room: mat4x4<f32>,         // world → room: x out of its doorway, y up, from the middle of its sill
   room_size: vec4<f32>,      // half its width (0: no room), height of its eaves and roof, length
   room_door: vec4<f32>,      // half the doorway's width as it's open, its height, z: roof's exponent, w: share of the light at the door that's all about inside
-  sea: vec4<f32>,            // rgb: its color, w: how deep in it the eye is (m)
-  ripples: array<vec4<f32>, 2>, // xyz: the eye in the patterns of light under the waves, w of the first: 1 = it's under water
+  sea: vec4<f32>,            // rgb: its color, w: how deep in it the eye is (m; just above it: less than 0)
+  web: array<vec4<f32>, 2>,  // the two sides of the web of light under waves: xyz: which way (world), w: the eye along it (m)
+  waterline: vec4<f32>,      // xyz: way the surface by the eye faces (0: the eye's nowhere near it)
 };
 
 // Flags in `Object.bump_shape.w`: flat normals.
@@ -82,7 +88,7 @@ struct Object {
 @group(0) @binding(5) var<uniform> atmosphere: Atmosphere;
 @group(0) @binding(6) var lut_sampler: sampler;
 @group(0) @binding(7) var transmittance_lut: texture_2d<f32>;
-@group(0) @binding(8) var multiscatter_lut: texture_2d<f32>;
+@group(0) @binding(8) var multiscatter_lut: texture_2d<f32>; // for vertices only, so it isn't one of a pixel's 16 textures
 @group(0) @binding(9) var irradiance_lut: texture_2d<f32>;
 @group(0) @binding(10) var aerial_light_lut: texture_3d<f32>;
 @group(0) @binding(11) var aerial_clear_lut: texture_3d<f32>;
@@ -90,6 +96,7 @@ struct Object {
 @group(0) @binding(13) var ground_colors: texture_cube<f32>;
 @group(0) @binding(14) var contact_map: texture_2d<f32>; // see contact.wgsl
 @group(0) @binding(15) var cloud_shade: texture_cube<f32>; // see clouds.wgsl
+@group(0) @binding(16) var caustic_web: texture_2d<f32>; // for pixels only; see caustics.wgsl
 
 @group(1) @binding(0) var<uniform> object: Object;
 @group(1) @binding(1) var tex_sampler: sampler;
@@ -104,7 +111,8 @@ struct VertexInput {
   @location(1) normal: vec3<f32>,
   // w: bitangent sign; zero = no normal mapping. Triplanar surfaces need none and
   // have what's around them here: the color of the land in view, and in w the
-  // share of the sky it hides (-1: not known).
+  // share of the sky it hides (less than 0: not known). For the sea it's the floor's
+  // (see `Wave`).
   @location(2) tangent: vec4<f32>,
   @location(3) uv: vec2<f32>,
   @location(4) color: vec3<f32>,
@@ -339,10 +347,64 @@ fn direct(
   return (k_d * albedo / PI + specular) * radiance * n_dot_l;
 }
 
-// glTF KHR_lights_punctual range falloff: inverse square, windowed to 0 at range.
-fn attenuation(distance: f32, range: f32) -> f32 {
-  let window = clamp(1.0 - pow(distance / range, 4.0), 0.0, 1.0);
-  return window * window / max(distance * distance, 1e-4);
+// Share of the light from `start`, in the room or not, that gets to `to`, which is in
+// it as far as `inside`: all if both are, or neither, else what goes by the doorway.
+fn past_walls(start: vec3<f32>, indoors: bool, to: vec3<f32>, inside: f32) -> f32 {
+  if frame.room_size.x <= 0.0 {
+    return 1.0;
+  }
+  let together = select(1.0 - inside, inside, indoors);
+  if together > 0.99 {
+    return 1.0;
+  }
+  let a = (frame.room * vec4(start, 1.0)).xyz;
+  let b = (frame.room * vec4(to, 1.0)).xyz;
+  // The middle of the front wall.
+  const WALL: f32 = -1.1;
+  const SOFT: f32 = 0.3;
+  if (a.x - WALL) * (b.x - WALL) >= 0.0 {
+    return together;
+  }
+  let through = mix(a, b, (WALL - a.x) / (b.x - a.x));
+  let half = frame.room_door.x;
+  let open = smoothstep(0.0, SOFT, half) * (1.0 - smoothstep(half - SOFT, half + SOFT, abs(through.z)))
+    * (1.0 - smoothstep(frame.room_door.y - SOFT, frame.room_door.y + SOFT, through.y));
+  return max(together, open);
+}
+
+// Light from `lamp` on what's at `world`, in the room as far as `inside`.
+fn lamp_light(lamp: Lamp, world: vec3<f32>, inside: f32) -> vec3<f32> {
+  let way = world - lamp.position.xyz;
+  let distance = length(way);
+  if distance >= lamp.position.w {
+    return vec3(0.0);
+  }
+  let kind = u32(lamp.color.w);
+  var shown = 1.0;
+  if (kind & 3u) != 0u {
+    let ahead = dot(way, cross(lamp.up.xyz, lamp.right.xyz));
+    if ahead <= 0.0 {
+      return vec3(0.0);
+    }
+    let at = vec2(dot(way, lamp.right.xyz) / lamp.right.w, dot(way, lamp.up.xyz) / lamp.up.w) / ahead;
+    if (kind & 3u) == 1u {
+      shown = 1.0 - smoothstep(0.3, 1.0, length(at));
+    } else {
+      let edge = 1.0 - smoothstep(vec2(0.8), vec2(1.0), abs(at));
+      shown = edge.x * edge.y;
+    }
+    if shown <= 0.0 {
+      return vec3(0.0);
+    }
+  }
+  shown *= past_walls(lamp.position.xyz, (kind & 4u) != 0u, world, inside);
+  let window = 1.0 - pow(distance / lamp.position.w, 4.0);
+  let source = LAMP_SOURCE * lamp.position.w;
+  var light = lamp.color.rgb * shown * window * window / (distance * distance + source * source);
+  if eye_under() {
+    light *= exp(-murk() * distance);
+  }
+  return light;
 }
 
 // --- Procedural bump (fBM height -> bumped normal) ---
@@ -549,6 +611,7 @@ fn cloud_shadow(p: vec3<f32>, toward: vec3<f32>) -> f32 {
 }
 
 fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
+  look_through(in.world_position, in.clip_position.z);
   let view_distance = 1.0 / in.clip_position.w;
   let view_slope = fwidth(view_distance);
   // Sample occlusion and emissive maps up front in uniform control flow.
@@ -631,6 +694,10 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
   let roughness = clamp(object.params.y * mr_sample.g * in.surface.x, 0.04, 1.0);
   let occlusion = mix(1.0, occlusion_sample, object.params.w);
 
+  let world_dx = dpdx(in.world_position);
+  let world_dy = dpdy(in.world_position);
+  let normal_dx = dpdx(n);
+  let normal_dy = dpdy(n);
   let v = normalize(frame.camera_position.xyz - in.world_position);
   let n_dot_v = max(dot(n, v), 1e-4);
   let f0 = mix(vec3(object.surface.x), albedo, metallic);
@@ -641,10 +708,16 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
   let up = from_center / center_distance;
   let uneclipsed = outside_eclipse(from_center);
 
-  // The sea from inside it. Only water reflects as little as this.
-  if eye_under() && !front_facing && object.surface.x < 0.03 {
+  // The sea from inside it. Only water reflects as little as this. Its top is for
+  // the pixels that look at it from the air, its underside for the others.
+  let is_sea = object.surface.x < 0.03;
+  if is_sea && front_facing == eye_under() {
+    return vec4(0.0);
+  }
+  if is_sea && eye_under() {
     let ice = smoothstep(1.0, 3.0, in.surface.x);
-    return vec4(from_below(-v, n, from_center, base.rgb, ice) * atmosphere.sun_light.w, 1.0);
+    let wave = Wave(in.world_position, from_center, n, world_dx, world_dy, normal_dx, normal_dy, in.tangent);
+    return vec4(from_below(-v, wave, base.rgb, ice) * atmosphere.sun_light.w, 1.0);
   }
   let deep = select(0.0, depth_under(in.world_position), eye_under());
 
@@ -675,16 +748,24 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
       }
     }
     if deep > 0.0 && dot(n, l) > 0.0 {
-      sunlight *= light_down(deep, dot(up, l)) * gathered(in.world_position, up, l, deep);
+      sunlight *= light_down(deep, dot(up, l)) * gathered(in.world_position, world_dx, world_dy, up, l, deep);
     }
     color += sunlight * direct(n, v, l, sun.color.rgb, albedo, metallic, roughness, f0);
   }
-  for (var i = 0u; i < min(u32(frame.counts.y), MAX_POINT_LIGHTS); i++) {
-    let light = frame.points[i];
-    let to_light = light.position.xyz - in.world_position;
-    let distance = length(to_light);
-    let radiance = light.color.rgb * attenuation(distance, light.position.w);
-    color += direct(n, v, to_light / distance, radiance, albedo, metallic, roughness, f0);
+  // Whether it's in the hangar, and how much of what it sees is the doorway.
+  var room = vec2(0.0);
+  if tri_scale <= 0.0 && frame.room_size.x > 0.0 {
+    let turn = mat3x3(frame.room[0].xyz, frame.room[1].xyz, frame.room[2].xyz);
+    let at = (frame.room * vec4(in.world_position, 1.0)).xyz;
+    // The surface's own normal: a bumped one could look through a wall.
+    room = indoors(at, turn * normalize(in.normal) * select(-1.0, 1.0, front_facing));
+  }
+  for (var i = 0u; i < min(u32(frame.counts.y), MAX_LAMPS); i++) {
+    let radiance = lamp_light(frame.lamps[i], in.world_position, room.x);
+    if radiance.g > 0.0 {
+      let l = normalize(frame.lamps[i].position.xyz - in.world_position);
+      color += direct(n, v, l, radiance, albedo, metallic, roughness, f0);
+    }
   }
 
   // Indirect lighting, darkened by occlusion.
@@ -723,13 +804,8 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
 
   // In the hangar, that all comes in by the door: the sky, and the paving before
   // it, which light the room, which lights itself.
-  var room = vec2(0.0);
   var room_light = vec3(0.0);
   if tri_scale <= 0.0 && frame.room_size.x > 0.0 {
-    let turn = mat3x3(frame.room[0].xyz, frame.room[1].xyz, frame.room[2].xyz);
-    let at = (frame.room * vec4(in.world_position, 1.0)).xyz;
-    // The surface's own normal: a bumped one could look through a wall.
-    room = indoors(at, turn * normalize(in.normal) * select(-1.0, 1.0, front_facing));
     let paving = PAVING * ground_light(up, 1.0) * full_sun;
     let at_door = mix(paving, sky, 0.5) + starlight;
     room_light = at_door * frame.room_door.w;

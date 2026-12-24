@@ -72,50 +72,62 @@ fn count_down(wait: Rc<Signal<u32>>, ready_at: Rc<Cell<f64>>) {
 pub enum AppMode {
   /// Main menu (Create, saved games, Settings, Book/Docs links, and Resume/Save/Load once a world exists).
   Menu,
-  /// World Builder: planet, LOD, atmosphere, biomes, and showcase views.
+  /// World Builder: the planet's settings, and showcase views.
   Create,
   /// Full-resolution geodesic quadtree planet gameplay (paused shows [`MainMenu`](crate::ui::MainMenu)).
   Game,
 }
 
-/// World Builder tab selecting what is shown and which settings card stack is open.
+/// World Builder tab selecting what is shown and which settings are beside it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuilderTab {
-  /// Planet shape, ground, and water settings.
-  Planet,
-  /// Terrain level-of-detail settings (opens with wireframe on and clouds hidden).
-  Lod,
-  /// Air, sun, moon phase, and cloud settings.
-  Atmosphere,
+  /// The land's shape and surface.
+  Terrain,
+  /// The sea's waves and surface.
+  Ocean,
   /// Climate and biome thresholds, colors, and albedo settings.
   Biomes,
+  /// Air, sun, moon phase, and cloud settings.
+  Atmosphere,
+  /// How grass grows, beside plots of it from each biome.
+  Vegetation,
   /// Showcase view of the moon (no settings).
   Moon,
-  /// Showcase view of the shuttle hovering at launch height (no settings).
+  /// Showcase view of the shuttle hovering at launch height.
   Shuttle,
-  /// Showcase view of the car at launch height (no settings).
+  /// Showcase view of the car at launch height.
   Vehicle,
-  /// Showcase view of the player at launch height (no settings).
+  /// Showcase view of the player at launch height.
   Player,
 }
 
 impl BuilderTab {
-  /// Every tab with its display label, in tab-bar order.
-  pub const ALL: [(&'static str, Self); 8] = [
-    ("Planet", Self::Planet),
-    ("LOD", Self::Lod),
-    ("Atmosphere", Self::Atmosphere),
+  /// What there is to look at, in tab-bar order: the planet (`None`) has tabs of its own.
+  pub const SUBJECTS: [(&'static str, Option<Self>); 5] = [
+    ("Planet", None),
+    ("Moon", Some(Self::Moon)),
+    ("Shuttle", Some(Self::Shuttle)),
+    ("Vehicle", Some(Self::Vehicle)),
+    ("Player", Some(Self::Player)),
+  ];
+  /// The planet's tabs, under those.
+  pub const PLANET: [(&'static str, Self); 5] = [
+    ("Terrain", Self::Terrain),
+    ("Ocean", Self::Ocean),
     ("Biomes", Self::Biomes),
-    ("Moon", Self::Moon),
-    ("Shuttle", Self::Shuttle),
-    ("Vehicle", Self::Vehicle),
-    ("Player", Self::Player),
+    ("Atmosphere", Self::Atmosphere),
+    ("Vegetation", Self::Vegetation),
   ];
 
-  /// Whether this tab moves the camera away from the planet to a showcase
-  /// subject with no settings (`Moon`, `Shuttle`, `Vehicle`, or `Player`).
+  /// Which of [`Self::SUBJECTS`] this is of.
+  pub fn subject(self) -> Option<Self> {
+    Some(self).filter(|tab| !Self::PLANET.iter().any(|(_, own)| own == tab))
+  }
+
+  /// Whether this tab moves the camera away from the planet, to the moon or to what's
+  /// shown over the ground.
   pub fn visits(self) -> bool {
-    matches!(self, Self::Moon | Self::Shuttle | Self::Vehicle | Self::Player)
+    self.subject().is_some() || self == Self::Vegetation
   }
 }
 
@@ -169,6 +181,8 @@ pub struct AppState {
   mode: Rc<Signal<AppMode>>,
   /// Active World Builder tab.
   tab: Rc<Signal<BuilderTab>>,
+  /// The planet's tab last open.
+  planet_tab: Cell<BuilderTab>,
   /// Whether the World Builder camera is away from the planet (visiting the
   /// moon, shuttle, or player, or flying there/back). Set by the frame loop.
   camera_away: Rc<Signal<bool>>,
@@ -225,7 +239,7 @@ impl AppState {
     let released_at = Rc::new(Cell::new(f64::NEG_INFINITY));
     let car_view = context.create_signal(false);
     let mode = context.create_signal(AppMode::Menu);
-    let tab = context.create_signal(BuilderTab::Planet);
+    let tab = context.create_signal(BuilderTab::Terrain);
     let camera_away = context.create_signal(false);
     let world_ready = context.create_signal(false);
     let launching = context.create_signal(false);
@@ -379,7 +393,7 @@ impl AppState {
             spawn_confirmed.set(false);
             launching.set_if_changed(false);
             mode.set_if_changed(AppMode::Create);
-            tab.set_if_changed(BuilderTab::Planet);
+            tab.set_if_changed(BuilderTab::Terrain);
           }
         })
         .owned();
@@ -398,6 +412,7 @@ impl AppState {
       car_view,
       mode,
       tab,
+      planet_tab: Cell::new(BuilderTab::Terrain),
       camera_away,
       world_ready,
       launching,
@@ -431,16 +446,24 @@ impl AppState {
     self.mode.value()
   }
 
-  /// Transitions to `mode` and resets the World Builder tab to [`BuilderTab::Planet`].
+  /// Transitions to `mode` and resets the World Builder tab to [`BuilderTab::Terrain`].
   pub fn set_mode(&self, mode: AppMode) {
     self.mode.set_if_changed(mode);
     // The World Builder opens on the planet, and the menu shows it.
-    self.tab.set_if_changed(BuilderTab::Planet);
+    self.tab.set_if_changed(BuilderTab::Terrain);
   }
 
   /// Opens the World Builder's `tab`.
   pub fn open_tab(&self, tab: BuilderTab) {
+    if tab.subject().is_none() {
+      self.planet_tab.set(tab);
+    }
     self.tab.set_if_changed(tab);
+  }
+
+  /// Opens one of [`BuilderTab::SUBJECTS`]: the planet at the tab it was left at.
+  pub fn open_subject(&self, subject: Option<BuilderTab>) {
+    self.open_tab(subject.unwrap_or(self.planet_tab.get()));
   }
 
   /// The World Builder's open tab.
@@ -454,9 +477,10 @@ impl AppState {
   }
 
   /// Whether the World Builder's settings show: not beside the moon, the
-  /// shuttle or the player, which have none, nor until the camera is back.
+  /// shuttle or the player, nor until the camera is back from there. The grass is out
+  /// there itself.
   pub fn show_settings(&self) -> bool {
-    self.generating() && !self.tab().visits() && !self.camera_away.value()
+    self.generating() && (self.tab() == BuilderTab::Vegetation || !self.tab().visits() && !self.camera_away.value())
   }
 
   /// Tells whether the World Builder's camera is away from the planet.

@@ -14,12 +14,12 @@ averages, while `draws` and `workers` are last-frame snapshots.
 |---|---|
 | `frame` | Frame interval, FPS, and worst frame in the 250 ms window |
 | `main` | Main-thread callback time (the remainder is idle or browser overhead) |
-| `· lod` | Draining worker results, GPU uploads, quadtree walk, grass tile updates, and physics spatial refreshes |
+| `· lod` | Draining worker results, GPU uploads (also showing uploads/frame and upload ms), quadtree walk, grass tile updates, and physics spatial refreshes |
 | `· sim` | Player, car, shuttle, animation, airfield door, flight trajectory/HUD updates, and physics steps |
 | `· render` | CPU time in [`Renderer`](api/wgpu_test/renderer/struct.Renderer.html) to record and submit GPU commands (excludes GPU execution time) |
 | `draws` | Last-frame snapshot: main-pass draws vs. total scene meshes, culled count, and shadow-map draws |
 | `uniform writes` | Per-mesh uniform buffers rewritten per frame (unchanged meshes are skipped) |
-| `workers` | Last-frame snapshot: active [`LeafWorkers`](api/wgpu_test/world/planet/jobs/wasm/struct.LeafWorkers.html), in-flight terrain/water leaf builds, and cached patches (excludes grass/map jobs) |
+| `workers` | Last-frame snapshot: active [`LeafWorkers`](api/wgpu_test/world/planet/jobs/wasm/struct.LeafWorkers.html), in-flight terrain/water leaf builds, and completed patches waiting to upload (excludes grass/map jobs and detached LRU cache) |
 | `memory` | RAM in use: app memory, workers combined, and JS heap (Chrome/Edge only). The first two are high-water marks; GPU buffers and textures are not included |
 
 GPU execution time is not measured: when `frame` is much larger than `main`, the
@@ -32,9 +32,12 @@ GPU or display refresh rate is the bottleneck.
 ## Measured natively
 
 Run `cargo test --release main_thread_breakdown -- --ignored --nocapture` to
-build 1,682 ground-camera land leaves (204 vertices / 448 triangles each) and
-time main-thread CPU work outside GPU calls. Measured natively on an Apple
-laptop (wasm runs ~2–3× slower):
+build all ground-camera land leaves (660 vertices / 1,408 triangles each
+including skirts—1,024 surface triangles) and time main-thread CPU work outside
+GPU calls. Reference numbers below were measured natively on an Apple laptop
+with the earlier 256-surface-triangle leaf size (1,682 leaves, 204 vertices /
+448 triangles with skirts; wasm runs ~2–3× slower, and current 1,024-triangle
+leaves cut total leaf count by ~4×):
 
 | Work | Where | Time |
 |---|---|---|
@@ -70,11 +73,9 @@ flowchart TD
 
     subgraph Pool["Worker Pool (1–10 threads)"]
         direction TB
-        Albedo["1. World Builder Albedo (urgent)"]
-        Clouds["2. Usual-Clouds Cube Map (urgent)"]
-        Leaves["3. Leaf Patch Geometry (by distance, cancellable)"]
-        Grass["4. Grass Tile Scatter (by distance)"]
-        Colors["5. Ground Color Strips (background)"]
+        Urgent["Urgent: Albedo & Usual-Clouds Cube Map"]
+        Near["By distance: Leaf Patches (cancellable) & Grass Tiles"]
+        Colors["Background: Ground Color Strips"]
     end
 
     LOD -->|"Prioritized jobs & leaf cancels"| Pool
@@ -83,18 +84,18 @@ flowchart TD
 
 Each worker in [`LeafWorkers`](api/wgpu_test/world/planet/jobs/wasm/struct.LeafWorkers.html)
 (`cores − 2` up to 8 cores, `cores − 1` above, capped at 10) caches active
-samplers and runs one job at a time in priority order, returning zero-copy
-transferred typed arrays so uploads skip wasm memory (see
+samplers and runs one job at a time across three priority tiers, returning
+zero-copy transferred typed arrays so uploads skip wasm memory (see
 [Planet LOD](planet-lod.md#streaming-without-hitches-or-holes) for queue caps
 and upload budgets):
 
 | Task | Priority | Fallback | Cancellable | Output |
 |---|---|---|---|---|
-| **1. World Builder albedo** | Urgent | Few rows/frame on main thread | No | Tileable 128 × 128 surface-noise texture |
-| **2. Usual-clouds cube map** | Urgent | — | No | 64²-per-face climate cover, towers, and water |
-| **3. Leaf patch geometry** | By distance | Inline on crash | Yes | Interleaved terrain/water GPU & collider buffers |
-| **4. Grass tile scatter** | By distance | Inline on crash | No | Shuffled 16 B/clump tile buffers for the GPU grass pool |
-| **5. Ground color strips** | Background | — | No | 256²-per-face ground bounce & reflection cube |
+| **World Builder albedo** | Urgent | Few rows/frame on main thread | No | Tileable 128 × 128 surface-noise texture |
+| **Usual-clouds cube map** | Urgent | — | No | 64²-per-face climate cover, towers, and water |
+| **Leaf patch geometry** | By distance (dispatched first) | Inline on crash | Yes | Interleaved terrain/water GPU & collider buffers |
+| **Grass tile scatter** | By distance | Inline on crash (≤ 2/frame) | No | Shuffled 16 B/clump tile buffers for the GPU grass pool |
+| **Ground color strips** | Background | — | No | 256²-per-face ground bounce & reflection cube |
 
 ## GPU and idle savings
 
@@ -102,11 +103,11 @@ and upload budgets):
 |---|---|
 | **Idle frame halting** | While paused or in the main menu with workers idle (and **Settings** closed), renders 60 frames (~1 s) with wind stopped so temporal cloud blending settles, then halts until resize, toggle, or resume |
 | **GPU grass cull & indirect draws** | Up to 2,048 tiles live in a 42 MB GPU pool; a compute shader culls and thins clumps into 2 indirect draw calls with zero per-clump CPU work ([Grass](grass.md#drawing)) |
-| **Stationary shadow caching** | Near cascades update every frame; far cascades alternate frames unless the camera or active craft moves enough to matter ([Shadows](rendering.md#cascaded-shadow-maps)) |
-| **Quarter-res cloud reprojection** | Ray-marches 1 pixel per 2 × 2 block with temporal resolve; weather and shade cube maps refresh at most 1 face per frame ([Clouds](clouds.md#level-of-detail)) |
+| **Stationary shadow caching** | Near cascades update every frame; far cascades refresh every 4th frame when quiet, every 2nd when a moving caster overlaps, and every frame when a body moves inside or the slice drifts ([Shadows](rendering.md#cascaded-shadow-maps)) |
+| **Quarter-res cloud reprojection** | Ray-marches 1 pixel per 2 × 2 block with temporal resolve; steady-state weather and shade cube maps refresh at most 1 face per frame (all 6 on load or edit) ([Clouds](clouds.md#level-of-detail)) |
 | **Dirty atmosphere LUTs** | Static scattering tables rebuild only on air edits; dynamic tables refresh only when camera, sun, or ground color changes ([Atmosphere](atmosphere.md#tables-instead-of-rays)) |
 | **Builder slider throttle** | Caps planet resampling to once every 250 ms while dragging sliders ([World Builder](world-builder.md#smooth-frames-first)) |
-| **Quality settings** | **Render Scale**, **Anti-Aliasing**, **Shadows**, **Grass**, **Clouds**, and **Ambient Occlusion** scale GPU load live from [Settings](world-builder.md#settings) |
+| **Quality settings** | **Render Scale**, **Anti-Aliasing**, **Shadows**, **Grass**, **Clouds**, **Ambient Occlusion**, and **Frosted Glass** scale GPU load live from [Settings](world-builder.md#settings) |
 
 ## What's next
 

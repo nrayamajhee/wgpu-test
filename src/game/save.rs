@@ -12,7 +12,7 @@ use crate::game::{Airfield, Craft, Marker, Paint, Setup, Player, Shuttle, Thrott
 use crate::renderer::{Quality, Viewport};
 use crate::scene::Scene;
 use crate::ui::{AppState, Units};
-use crate::world::PlanetParams;
+use crate::world::{PlanetParams, SkyParams, SkyTime};
 
 /// Pose and velocity of a rigid body relative to the planet's centre.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -113,6 +113,13 @@ pub struct GameSave {
   /// with whatever's set.
   #[serde(default)]
   pub settings: Option<Settings>,
+  /// Where the sun and moon were: `None` in saves without it, which load at the
+  /// World Builder's time.
+  #[serde(default)]
+  pub time: Option<SkyTime>,
+  /// Height (m) of the top of the air: see [`Self::air_height`].
+  #[serde(default)]
+  pub air: Option<f32>,
 }
 
 /// The menu's **Settings** and the flight panel's switches. They belong to a
@@ -201,6 +208,8 @@ impl GameSave {
       view: None,
       first_person: player.first_person(),
       settings: None,
+      time: None,
+      air: None,
     })
   }
 
@@ -223,6 +232,19 @@ impl GameSave {
   /// The save with `camera`'s [`View`].
   pub fn seen_from(self, camera: &Viewport) -> Self {
     Self { view: Some(View { forward: camera.forward().into(), distance: camera.distance() }), ..self }
+  }
+
+  /// The save at the time it is in `sky`, in its air.
+  pub fn under(self, sky: &SkyParams) -> Self {
+    Self { time: Some(sky.time()), air: Some(sky.height), ..self }
+  }
+
+  /// Height (m) of its air, or it could load in an orbit that's in the air now. Saves
+  /// without it had what the World Builder is `set` to, or if that's the default, what
+  /// that was: 4 km.
+  pub fn air_height(&self, set: f32) -> f32 {
+    let old = if set == SkyParams::default().height { 4_000. } else { set };
+    self.air.unwrap_or(old)
   }
 
   /// The save with the game's `settings`.

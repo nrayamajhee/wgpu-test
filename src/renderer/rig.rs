@@ -209,10 +209,8 @@ impl Rig {
     Self { bones, clips, order }
   }
 
-  /// Whether `part` goes mostly with the bone whose name has `bone` in it, or with
-  /// those that hang from it.
-  pub fn hangs_from(&self, part: &Part, bone: &str) -> bool {
-    let Some(binding) = &part.binding else { return false };
+  /// Which of `binding`'s joints are the bone whose name has `bone` in it, or hang from it.
+  fn hanging(&self, binding: &Binding, bone: &str) -> Vec<bool> {
     let hangs = |mut i: usize| loop {
       if self.bones[i].name.contains(bone) {
         break true;
@@ -220,7 +218,51 @@ impl Rig {
       let Some(parent) = self.bones[i].parent else { break false };
       i = parent;
     };
-    let hangs: Vec<bool> = binding.joints.iter().map(|joint| hangs(*joint)).collect();
+    binding.joints.iter().map(|joint| hangs(*joint)).collect()
+  }
+
+  /// What closes the hole where `part` is cut off at `bone`: the piece of it that joins
+  /// what doesn't hang from there, all that does drawn in to the bone's own place. `None`
+  /// if none of it does join.
+  pub fn stump(&self, part: &Part, bone: &str) -> Option<Part> {
+    let binding = part.binding.as_ref()?;
+    let hangs = self.hanging(binding, bone);
+    let end = self.bones.iter().position(|b| b.name.contains(bone))?;
+    let held = |vertex: u32| {
+      let of = binding.vertex_joints[vertex as usize].iter().zip(&binding.vertex_weights[vertex as usize]);
+      of.map(|(joint, weight)| if hangs[*joint as usize] { 0. } else { *weight }).sum::<f32>() > 0.5
+    };
+    let indices: Vec<u32> = part.geometry.indices.chunks_exact(3).filter(|corners| corners.iter().any(|v| held(*v))).flatten().copied().collect();
+    if indices.is_empty() {
+      return None;
+    }
+    // Every point goes to the bone's origin.
+    let drawn_in = Matrix4::from_diagonal(&nalgebra::Vector4::new(0., 0., 0., 1.));
+    let of = |i: usize| if hangs[i] { (end, drawn_in) } else { (binding.joints[i], binding.inverse_bind[i]) };
+    let (joints, inverse_bind) = (0..hangs.len()).map(of).unzip();
+    let (from, geometry) = (&part.material, &part.geometry);
+    let material = Material {
+      texture_coordinates: from.texture_coordinates.clone(),
+      base_color_texture: from.base_color_texture.clone(),
+      double_sided: true,
+      casts_shadows: false,
+      ..Material::new(from.color).with_roughness(0.6)
+    };
+    Some(Part {
+      geometry: Geometry { vertices: geometry.vertices.clone(), normals: geometry.normals.clone(), tangents: geometry.tangents.clone(), indices },
+      material,
+      name: part.name.clone(),
+      material_name: part.material_name.clone(),
+      transform: part.transform,
+      binding: Some(Binding { joints, inverse_bind, vertex_joints: binding.vertex_joints.clone(), vertex_weights: binding.vertex_weights.clone() }),
+    })
+  }
+
+  /// Whether `part` goes mostly with the bone whose name has `bone` in it, or with
+  /// those that hang from it.
+  pub fn hangs_from(&self, part: &Part, bone: &str) -> bool {
+    let Some(binding) = &part.binding else { return false };
+    let hangs = self.hanging(binding, bone);
     let weights = binding.vertex_joints.iter().flatten().zip(binding.vertex_weights.iter().flatten());
     let (all, hung) = weights.fold((0., 0.), |(all, hung), (joint, weight)| {
       (all + weight, hung + if hangs[*joint as usize] { *weight } else { 0. })
@@ -294,6 +336,7 @@ pub fn blend_rotations<T: nalgebra::RealField + Copy>(a: &UnitQuaternion<T>, b: 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::renderer::TextureSource;
   use nalgebra::{Point3, Vector4};
 
   fn character() -> Model {
@@ -404,9 +447,18 @@ mod tests {
   }
 
   #[test]
-  fn a_model_without_a_skeleton_is_rigid() {
-    let bytes = std::fs::read("gltf/Moon.glb").unwrap();
-    let model = Model::from_gltf(&bytes).unwrap();
-    assert!(model.rig.clips.is_empty() && model.parts.iter().all(|p| p.binding.is_none()));
+  fn every_model_loads_with_its_textures_and_is_rigid_without_a_skeleton() {
+    for name in ["Airfield", "Character", "Civic", "Hangar", "Moon", "Space Shuttle Discovery"] {
+      let model = Model::from_gltf(&std::fs::read(format!("gltf/{name}.glb")).unwrap()).unwrap();
+      let textures = model.parts.iter().flat_map(|part| {
+        let m = &part.material;
+        [&m.base_color_texture, &m.metallic_roughness_texture, &m.normal_texture, &m.occlusion_texture, &m.emissive_texture]
+      });
+      let images: Vec<_> = textures.flatten().filter_map(|texture| if let TextureSource::Bytes(bytes) = texture { Some(bytes) } else { None }).collect();
+      assert!(!images.is_empty(), "{name}");
+      // JPEG, or WebP: PNGs are several times as big.
+      assert!(images.iter().all(|image| image.starts_with(&[0xff, 0xd8]) || image.get(8..12) == Some(b"WEBP")), "{name}");
+      assert_eq!(model.parts.iter().all(|part| part.binding.is_none()), name != "Character", "{name}");
+    }
   }
 }

@@ -361,7 +361,7 @@ impl Renderer {
     Self::bitmap_from_blob(blob).await
   }
 
-  /// Decodes encoded image `bytes` (PNG, JPEG, …).
+  /// Decodes encoded image `bytes` (PNG, JPEG, WebP, …).
   ///
   /// # Errors
   /// If the bytes aren't a decodable image.

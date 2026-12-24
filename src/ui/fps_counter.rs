@@ -52,7 +52,7 @@ impl FpsCounter {
       html! {
         // 32 px tall like the icon buttons, on a darker borderless fill:
         // even 8 px padding and gap, 16 px content (digits trimmed to cap height).
-        div class="pointer-events-none select-none box-border flex h-8 items-center gap-2 rounded-[8px] bg-black/45 p-2 text-[16px] leading-none font-semibold text-white backdrop-blur-[10px]" {
+        div class="pointer-events-none select-none box-border flex h-8 items-center gap-2 rounded-[8px] bg-black/45 p-2 text-[16px] leading-none font-semibold text-white frost-menu" {
           svg
             class="block h-4 w-[70px] overflow-visible"
             viewBox={ view_box }
@@ -79,7 +79,7 @@ impl FpsCounter {
               d={ move || line_paths.with(|(line, _)| line.clone()) }
             {}
           }
-          span class="whitespace-nowrap tabular-nums [text-box:trim-both_cap_alphabetic]" {
+          span class="w-[3ch] shrink-0 whitespace-nowrap text-right tabular-nums [text-box:trim-both_cap_alphabetic]" {
             #text{ |label_sig| label_sig.cloned() }
           }
         }

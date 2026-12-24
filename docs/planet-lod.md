@@ -3,7 +3,8 @@
 Covering a 63.7 km-radius planet in 3 m triangles would require ~13 billion
 triangles plus colliders. Instead, [`Planet`](api/wgpu_test/world/planet/struct.Planet.html)
 keeps full detail near the player, active craft, and camera while coarsening
-smoothly with distance—typically 1,000 to 3,000 patches cover the entire globe.
+smoothly with distance—typically 500 to 900 patches per layer cover the entire
+globe.
 
 Terrain and water use two identical [`QuadtreeLayer`](api/wgpu_test/world/planet/struct.QuadtreeLayer.html)
 instances with the same [`LodParams`](api/wgpu_test/world/planet/lod/struct.LodParams.html).
@@ -23,21 +24,22 @@ extra bookkeeping.
 
 ## Leaves are fixed-size patches
 
-Only leaves render. Every leaf at any depth is a fixed 256-triangle patch that
-shrinks as depth grows. Large leaves cut patch count to a quarter of 64-triangle
-leaves at equal detail, reducing builds, swaps, and draw calls.
+Only leaves render. Every leaf at any depth is a fixed 1,024-triangle patch
+(32 triangles per edge, 561 surface vertices) that shrinks as depth grows. Large
+leaves cut patch count to a quarter of 256-triangle leaves at equal detail,
+reducing builds, swaps, and draw calls.
 
 Each terrain leaf becomes one mesh and—within 300 m of a focus point—one static
 Rapier collider, so physics automatically matches visual detail.
 
 | | Terrain | Water |
 |---|---|---|
-| Deepest level | 14 (~25 cm triangles); range 9–16 in settings | Same |
-| Triangles per leaf | 256 | Same |
+| Deepest level | 13 (~25 cm triangles); range 8–15 in settings | Same |
+| Triangles per leaf | 1,024 | Same |
 | Collider | Yes (within 300 m of focus) | No |
 | Upload budget per frame | 2 ms | 2 ms |
 
-Because each leaf adds 4 subdivisions, level 14 equals 14 + 4 = 18 whole-globe
+Because each leaf adds 5 subdivisions, level 13 equals 13 + 5 = 18 whole-globe
 subdivisions (settings reach 20, or ~6 cm). Finer than default makes a running
 player cross patch seams so often that swaps jolt the ground; the bump map
 handles detail below ~25 cm.
@@ -52,51 +54,52 @@ spans every altitude from walking to orbit. A patch splits while its edge
 exceeds the allowed length at distance `d`:
 
 ```text
-allowed(d) = view / detail × max(1, d / (sharp area × height)) ^ falloff
+allowed(d) = 2 × view / detail × max(1, d / (sharp area × height)) ^ falloff
 ```
 
-`height` is altitude above ground or sea. `view = height × R / (height + R)`
-tracks `height` near the surface and levels off toward planet radius `R` in
-orbit, so triangles stop growing once the whole globe fits in view.
+`height` is altitude above ground or sea (at least 2 m).
+`view = height × R / (height + R)` tracks `height` near the surface and levels
+off toward planet radius `R` in orbit, so triangles stop growing once the whole
+globe fits in view.
 
 ### The settings
 
-The World Builder's **LOD** tab configures [`LodParams`](api/wgpu_test/world/planet/lod/struct.LodParams.html)
-globally (persisted in browser storage) and carries straight into gameplay:
+**Settings → Terrain** has **Low**, **Medium** and **High**, or **Custom** with
+[`LodParams`](api/wgpu_test/world/planet/lod/struct.LodParams.html) of your own
+under **Terrain Detail**. Changes show at once, on the globe behind the menu as in
+a paused game. These are **High**'s:
 
-| Setting | Default | What it does |
+| Setting | High | What it does |
 |---|---:|---|
-| Detail | 3.0 | Global triangle fineness: higher is finer. |
+| Sharpness | 3.0 | Global triangle fineness: higher is finer. |
 | Sharp Area | 2.0 × height | How far the finest in-view detail extends before triangles grow. |
 | Falloff | 1.3 | Growth rate beyond Sharp Area: 1 holds screen size roughly constant, 4 coarsens fastest. |
-| Subdivisions | 18 (25.6 cm) | Smallest triangles up close (range 13–20, ~8.2 m down to ~6.4 cm). |
+| Subdivisions | 18 (25.6 cm) | Smallest triangles up close (range 13–18, ~8.2 m down to 25.6 cm). |
 
 Regardless of falloff, every level keeps a ring at least half a patch wide so
 neighbors differ by at most two levels. On foot, default level rings end at
-~32, 56, 99, 174, 308, and 547 m (1,244 patches standing / 2,609 at 20 m up),
-keeping triangles 7–16 pixels wide to the horizon at 1080p / 60° FOV (~3 ms CPU
-and ~11.5 ms GPU per ground frame on an Apple GPU). Grass uses its own
-eye-distance LOD (see [Grass](grass.md)).
+~37, 66, 118, 212, 383, and 698 m (~488 patches per layer at 2 m / ~631 at 6 m /
+~887 at 20 m up), keeping triangles 7–16 pixels wide to the horizon at 1080p /
+60° FOV. Grass uses its own eye-distance LOD (see [Grass](grass.md)).
 
-Below the sliders, a preview table estimates underfoot/horizon triangle size and
-patch counts on foot and at 100 m, 1 km, and 10 km. Opening the tab turns on
-**Wireframe**, hides **Clouds**, and selects **Biomes** Ground View. Each layer
+**Low** goes to 17 subdivisions at 60 % of the sharpness, and **Medium** to 18 at
+80 %. To see what a setting does, turn on **Wireframe** in the top bar. Each layer
 caps at 4,000 patches so extreme settings cannot stall the app.
 
 <div class="shots">
-<figure><a href="screenshots/07-builder-lod-wireframe.png"><img src="screenshots/07-builder-lod-wireframe.png" alt="LOD tab with the globe in wireframe" loading="lazy"></a><figcaption>The LOD tab, with wireframe on and clouds hidden.</figcaption></figure>
+<figure><a href="screenshots/07-builder-lod-wireframe.png"><img src="screenshots/07-builder-lod-wireframe.png" alt="The globe in wireframe" loading="lazy"></a><figcaption>The globe in wireframe, with the clouds hidden: triangles grow toward its edge.</figcaption></figure>
 </div>
 
 ### Focus points
 
-Camera, player, and shuttle positions each evaluate the rule from their own
-height; every patch uses the finest request so terrain refines around the
-player while the camera descends.
+Camera, player, car, and shuttle positions each evaluate the rule from their
+own height; every patch uses the finest request so terrain refines around the
+player and craft while the camera descends.
 
 | Rule | Behavior |
 |---|---|
 | **Bounding-circle distance** | Measured to each patch's bounding circle so the patch underfoot always refines. |
-| **Merge hysteresis** | Merges only past 1.25× split distance *and* 1.2× finer than needed, preventing split/merge flicker. |
+| **Merge hysteresis** | Merges only when past 1.25× split distance *or* 1.2× finer than needed (and all four children agree, unless held by a finer level's ring), preventing split/merge flicker. |
 | **Horizon culling** | Patches behind the planet's horizon never split, with margin for tall mountains. |
 
 ## Streaming without hitches or holes
@@ -114,16 +117,16 @@ safeguards:
 | **Patch-local precision** | 64-bit math shifted to whole-metre patch origin | Keeps 32-bit GPU vertices within a few km of zero for sub-millimetre precision everywhere on the 64 km sphere. |
 | **Detached patch cache** | 256-entry LRU ([`LeafCache`](api/wgpu_test/world/planet/struct.LeafCache.html)) | Detached leaves keep GPU buffers and colliders alive; re-splitting or merging back to cached patches is free and skips the frame budget. |
 | **Collider reach** | Within 300 m of any focus point | Avoids building costly colliders far away; raycast tree rebuilds once per frame after swaps and after each physics step ([Performance](performance.md)). |
-| **Ground-loading hold** | Within 50 m of surface without collider below | Zeroes body velocity until the collider arrives (e.g., right after spawn). |
-| **Underground rescue** | >4 m below exact terrain surface | Lifts body to surface clearance (1.1 m player, 6 m shuttle) and cancels inward radial velocity after every physics step. |
+| **Ground-loading hold** | Within 50 m of surface without collider below | Cancels inward (downward) velocity until the collider arrives while preserving sideways and upward motion (e.g., right after spawn). |
+| **Underground rescue** | >4 m below exact terrain surface | Lifts body to surface clearance (1.1 m player, ~1.3 m car, 6 m shuttle) and cancels inward radial velocity after every physics step. |
 
 Key streaming details that keep frames seamless:
 
 - **Zero-copy GPU upload:** workers transfer interleaved, GPU-ready vertex
   arrays and bounds so the main thread copies straight into GPU buffers without
   bouncing through wasm memory.
-- **Border-ring normals:** every 16-per-edge patch samples a 1-vertex border
-  ring (54 extra samples) to compute area-weighted normals from the 6 triangles
+- **Border-ring normals:** every 32-per-edge patch samples a 1-vertex border
+  ring (102 extra samples) to compute area-weighted normals from the 6 triangles
   around each vertex. Grid normals always run—even with flat shading—so biome
   cliff slopes stay accurate while flat shading stores radial normals and
   derives faceted triangles in the shader.
@@ -152,7 +155,7 @@ hairline cracks. Two measures hide them:
 
 | Measure | How it works |
 |---|---|
-| **Skirts** | Every land and water patch drops a double-sided, surface-normal wall deep enough for neighbors up to 3 levels coarser (8× triangles sagging `8·tri²/R` + relief; none for flat water). Depth tests and water's depth pre-pass hide buried skirts ([Rendering](rendering.md#draw-order-and-transparency)); underwater views draw upward skirts. Excluded from physics colliders. |
+| **Skirts** | Every land and water patch drops a double-sided, surface-normal wall deep enough for neighbors up to 3 levels coarser (`1 m + 8·tri²/R` + relief, capped at 200 m; flat water keeps the curvature drop). Depth tests and water's depth pre-pass hide buried skirts ([Rendering](rendering.md#draw-order-and-transparency)); underwater views draw upward skirts. Excluded from physics colliders. |
 | **Shared normals** | The symmetric 6-triangle stencil over the 1-vertex border ring yields identical normals on equal-depth shared edges, preventing lighting seams. |
 
 ![T-junction cracks and the skirts that hide them](diagrams/lod-seam-skirts-wireframe.svg)
@@ -171,9 +174,9 @@ flowchart TD
     Reach -- "No" --> Mesh["Render mesh only"]
     Col --> Ray["Rebuild raycast tree"]
     Ray --> Hold{"Body within 50 m of ground without collider below?"}
-    Hold -- "Yes" --> Freeze["Hold body still (zero velocity) until collider loads"]
+    Hold -- "Yes" --> Freeze["Cancel downward velocity until collider loads"]
     Hold -- "No" --> Step["Physics step"]
     Step --> Depth{"Body more than 4 m below exact surface?"}
-    Depth -- "Yes" --> Lift["Lift above surface (1.1 m player / 6 m shuttle) and cancel downward speed"]
+    Depth -- "Yes" --> Lift["Lift above surface (1.1 m player / ~1.3 m car / 6 m shuttle) and cancel downward speed"]
     Depth -- "No" --> Ok["Continue normal motion"]
 ```

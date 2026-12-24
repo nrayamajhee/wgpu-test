@@ -56,7 +56,7 @@ impl LodParams {
 
   /// How finely patches were divided when these settings were first saved. What they
   /// come to in triangles is as it was, with patches divided further and so fewer.
-  const SAVED_SUBDIVISIONS: usize = 4;
+  pub const SAVED_SUBDIVISIONS: usize = 4;
 
   /// These, for patches as they're divided now.
   fn for_patches(self) -> Self {
@@ -100,7 +100,8 @@ impl LodParams {
   }
 
   /// What a layer looks like from `height` m up, for a surface reaching
-  /// `max_relief` m: for the settings panel.
+  /// `max_relief` m.
+  #[cfg(test)]
   pub fn outlook(self, height: f32, max_relief: f32) -> LodOutlook {
     let lod = self.for_patches();
     let eye = LodEye::new(lod, Vector3::zeros(), height);
@@ -132,6 +133,7 @@ impl LodParams {
 }
 
 /// Summary of triangle sizes and patch count from [`LodParams::outlook`].
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LodOutlook {
   /// Triangle edge length (m) straight below the focus point.
