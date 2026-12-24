@@ -50,6 +50,8 @@ struct Frame {
   room: mat4x4<f32>,         // world → room: x out of its doorway, y up, from the middle of its sill
   room_size: vec4<f32>,      // half its width (0: no room), height of its eaves and roof, length
   room_door: vec4<f32>,      // half the doorway's width as it's open, its height, z: roof's exponent, w: share of the light at the door that's all about inside
+  sea: vec4<f32>,            // rgb: its color, w: how deep in it the eye is (m)
+  ripples: array<vec4<f32>, 2>, // xyz: the eye in the patterns of light under the waves, w of the first: 1 = it's under water
 };
 
 // Flags in `Object.bump_shape.w`: flat normals.
@@ -639,6 +641,13 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
   let up = from_center / center_distance;
   let uneclipsed = outside_eclipse(from_center);
 
+  // The sea from inside it. Only water reflects as little as this.
+  if eye_under() && !front_facing && object.surface.x < 0.03 {
+    let ice = smoothstep(1.0, 3.0, in.surface.x);
+    return vec4(from_below(-v, n, from_center, base.rgb, ice) * atmosphere.sun_light.w, 1.0);
+  }
+  let deep = select(0.0, depth_under(in.world_position), eye_under());
+
   // Direct lighting. The first sun is the sky's, the others (moonlight) cross
   // the same air. One of them is shadowed; the offset normal is the surface's
   // own (unbumped), facing the viewer on double-sided surfaces.
@@ -659,11 +668,14 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
       }
       if i == u32(frame.counts.w) {
         let surface_n = normalize(in.normal) * select(-1.0, 1.0, front_facing);
-        let lit = sun_shadow(in.world_position, surface_n, in.clip_position.xy, 16u);
+        let lit = max(sun_shadow(in.world_position, surface_n, in.clip_position.xy, 16u), scattered(deep));
         sunlight *= lit;
         // Ground turned away from the sun says nothing about what's around it.
         sunlit = mix(1.0, lit, smoothstep(0.0, 0.3, dot(n, l)));
       }
+    }
+    if deep > 0.0 && dot(n, l) > 0.0 {
+      sunlight *= light_down(deep, dot(up, l)) * gathered(in.world_position, up, l, deep);
     }
     color += sunlight * direct(n, v, l, sun.color.rgb, albedo, metallic, roughness, f0);
   }
@@ -746,7 +758,7 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
   let mirrored = saturate(pow(n_dot_v + contact, exp2(-16.0 * roughness - 1.0)) - 1.0 + contact);
   let indirect = diffuse_light * diffuse_color * with_bounces(contact, diffuse_color)
     + reflected * mirrored * env_brdf(f0, roughness, n_dot_v);
-  color += indirect * occlusion;
+  color += indirect * occlusion * light_down(deep, 1.0);
 
   color += select(emissive_sample, vec3(0.0), worn) * object.emissive.rgb;
 

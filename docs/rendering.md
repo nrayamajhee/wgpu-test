@@ -49,8 +49,9 @@ flowchart LR
     direction TB
     C1["Cloud ray-march"] --> C2["Temporal resolve"]
     C2 --> C3["Composite"]
-    C3 --> C4["Measure & tone map"]
-    C4 --> C5["Flight lines & prompts"]
+    C3 --> C4["Water in the way (underwater only)"]
+    C4 --> C5["Measure & tone map"]
+    C5 --> C6["Flight lines & prompts"]
   end
 
   Pre --> Main --> Post
@@ -95,6 +96,8 @@ and opaque seabed draws first so it shows through.
 
 ![Double-sided water depth pre-pass above and underwater](diagrams/rendering-water-depth.svg)
 
+With the camera below the waves, the view also goes through [the water itself](#underwater).
+
 ## Lighting
 
 All meshes share the glTF metallic-roughness PBR model (Cook-Torrance with GGX
@@ -113,6 +116,38 @@ head-on (`F0`), while water overrides this to 2 %.
 Aerial haze blends over each shaded surface. The result is real light, which
 [exposure](#exposure) turns into colors on screen. The World Builder and gameplay
 are lit alike.
+
+## Underwater
+
+Below the waves, three things change how everything looks. None of them costs
+anything while the camera is above water.
+
+![Light dimmed by depth, the sky's window overhead, and light gathered by waves](diagrams/rendering-underwater.svg)
+
+- **Fog:** water swallows light over distance, red within a few metres and blue
+  last, and sends a little of its own color back. One full-screen step does this
+  for the finished picture from each pixel's distance, so everything fades the
+  same way. The water's own light falls off with depth too: it glows when you
+  look up, and goes dark when you look down.
+- **Depth:** sun, moon and sky light dim the same way on their way down, so by
+  30 m the seabed is blue-green, and by 100 m a deep blue. Shadows soften as the
+  water scatters light around what casts them.
+- **Caustics:** waves gather sunlight into a moving web of bright lines. Each
+  lit point is traced back up the bent sunbeam to the surface, where two drifting
+  noise patterns make the lines. The web multiplies the sunlight itself, so
+  shadows and clouds switch it off, and the moon makes a faint one. It's sharpest
+  a few metres down, blurs out over about 25 m of depth, and is left out more
+  than 60 m from the camera, where it would only flicker. It repeats every 80 m.
+- **The surface from below:** water bends the whole sky into a round window about
+  97° wide. Outside it, the surface mirrors the deep.
+
+| | Red | Green | Blue |
+|---|---|---|---|
+| Lost toward the eye, per metre | 0.2 | 0.085 | 0.065 |
+| Lost on the way down, per metre | 0.11 | 0.042 | 0.03 |
+
+The fog takes its color from the water color set in the World Builder. Seen from
+above, water keeps one fixed transparency, and what's under it shows no caustics.
 
 ## Exposure
 

@@ -49,6 +49,7 @@ mod target_flight;
 mod textures;
 mod trajectory;
 mod viewport;
+mod water;
 
 pub use atmosphere::Atmosphere;
 pub use clouds::{CloudLayer, USUAL_CLOUDS_SIZE};
@@ -66,6 +67,7 @@ pub use target_flight::TargetFlight;
 pub use trajectory::TrajectoryLines;
 pub use textures::{Mipmapper, TextureCache, GROUND_MAP_SIZE};
 pub use viewport::{EyeView, Viewport, ViewportFlight};
+pub use water::Underwater;
 
 use std::cell::RefCell;
 
@@ -79,6 +81,7 @@ use layouts::Layouts;
 use msaa::Msaa;
 use shadows::Shadows;
 use skin::Skin;
+use water::Murk;
 use crate::lights::{Light, MAX_POINT_LIGHTS, MAX_SUNS};
 use crate::utils::iter_to_array;
 use gloo_utils::format::JsValueSerdeExt;
@@ -108,9 +111,12 @@ use web_sys::{
 /// view-projection, camera position, ambient, counts, [`MAX_SUNS`] suns and
 /// [`MAX_POINT_LIGHTS`] point lights (two `vec4`s each), camera forward, then
 /// the shadow cascades (a matrix each, four `vec4`s of cascade data) and the
-/// [`NearbyGround`] and the [`Room`].
+/// [`NearbyGround`], the [`Room`] and [`Underwater`].
 const FRAME_UNIFORM_SIZE: usize =
-  4 * (16 + 4 * 3 + 8 * (MAX_SUNS + MAX_POINT_LIGHTS) + 4 + 16 * shadows::CASCADES + 16 + 8 + 24);
+  4 * (16 + 4 * 3 + 8 * (MAX_SUNS + MAX_POINT_LIGHTS) + 4 + 16 * shadows::CASCADES + 16 + 8 + 24 + 12);
+
+/// `pbr.wgsl` with all it needs.
+const PBR_SHADER: &str = concat!(with_atmosphere!("pbr.wgsl"), include_str!("water.wgsl"));
 
 /// A building's inside, where the light of the sky and the ground only comes in by
 /// its doorway: an arched hall with the doorway in one end.
@@ -252,8 +258,9 @@ pub struct Renderer {
   /// Largest canvas side (px) the GPU takes.
   most_pixels: u32,
   /// Whether pass 2 draws the back faces (and underside seam skirts) of
-  /// double-sided transparent meshes; see [`Renderer::set_transparent_back_faces`].
-  transparent_back_faces: bool,
+  /// double-sided transparent meshes; see [`Renderer::set_underwater`].
+  underwater: Option<Underwater>,
+  murk: Murk,
   /// Group 0 for `pipeline_wireframe` (frame uniforms only).
   frame_bind_group_wireframe: GpuBindGroup,
   /// Whether PBR meshes get a wireframe overlay;
@@ -498,7 +505,7 @@ impl Renderer {
     let pbr = Self::create_pipeline(
       device,
       "PBR pipeline",
-      with_atmosphere!("pbr.wgsl"),
+      PBR_SHADER,
       "fs_main",
       PBR_BUFFERS,
       format,
@@ -511,7 +518,7 @@ impl Renderer {
     let double_sided = Self::create_pipeline(
       device,
       "PBR double-sided pipeline",
-      with_atmosphere!("pbr.wgsl"),
+      PBR_SHADER,
       "fs_cutout",
       PBR_BUFFERS,
       format,
@@ -526,7 +533,7 @@ impl Renderer {
     let transparent = Self::create_pipeline(
       device,
       "PBR transparent front pipeline",
-      with_atmosphere!("pbr.wgsl"),
+      PBR_SHADER,
       "fs_main",
       PBR_BUFFERS,
       format,
@@ -539,7 +546,7 @@ impl Renderer {
     let transparent_depth = Self::create_depth_pipeline(
       device,
       "PBR transparent depth pre-pass pipeline",
-      with_atmosphere!("pbr.wgsl"),
+      PBR_SHADER,
       PBR_BUFFERS,
       Some(format),
       GpuCullMode::Back,
@@ -549,7 +556,7 @@ impl Renderer {
     let transparent_back = Self::create_pipeline(
       device,
       "PBR transparent back pipeline",
-      with_atmosphere!("pbr.wgsl"),
+      PBR_SHADER,
       "fs_main",
       PBR_BUFFERS,
       format,
@@ -562,7 +569,7 @@ impl Renderer {
     let transparent_back_depth = Self::create_depth_pipeline(
       device,
       "PBR transparent back depth pipeline",
-      with_atmosphere!("pbr.wgsl"),
+      PBR_SHADER,
       PBR_BUFFERS,
       Some(format),
       GpuCullMode::Front,
@@ -645,7 +652,7 @@ impl Renderer {
     let pipeline_near_depth = Self::create_depth_pipeline(
       &device,
       "Near depth pipeline",
-      with_atmosphere!("pbr.wgsl"),
+      PBR_SHADER,
       PBR_BUFFERS,
       None,
       GpuCullMode::Back,
@@ -675,6 +682,7 @@ impl Renderer {
     let shadows = Shadows::new(&device, ShadowQuality::default().resolution as u32);
     let contact = ContactShading::new(&device, &depth_texture);
     let exposure = Exposure::new(&device, surface_format, &depth_texture);
+    let murk = Murk::new(&device, &layouts, Exposure::FORMAT, &depth_texture);
     let mut clouds = Clouds::new(&device, Exposure::FORMAT);
     clouds.bind(&device, &atmosphere, &depth_texture);
     let frame_group =
@@ -744,7 +752,8 @@ impl Renderer {
       shadow_quality: ShadowQuality::default(),
       msaa,
       most_pixels,
-      transparent_back_faces: false,
+      underwater: None,
+      murk,
       frame_bind_group_wireframe,
       wireframe: false,
       trajectory,
@@ -1099,13 +1108,13 @@ impl Renderer {
     self.occlusion_view = on;
   }
 
-  /// Whether to draw the back faces of double-sided transparent meshes, e.g.
-  /// only while the camera is underwater. Seen from above, the ocean's back
-  /// faces are its far side (with a second sun glint) and the undersides of
-  /// seam skirts, which shade dark. Also switches to the skirts that hide seams
-  /// from that side ([`Mesh::with_skirts_both_ways`]).
-  pub fn set_transparent_back_faces(&mut self, draw: bool) {
-    self.transparent_back_faces = draw;
+  /// The sea around the camera while it's under water: the view's then through
+  /// it, and the back faces of double-sided transparent meshes are drawn. From
+  /// above, the ocean's are its far side (with a second sun glint) and the
+  /// undersides of seam skirts, which shade dark. Also switches to the skirts
+  /// that hide seams from that side ([`Mesh::with_skirts_both_ways`]).
+  pub fn set_underwater(&mut self, sea: Option<Underwater>) {
+    self.underwater = sea;
   }
 
   /// Renders one frame of `scene` from `viewport` and updates [`Self::stats`].
@@ -1336,7 +1345,7 @@ impl Renderer {
       pass.draw_indexed(mesh.index_count);
     };
     // Only the seam skirts for the side the camera is on.
-    let below = self.transparent_back_faces;
+    let below = self.underwater.is_some();
     let draw_seen = |mesh: &Mesh, skirts: bool| {
       for (slot, buffer) in mesh.vertex_buffers.iter().enumerate() {
         pass.set_vertex_buffer(slot as u32, Some(buffer));
@@ -1454,6 +1463,9 @@ impl Renderer {
     }
     // Clouds stay drawn in debug views.
     self.clouds.draw(&command_encoder, &self.exposure.view);
+    if below && !self.occlusion_view {
+      self.murk.draw(&command_encoder, &self.exposure.view, &self.frame_bind_group);
+    }
     self.exposure.show(&command_encoder, &canvas_view);
     // Over the clouds, which would hide what's there to fly by.
     self.trajectory.draw(&command_encoder, &canvas_view, &self.depth_texture);
@@ -1519,6 +1531,7 @@ impl Renderer {
       None => data.extend([0.; 8]),
     }
     data.extend(self.room.map_or([0.; 24], |room| room.uniforms(view)));
+    data.extend(Underwater::uniforms(self.underwater));
     debug_assert_eq!(data.len() * 4, FRAME_UNIFORM_SIZE);
     self.device.queue().write_buffer_with_u32_and_buffer_source(
       &self.frame_buffer,
@@ -1547,6 +1560,7 @@ impl Renderer {
     }
     self.contact = ContactShading::new(&self.device, &self.depth_texture);
     self.exposure.fit(&self.device, &self.depth_texture);
+    self.murk.fit(&self.device, &self.depth_texture);
     self.clouds.bind(&self.device, &self.atmosphere, &self.depth_texture);
     self.renew_frame_groups();
   }

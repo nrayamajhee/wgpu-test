@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 336" width="960" height="336" role="img" aria-label="Light Under Water: Dimming by Depth, the Window Overhead and Caustics">
+  <defs>
+    <style>
+      .title { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 16.5px; font-weight: 700; fill: #e6edf3; }
+      .subtitle { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; fill: #8b949e; }
+      .heading { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 700; fill: #e6edf3; }
+      .label { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; fill: #e6edf3; }
+      .label-sm { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; fill: #8b949e; }
+      .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11px; fill: #e6edf3; }
+      .mono-sm { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 10.5px; fill: #8b949e; }
+      .badge { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; font-size: 11px; font-weight: 700; }
+    </style>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+    </marker>
+    <marker id="arrow-yellow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#facc15" />
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80" />
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f97316" />
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171" />
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="960" height="336" rx="12" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+  <text x="26" y="34" class="title">Light Under Water</text>
+  <text x="26" y="52" class="subtitle">What the water swallows, what its surface shows from below, and what its waves gather</text>
+  <rect x="24" y="68" width="296" height="248" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/><text x="40" y="90" class="heading" style="fill:#38bdf8">1. Dimmed by distance and depth</text><text x="40" y="107" class="label-sm">Share of each color left on the way down</text>
+  <rect x="70" y="128" width="226" height="150" fill="#0d1117" stroke="#30363d"/>
+  <polyline points="296.0,128.0 251.4,133.0 215.6,138.0 186.8,143.0 163.7,148.0 145.2,153.0 130.4,158.0 118.5,163.0 108.9,168.0 101.2,173.0 95.0,178.0 90.1,183.0 86.1,188.0 82.9,193.0 80.4,198.0 78.3,203.0 76.7,208.0 75.4,213.0 74.3,218.0 73.5,223.0 72.8,228.0 72.2,233.0 71.8,238.0 71.4,243.0 71.2,248.0 70.9,253.0 70.7,258.0 70.6,263.0 70.5,268.0 70.4,273.0 70.3,278.0" fill="none" stroke="#f87171" stroke-width="2.4"/>
+  <polyline points="296.0,128.0 277.8,133.0 261.0,138.0 245.7,143.0 231.5,148.0 218.5,153.0 206.5,158.0 195.5,163.0 185.4,168.0 176.1,173.0 167.6,178.0 159.7,183.0 152.5,188.0 145.8,193.0 139.7,198.0 134.1,203.0 128.9,208.0 124.2,213.0 119.8,218.0 115.8,223.0 112.1,228.0 108.7,233.0 105.6,238.0 102.7,243.0 100.1,248.0 97.7,253.0 95.4,258.0 93.4,263.0 91.5,268.0 89.8,273.0 88.2,278.0" fill="none" stroke="#4ade80" stroke-width="2.4"/>
+  <polyline points="296.0,128.0 282.8,133.0 270.4,138.0 258.8,143.0 247.8,148.0 237.4,153.0 227.7,158.0 218.5,163.0 209.8,168.0 201.7,173.0 194.0,178.0 186.8,183.0 180.0,188.0 173.6,193.0 167.6,198.0 161.9,203.0 156.5,208.0 151.5,213.0 146.7,218.0 142.3,223.0 138.1,228.0 134.1,233.0 130.4,238.0 126.9,243.0 123.5,248.0 120.4,253.0 117.5,258.0 114.7,263.0 112.1,268.0 109.7,273.0 107.4,278.0" fill="none" stroke="#60a5fa" stroke-width="2.4"/>
+  <text x="64" y="132.0" text-anchor="end" class="mono-sm" style="fill:#8b949e">0 m</text>
+  <text x="64" y="182.0" text-anchor="end" class="mono-sm" style="fill:#8b949e">20 m</text>
+  <text x="64" y="232.0" text-anchor="end" class="mono-sm" style="fill:#8b949e">40 m</text>
+  <text x="64" y="282.0" text-anchor="end" class="mono-sm" style="fill:#8b949e">60 m</text>
+  <text x="70.0" y="293" text-anchor="middle" class="mono-sm" style="fill:#8b949e">0%</text>
+  <text x="183.0" y="293" text-anchor="middle" class="mono-sm" style="fill:#8b949e">50%</text>
+  <text x="296.0" y="293" text-anchor="middle" class="mono-sm" style="fill:#8b949e">100%</text>
+  <text x="84" y="158" text-anchor="start" class="mono-sm" style="fill:#f87171">red</text>
+  <text x="94" y="194" text-anchor="start" class="mono-sm" style="fill:#4ade80">green</text>
+  <text x="196" y="196" text-anchor="start" class="mono-sm" style="fill:#60a5fa">blue</text>
+  <rect x="332" y="68" width="296" height="248" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/><text x="348" y="90" class="heading" style="fill:#2dd4bf">2. The window overhead</text><text x="348" y="107" class="label-sm">Water bends the whole sky into 97°</text>
+  <path d="M 480,276 L 359,170 L 601,170 z" fill="#38bdf8" opacity="0.13"/>
+  <line x1="344" y1="170" x2="616" y2="170" stroke="#2dd4bf" stroke-width="2.6"/>
+  <line x1="480" y1="276" x2="431" y2="170" stroke="#facc15" stroke-width="1.8"/><line x1="431" y1="170" x2="405" y2="132" stroke="#facc15" stroke-width="1.8" marker-end="url(#arrow-yellow)"/>
+  <line x1="480" y1="276" x2="575" y2="170" stroke="#facc15" stroke-width="1.8"/><line x1="575" y1="170" x2="616" y2="149" stroke="#facc15" stroke-width="1.8" marker-end="url(#arrow-yellow)"/>
+  <line x1="480" y1="276" x2="352" y2="170" stroke="#c084fc" stroke-width="1.8" stroke-dasharray="4 3"/>
+  <circle cx="480" cy="276" r="5" fill="#facc15" stroke="#0d1117" stroke-width="1.3"/>
+  <text x="480" y="296" text-anchor="middle" class="badge" style="fill:#facc15">Eye</text>
+  <text x="480" y="160" text-anchor="middle" class="mono-sm" style="fill:#38bdf8">sky</text>
+  <text x="346" y="238" text-anchor="start" class="mono-sm" style="fill:#c084fc">mirror of</text>
+  <text x="346" y="251" text-anchor="start" class="mono-sm" style="fill:#c084fc">the deep</text>
+  <rect x="640" y="68" width="296" height="248" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1.2"/><text x="656" y="90" class="heading" style="fill:#facc15">3. Light the waves gather</text><text x="656" y="107" class="label-sm">Traced back up the bent sunlight</text>
+  <polyline points="656,170.0 660,171.1 664,172.1 668,173.1 672,174.0 676,174.9 680,175.6 684,176.2 688,176.6 692,176.9 696,177.0 700,176.9 704,176.7 708,176.4 712,175.8 716,175.2 720,174.4 724,173.5 728,172.5 732,171.5 736,170.5 740,169.4 744,168.3 748,167.3 752,166.3 756,165.5 760,164.7 764,164.1 768,163.6 772,163.2 776,163.0 780,163.0 784,163.2 788,163.5 792,163.9 796,164.5 800,165.3 804,166.1 808,167.0 812,168.0 816,169.1 820,170.2 824,171.2 828,172.3 832,173.3 836,174.2 840,175.0 844,175.7 848,176.2 852,176.7 856,176.9 860,177.0 864,176.9 868,176.7 872,176.3 876,175.7 880,175.1 884,174.3 888,173.4 892,172.4 896,171.3 900,170.3 904,169.2 908,168.1 912,167.1 916,166.2 920,165.3" fill="none" stroke="#2dd4bf" stroke-width="2.6"/><line x1="656" y1="272" x2="920" y2="272" stroke="#4ade80" stroke-width="2.2"/>
+  <line x1="743" y1="121" x2="759" y2="165" stroke="#facc15" stroke-width="1.3"/><line x1="759" y1="165" x2="794" y2="272" stroke="#facc15" stroke-width="1.3" opacity="0.8"/>
+  <line x1="756" y1="119" x2="772" y2="163" stroke="#facc15" stroke-width="1.3"/><line x1="772" y1="163" x2="796" y2="272" stroke="#facc15" stroke-width="1.3" opacity="0.8"/>
+  <line x1="770" y1="119" x2="786" y2="163" stroke="#facc15" stroke-width="1.3"/><line x1="786" y1="163" x2="797" y2="272" stroke="#facc15" stroke-width="1.3" opacity="0.8"/>
+  <line x1="783" y1="121" x2="799" y2="165" stroke="#facc15" stroke-width="1.3"/><line x1="799" y1="165" x2="799" y2="272" stroke="#facc15" stroke-width="1.3" opacity="0.8"/>
+  <ellipse cx="797" cy="272" rx="9" ry="4" fill="#fef08a"/>
+  <text x="656" y="294" text-anchor="start" class="mono-sm" style="fill:#8b949e">Bright lines under crests, dim between;</text>
+  <text x="656" y="307" text-anchor="start" class="mono-sm" style="fill:#8b949e">sharpest a few metres down</text>
+</svg>

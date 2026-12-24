@@ -1569,9 +1569,10 @@ fn run_loop(
         r.set_trajectory(Default::default());
         r.set_signs(Vec::new());
       }
-      // Below the waves, the water is drawn from its underside.
-      let underwater = matches!(&*phase, WorldPhase::Playing { planet, .. } if planet.is_underwater(viewport.eye_position()));
-      r.set_transparent_back_faces(underwater);
+      r.set_underwater(match &*phase {
+        WorldPhase::Playing { planet, .. } => planet.sea_around(viewport.eye_position(), fluid::now() / 1000.),
+        _ => None,
+      });
       r.set_wireframe(wireframe);
       r.set_occlusion_view(occlusion);
       r.set_collision_view(world_gen.show_collision(), Player::legs(scene));

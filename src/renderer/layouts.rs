@@ -23,6 +23,7 @@ enum Slot {
   Sampler,
   ShadowSampler,
   Texture(GpuTextureViewDimension),
+  Depth,
   ShadowMaps,
 }
 
@@ -34,6 +35,8 @@ pub struct Layouts {
   pub depth: GpuPipelineLayout,
   /// `shader_cube.wgsl`.
   pub sky: GpuPipelineLayout,
+  /// `water.wgsl`'s own pass, with the frame of `pbr.wgsl`.
+  pub water: GpuPipelineLayout,
   /// `wireframe.wgsl`.
   pub wireframe: GpuPipelineLayout,
 }
@@ -41,7 +44,7 @@ pub struct Layouts {
 impl Layouts {
   pub fn new(device: &GpuDevice) -> Self {
     use GpuTextureViewDimension::{Cube, N2d, N3d};
-    use Slot::{Sampler, ShadowMaps, ShadowSampler, Storage, Texture, Uniform};
+    use Slot::{Depth, Sampler, ShadowMaps, ShadowSampler, Storage, Texture, Uniform};
     let layout = |groups: &[&[(u32, Slot)]]| Self::layout(device, groups);
     let flat = Texture(N2d);
     let frame = [
@@ -52,6 +55,7 @@ impl Layouts {
     let object = [(0, Uniform), (1, Sampler), (2, flat), (3, flat), (4, flat), (5, flat), (6, flat)];
     Self {
       pbr: layout(&[&frame, &object]),
+      water: layout(&[&frame, &[(0, Depth)]]),
       depth: layout(&[&[(0, Uniform)], &[(0, Uniform)]]),
       sky: layout(&[
         &[(0, Uniform)],
@@ -80,6 +84,7 @@ impl Layouts {
       Slot::Sampler => entry.sampler(sampler.type_(GpuSamplerBindingType::Filtering)),
       Slot::ShadowSampler => entry.sampler(sampler.type_(GpuSamplerBindingType::Comparison)),
       Slot::Texture(dimension) => entry.texture(texture.view_dimension(dimension).sample_type(GpuTextureSampleType::Float)),
+      Slot::Depth => entry.texture(texture.sample_type(GpuTextureSampleType::Depth)),
       Slot::ShadowMaps => entry
         .texture(texture.view_dimension(GpuTextureViewDimension::N2dArray).sample_type(GpuTextureSampleType::Depth)),
     };

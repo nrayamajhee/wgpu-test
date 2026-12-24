@@ -219,7 +219,7 @@ impl Grass {
     );
     let clamp_group = group(&clamp_pass.get_bind_group_layout(0), vec![whole(0, &uniform), whole(3, &draws)]);
 
-    let draw_module = module(concat!(with_atmosphere!("pbr.wgsl"), include_str!("grass.wgsl")));
+    let draw_module = module(concat!(with_atmosphere!("pbr.wgsl"), include_str!("water.wgsl"), include_str!("grass.wgsl")));
     let blades = Self::pipeline(device, &draw_module, "fs_blade", Some(format), samples);
     let depth = Self::pipeline(device, &draw_module, "fs_grass_depth", None, 1);
     let lines = Self::pipeline(device, &draw_module, "fs_grass_line", Some(format), samples);

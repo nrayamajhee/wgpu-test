@@ -22,7 +22,7 @@ use super::Backdrop;
 use crate::lights::Sun;
 use crate::renderer::{
   GRASS_REACH, bounding_sphere, interleave_pbr, Color, Floats, Geometry, Indices, Material, Mesh, ProceduralBump, Renderer,
-  TextureSource,
+  TextureSource, Underwater,
 };
 use crate::scene::{Group, Scene};
 
@@ -4609,8 +4609,21 @@ impl Planet {
   /// Whether a world-space point is below the water's surface, waves included.
   pub fn is_underwater(&self, point: Point3<f64>) -> bool {
     let offset = point.coords - Self::center();
+    offset.norm() < Self::RADIUS as f64 + self.water_rise(offset) as f64
+  }
+
+  /// The sea around an eye at world-space `point`, `seconds` into the waves, if
+  /// it's under them.
+  pub fn sea_around(&self, point: Point3<f64>, seconds: f64) -> Option<Underwater> {
+    let offset = point.coords - Self::center();
+    let depth = Self::RADIUS as f64 + self.water_rise(offset) as f64 - offset.norm();
+    (depth > 0.).then(|| Underwater::new(self.rotation.inverse() * offset, depth as f32, self.water.sampler.color, seconds))
+  }
+
+  /// Height (m) of the water's surface above sea level, `offset` from the centre.
+  fn water_rise(&self, offset: Vector3<f64>) -> f32 {
     let up = self.unturned(offset.try_normalize(1e-6).unwrap_or_else(Vector3::y));
-    offset.norm() < Self::RADIUS as f64 + self.water.sampler.elevation_for(up, 0.).0 as f64
+    self.water.sampler.elevation_for(up, 0.).0
   }
 
   /// Evaluates the exact terrain surface radius from [`Planet::CENTER`] along
