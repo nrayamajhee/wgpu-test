@@ -105,6 +105,11 @@ impl GameSaves {
     self.restore.borrow().is_some()
   }
 
+  /// Which way the player is in the game to put back ([`GameSave::place`]).
+  pub fn restoring_to(&self) -> Option<nalgebra::Vector3<f64>> {
+    self.restore.borrow().as_ref().map(GameSave::place)
+  }
+
   /// The game to put back, once.
   pub fn take_restore(&self) -> Option<GameSave> {
     self.restore.borrow_mut().take()
@@ -260,6 +265,9 @@ mod tests {
     let save = game(1.).with_settings(own).under(&SkyParams { sun_hours: 13.5, moon_days: 3., height: 6_000., ..Default::default() });
     assert_eq!(serde_json::from_str::<GameSave>(&serde_json::to_string(&save).unwrap()).unwrap(), save);
     assert_eq!((save.air_height(9_000.), save.time.unwrap().sun_hours), (6_000., 13.5));
+    // One from when the air was 8 km high by default stays in it.
+    let lower = game(1.).under(&SkyParams { height: 8_000., ..Default::default() });
+    assert_eq!(lower.air_height(SkyParams::default().height), 8_000.);
     // A setting it doesn't have is the default, and doesn't stop it loading.
     assert_eq!(serde_json::from_str::<Settings>(r#"{"quality": {"shadows": {}}}"#).unwrap(), Settings::default());
 
@@ -284,6 +292,7 @@ mod tests {
     old["moveset"] = serde_json::json!({ "Walk": "Walk Formal" });
     let old = serde_json::from_value::<GameSave>(old).unwrap();
     assert_eq!(old, game(1.));
-    assert_eq!((old.air_height(8_000.), old.air_height(5_000.)), (4_000., 5_000.), "flown in the air there was by default, or that was set");
+    let loaded = [SkyParams::default().height, 8_000., 5_000.].map(|set| old.air_height(set));
+    assert_eq!(loaded, [4_000., 4_000., 5_000.], "flown in the air there was by default, or that was set");
   }
 }

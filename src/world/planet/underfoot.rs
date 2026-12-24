@@ -72,12 +72,13 @@ impl Planet {
     let spacing = STEP / Self::RADIUS;
     let dir = self.unturned(up);
     let lie = land.shape_for(dir, spacing);
-    let height = land.elevation_for(dir, spacing).0.max(0.) as f64;
-    let radius = lie.0.max(Self::RADIUS);
+    let water = land.water(dir);
+    let height = land.elevation_for(dir, spacing).0.max(water - Self::RADIUS) as f64;
+    let radius = lie.0.max(water);
     if (at - center).norm() - (Self::RADIUS as f64 + height) > reach as f64 {
       return None;
     }
-    let color = if lie.0 < Self::RADIUS {
+    let color = if lie.0 < water {
       self.water.sampler.water(dir, 1.).color
     } else {
       let side = dir.cross(&if dir.y.abs() < 0.9 { Vector3::y() } else { Vector3::x() }).normalize();

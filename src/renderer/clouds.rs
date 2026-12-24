@@ -119,7 +119,7 @@ fn phases(run: f64) -> [[f32; 4]; 2] {
 /// position to look upwind: trade winds near the equator, westerlies further out.
 fn upwind_angle(direction: Vector3<f32>, axis: &Unit<Vector3<f32>>, run: f32, radius: f32) -> f32 {
   let s = direction.normalize().dot(axis);
-  (4. * s * s - 1.) * run / radius
+  (1. - 4. * s * s) * run / radius
 }
 
 /// Which faces of a cube map (in the order of `cube_direction` in
@@ -800,7 +800,7 @@ mod tests {
     for (latitude, toward_east) in [(0f32, false), (10., false), (45., true), (60., true)] {
       let side = axis.cross(&Vector3::x()).normalize();
       let place = (axis.into_inner() * latitude.to_radians().sin() + side * latitude.to_radians().cos()).normalize();
-      let east = place.cross(&axis).normalize();
+      let east = axis.cross(&place).normalize();
       // Local time is later to the east.
       let at = |p: Vector3<f32>| sky.local_time(Vector3::from(crate::world::Planet::CENTER) + p * RADIUS);
       assert!((at(place + east * 0.01) - at(place) + 12.).rem_euclid(24.) - 12. > 0., "east is where it's later");

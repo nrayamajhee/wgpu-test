@@ -33,7 +33,7 @@ const CLEARANCE: f64 = 5.0;
 const ORBIT_MARGIN: f64 = 250.0;
 
 /// Altitude (m above sea level) for a shuttle spawned in orbit:
-/// [`ORBIT_MARGIN`] above the higher of `air_top` (8 km by default) and
+/// [`ORBIT_MARGIN`] above the higher of `air_top` (16 km by default) and
 /// [`Planet::max_relief`], just clear of both drag and mountains.
 fn orbit_altitude(planet: &Planet, air_top: f64) -> f64 {
   air_top.max(planet.max_relief() as f64) + ORBIT_MARGIN
@@ -104,6 +104,19 @@ pub fn spawn_view(viewport: &Viewport, planet: &Planet) -> Viewport {
   view
 }
 
+/// How far (m) from the hovering shuttle an airfield reaches, however it lies.
+pub const AIRFIELD_REACH: f32 = 1_500.;
+
+/// Whether more has become known of the land under the hovering shuttle since `known` was
+/// ([`Planet::ground_version`]), which it notes: an airfield's to be planned anew then.
+pub fn land_changed(scene: &Scene, planet: &Planet, known: &mut Option<(bool, usize)>) -> bool {
+  let Some(up) = scene.get_body(Shuttle::NODE).and_then(|body| (body.translation() - Planet::center()).try_normalize(1e-6)) else {
+    return false;
+  };
+  let now = Some((planet.ground_known(up, AIRFIELD_REACH), planet.ground_version(up, AIRFIELD_REACH)));
+  std::mem::replace(known, now) != now
+}
+
 /// Shows `airfield` on the land under the hovering shuttle, its hangar right there,
 /// running as near to the way it points as fits ([`Airfield::around`], `chosen` if the
 /// player turned it), or takes it away if there can't be one there. Returns why there can't be. It's shown as high as it clears the land, till
@@ -114,7 +127,12 @@ pub fn plan_airfield(scene: &mut Scene, planet: &mut Planet, airfield: &mut Airf
   airfield.set_door(false);
   airfield.work_door(scene, f64::MAX);
   let shuttle = scene.get_body(Shuttle::NODE).map(|body| *body.position()).unwrap_or_default();
-  let fit = Airfield::around(planet, shuttle.translation.vector, shuttle.rotation * -Vector3::z(), chosen);
+  let known = planet.ground_known((shuttle.translation.vector - Planet::center()).normalize(), AIRFIELD_REACH);
+  let fit = if known {
+    Airfield::around(planet, shuttle.translation.vector, shuttle.rotation * -Vector3::z(), chosen)
+  } else {
+    Err(Unfit::Unknown)
+  };
   let clear = fit.ok().map(|fit| fit.site * Translation3::new(0., fit.over, 0.));
   airfield.place(scene, clear, planet.rotation() * Vector3::y());
   fit.map(|fit| fit.site)
@@ -387,6 +405,7 @@ mod tests {
         Ok(_) => 0,
         Err(Unfit::Water) => 1,
         Err(Unfit::Steep) => 2,
+        Err(Unfit::Unknown) => unreachable!("made up land is always known"),
       };
       found[kind].get_or_insert(up);
     }
@@ -440,7 +459,7 @@ mod tests {
 
     // From the runway or orbit it starts aboard with the car stowed, and the runway's
     // where it was put.
-    for (place, height) in [(SpawnPlace::Runway, 0. ..12.), (SpawnPlace::Orbit, 8_000. ..8_500.)] {
+    for (place, height) in [(SpawnPlace::Runway, 0. ..12.), (SpawnPlace::Orbit, 16_000. ..16_500.)] {
       let (mut scene, mut planet, mut player, camera) = launched();
       let mut airfield = Airfield::bare();
       let mut view = spawn_view(&camera, &planet);

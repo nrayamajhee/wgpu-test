@@ -17,6 +17,6 @@
 <path d="M450 501 H470 C530 499 640 350 860 350"/><path d="M450 501 H430 C370 499 260 350 40 350"/>
 <path d="M470 501 C500 500 530 482 600 482 H640" stroke-dasharray="7 5"/><path d="M430 501 C400 500 370 482 300 482 H260" stroke-dasharray="7 5"/>
 </g>
-<g fill="#e8eef2"><text x="44" y="340">Orbit: 8,500 m, 120 km out</text><text x="450" y="380" text-anchor="middle" fill="#5fb8ff">Top of the air, 8 km</text><text x="648" y="486">Air: 600 m, 18 km out</text><text x="450" y="532" text-anchor="middle">Runway</text>
+<g fill="#e8eef2"><text x="44" y="340">Orbit: 16,500 m, 120 km out</text><text x="450" y="380" text-anchor="middle" fill="#5fb8ff">Top of the air, 16 km</text><text x="648" y="486">Air: 600 m, 18 km out</text><text x="450" y="532" text-anchor="middle">Runway</text>
 <text x="450" y="551" text-anchor="middle" fill="#9fb2bd">From the side (not to scale)</text></g>
 </svg>

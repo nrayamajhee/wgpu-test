@@ -112,20 +112,27 @@ fn sun_above_horizon(r: f32, mu: f32) -> f32 {
   return smoothstep(-soft, soft, mu - cosine);
 }
 
-// Light from the sky at radius `r`, where the cosine from straight up to its source is
-// `mu`, as a share of what's above the air.
+// How many times as long as it is a way through the air counts for sunset colors, by
+// the sine of its angle to level.
 //
 // A small planet curves away from a low sun so fast that its light crosses much
-// less air than on Earth, and would hardly redden. Rays toward the sun count as
-// longer the lower it is (by Schüler's fit to the Chapman function), up to
-// `sunset.x` times as long at the horizon.
-fn light_from(r: f32, mu: f32) -> vec3<f32> {
-  let sine = min(ground_radius() / r, 1.0);
-  let above = saturate(mu + sqrt(1.0 - sine * sine));
+// less air than on Earth, and would hardly redden. It counts as longer the lower
+// it is (by Schüler's fit to the Chapman function), up to `sunset.x` times as long.
+fn times_longer(sine: f32) -> f32 {
   let longer = atmosphere.sunset.x;
   let here = atmosphere.sunset.y;
-  let stretch = longer * ((here - 1.0) * above + 1.0) / ((here * longer - 1.0) * above + 1.0);
-  return sun_above_horizon(r, mu) * pow(transmittance_to_space(r, mu), vec3(stretch));
+  return longer * ((here - 1.0) * sine + 1.0) / ((here * longer - 1.0) * sine + 1.0);
+}
+
+// Light from the sky at radius `r`, where the cosine from straight up to its source is
+// `mu`, as a share of what's above the air.
+fn light_from(r: f32, mu: f32) -> vec3<f32> {
+  let sine = min(ground_radius() / r, 1.0);
+  // How low its source is counts from halfway between the horizon and level. The
+  // horizon dips from high up in tall air: counted from there, light stays pale at
+  // sunset, and from level, sunsets seen from orbit are dark.
+  let above = saturate(mu + 0.5 * sqrt(1.0 - sine * sine));
+  return sun_above_horizon(r, mu) * pow(transmittance_to_space(r, mu), vec3(times_longer(above)));
 }
 
 // Share of the sun's disc that the moon leaves uncovered, seen from `p`.
@@ -189,11 +196,16 @@ fn mean_of_decay(x: vec3<f32>) -> vec3<f32> {
 struct Crossing {
   light: vec3<f32>, // scattered toward the viewer along the way
   clear: vec3<f32>, // share of what's behind that still gets through
+  reddened: vec3<f32>, // the same for light scattered there: less at sunset
 };
 
-// Adds the stretch of `length` metres around `p` to `so_far`. Exact for air
+// Adds the stretch of `length` metres around `p` along `d` to `so_far`. Exact for air
 // that's even along the stretch.
-fn cross_stretch(so_far: Crossing, p: vec3<f32>, length_m: f32, phase_r: f32, phase_m: f32) -> Crossing {
+//
+// Light scattered toward the viewer goes on through the air as low as it came, so at
+// sunset that way counts as longer too, or the sky would be paler the taller the air.
+// Not under a high sun, nor for what's behind: hills would sink into the haze.
+fn cross_stretch(so_far: Crossing, p: vec3<f32>, d: vec3<f32>, length_m: f32, phase_r: f32, phase_m: f32) -> Crossing {
   let r = length(p);
   let height = r - ground_radius();
   let air = air_at(height);
@@ -201,9 +213,11 @@ fn cross_stretch(so_far: Crossing, p: vec3<f32>, length_m: f32, phase_r: f32, ph
   let scattered = outside_eclipse(p) * (light_at(p, atmosphere.sun.xyz) * (air.rayleigh * phase_r + air.mie * phase_m)
     + multiscatter_at(height, mu) * (air.rayleigh + air.mie));
   let depth = air.extinction * length_m;
+  let longer = depth * times_longer(saturate(max(mu, abs(dot(p, d)) / r)));
   return Crossing(
-    so_far.light + so_far.clear * scattered * mean_of_decay(depth) * length_m,
+    so_far.light + so_far.reddened * scattered * mean_of_decay(longer) * length_m,
     so_far.clear * exp(-depth),
+    so_far.reddened * exp(-longer),
   );
 }
 
@@ -217,7 +231,7 @@ fn stretch_in_air(p: vec3<f32>, d: vec3<f32>, reach: f32) -> vec2<f32> {
 // Crosses the air from `p` along `d` as far as `reach`, in `steps` stretches.
 // With `toward_ground` they shorten toward the far end, where the air is thick.
 fn cross_air(p: vec3<f32>, d: vec3<f32>, reach: f32, steps: u32, toward_ground: bool) -> Crossing {
-  var crossing = Crossing(vec3(0.0), vec3(1.0));
+  var crossing = Crossing(vec3(0.0), vec3(1.0), vec3(1.0));
   let span = stretch_in_air(p, d, reach);
   if span.y <= span.x {
     return crossing;
@@ -230,7 +244,7 @@ fn cross_air(p: vec3<f32>, d: vec3<f32>, reach: f32, steps: u32, toward_ground: 
     let x = f32(i + 1u) / f32(steps);
     let after = select(x, 1.0 - (1.0 - x) * (1.0 - x), toward_ground);
     let at = span.x + (span.y - span.x) * 0.5 * (before + after);
-    crossing = cross_stretch(crossing, p + at * d, (span.y - span.x) * (after - before), phase_r, phase_m);
+    crossing = cross_stretch(crossing, p + at * d, d, (span.y - span.x) * (after - before), phase_r, phase_m);
     before = after;
   }
   return crossing;
@@ -307,8 +321,6 @@ fn haze_to(light_table: texture_3d<f32>, clear_table: texture_3d<f32>, distance:
   // Nearer than the first slice: fade to no air at all.
   let near = saturate(w * slices * 2.0);
   let part = near * near;
-  return Crossing(
-    textureSampleLevel(light_table, lut_sampler, at, 0.0).rgb * part,
-    mix(vec3(1.0), textureSampleLevel(clear_table, lut_sampler, at, 0.0).rgb, part),
-  );
+  let clear = mix(vec3(1.0), textureSampleLevel(clear_table, lut_sampler, at, 0.0).rgb, part);
+  return Crossing(textureSampleLevel(light_table, lut_sampler, at, 0.0).rgb * part, clear, clear);
 }

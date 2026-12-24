@@ -34,6 +34,8 @@ rapier3d = { package = "rapier3d-f64", version = "0.21.0" }
 noise = "0.9.0"
 # Both features are for textures in WebP.
 gltf = { version = "1.4.1", features = ["allow_empty_texture", "extensions"] }
+# Decodes the real Earth's height tiles.
+jxl-oxide = { version = "0.12.6", default-features = false }
 
 [dependencies.web-sys]
 version = "0.3.69"
@@ -149,6 +151,8 @@ features = [
   "MessagePort",
   "Event",
   "HtmlInputElement",
+  "ReadableStream",
+  "Url",
   "EventTarget",
   "Storage"
 ]

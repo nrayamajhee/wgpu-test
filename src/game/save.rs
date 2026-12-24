@@ -240,16 +240,32 @@ impl GameSave {
   }
 
   /// Height (m) of its air, or it could load in an orbit that's in the air now. Saves
-  /// without it had what the World Builder is `set` to, or if that's the default, what
-  /// that was: 4 km.
+  /// without it had what the World Builder is `set` to, or if that's the default, or the
+  /// 8 km that was the default since, what it was then: 4 km.
   pub fn air_height(&self, set: f32) -> f32 {
-    let old = if set == SkyParams::default().height { 4_000. } else { set };
+    let old = if [8_000., SkyParams::default().height].contains(&set) { 4_000. } else { set };
     self.air.unwrap_or(old)
   }
 
   /// The save with the game's `settings`.
   pub fn with_settings(self, settings: Settings) -> Self {
     Self { settings: Some(settings), ..self }
+  }
+
+  /// Which way from the planet's centre the player is, in the planet's own frame.
+  pub fn place(&self) -> Vector3<f64> {
+    let at = match (&self.player, &self.vehicle) {
+      (_, Some(vehicle)) if self.driving => vehicle,
+      (Some(player), _) if !self.in_shuttle => player,
+      _ => &self.shuttle,
+    };
+    let up = Vector3::from(at.position).try_normalize(1e-6).unwrap_or_else(Vector3::y);
+    self.planet_turn().inverse() * up
+  }
+
+  /// [`Self::time`], from before the sun rose in the east too.
+  pub fn sky_time(&self) -> Option<SkyTime> {
+    self.time.map(|time| time.seen_from(self.place().cast()))
   }
 
   /// Returns [`Self::planet_rotation`] normalized as a [`UnitQuaternion`].

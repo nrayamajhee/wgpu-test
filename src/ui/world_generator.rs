@@ -30,7 +30,7 @@ use crate::ui::{
   toggle_icon_button,
   AppState, BuilderTab, Look, Panels, Side, Tone, Units,
 };
-use crate::world::{Biomes, ClimateBiome, Finish, TectonicParams, TerrainParams, BumpParams, NoiseParams, Planet, PlanetParams, SkyParams, Vegetation, WaterParams};
+use crate::world::{Biomes, ClimateBiome, EarthParams, Finish, TectonicParams, TerrainParams, TerrainSource, BumpParams, NoiseParams, Planet, PlanetParams, SkyParams, Vegetation, WaterParams};
 use crate::world::{CloudParams, GroundView, SkyTime};
 
 /// `localStorage` key storing the map of saved worlds (`name -> PlanetParams`).
@@ -47,13 +47,16 @@ const LEGACY_LAST_WORLD_STORAGE_KEY: &str = "world.last";
 const LEGACY_WORLD_NAME: &str = "Last World";
 
 /// `localStorage` key for the air and sun settings, shared by every world.
-const SKY_STORAGE_KEY: &str = "world.sky.v2";
+const SKY_STORAGE_KEY: &str = "world.sky.v3";
+
+/// The same, from when the air was 8 km high by default ([`SkyParams::with_taller_air`]).
+const LOWER_SKY_STORAGE_KEY: &str = "world.sky.v2";
 
 /// `localStorage` key for the car's paint in new games.
 const PAINT_STORAGE_KEY: &str = "vehicle.paint";
 
 /// Legacy `localStorage` key for [`SKY_STORAGE_KEY`] from when the planet had
-/// radius [`Planet::LEGACY_RADIUS`]; migrated and scaled when the v2 key is absent.
+/// radius [`Planet::LEGACY_RADIUS`]; migrated and scaled when the newer keys are absent.
 const LEGACY_SKY_STORAGE_KEY: &str = "world.sky";
 
 /// Ratio of [`Planet::RADIUS`] to [`Planet::LEGACY_RADIUS`], used to scale
@@ -169,6 +172,8 @@ pub struct WorldGeneratorState {
   paint: Rc<Signal<Paint>>,
   /// Pending launch request, consumed by the frame loop.
   launch_requested: Cell<bool>,
+  /// See [`Self::show_earth_status`].
+  earth_status: Rc<Signal<Option<Result<(), String>>>>,
   /// Linear congruential generator state for [`Self::random_seed`].
   seed_nonce: Cell<u32>,
   /// Deterministic counter used by [`generate_id`] outside `wasm32`.
@@ -208,8 +213,10 @@ impl WorldGeneratorState {
     let initial = last_name.as_ref().and_then(|name| worlds.get(name).cloned());
 
     let sky = read_json::<SkyParams>(SKY_STORAGE_KEY)
+      .or_else(|| read_json::<SkyParams>(LOWER_SKY_STORAGE_KEY).map(SkyParams::with_taller_air))
       .or_else(|| read_json::<SkyParams>(LEGACY_SKY_STORAGE_KEY).map(|s| s.grown(growth())))
       .unwrap_or_default()
+      .westward()
       .clamped()
       .with_smaller_clouds();
     Self {
@@ -238,6 +245,7 @@ impl WorldGeneratorState {
       gear_down: ctx.create_signal(true),
       paint: ctx.create_signal(read_json(PAINT_STORAGE_KEY).unwrap_or_default()),
       launch_requested: Cell::new(false),
+      earth_status: ctx.create_signal(None),
       seed_nonce: Cell::new(1),
       id_nonce: Cell::new(0),
       pointers: Rc::new(RefCell::new(Vec::new())),
@@ -652,6 +660,7 @@ impl WorldGeneratorState {
       BuilderTab::Terrain => self.update(|p| {
         let mut land = with_biomes_of(PlanetParams::default(), p).terrain;
         land.vegetation = p.terrain.vegetation.clone();
+        land.source = p.terrain.source;
         p.terrain = land;
       }),
       BuilderTab::Ocean => self.update(|p| p.water = WaterParams::default()),
@@ -708,6 +717,25 @@ impl WorldGeneratorState {
   /// Whether a launch is asked for and not yet taken.
   pub fn launch_pending(&self) -> bool {
     self.launch_requested.get()
+  }
+
+  /// Shows how the real Earth is coming along ([`Planet::fetch_earth`]).
+  pub fn show_earth_status(&self, status: Option<Result<(), String>>) {
+    self.earth_status.set_if_changed(status);
+  }
+
+  /// Whether the land is the real Earth's.
+  fn on_earth(&self) -> bool {
+    self.params.with(|p| p.terrain.source == TerrainSource::RealEarth)
+  }
+
+  /// Has the land be `source`'s, keeping the settings of both.
+  fn choose_source(&self, source: TerrainSource) {
+    self.update(|p| p.terrain.source = source);
+    if self.on_earth() && self.ground_view() == GroundView::Plates {
+      // It has none.
+      self.set_ground_view(GroundView::Biomes);
+    }
   }
 
   /// Consumes and returns any pending launch request.
@@ -1180,6 +1208,72 @@ impl WorldGeneratorUI {
         ],
       );
 
+      let (source_get, source_set) = (state.clone(), state.clone());
+      let terrain_source = accordion(
+        "Land",
+        vec![html! {
+          div class="mt-2.5 flex items-center justify-between gap-2 text-sm" {
+            span class="text-white/90" { "Source" }
+            { toggle(
+              "Where the land comes from",
+              &[("Generated", TerrainSource::Procedural), ("Real Earth", TerrainSource::RealEarth)],
+              move || source_get.params().terrain.source,
+              move |source| source_set.choose_source(source),
+            ) }
+          }
+        }],
+      );
+      let earth_relief = accordion(
+        "Earth Elevation",
+        vec![
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Exaggeration",
+              min: EarthParams::EXAGGERATION.0 as f64,
+              max: EarthParams::EXAGGERATION.1 as f64,
+              step: 0.5,
+              decimals: 1,
+              get: |p| p.terrain.earth.exaggeration as f64,
+              set: |p, v| p.terrain.earth.exaggeration = v as f32,
+            },
+          ),
+          Self::slider(
+            state,
+            SliderSpec {
+              label: "Fine Detail",
+              min: 0.0,
+              max: 1.0,
+              step: 0.05,
+              decimals: 2,
+              get: |p| p.terrain.earth.micro_detail as f64,
+              set: |p, v| p.terrain.earth.micro_detail = v as f32,
+            },
+          ),
+          Self::shading_toggle(
+            state,
+            "Earth shading mode",
+            |p| p.terrain.flat_shading,
+            |p, flat| p.terrain.flat_shading = flat,
+          ),
+          html! {
+            p class="mt-2.5 text-xs text-white/60" { "Heights: GEBCO Compilation Group" }
+          },
+        ],
+      );
+      // The cards of either source, while it's that one.
+      let of_source = |source: TerrainSource, cards: Vec<Element>| -> Element {
+        let (show, hide) = (state.clone(), state.clone());
+        html! {
+          div
+            class:contents={ move || show.params().terrain.source == source }
+            class:hidden={ move || hide.params().terrain.source != source }
+          {
+            { cards }
+          }
+        }
+      };
+
       let terrain_normal_controls = Self::bump_controls(
         state,
         |p| &p.terrain.bump,
@@ -1334,7 +1428,22 @@ impl WorldGeneratorUI {
 
       let save_state = state.clone();
       let (reset_state, reset_tab) = (state.clone(), app_state.clone());
-      let (view_get, view_set) = (state.clone(), state.clone());
+      // The real Earth has no plates to show.
+      let views = [
+        ("Biomes", GroundView::Biomes),
+        ("Plates", GroundView::Plates),
+        ("Temperature", GroundView::Temperature),
+        ("Rain", GroundView::Rain),
+        ("Clouds", GroundView::Clouds),
+      ];
+      let view_toggles: Vec<Element> = [TerrainSource::Procedural, TerrainSource::RealEarth]
+        .into_iter()
+        .map(|source| {
+          let views: Vec<_> = views.iter().copied().filter(|v| source == TerrainSource::Procedural || v.1 != GroundView::Plates).collect();
+          let (get, set) = (state.clone(), state.clone());
+          of_source(source, vec![toggle("Ground View", &views, move || get.ground_view(), move |view| set.set_ground_view(view))])
+        })
+        .collect();
       let primary_click_state = state.clone();
       // Return launches, as the Launch button does: not while typing a name
       // (the save card takes it), nor with a dialog open (it takes it first).
@@ -1362,7 +1471,11 @@ impl WorldGeneratorUI {
       let [grass, thickness] = Self::vegetation_settings(state);
       // Shape on the left, surface on the right.
       let left = vec![
-        Self::tab(app_state, BuilderTab::Terrain, vec![terrain_disp, terrain_boundaries, terrain_ridges]),
+        Self::tab(app_state, BuilderTab::Terrain, vec![
+          terrain_source,
+          of_source(TerrainSource::RealEarth, vec![earth_relief]),
+          of_source(TerrainSource::Procedural, vec![terrain_disp, terrain_boundaries, terrain_ridges]),
+        ]),
         Self::tab(app_state, BuilderTab::Ocean, vec![water_disp]),
         Self::tab(app_state, BuilderTab::Biomes, climate),
         Self::tab(app_state, BuilderTab::Atmosphere, heavens.into_iter().chain(clouds).collect()),
@@ -1446,18 +1559,7 @@ impl WorldGeneratorUI {
               div class:hidden={ move || plots_hide.tab() != BuilderTab::Vegetation } { { Self::plot_buttons(state) } }
               // What to show of the globe, the same on every tab with it.
               div class:hidden={ move || globe_hide.tab().visits() } {
-              { toggle(
-                "Ground View",
-                &[
-                  ("Biomes", GroundView::Biomes),
-                  ("Plates", GroundView::Plates),
-                  ("Temperature", GroundView::Temperature),
-                  ("Rain", GroundView::Rain),
-                  ("Clouds", GroundView::Clouds),
-                ],
-                move || view_get.ground_view(),
-                move |view| view_set.set_ground_view(view),
-              ) }
+              { view_toggles }
               }
             }
             div class="flex justify-end gap-2.5" {
@@ -1470,6 +1572,7 @@ impl WorldGeneratorUI {
       let ui = html! {
         div class="contents" {
           { settings }
+          { Self::earth_notice(state) }
           // Over the middle of the bottom bar, or by itself where there's none.
           div
             class="pointer-events-none fixed inset-x-0 z-10 justify-center"
@@ -1637,6 +1740,26 @@ impl WorldGeneratorUI {
         class:hidden={ move || hide.tab() != tab }
       {
         { settings }
+      }
+    }
+  }
+
+  /// Says under the top bar how the real Earth is coming along, till it's here.
+  fn earth_notice(state: &Rc<WorldGeneratorState>) -> Element {
+    let (show, hide, status) = (state.clone(), state.clone(), state.clone());
+    html! {
+      div
+        role="status"
+        class="pointer-events-none fixed inset-x-0 top-[104px] z-50 justify-center px-5"
+        class:flex={ move || show.earth_status.with(Option::is_some) }
+        class:hidden={ move || hide.earth_status.with(Option::is_none) }
+      {
+        p class="rounded-[var(--radius-ui)] border-2 border-white/10 bg-black/70 px-3.5 py-2 text-sm text-white frost-editor" {
+          { move || match status.earth_status.cloned() {
+            Some(Err(why)) => format!("Can't load the Earth's elevation: {why}. Trying again."),
+            _ => "Loading Earth Elevation".to_owned(),
+          } }
+        }
       }
     }
   }
@@ -2940,6 +3063,7 @@ mod tests {
       p.terrain.displacement_amp *= 2.;
       p.terrain.roughness_layered = !p.terrain.roughness_layered;
       p.terrain.biomes.desert.finish.roughness = 0.123;
+      p.terrain.earth.exaggeration = 5.;
     };
     let biomes = |p: &mut PlanetParams| {
       p.climate.axial_tilt += 10.;
@@ -2994,7 +3118,7 @@ mod tests {
     state.update_sky(|s| s.sun_hours = 5.);
     let set = state.sky().time();
     // A saved game at night, played on for a while.
-    let night = SkyTime { sun_hours: 12., moon_days: 20. };
+    let night = SkyTime { sun_hours: 12., moon_days: 20., westward: true };
     state.show_sky(Some(night), Some(4_000.));
     assert_eq!((state.sky().time(), state.sky().height), (night, 4_000.));
     state.move_sun(1., 1.);
@@ -3002,7 +3126,7 @@ mod tests {
     assert!(left.time() != night && left.clouds == SkyParams::default().clouds);
     // One from before saves had it, or the builder, gets the builder's.
     state.show_sky(None, None);
-    assert_eq!((state.sky().time(), state.sky().height), (set, 8_000.));
+    assert_eq!((state.sky().time(), state.sky().height), (set, SkyParams::default().height));
     // Back to the first where it was left.
     state.show_sky(Some(left.time()), Some(left.height));
     assert_eq!(state.sky(), left);

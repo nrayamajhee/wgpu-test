@@ -18,7 +18,7 @@ use nalgebra::Vector3;
 
 use super::surroundings::Land;
 use crate::world::Climate;
-use super::{LeafWorkers, Planet, SurfaceSampler, WaterSampler};
+use super::{LeafWorkers, SurfaceSampler, WaterSampler};
 use crate::renderer::{GROUND_MAP_SIZE as SIZE, USUAL_CLOUDS_SIZE as CLOUD_SIZE};
 
 /// Rows painted per color-map strip job: a few hundredths of a second's work.
@@ -75,10 +75,10 @@ pub(super) fn paint(water: &WaterSampler, strip: u32) -> Vec<u8> {
     for column in 1..=SIZE as usize {
       let i = row * width + column;
       let (dir, lie) = points[i];
-      let color = if lie.0 < Planet::RADIUS {
+      let color = if lie.0 < land.water(dir) {
         water.water(dir, 1.).color
       } else {
-        let at = |i: usize| points[i].0 * points[i].1 .0.max(Planet::RADIUS);
+        let at = |i: usize| points[i].0 * points[i].1 .0.max(land.water(points[i].0));
         let normal = (at(i + 1) - at(i - 1)).cross(&(at(i + width) - at(i - width))).normalize();
         land.color(dir, lie, normal.dot(&dir).abs().min(1.).acos().to_degrees(), SPACING)
       };
@@ -160,7 +160,7 @@ impl ColorMap {
 
 #[cfg(test)]
 mod tests {
-  use super::super::PlanetParams;
+  use super::super::{Planet, PlanetParams};
   use super::*;
 
   #[test]

@@ -20,9 +20,13 @@ pub struct SkyParams {
   /// How red the sun sets, relative to Earth's sunsets (`0` = unboosted
   /// small-planet scattering, `1` = Earth-like); range [`Self::SUNSET`].
   pub sunset: f32,
-  /// How far the sun has moved around the planet from [`SkyParams::NOON`], in
+  /// How far the sun has moved west around the planet from [`SkyParams::NOON`], in
   /// hours of a 24 hour day (`0..24`).
   pub sun_hours: f32,
+  /// Whether [`Self::sun_hours`] go west: they went east in settings without this, where
+  /// the sun rose in the west.
+  #[serde(default)]
+  pub westward: bool,
   /// Days since new moon, of [`SkyParams::MONTH`] (`0..MONTH`).
   pub moon_days: f32,
   /// How bright moonlight and starlight are, against the usual; range [`Self::NIGHT`].
@@ -38,11 +42,12 @@ pub struct SkyParams {
 impl Default for SkyParams {
   fn default() -> Self {
     Self {
-      height: 8_000.,
+      height: 16_000.,
       density: 1.,
       haze: 1.5,
       sunset: 1.5,
       sun_hours: 0.,
+      westward: true,
       moon_days: 12.,
       moonlight: 1.,
       starlight: 1.,
@@ -60,6 +65,23 @@ pub struct SkyTime {
   pub sun_hours: f32,
   /// [`SkyParams::moon_days`].
   pub moon_days: f32,
+  /// [`SkyParams::westward`].
+  #[serde(default)]
+  pub westward: bool,
+}
+
+impl SkyTime {
+  /// The same time of day at `place` (from the planet's centre), if the sun went the
+  /// other way when it was stored: it's as high then, but on the other side of the sky.
+  pub fn seen_from(self, place: Vector3<f32>) -> Self {
+    if self.westward {
+      return self;
+    }
+    // It was this far round to the east, from where the place is.
+    let sky = SkyParams { sun_hours: self.sun_hours, ..Default::default() };
+    let west = 12. + self.sun_hours - sky.local_time(Vector3::from(Planet::CENTER) + place.normalize() * Planet::RADIUS);
+    Self { sun_hours: (self.sun_hours + 2. * west).rem_euclid(24.), westward: true, ..self }
+  }
 }
 
 /// Cloud settings for the **Clouds** and **Cloud Look** cards on the
@@ -95,8 +117,8 @@ pub struct CloudParams {
 impl Default for CloudParams {
   fn default() -> Self {
     // The base at the height of the highest peaks, so they rise into the clouds as
-    // real high mountains do, and the tops at 1 km, where 37% of the sea-level air is
-    // left. Below them is room to fly. True to the 1:100 planet they'd be fog
+    // real high mountains do, and the tops at 1 km, where 61% of the sea-level air is
+    // left. Above them is room to fly. True to the 1:100 planet they'd be fog
     // 10–30 m up.
     Self { cover: 1., height: 300., thickness: 700., density: 1., wind: 8., swirl: 1., size: 6_000. }
   }
@@ -179,6 +201,14 @@ impl SkyParams {
     self
   }
 
+  /// The same, with the default height of the air if it's what that was before (8 km).
+  pub fn with_taller_air(mut self) -> Self {
+    if self.height == 8_000. {
+      self.height = Self::default().height;
+    }
+    self
+  }
+
   /// Clamps every setting to its valid range (wrapping `sun_hours` to `0..24` and
   /// `moon_days` to `0..MONTH`, and replacing non-finite values with defaults).
   pub fn clamped(self) -> Self {
@@ -190,6 +220,7 @@ impl SkyParams {
       haze: clamp(self.haze, Self::HAZE, default.haze),
       sunset: clamp(self.sunset, Self::SUNSET, default.sunset),
       sun_hours: if self.sun_hours.is_finite() { self.sun_hours.rem_euclid(24.) } else { 0. },
+      westward: self.westward,
       moon_days: if self.moon_days.is_finite() { self.moon_days.rem_euclid(Self::MONTH) } else { default.moon_days },
       moonlight: clamp(self.moonlight, Self::NIGHT, default.moonlight),
       starlight: clamp(self.starlight, Self::NIGHT, default.starlight),
@@ -245,9 +276,16 @@ impl SkyParams {
     Unit::new_normalize(Vector3::y() - noon * noon.y)
   }
 
-  /// Rotation of the sun around [`Self::axis`] for [`Self::sun_hours`].
+  /// These settings with the sun and moon where they were when they went the other way
+  /// ([`Self::westward`]).
+  pub fn westward(self) -> Self {
+    if self.westward { self } else { Self { sun_hours: (24. - self.sun_hours).rem_euclid(24.), westward: true, ..self } }
+  }
+
+  /// Rotation of the sun around [`Self::axis`] for [`Self::sun_hours`]: from east to
+  /// west, as north is up.
   fn turn(&self) -> UnitQuaternion<f32> {
-    UnitQuaternion::from_axis_angle(&Self::axis(), self.sun_hours * std::f32::consts::TAU / 24.)
+    UnitQuaternion::from_axis_angle(&Self::axis(), -self.sun_hours * std::f32::consts::TAU / 24.)
   }
 
   /// Transform for the sun's scene node, whose light comes from
@@ -277,7 +315,7 @@ impl SkyParams {
   /// and eclipses the sun.
   pub fn moon_transform(&self) -> Similarity3<f32> {
     let (axis, elongation) = (Self::axis(), self.elongation());
-    let angle = self.sun_hours * std::f32::consts::TAU / 24. - elongation;
+    let angle = elongation - self.sun_hours * std::f32::consts::TAU / 24.;
     let along = UnitQuaternion::from_axis_angle(&axis, angle) * Vector3::from(Self::NOON).normalize();
     let above = Self::MOON_TILT * self.moon_lit();
     let direction = along * above.cos() + axis.into_inner() * above.sin();
@@ -309,7 +347,7 @@ impl SkyParams {
 
   /// Where the sun and moon are.
   pub fn time(&self) -> SkyTime {
-    SkyTime { sun_hours: self.sun_hours, moon_days: self.moon_days }
+    SkyTime { sun_hours: self.sun_hours, moon_days: self.moon_days, westward: self.westward }
   }
 
   /// The same sky with the sun and moon where they are at `time`.
@@ -322,7 +360,7 @@ impl SkyParams {
   pub fn local_time(&self, place: Vector3<f32>) -> f32 {
     let axis = Self::axis().into_inner();
     let noon = Vector3::from(Self::NOON).normalize();
-    let east = noon.cross(&axis);
+    let east = axis.cross(&noon);
     let place = place - Vector3::from(Planet::CENTER);
     let angle = place.dot(&east).atan2(place.dot(&noon));
     (12. + self.sun_hours + angle * 24. / std::f32::consts::TAU).rem_euclid(24.)
@@ -367,6 +405,26 @@ mod tests {
 
   fn sun(sky: &SkyParams) -> Vector3<f32> {
     sky.sun_transform().isometry.rotation * Vector3::from(SkyParams::NOON).normalize()
+  }
+
+  #[test]
+  fn the_sun_rises_in_the_east_and_older_times_stay_what_they_were() {
+    let north = SkyParams::axis().into_inner();
+    let up = Vector3::from([0.3, 0.2, 1.]).normalize();
+    let mut sky = SkyParams::default();
+    let place = Vector3::from(Planet::CENTER) + up * Planet::RADIUS;
+    sky.set_local_time(place, 7.);
+    assert!(sun(&sky).dot(&north.cross(&up)) > 0.);
+    // When the sun went the other way, it was `12 + hours + angle` o'clock.
+    let noon = Vector3::from(SkyParams::NOON).normalize();
+    let angle = up.dot(&noon.cross(&north)).atan2(up.dot(&noon)) * 24. / std::f32::consts::TAU;
+    let old = SkyTime { sun_hours: 3., moon_days: 5., westward: false };
+    let time = sky.at(old.seen_from(up)).local_time(place);
+    assert!((time - (15. + angle).rem_euclid(24.)).abs() < 1e-3, "{time}");
+    // The World Builder's globe is lit as it was.
+    let old: SkyParams = serde_json::from_str(r#"{"sun_hours": 3}"#).unwrap();
+    let was = UnitQuaternion::from_axis_angle(&SkyParams::axis(), 3. * std::f32::consts::TAU / 24.) * noon;
+    assert!((sun(&old.westward()) - was).norm() < 1e-5);
   }
 
   #[test]
@@ -472,12 +530,15 @@ mod tests {
     let grown = old.grown(10.);
     assert_eq!((grown.height, grown.clouds.height, grown.clouds.thickness, grown.clouds.size), (8_000., 600., 1_200., 14_000.));
     assert_eq!((grown.clouds.wind, grown.sun_hours), (old.clouds.wind, old.sun_hours), "speeds and times stay");
+    // Stored while the air was 8 km high by default.
+    let taller = [8_000., 6_000.].map(|height| SkyParams { height, ..SkyParams::default() }.with_taller_air().height);
+    assert_eq!(taller, [SkyParams::default().height, 6_000.]);
   }
 
   #[test]
   fn stored_settings_are_kept_in_range() {
     let clouds = CloudParams { cover: -1., height: 99_999., thickness: f32::INFINITY, density: 0., wind: 50., swirl: -1., size: 1. };
-    let sky = SkyParams { height: 0., density: f32::NAN, haze: -3., sunset: 9., sun_hours: 25., moon_days: 30.53, moonlight: -1., starlight: f32::NAN, day_minutes: 1e9, clouds }.clamped();
+    let sky = SkyParams { height: 0., density: f32::NAN, haze: -3., sunset: 9., sun_hours: 25., westward: true, moon_days: 30.53, moonlight: -1., starlight: f32::NAN, day_minutes: 1e9, clouds }.clamped();
     let default = SkyParams::default();
     assert_eq!(
       sky,
@@ -487,6 +548,7 @@ mod tests {
         haze: 0.,
         sunset: 3.,
         sun_hours: 1.,
+        westward: true,
         moon_days: sky.moon_days,
         moonlight: 0.,
         starlight: 1.,

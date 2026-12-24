@@ -52,6 +52,8 @@ pub enum Unfit {
   Water,
   /// The land slopes too much, or is too uneven.
   Steep,
+  /// The land hasn't been fetched yet.
+  Unknown,
 }
 
 impl Unfit {
@@ -59,6 +61,7 @@ impl Unfit {
   pub fn reason(self) -> &'static str {
     match self {
       Self::Water => "A runway needs dry land: look for some, or spawn in orbit",
+      Self::Unknown => "Loading the land here",
       Self::Steep => "Too steep for a runway: look for flatter land, or spawn in orbit",
     }
   }
@@ -910,8 +913,8 @@ impl Airfield {
     // 39° at 450 m/s.
     //
     // Down from orbit in the default air with S held till 1,000 m/s, it comes past the
-    // turns at 450 and to the last straight at 240. At full throttle on the way up it's
-    // at orbital speed by the time it's level.
+    // turns at 280 and needs some throttle for the last straight. At full throttle on the
+    // way up it's at orbital speed by the time it's level. It's 11° at its steepest.
     let center = Planet::center();
     let up = (site.translation.vector - center).normalize();
     let sea = Planet::RADIUS as f64;
@@ -1408,14 +1411,14 @@ mod tests {
   fn the_lines_run_from_the_runways_middle_up_over_both_ends_and_round_either_side_clear_of_the_land() {
     let (center, radius) = (Planet::center(), Planet::RADIUS as f64);
     // How high it ends, how tight it turns, and how high the loops go.
-    for (marker, high, turn, round) in [(Marker::Air, 600., 3_000., 600.), (Marker::Orbit, 8_500., 10_000., 1_100.)] {
+    for (marker, high, turn, round) in [(Marker::Air, 600., 3_000., 600.), (Marker::Orbit, 16_500., 10_000., 1_100.)] {
       // Level, and as steep as it's ever built, along and across.
       for lean in [Vector3::zeros(), Vector3::x() * Airfield::STEEPEST, Vector3::x() * -Airfield::STEEPEST, Vector3::z() * Airfield::STEEPEST] {
         let site = Isometry3::new(center + Vector3::y() * radius, lean);
         let local = |p: &Vector3<f64>| site.inverse_transform_point(&Point3::from(*p));
         let height = |p: &Vector3<f64>| (p - center).norm() - radius;
         let plain = |_| radius - 200.;
-        let lines = Airfield::ways(site, marker, radius + 8_500., plain);
+        let lines = Airfield::ways(site, marker, radius + 16_500., plain);
         assert_eq!(lines.len(), 3, "one line along the runway, and a loop either side");
         // It's on the runway to the blocks at each end, and off it from there.
         for p in lines[0].iter().map(local).filter(|p| (-2_023. ..117.).contains(&p.z)) {
@@ -1469,26 +1472,26 @@ mod tests {
             assert!((airfield.arrows_from(position + zenith * 30_000.).len() as f64) < 300.);
           }
         }
-        // No tighter than the turns are, nor steeper than 6°.
+        // No tighter than the turns are, nor steeper than 4° in the air, or 11° to orbit.
         for w in lines.iter().flat_map(|line| line.windows(3)) {
           let (a, b) = (w[1] - w[0], w[2] - w[1]);
           let up = (w[1] - center).normalize();
           let turned = (a - up * up.dot(&a)).angle(&(b - up * up.dot(&b)));
-          assert!(a.norm() / turned.max(1e-9) > 0.9 * turn && up.dot(&b.normalize()).asin().to_degrees().abs() < 6. + lean.norm().to_degrees(), "{marker:?} {w:?}");
+          assert!(a.norm() / turned.max(1e-9) > 0.9 * turn && up.dot(&b.normalize()).asin().to_degrees().abs() < if marker == Marker::Air { 4. } else { 11.5 } + lean.norm().to_degrees(), "{marker:?} {w:?}");
         }
 
         // It goes over a mountain on the way, and a loop with one where it leaves the line
         // is left out, and the other isn't.
         let across = |up: Vector3<f64>| (0.2..0.22).contains(&up.z);
         let mountain = |up: Vector3<f64>| radius + if across(up) { 850. } else { -200. };
-        let over = Airfield::ways(site, marker, radius + 8_500., mountain);
+        let over = Airfield::ways(site, marker, radius + 16_500., mountain);
         assert!(over[0].iter().any(|p| across((p - center).normalize())), "{marker:?} leaning {lean:?}: cut short");
         for p in over.iter().flatten().filter(|p| local(p).coords.norm() > 4_000.) {
           assert!(radius + height(p) > mountain((p - center).normalize()) + 45., "{marker:?} leaning {lean:?}: {} m up", height(p));
         }
         let join = lines[1][0] - center;
         let beside = |up: Vector3<f64>| radius + if up.x < -0.01 && (up - join.normalize()).norm() < turn / radius { 6_000. } else { -200. };
-        let left = Airfield::ways(site, marker, radius + 8_500., beside);
+        let left = Airfield::ways(site, marker, radius + 16_500., beside);
         assert!(left.len() == 2 && local(&left[1][left[1].len() / 2]).x > 0., "{marker:?}: only the right loop's left");
       }
     }

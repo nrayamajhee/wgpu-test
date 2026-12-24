@@ -1,5 +1,7 @@
 # Terrain Generation
 
+This is how land is made up. It can also be the [Real Earth](real-earth.md)'s.
+
 The entire planet comes from one stateless evaluator
 ([`TerrainSampler`](api/wgpu_test/world/planet/struct.TerrainSampler.html)):
 give it a direction from the planet's center and it returns ground height,
@@ -161,7 +163,7 @@ Away from coasts and trenches, two more shapes make up the ocean floor
 
 | Part | Default | What it does |
 |---|---|---|
-| **Ridge** | Up to 30 km to each side, ~65 m high | Smooth swell where ocean plates part. New floor is hot and high, then cools and sinks, so height falls with the square root of the distance: fast at first, then ever more slowly, with no edge where it ends. **Mountain Height** sets how high it is, and levels off so that no ridge reaches the surface. |
+| **Ridge** | Up to 30 km to each side, ~60 m high | Smooth swell where ocean plates part. New floor is hot and high, then cools and sinks, so height falls with the square root of the distance: fast at first, then ever more slowly, with no edge where it ends. **Mountain Height** sets how high it is, and levels off so that no ridge reaches the surface. |
 | **Crack** | ±460 m, 0.22 × Rift Depth | Narrow valley along the crest, with raised lips. |
 | **Hills** | **Ocean Hills**: Size ~1.7 km, Height 0.2 (0 = none) | Three octaves of billow noise (`|n|`: round tops, narrow creases), stretched 3.5 times along the nearest ridge, as real floor cracks along the ridge where it forms. About 30 m high beside a ridge, a third of that far away. |
 

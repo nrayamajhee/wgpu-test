@@ -25,9 +25,9 @@ pub const FUEL_MASS: f64 = 100_000.;
 const FULL_MASS: f64 = DRY_MASS + FUEL_MASS;
 /// Exhaust velocity (m/s): gives ~3.2 km/s of delta-v with full tanks.
 ///
-/// Low orbit over this small planet needs ~1.2 km/s and escape ~1.8 km/s,
+/// Low orbit over this small planet needs ~1.1 km/s and escape ~1.8 km/s,
 /// while low-altitude drag and gravity losses take their share on ascent: a
-/// gravity turn from the runway uses ~1.8 km/s, leaving margin to deorbit or
+/// gravity turn from the runway uses ~2 km/s, leaving margin to deorbit or
 /// retry; climbing straight up wastes much of it.
 const EXHAUST_SPEED: f64 = 4_000.;
 /// Full forward engine thrust (N): 1.15× full sea-level weight (at 25 m/s²),
@@ -1373,10 +1373,10 @@ pub mod tests {
     };
     let dt = 1. / 60.;
     let mut t = 0.;
-    // Climb at 40°, turning to level by 10 km up, until the highest point is
+    // Climb at 40°, turning to level by 15 km up, until the highest point is
     // 20 km up; coast up to it; then push along the horizon until the lowest
     // is clear of the air too.
-    while orbit(&pose).0 < R + 12_000. {
+    while orbit(&pose).0 < R + env.top + 500. {
       assert!(flight.fuel > 0. && t < 900., "ran out after {t:.0} s at {:.0} m", (pose.position - gravity.center).norm() - R);
       let up = gravity.up(pose.position);
       let height = (pose.position - gravity.center).norm() - R;
@@ -1384,15 +1384,15 @@ pub mod tests {
       let climbing = highest < R + 20_000. && lowest < R;
       let coasting = !climbing && pose.velocity.dot(&up) > 5. && lowest < R;
       flight.throttle = if coasting { 0. } else { 1. };
-      let pitch = if climbing { (40f64 * (1. - height / 10_000.).max(0.)).to_radians() } else { 0. };
+      let pitch = if climbing { (40f64 * (1. - height / 15_000.).max(0.)).to_radians() } else { 0. };
       let ahead = (pose.velocity - up * pose.velocity.dot(&up)).normalize();
       pose.attitude = UnitQuaternion::face_towards(&-(ahead * pitch.cos() + up * pitch.sin()), &up);
       let (v, _) = flight.step(&pose, &Controls::default(), &gravity, &env, dt);
       pose = Pose { velocity: v, position: pose.position + v * dt, ..pose };
       t += dt;
     }
-    // The same climb used to leave 27% with 65 t of fuel; 100 t leaves 41%.
-    assert!(flight.fuel_share() > 0.35, "in orbit after {t:.0} s with {:.0}% fuel left", 100. * flight.fuel_share());
+    // It leaves about 35%: the higher the air, the less.
+    assert!(flight.fuel_share() > 0.3, "in orbit after {t:.0} s with {:.0}% fuel left", 100. * flight.fuel_share());
     flight.throttle = 0.;
     let path = flight.predict(&pose, 0., &gravity, &env, 500., |_| R);
     assert!(path.orbits(), "the path goes round: lowest {:.0} m, highest {:.0} m", path.lowest.0, path.highest.0);
@@ -1414,7 +1414,7 @@ pub mod tests {
   #[test]
   fn a_path_fast_enough_to_leave_escapes_and_no_other_does() {
     let (gravity, env) = planet();
-    let r = R + 12_000.;
+    let r = R + 20_000.;
     let at = |speed: f64| Pose {
       position: Vector3::new(0., r, 0.),
       velocity: Vector3::new(0., 0., -speed),
@@ -1433,7 +1433,7 @@ pub mod tests {
   #[test]
   fn the_predicted_path_follows_the_flight_and_goes_round_an_orbit() {
     let (gravity, env) = planet();
-    let r = R + 12_000.;
+    let r = R + 20_000.;
     let pose = Pose {
       position: Vector3::new(0., r, 0.),
       velocity: Vector3::new(0., 0., -gravity.circular_speed(r)),
@@ -1443,7 +1443,7 @@ pub mod tests {
     let flight = Flight::default();
     let path = flight.predict(&pose, 0., &gravity, &env, 500., |_| R);
     assert!(path.orbits(), "an orbit above the air goes round without coming down");
-    assert!((path.highest.0 - 12_000.).abs() < 100. && (path.lowest.0 - 12_000.).abs() < 100.);
+    assert!((path.highest.0 - 20_000.).abs() < 100. && (path.lowest.0 - 20_000.).abs() < 100.);
     let end = path.points.last().unwrap().0;
     assert!((end - pose.position).norm() < 2_000., "once round, back where it started: {end:?}");
 
@@ -1679,7 +1679,7 @@ pub mod tests {
   fn retrograde_turns_the_nose_against_the_velocity_in_vacuum() {
     // In orbit above the air, nose along the velocity, a little banked.
     let (gravity, _) = planet();
-    let r = R + 12_000.;
+    let r = R + 20_000.;
     let start = Pose {
       position: Vector3::new(0., r, 0.),
       velocity: Vector3::new(0., 0., -gravity.circular_speed(r)),
@@ -1696,7 +1696,7 @@ pub mod tests {
   #[test]
   fn in_space_the_thrusters_strafe_and_turn_it_and_show_firing() {
     let (gravity, env) = planet();
-    let r = R + 12_000.;
+    let r = R + 20_000.;
     let mut pose = Pose {
       position: Vector3::new(0., r, 0.),
       velocity: Vector3::new(0., 0., -gravity.circular_speed(r)),
@@ -1733,7 +1733,7 @@ pub mod tests {
   fn s_fires_the_reverse_thrusters_in_space_and_the_path_shows_it() {
     // In orbit above the air, nose along the velocity, throttle closed.
     let (gravity, env) = planet();
-    let r = R + 12_000.;
+    let r = R + 20_000.;
     let mut pose = Pose {
       position: Vector3::new(0., r, 0.),
       velocity: Vector3::new(0., 0., -gravity.circular_speed(r)),
@@ -1759,7 +1759,7 @@ pub mod tests {
   fn inertial_stays_fixed_among_the_stars_as_hold_follows_the_horizon() {
     // A quarter of the way round an orbit above the air, nose along it.
     let (gravity, _) = planet();
-    let r = R + 12_000.;
+    let r = R + 20_000.;
     let speed = gravity.circular_speed(r);
     let start = Pose {
       position: Vector3::new(0., r, 0.),

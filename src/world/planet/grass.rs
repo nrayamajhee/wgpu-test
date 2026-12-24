@@ -31,7 +31,7 @@ use std::collections::{HashMap, HashSet};
 use nalgebra::{UnitQuaternion, Vector3};
 use serde::{Deserialize, Serialize};
 
-use super::{Biomes, LeafWorkers, Planet, QuadNode, SurfaceSampler};
+use super::{Biomes, Broker, LeafWorkers, Planet, QuadNode, SurfaceSampler, TileId};
 use crate::renderer::{pack_clump, Floats, Renderer, GRASS_FLOATS, GRASS_LAYER, GRASS_TILE_CAPACITY};
 
 /// Quadtree depth of the smallest tiles: triangles about 8.2 m on a side, 29 m².
@@ -409,6 +409,10 @@ pub(super) struct GrassField {
   cleared: Vec<Clearing>,
   /// Whether the tiles are from before [`Self::cleared`] changed.
   stale: bool,
+  /// Tiles of the real Earth that the land in reach takes.
+  needs: Vec<TileId>,
+  /// Those of them that grass was scattered without, as they couldn't be had.
+  short_of: Vec<TileId>,
 }
 
 impl GrassField {
@@ -424,6 +428,8 @@ impl GrassField {
       leaving: HashSet::new(),
       cleared: Vec::new(),
       stale: false,
+      needs: Vec::new(),
+      short_of: Vec::new(),
     }
   }
 
@@ -461,6 +467,8 @@ impl GrassField {
     results: Vec<(u32, u64, Option<GrassTile>)>,
     renderer: &Renderer,
   ) {
+    // Tiles that couldn't be had have come after all.
+    self.stale |= !self.short_of.is_empty() && Broker::shared().better(&self.short_of);
     if tag != self.tag || self.stale {
       renderer.clear_grass();
       *self = Self { tag, cleared: std::mem::take(&mut self.cleared), ..Self::new() };
@@ -469,6 +477,7 @@ impl GrassField {
       self.around = Some(eye);
       self.reach = reach;
       self.select(eye, roots, sampler);
+      self.needs = sampler.earth().map_or_else(Vec::new, |earth| earth.needs_around(eye.normalize().cast(), reach as f32));
       let gone: Vec<u64> = self.shown.iter().filter(|key| !self.keep.contains(key)).copied().collect();
       self.leaving.extend(gone);
       // A late tile that's no longer wanted is dropped when it arrives.
@@ -490,6 +499,13 @@ impl GrassField {
       }
     }
     self.let_go(renderer);
+    if !self.wanted.is_empty() && sampler.earth().is_some() {
+      let broker = Broker::shared();
+      if !broker.ready(&self.needs, 0.) {
+        return;
+      }
+      self.short_of = broker.lacking(&self.needs);
+    }
     let room = workers.map_or(INLINE_PER_FRAME, LeafWorkers::free_capacity);
     let next: Vec<(u64, f64, GrassJob)> = self
       .wanted
@@ -501,7 +517,7 @@ impl GrassField {
     for (key, distance, job) in next {
       match workers {
         Some(workers) => {
-          workers.send_grass(tag, key | KEY_BIT, distance as f32, &job);
+          workers.send_grass(tag, key | KEY_BIT, distance as f32, &job, &self.needs);
           self.pending.insert(key);
         }
         None => {
@@ -842,19 +858,11 @@ mod tests {
     assert_eq!(land(r#"{"bare":0.65,"patch_size":3.0}"#).vegetation, usual);
     assert_eq!(land(r#"{"bare":0.0}"#).vegetation.bare, 0.);
     assert_eq!(land("{}").vegetation, usual);
-    // Saved now, it's kept, whatever it is.
+    // Only once: saved now, it's kept, whatever it is, and beside an old one it wins.
     let kept = super::super::TerrainParams { vegetation: Vegetation { bare: 0.65, ..usual }, ..Default::default() };
-    let again: super::super::TerrainParams = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
-    assert_eq!(again.vegetation, kept.vegetation);
-  }
-
-  #[test]
-  #[ignore]
-  fn time_plot() {
-    let v = Vegetation { bare: 0.2, ..Default::default() };
-    let t = std::time::Instant::now();
-    let mut n = 0;
-    for _ in 0..20 { for i in 0..26 { n += v.plot(3, [i % 5 - 2, i / 5 - 2], 5., [0.1; 3]).len(); } }
-    println!("{n} {:?} a square", t.elapsed() / 20);
+    for kept in [kept, land(r#"{"bare":1.0}"#), land(r#"{"bare":1.0,"bare_share":0.65}"#)] {
+      let again: super::super::TerrainParams = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
+      assert_eq!(again.vegetation, kept.vegetation);
+    }
   }
 }

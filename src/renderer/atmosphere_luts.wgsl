@@ -191,12 +191,12 @@ fn aerial(@builtin(global_invocation_id) id: vec3<u32>) {
   let phase_r = rayleigh_phase(c);
   let phase_m = mie_phase(c);
 
-  var crossing = Crossing(vec3(0.0), vec3(1.0));
+  var crossing = Crossing(vec3(0.0), vec3(1.0), vec3(1.0));
   var before = 0.0;
   for (var k = 0u; k < size.z; k++) {
     let w = (f32(k) + 0.5) / f32(size.z);
     let after = w * w * atmosphere.forward.w;
-    crossing = cross_stretch(crossing, p + 0.5 * (before + after) * d, after - before, phase_r, phase_m);
+    crossing = cross_stretch(crossing, p + 0.5 * (before + after) * d, d, after - before, phase_r, phase_m);
     textureStore(aerial_light_out, vec3(id.xy, k), vec4(crossing.light, 1.0));
     textureStore(aerial_clear_out, vec3(id.xy, k), vec4(crossing.clear, 1.0));
     before = after;

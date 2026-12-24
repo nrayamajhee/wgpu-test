@@ -20,14 +20,14 @@ preserving momentum in vacuum.
 | **Gravity** | 25 m/s² at sea level, inverse-square `g·(R/r)²` |
 | **Shuttle contact** ([`Shuttle`](api/wgpu_test/game/shuttle/struct.Shuttle.html)) | 9 convex hull pieces (player/camera/car), ~100 feeler rays (terrain), 5 m ride height, 45° settle limit |
 | **EVA disembark** | Exits 14 m right, standing on ground if present, inheriting shuttle velocity |
-| **Orbit spawn** | +250 m above air top (or tallest peak), ~1.2 km/s circular speed, ~6.3 min period |
+| **Orbit spawn** | +250 m above air top (or tallest peak), ~1.1 km/s circular speed, ~7.4 min period |
 
 ## The medium
 
 Medium density is measured relative to Earth's sea-level air:
 
 - **Air** syncs its top and scale height from **Atmosphere Height** (default
-  8 km top, 1 km scale height; vacuum above; see [Atmosphere](atmosphere.md)).
+  16 km top, 2 km scale height; vacuum above; see [Atmosphere](atmosphere.md)).
   Sea-level density stays 1× Earth regardless of the visual **Air** slider.
 - **Water** below sea level is 25× denser than sea-level air, keeping swimming
   slow and braking a ditched shuttle quickly.
@@ -43,7 +43,7 @@ up, engines off, and half a tank of fuel, 250 m above the atmosphere or tallest
 peaks over [the airfield](airfield.md).
 
 In vacuum, sideways speed prevents falling back: a circular orbit at radius *r*
-needs √(g·R²/r) (~1.2 km/s above 8 km air, ~6.3 min per lap). See
+needs √(g·R²/r) (~1.1 km/s above 16 km air, ~7.4 min per lap). See
 [Flight](flight.md) for engines, fuel, wings, attitude hold, and telemetry.
 
 ![Circular orbit, suborbital arc, and escape velocity around the planet](diagrams/movement-orbit.svg)
@@ -108,7 +108,7 @@ The car reaches 100 km/h in ~2.5 s and 255 km/h (158 mph) at sea level,
 stopping in ~130 m. Top speed is not capped—it is where air drag and rolling
 resistance absorb all 300 kW of motor power:
 
-- **Air** shares the shuttle's atmosphere (half as dense every 350 m up,
+- **Air** shares the shuttle's atmosphere (half as dense every 1.4 km up,
   reaching ~300 km/h at half density).
 - **Ground** resists by 5 % of weight under 2.5× Earth gravity; hills help or
   hinder accordingly.

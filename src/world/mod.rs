@@ -10,6 +10,7 @@ mod climate;
 mod garden;
 mod moon;
 mod planet;
+mod rainfall;
 mod sky;
 
 pub use backdrop::Backdrop;
@@ -23,5 +24,5 @@ pub use sky::{CloudParams, SkyParams, SkyTime};
 pub use planet::run_leaf_worker;
 pub use planet::{
   Clearing, Grading, Plot,
-  take_upload_stats, worker_memory, Biomes, BumpParams, ClimateBiome, Finish, GroundView, LodParams, NoiseParams, Planet, PlanetParams, PlanetPreview, TectonicParams, TerrainParams, Underfoot, Vegetation, WaterParams,
+  take_upload_stats, worker_memory, Biomes, BumpParams, ClimateBiome, EarthParams, Finish, GroundView, LodParams, NoiseParams, Planet, PlanetParams, PlanetPreview, TectonicParams, TerrainParams, TerrainSource, Underfoot, Vegetation, WaterParams,
 };

@@ -28,7 +28,7 @@ grass, shadows and clouds are drawn is in [**Settings**](#settings).
 
 | Tab | Left panel | Right panel |
 |---|---|---|
-| **Terrain** | Shape: Displacement (strength, mountain height, rift depth, shading), Plate Boundaries (seed, count, edge twist, boundary size, tilt, land ratio), Mountains & Rifts (ridges/rifts, roughness, warp, rift terraces, ocean hills) | Surface: Normal, Roughness |
+| **Terrain** | Land: Source (generated or the [Real Earth](real-earth.md), with its own exaggeration, fine detail and shading in place of the rest). Shape: Displacement (strength, mountain height, rift depth, shading), Plate Boundaries (seed, count, edge twist, boundary size, tilt, land ratio), Mountains & Rifts (ridges/rifts, roughness, warp, rift terraces, ocean hills) | Surface: Normal, Roughness |
 | **Ocean** | Shape: Displacement (strength, waves, shore fade, smooth/flat shading) | Surface: Normal, Material (color, roughness, Alpha) |
 | **Biomes** | Climate: Temperature (sun strength, axial tilt, peak lapse rate, sea-freeze point), Rain and Snow by latitude, Variation (see [Climate](climate.md)) | Ground: Biomes by Climate (target temperature/rain, color), Biomes by Shape (start threshold, color, drainage), Biome Borders (wander, blend, noise), Albedo Texture (Enabled, noise, Lighten/Darken) |
 | **Atmosphere** | Sky: Sun (time of day, day length), Moon (phase, moonlight), Stars (starlight), Clouds (cover, density) | Air and Weather: Air (Height, Air), Air Color (Haze, Sunset Color; [The settings](atmosphere.md#the-settings)), Cloud Shape (weather size, swirl, height, thickness), Wind ([The settings](clouds.md#the-settings)) |
@@ -55,7 +55,7 @@ Look there while you set **Bare Patches** (the share of the ground with no grass
 **Patch Size** (how wide the patches usually are): the patches stay where they are and
 grow or shrink. The square is grown as from 10 m, and the tiles are its middle 5 m.
 
-Changes show at once, there and on the planet.
+Changes show there at once, and on the planet when the slider rests.
 
 The globe stays north-up with icy poles at top and bottom, and vertical
 dragging stops at the poles. Every seed field has a die button to roll a fresh seed.
@@ -125,7 +125,7 @@ tab: they're blue while shown. On **Moon**, **Shuttle**, **Vehicle**, and
 | **Water** | Layer buttons (builder-only) | Hides the water to inspect the seabed; gameplay always shows all layers |
 | **Clouds** | Layer buttons (builder-only) | Hides volumetric clouds to inspect the surface beneath |
 | **Biomes** | Ground View | Standard surface biome colors |
-| **Plates** | Ground View | Tectonic plates with a top color key ([Terrain](terrain.md#plate-debug-view)) |
+| **Plates** | Ground View | Tectonic plates with a top color key ([Terrain](terrain.md#plate-debug-view)); not on the real Earth |
 | **Temperature** | Ground View | Air temperature at ground altitude; feeds [biomes](climate.md) and [clouds](clouds.md) |
 | **Rain** | Ground View | Annual rain and snow; feeds biomes and clouds |
 | **Clouds** | Ground View | Typical cloud-cover fraction; feeds biomes and clouds |
@@ -245,7 +245,7 @@ throttle mode, path, airfield marker, orbit note, and guide, its time of
 day and moon phase, and the height of its air, so each game goes on at its own
 hour and an orbit stays above the air it was flown in. New games, and saves from
 before this, start at the time set on the **Atmosphere** tab; such saves also take
-the air height set there, or 4 km (the old default) if that's still the default.
+the air height set there, or 4 km (the first default) if that's still the default.
 Reloading the page starts from defaults. Games launched from the builder remain
 unsaved until you save them; when no game is running, the main menu lists saved
 games newest first with their world name and timestamp.
@@ -328,7 +328,7 @@ through launch stages with status lines over the globe:
    - **Runway:** shuttle starts at the runway threshold with player aboard and
      car stowed.
    - **Orbit:** shuttle starts in circular orbit 250 m above the top of the air
-     or highest mountains (8.25 km on default world, ~4,300 km/h, ~6.3 min lap),
+     or highest mountains (16.25 km on default world, ~4,050 km/h, ~7.4 min lap),
      gear up, engines off, half fuel, player aboard, car stowed.
 
 <div class="shots grid">

@@ -154,7 +154,7 @@ fn weather_pattern(direction: vec3<f32>, phase: vec4<f32>) -> f32 {
   let run = phase.x;
   let seed = u32(phase.z);
   let s = dot(direction, axis);
-  let upwind = turn_about(direction, axis, (4.0 * s * s - 1.0) * run / radius);
+  let upwind = turn_about(direction, axis, (1.0 - 4.0 * s * s) * run / radius);
   let size = clouds.moon_light.w;
   var x = swirled(upwind, seed, SWIRL_TWIST * size + SWIRL_SPEED * run / f32(SWIRL_STEPS)) * radius / size;
   var sum = 0.0;

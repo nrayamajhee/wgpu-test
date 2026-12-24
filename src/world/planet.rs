@@ -27,6 +27,9 @@ use crate::renderer::{
 use crate::scene::{Group, Scene};
 
 mod color_map;
+mod earth;
+mod earth_tiles;
+mod earth_waters;
 mod grading;
 mod grass;
 mod jobs;
@@ -34,10 +37,13 @@ mod lod;
 mod open_sea;
 mod surroundings;
 mod underfoot;
+pub use earth::{EarthParams, TerrainSource};
 pub use jobs::{run_leaf_worker, worker_memory};
 pub use lod::LodParams;
 pub use underfoot::Underfoot;
 use color_map::{ColorMap, Painted};
+use earth::{Earth, TileId};
+use earth_tiles::Broker;
 pub use grading::{Grading, Plot};
 pub use grass::{Clearing, Vegetation};
 use grass::GrassField;
@@ -617,6 +623,12 @@ pub struct TerrainParams {
   /// Two-tier terrain shape: Voronoi boundary mask and boundary ridges.
   pub tectonics: TectonicParams,
 
+  // --- The real Earth, instead of the two above and below ---
+  /// Where the shape comes from. The settings of the other source stay as they were.
+  pub source: TerrainSource,
+  /// Its shape if it's the real Earth.
+  pub earth: EarthParams,
+
   // --- Displacement ---
   /// Terrain displacement strength (fraction of [`Planet::RADIUS`]): the
   /// highest peak and deepest trench the relief can reach.
@@ -741,6 +753,7 @@ impl TerrainParams {
     if let (None, Some(warp)) = (tectonics.and_then(|t| t.get("edge_twist")), number("warp_strength")) {
       self.tectonics.edge_twist = (warp as f32 / TectonicParams::MAX_WARP).clamp(0.0, 1.0);
     }
+    self.earth = self.earth.clamped();
     let (lo, hi) = Self::STRENGTH;
     if self.displacement_amp.is_finite() {
       self.displacement_amp = self.displacement_amp.clamp(lo / Planet::RADIUS as f64, hi / Planet::RADIUS as f64);
@@ -750,7 +763,7 @@ impl TerrainParams {
   }
 
   /// Range of the Strength (metres): from 100 m to 2 km, above the cloud tops
-  /// (1 km) but well under the top of the air (8 km by default, 3 km at least), which
+  /// (1 km) but well under the top of the air (16 km by default, 3 km at least), which
   /// taller peaks would push the orbit up past.
   pub const STRENGTH: (f64, f64) = (100.0, 2_000.0);
 
@@ -764,7 +777,19 @@ impl TerrainParams {
 
   /// Height (m) of the highest peak the relief can reach.
   pub fn highest(&self) -> f32 {
-    (self.displacement_amp * Planet::RADIUS as f64) as f32
+    match self.source {
+      TerrainSource::Procedural => (self.displacement_amp * Planet::RADIUS as f64) as f32,
+      TerrainSource::RealEarth => EarthParams::EVEREST_M * self.earth.clamped().exaggeration,
+    }
+  }
+
+  /// How far (m) the relief can go from sea level, up or down: the Earth's seas are
+  /// deeper than its mountains are high.
+  pub fn max_relief(&self) -> f32 {
+    match self.source {
+      TerrainSource::Procedural => self.highest(),
+      TerrainSource::RealEarth => EarthParams::MARIANA_M * self.earth.clamped().exaggeration,
+    }
   }
 
   /// Shader bump: [`Self::bump`] when the normal map is enabled, else none.
@@ -778,6 +803,8 @@ impl Default for TerrainParams {
     Self {
       vegetation: Vegetation::default(),
       tectonics: TectonicParams::default(),
+      source: TerrainSource::default(),
+      earth: EarthParams::default(),
 
       // Peaks up to about 300 m: 3.4 times Everest's share of Earth's radius,
       // dramatic without towering over a planet this size.
@@ -1008,6 +1035,11 @@ trait SurfaceSampler {
   /// Linear color and `[roughness, metallic]` at `dir`, given its shape and how
   /// steep the mesh is there (degrees).
   fn paint(&self, dir: Vector3<f32>, shape: (f32, f32), steepness: f32, spacing: f32) -> ([f32; 3], [f32; 2]);
+
+  /// The real Earth, if it's the land's (or the land's under the water).
+  fn earth(&self) -> Option<&Earth> {
+    None
+  }
 
   /// How grass grows on it.
   fn vegetation(&self) -> Vegetation {
@@ -1986,6 +2018,8 @@ impl WarpField {
 /// 2. **Boundary noise** — mountains inside the mask ([`Ridges`]), and valleys
 ///    along it ([`Rifts`]).
 struct TerrainSampler {
+  /// The real Earth, which then has the heights instead of the two tiers.
+  earth: Option<Earth>,
   plates: Vec<Plate>,
 
   // --- Tier 1: Plate Boundaries ---
@@ -2008,6 +2042,7 @@ struct TerrainSampler {
   ridge_gain: f32,
   mountain_height: f32,
 
+  /// [`TerrainParams::highest`], as a share of the planet's radius.
   amp: f64,
   /// Levelled for what's built on it.
   grading: Option<Grading>,
@@ -2129,6 +2164,9 @@ impl TerrainSampler {
   /// This land in the climate of `c`.
   fn in_climate(mut self, c: &ClimateParams) -> Self {
     self.climate = Climate::new(c, self.highest());
+    if self.earth.is_some() {
+      self.climate = self.climate.on_earth(Earth::turned());
+    }
     self
   }
 
@@ -2150,7 +2188,14 @@ impl TerrainSampler {
     let by_shape = |biome: &Biome| (biome.start, Surface::new(&biome.finish, p));
     let mut seabed = [&p.biomes.ocean_deep, &p.biomes.underwater, &p.biomes.shoreline].map(by_shape);
     seabed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let earth = (p.source == TerrainSource::RealEarth).then(|| Earth::new(&p.earth));
+    // The land rises so gently from most coasts that beaches as high as made-up ones, up to
+    // 350 m on the real Earth, would cover Florida and half the Amazon: 14 m is enough.
+    const EARTH_BEACHES: f32 = 0.04;
+    let beaches = if earth.is_some() { EARTH_BEACHES } else { 1. };
     Self {
+      amp: if earth.is_some() { p.highest() as f64 / Planet::RADIUS as f64 } else { p.displacement_amp },
+      earth,
       plates,
       edge_offsets,
       edge_scale,
@@ -2168,14 +2213,13 @@ impl TerrainSampler {
       ridge_gain,
       mountain_height: t.mountain_height.clamp(0.0, 1.0),
 
-      amp: p.displacement_amp,
       grading: None,
       climate: Climate::new(&ClimateParams::default(), p.highest()),
       vegetation: p.vegetation.clone(),
       biomes: BiomeMap::new(p),
       seabed,
       shore: Surface::new(&p.biomes.shoreline.finish, p),
-      inland: p.biomes.inland,
+      inland: p.biomes.inland * beaches,
       highland: by_shape(&p.biomes.highland),
       cliff: by_shape(&p.biomes.cliff_face),
       drainage: p.drainage.clamp(0.0, 1.0),
@@ -2686,8 +2730,10 @@ impl TerrainSampler {
     const CLIFF_WANDER: f32 = 10.0;
     /// Most the noise changes the climate that the ground goes by (°C, mm per year).
     const CLIMATE_WANDER: Conditions = Conditions { temperature: 12.0, precipitation: 800.0 };
-    if altitude <= 0.0 {
-      return self.seabed(altitude);
+    // On the real Earth some lakes lie high up, and some land under the sea.
+    let shore = self.earth.as_ref().map_or(0., |earth| 100. * earth.water_level(dir) / self.highest());
+    if altitude <= shore {
+      return self.seabed(altitude - shore);
     }
     let wander = self.border_wander(dir);
     // Wind packs snow along the ridges and it slides off into the canyons.
@@ -2704,13 +2750,20 @@ impl TerrainSampler {
     let inland = self.biomes.surface(&shares, (self.highland.1, above(self.highland.0, 2.0 * self.band_transition)));
     // Snow lies on the beach too.
     let beach_edge = self.band_transition.min(0.5 * self.inland);
-    let ground = self.seabed(wandered).under(inland, above(self.inland, beach_edge).max(snow));
+    let from_shore = wandered - shore;
+    let grown = if self.earth.is_some() {
+      // Without a slope the beach ends at any height above the water: it's flat enough.
+      smooth_step((from_shore - self.inland) / beach_edge.max(1e-3) + 1.0)
+    } else {
+      above(self.inland, beach_edge)
+    };
+    let ground = self.seabed(from_shore).under(inland, grown.max(snow));
     // A coarse mesh cuts the corners off steep ground. What's left of a cliff
     // is as steep as this, so that it has its color from afar too.
     let coarse = (spacing.max(FINE) / FINE).log2();
     let start = self.cliff.0 * (1.0 - COARSER * coarse).max(0.4) + wander * CLIFF_WANDER;
     // Beaches and the seabed have no cliffs.
-    let cliff = smooth_step((steepness - start) / CLIFF_EDGE + 0.5) * smooth_step(altitude / 3.0);
+    let cliff = smooth_step((steepness - start) / CLIFF_EDGE + 0.5) * smooth_step((altitude - shore) / 3.0);
     // Sand and gravel washed into the canyons, below the snow. On coarse
     // triangles the lines are widened so vertices don't miss parts of them and
     // leave rows of dots.
@@ -2814,16 +2867,33 @@ impl TerrainSampler {
 }
 
 impl SurfaceSampler for TerrainSampler {
+  fn earth(&self) -> Option<&Earth> {
+    self.earth.as_ref()
+  }
+
   fn vegetation(&self) -> Vegetation {
     self.vegetation.clone()
   }
 
   /// Elevation (m above [`Planet::RADIUS`]) and ridge map value (`-1..=1`).
   fn elevation_for(&self, dir: Vector3<f32>, spacing: f32) -> (f32, f32) {
+    let graded = |height: f32| self.grading.as_ref().map_or(height, |g| g.apply(dir, height, spacing));
+    if let Some(earth) = &self.earth {
+      return (graded(earth.height(dir, spacing)), 0.);
+    }
     let max_disp = (Planet::RADIUS as f64 * self.amp) as f32;
     let ground = self.shape(dir, &self.eval_tectonic_field(dir, spacing), spacing);
     let height = (ground.height * max_disp).max(1.0 - Planet::RADIUS);
-    (self.grading.as_ref().map_or(height, |g| g.apply(dir, height, spacing)), ground.ridge)
+    (graded(height), ground.ridge)
+  }
+
+  /// On the real Earth from the tiles that are here: it's asked of patches that may never
+  /// be built.
+  fn rough_radius(&self, dir: Vector3<f32>) -> f32 {
+    match &self.earth {
+      Some(earth) => Planet::RADIUS + earth.rough_height(dir),
+      None => self.radius(dir),
+    }
   }
 
   fn paint(&self, dir: Vector3<f32>, shape: (f32, f32), steepness: f32, spacing: f32) -> ([f32; 3], [f32; 2]) {
@@ -2844,6 +2914,8 @@ impl SurfaceSampler for TerrainSampler {
     const MATTE: [f32; 2] = [0.92, 0.0];
     match self.view {
       GroundView::Biomes => {}
+      // It isn't made of plates.
+      GroundView::Plates if self.earth.is_some() => {}
       GroundView::Plates => {
         let altitude = Self::elevation_percent(radius, max_disp);
         return (self.debug_color_from_field(&self.eval_tectonic_field(dir, spacing), altitude), MATTE, 0.);
@@ -2874,10 +2946,22 @@ impl Land for TerrainSampler {
     self.shape_for(dir, spacing)
   }
 
+  fn water(&self, dir: Vector3<f32>) -> f32 {
+    self.earth.as_ref().map_or(Planet::RADIUS, |earth| Planet::RADIUS + earth.water_level(dir))
+  }
+
+  fn missing(&self) -> usize {
+    self.earth.as_ref().map_or(0, |earth| earth.tiles().misses())
+  }
+
+  fn arrivals(&self) -> usize {
+    self.earth.as_ref().map_or(0, |earth| earth.tiles().arrivals())
+  }
+
   fn color(&self, dir: Vector3<f32>, (radius, ridge): (f32, f32), steepness: f32, spacing: f32) -> [f32; 3] {
     let altitude = Self::elevation_percent(radius, self.highest());
     let mut ground = self.ground(dir, altitude, steepness, ridge, spacing);
-    if altitude <= 0. {
+    if radius <= self.water(dir) {
       ground.color = WaterSampler::ICE.map(|ice| ice * self.sea_ice(dir));
     }
     ground.color.map(|c| c * self.albedo)
@@ -2976,6 +3060,7 @@ impl WaterSampler {
 
   /// Which water is open sea. Made on first use: that takes a tenth of a second.
   fn open_sea(&self) -> &OpenSea {
+    debug_assert!(self.land.earth.is_none(), "the real Earth has its own");
     self.open_sea.get_or_init(|| {
       LAST_SEA.with_borrow_mut(|last| match last {
         Some((land, sea)) if *land == self.tectonics => sea.clone(),
@@ -2998,7 +3083,19 @@ impl WaterSampler {
     water.under(ice, self.land.sea_ice(dir))
   }
 
-  /// Height (m) of the surface above [`Planet::RADIUS`] at `dir`, where the
+  /// How open the sea is at `dir`, less its ice.
+  fn openness(&self, dir: Vector3<f32>) -> f32 {
+    let open = self.land.earth.as_ref().map_or_else(|| self.open_sea().at(dir), |earth| earth.open_sea(dir));
+    open * (1. - self.land.sea_ice(dir))
+  }
+
+  /// Height (m) of the water at `dir` above [`Planet::RADIUS`] when it's still: lakes of
+  /// the real Earth have their own.
+  fn level(&self, dir: Vector3<f32>) -> f32 {
+    self.land.earth.as_ref().map_or(0., |earth| earth.water_level(dir))
+  }
+
+  /// Height (m) of the surface above its [`Self::level`] at `dir`, where the
   /// sea is `open` (see [`OpenSea::at`]), on a mesh `spacing` radians apart.
   /// The depth is the land's on a mesh as fine: a coarse water patch fades its
   /// waves by the seabed its vertices would see, not by bumps between them.
@@ -3026,7 +3123,11 @@ impl WaterSampler {
   /// the detailed land jump about, and the fade with it, into walls of water.
   fn coast_distance(&self, dir: Vector3<f32>) -> f32 {
     let (t1, t2) = tangent_frame(dir);
-    let depth_at = |d: Vector3<f32>| -TerrainSampler::soft_clamp(self.land.coarse_height(d.normalize())) * self.land.highest();
+    let depth_at = |d: Vector3<f32>| match &self.land.earth {
+      // The open sea is at 0.
+      Some(earth) => -earth.height(d.normalize(), TerrainSampler::COARSE),
+      None => -TerrainSampler::soft_clamp(self.land.coarse_height(d.normalize())) * self.land.highest(),
+    };
     let depth = depth_at(dir);
     let reach = Self::COAST_STEP / Planet::RADIUS;
     let slope = (depth_at(dir + t1 * reach) - depth).hypot(depth_at(dir + t2 * reach) - depth) / Self::COAST_STEP;
@@ -3052,21 +3153,29 @@ impl WaterSampler {
 }
 
 impl SurfaceSampler for WaterSampler {
+  fn earth(&self) -> Option<&Earth> {
+    self.land.earth.as_ref()
+  }
+
   /// Wave elevation (m above [`Planet::RADIUS`]), and the land's below if it was looked up
   /// (see [`Self::rise`]).
   fn elevation_for(&self, dir: Vector3<f32>, spacing: f32) -> (f32, f32) {
-    let open = self.open_sea().at(dir) * (1. - self.land.sea_ice(dir));
-    self.rise(dir, open, spacing)
+    let (rise, land) = self.rise(dir, self.openness(dir), spacing);
+    (self.level(dir) + rise, land)
   }
 
   fn paint(&self, dir: Vector3<f32>, _shape: (f32, f32), _steepness: f32, _spacing: f32) -> ([f32; 3], [f32; 2]) {
-    let water = self.water(dir, self.open_sea().at(dir) * (1. - self.land.sea_ice(dir)));
+    let water = self.water(dir, self.openness(dir));
     (water.color, water.pbr)
   }
 
   /// Takes all water for open sea until something needs to know better, rather
   /// than hold up a frame: the workers do, for the patches.
   fn rough_radius(&self, dir: Vector3<f32>) -> f32 {
+    if self.land.earth.is_some() {
+      // Coarse: this is asked of patches that may never be built, and their tiles with them.
+      return Planet::RADIUS + self.level(dir) + self.rise(dir, self.openness(dir), TerrainSampler::COARSE).0;
+    }
     Planet::RADIUS + self.rise(dir, self.open_sea.get().map_or(1., |sea| sea.at(dir)) * (1. - self.land.sea_ice(dir)), 0.).0
   }
 
@@ -3081,7 +3190,8 @@ impl SurfaceSampler for WaterSampler {
     if 0.5 * edge > Self::SEEN {
       return [0., 0., 0., -Planet::RADIUS];
     }
-    let height = if land == 0. { self.land.elevation_for(dir, spacing).0 } else { land }.min(0.5);
+    let land = if land == 0. { self.land.elevation_for(dir, spacing).0 } else { land };
+    let height = (land - self.level(dir)).min(0.5);
     let altitude = TerrainSampler::elevation_percent(Planet::RADIUS + height, self.land.highest());
     let [r, g, b] = self.land.seabed(altitude).color.map(|c| c * self.land.albedo);
     [r, g, b, height - 1.]
@@ -3090,7 +3200,11 @@ impl SurfaceSampler for WaterSampler {
   /// Under land: waves stop at the coast, so water lies at sea level there and
   /// only ground dropping to it somewhere in the patch could show it.
   fn buried(&self, dir: Vector3<f32>, reach: f32) -> bool {
-    self.land.radius(dir) - Planet::RADIUS > 1. + reach * Self::STEEPEST_SHORE
+    let highest = match &self.land.earth {
+      Some(earth) => earth.highest_water(dir, reach / Planet::RADIUS),
+      None => 0.,
+    };
+    self.land.rough_radius(dir) - Planet::RADIUS - highest > 1. + reach * Self::STEEPEST_SHORE
   }
 }
 
@@ -3302,6 +3416,17 @@ impl PlanetPreview {
     if next == &self.params && view == self.view {
       return;
     }
+    // Grass alone changes nothing but itself, yet it's sown with the land: that waits
+    // until its slider rests, as each time holds the frames up (the World Builder's plots
+    // of it show the change meanwhile).
+    let mut but_grass = next.clone();
+    but_grass.terrain.vegetation = self.params.terrain.vegetation.clone();
+    if but_grass == self.params && view == self.view {
+      self.params = next.clone();
+      self.terrain_pending = true;
+      self.last_resample_ms[0] = now_ms();
+      return;
+    }
     // The land masks the waves and holds the lakes (see `WaterSampler`), and the
     // color map shows both, so a land change is a change of the water too.
     let climate_changed = next.climate != self.params.climate;
@@ -3378,15 +3503,17 @@ impl PlanetPreview {
       None => {}
     }
     let now = now_ms();
-    let due = |last: f64| now - last >= Self::RESAMPLE_INTERVAL_MS;
+    // The planet as it was stays until there's something of the real Earth to show.
+    let earth_known = Planet::fetch_earth(&self.params.terrain).is_none();
+    let due = |last: f64| earth_known && now - last >= Self::RESAMPLE_INTERVAL_MS;
     if self.water_pending && due(self.last_resample_ms[1]) {
       self.water_pending = false;
       self.last_resample_ms[1] = now;
-      let w = &self.params.water;
+      let (w, t) = (&self.params.water, &self.params.terrain);
       self.planet.water.resample(
         Planet::water_sampler(&self.params),
         Planet::water_spec(&self.params),
-        Planet::water_config(w, self.planet.lod),
+        Planet::water_config(w, t, self.planet.lod),
       );
     }
     if self.terrain_pending && self.albedo_job.is_none() && due(self.last_resample_ms[0]) {
@@ -3440,7 +3567,7 @@ impl PlanetPreview {
       planet.water.resample(
         Planet::water_sampler(&self.params),
         Planet::water_spec(&self.params),
-        Planet::water_config(w, planet.lod),
+        Planet::water_config(w, t, planet.lod),
       );
     }
     if self.view != GroundView::Biomes || self.terrain_pending || albedo_changed {
@@ -3580,6 +3707,9 @@ struct QuadNode {
   /// Children made while waiting for their patches to be built, reused until
   /// the split completes (saves re-sampling their centres every frame).
   pending_children: Option<Box<[QuadNode; 4]>>,
+  /// Tiles of the real Earth its patch was built without, from coarser ones: it's built
+  /// again when they come.
+  short_of: Vec<TileId>,
 }
 
 impl QuadNode {
@@ -3621,6 +3751,7 @@ impl QuadNode {
       stash: None,
       has_collider: false,
       pending_children: None,
+      short_of: Vec::new(),
     };
     node.place(sampler);
     node
@@ -3741,6 +3872,9 @@ struct LeafJob {
   /// Adds skirts rising from the edges too (see [`LeafData::raise_skirts`]).
   seen_from_below: bool,
   smooth: bool,
+  /// [`QuadNode::short_of`], to have them this time.
+  #[serde(skip)]
+  short_of: Vec<TileId>,
 }
 
 impl LeafJob {
@@ -3766,7 +3900,25 @@ impl LeafJob {
       skirt_drop,
       seen_from_below: config.with_skirts && config.double_sided,
       smooth: !config.flat_shading,
+      short_of: node.short_of.clone(),
     }
+  }
+
+  /// The tiles of `earth` it takes.
+  fn needs(&self, earth: &Earth) -> Vec<TileId> {
+    let mut needs = earth.needs(self.corners.map(Vector3::from), 1 << self.subdivisions);
+    needs.extend(self.short_of.iter().filter(|id| id.level > 0));
+    needs
+  }
+
+  /// Builds the patch for upload, and notes what it was built without.
+  fn build<S: SurfaceSampler>(&self, sampler: &S) -> PackedLeaf {
+    let tiles = sampler.earth().map(Earth::tiles);
+    // What others missed isn't this one's.
+    tiles.map(|tiles| tiles.take_missed());
+    let mut leaf = self.run(sampler).pack();
+    leaf.short_of = tiles.map_or_else(Vec::new, |tiles| tiles.take_missed());
+    leaf
   }
 
   /// Builds the patch geometry with `sampler`.
@@ -3875,7 +4027,8 @@ enum SamplerSpec {
 /// Each frame's traversal says what it wants ([`Self::request`]); then
 /// [`Self::dispatch`] sends the nearest wanted builds to the workers, as many
 /// as their queues have room for, and cancels builds nothing has wanted for a
-/// while (the camera moved on).
+/// while (the camera moved on). On the real Earth, builds whose tiles aren't here are
+/// passed over, which fetches them ([`Broker::ready`]).
 struct LeafBuilds {
   /// Shared worker pool; `None` builds inline within the frame budget.
   workers: Option<Rc<LeafWorkers>>,
@@ -3889,6 +4042,8 @@ struct LeafBuilds {
   last_wanted: HashMap<u64, u32>,
   /// Frames dispatched.
   frame: u32,
+  /// Tiles of the real Earth that wanted builds take.
+  needs: HashMap<u64, Vec<TileId>>,
 }
 
 impl LeafBuilds {
@@ -3897,6 +4052,8 @@ impl LeafBuilds {
   /// Frames a sent build may go unwanted before it's cancelled. Not one:
   /// a frame whose budget runs out skips part of the tree.
   const CANCEL_AFTER: u32 = 30;
+  /// Most builds a frame looks at the tiles of: enough to fetch ahead of the workers.
+  const LOOKED_AT: usize = 64;
 
   fn new(workers: Option<Rc<LeafWorkers>>) -> Self {
     Self {
@@ -3906,6 +4063,7 @@ impl LeafBuilds {
       wanted: HashMap::new(),
       last_wanted: HashMap::new(),
       frame: 0,
+      needs: HashMap::new(),
     }
   }
 
@@ -3926,26 +4084,48 @@ impl LeafBuilds {
       }
       _ => {
         if budget.allows() {
+          let job = LeafJob::new(node, ctx.config);
+          let priority = Planet::min_dist(node.center, ctx.focus_points);
+          // Synchronous preloads can't wait: they make do with what's here.
+          if ctx.use_workers && !self.has_tiles(node.key, &job, priority, ctx.sampler) {
+            return;
+          }
           budget.spent = true;
-          self.ready.insert(node.key, LeafJob::new(node, ctx.config).run(ctx.sampler).pack());
+          self.ready.insert(node.key, job.build(ctx.sampler));
         }
       }
     }
   }
 
+  /// Whether the tiles of the real Earth that build `key` takes are here, if `sampler` is
+  /// of it. Fetches them if not.
+  fn has_tiles<S: SurfaceSampler>(&mut self, key: u64, job: &LeafJob, priority: f32, sampler: &S) -> bool {
+    let Some(earth) = sampler.earth() else { return true };
+    let needs = self.needs.entry(key).or_insert_with(|| job.needs(earth));
+    Broker::shared().ready(needs, priority)
+  }
+
   /// Sends this frame's wanted builds, nearest first, while the workers have
   /// room; cancels pending builds unwanted for [`Self::CANCEL_AFTER`] frames.
-  fn dispatch(&mut self, slot: u8, tag: u32) {
+  fn dispatch<S: SurfaceSampler>(&mut self, slot: u8, tag: u32, sampler: &S) {
     let Some(workers) = self.workers.clone() else {
       self.wanted.clear();
       return;
     };
     let mut wanted: Vec<(u64, (f32, LeafJob))> = self.wanted.drain().collect();
     wanted.sort_by(|a, b| a.1 .0.total_cmp(&b.1 .0));
-    for (key, (priority, job)) in wanted.into_iter().take(workers.free_capacity()) {
-      workers.send_job(slot, tag, key, priority, &job);
-      self.pending.insert(key);
-      self.last_wanted.insert(key, self.frame);
+    let mut room = workers.free_capacity();
+    for (key, (priority, job)) in wanted.into_iter().take(room.max(Self::LOOKED_AT)) {
+      if self.has_tiles(key, &job, priority, sampler) && room > 0 {
+        room -= 1;
+        let needs = self.needs.remove(&key).unwrap_or_default();
+        workers.send_job(slot, tag, key, priority, &job, &needs);
+        self.pending.insert(key);
+        self.last_wanted.insert(key, self.frame);
+      }
+    }
+    if self.needs.len() > Self::MAX_READY {
+      self.needs.clear();
     }
     let frame = self.frame;
     let abandoned: Vec<u64> = self
@@ -3974,6 +4154,7 @@ impl LeafBuilds {
   fn accept(&mut self, key: u64, data: Option<PackedLeaf>) {
     self.pending.remove(&key);
     self.last_wanted.remove(&key);
+    self.needs.remove(&key);
     if let Some(data) = data {
       if self.ready.len() >= Self::MAX_READY {
         self.ready.clear();
@@ -3988,6 +4169,7 @@ impl LeafBuilds {
     self.ready.clear();
     self.wanted.clear();
     self.last_wanted.clear();
+    self.needs.clear();
   }
 }
 
@@ -4003,6 +4185,8 @@ pub(super) struct PackedLeaf {
   collider: LeafCollider,
   /// Where the vertices are measured from, from the planet's centre.
   origin: [f64; 3],
+  /// See [`QuadNode::short_of`].
+  short_of: Vec<TileId>,
 }
 
 /// A patch's collider mesh, converted to Rust only if the layer wants colliders.
@@ -4077,6 +4261,7 @@ impl LeafData {
       indices: Indices::Rust(self.geometry.indices),
       collider: LeafCollider::Rust(self.collider_vertices, self.collider_indices),
       origin: self.origin.into(),
+      short_of: Vec::new(),
     }
   }
 }
@@ -4313,7 +4498,9 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
   fn show_roots(&mut self, scene: &mut Scene, renderer: &Renderer) {
     for root in &mut self.roots {
       if !root.in_scene && root.children.is_none() {
-        let group = Self::build_leaf_group(root, &self.sampler, &self.config, renderer);
+        let mut data = LeafJob::new(root, &self.config).build(&self.sampler);
+        root.short_of = std::mem::take(&mut data.short_of);
+        let group = Self::finalize_leaf(root, data, &self.config, self.config.with_collider, renderer);
         root.has_collider = self.config.with_collider;
         if Planet::add_leaf(scene, group).is_ok() {
           root.in_scene = true;
@@ -4394,7 +4581,7 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
       Self::update_node(root, &ctx, &mut self.cache, &mut self.builds, scene, &mut budget);
     }
     if use_workers {
-      self.builds.dispatch(self.slot, self.tag);
+      self.builds.dispatch(self.slot, self.tag, &self.sampler);
     }
   }
 
@@ -4422,6 +4609,13 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     self.send_spec(Some(spec));
   }
 
+  /// Builds every patch again, in place, from the same sampler.
+  fn rebuild(&mut self) {
+    self.generation = self.generation.wrapping_add(1);
+    self.cache.clear();
+    self.builds.reset();
+  }
+
   /// Changes the tuning (LOD rule, colliders) for the same surface without
   /// rebuilding: patches stay on screen and in the cache, and ones missing a
   /// collider that the new tuning wants get it once a focus point comes near.
@@ -4437,9 +4631,10 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
     order
   }
 
-  /// Caches a detached leaf group, unless it was built for an older generation.
+  /// Caches a detached leaf group, unless it was built for an older generation or on
+  /// ground only roughly known.
   fn cache_if_current(cache: &mut LeafCache, node: &QuadNode, ctx: &UpdateCtx<'_, S>, group: Group) {
-    if node.generation == ctx.generation {
+    if node.generation == ctx.generation && node.short_of.is_empty() {
       cache.push(node.key, group);
     }
   }
@@ -4484,10 +4679,12 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
         builds.request(node, ctx, budget);
       }
       let parent_group = if cached {
+        node.short_of.clear();
         cache.take(node.key)
       } else if builds.has(node.key) && budget.allows() {
-        builds.take(node.key).map(|data| {
+        builds.take(node.key).map(|mut data| {
           node.place(ctx.sampler);
+          node.short_of = std::mem::take(&mut data.short_of);
           budget.spent = true;
           Self::finalize_leaf(node, data, config, with_collider, ctx.renderer)
         })
@@ -4516,13 +4713,20 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
 
     // A stale leaf (built before the last resample), or a nearby one missing
     // its collider (built before the last retune), is rebuilt in place.
-    let stale = node.generation != ctx.generation;
+    // As is one on ground only roughly known, once its tiles are in.
+    let short = !node.short_of.is_empty() && node.in_scene && {
+      let broker = Broker::shared();
+      broker.ready(&node.short_of, Planet::min_dist(node.center, ctx.focus_points));
+      broker.better(&node.short_of)
+    };
+    let stale = short || node.generation != ctx.generation;
     let with_collider = ctx.needs_collider(node);
     if node.in_scene && (stale || with_collider && !node.has_collider) {
       builds.request(node, ctx, budget);
       if builds.has(node.key) && budget.allows() {
-        if let Some(data) = builds.take(node.key) {
+        if let Some(mut data) = builds.take(node.key) {
           node.place(ctx.sampler);
+          node.short_of = std::mem::take(&mut data.short_of);
           let group = Self::finalize_leaf(node, data, config, with_collider, ctx.renderer);
           let _ = scene.take_group(&node.node_name(prefix));
           node.in_scene = Planet::add_leaf(scene, group).is_ok();
@@ -4555,8 +4759,14 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
       child.generation = ctx.generation;
       let with_collider = ctx.needs_collider(child);
       let cached = cache.has(child.key, with_collider).then(|| cache.take(child.key)).flatten();
+      child.short_of.clear();
+      if ctx.sampler.earth().is_some() {
+        // It was placed before its tiles came in.
+        child.place(ctx.sampler);
+      }
       let group = cached.unwrap_or_else(|| {
-        let data = builds.take(child.key).expect("checked ready above");
+        let mut data = builds.take(child.key).expect("checked ready above");
+        child.short_of = std::mem::take(&mut data.short_of);
         budget.spent = true;
         Self::finalize_leaf(child, data, config, with_collider, ctx.renderer)
       });
@@ -4584,17 +4794,6 @@ impl<S: SurfaceSampler> QuadtreeLayer<S> {
         }
       }
     }
-  }
-
-  /// Builds `node`'s patch inline and turns it into a scene group.
-  fn build_leaf_group(
-    node: &QuadNode,
-    sampler: &S,
-    config: &LayerConfig,
-    renderer: &Renderer,
-  ) -> Group {
-    let data = LeafJob::new(node, config).run(sampler).pack();
-    Self::finalize_leaf(node, data, config, config.with_collider, renderer)
   }
 
   /// Turns built patch geometry into a scene group: GPU mesh, plus a collider
@@ -4694,6 +4893,8 @@ pub struct Planet {
   grass: GrassField,
   /// See [`Planet::set_grass_reach`].
   grass_reach: Option<f64>,
+  /// Built of the real Earth before any of it was here: all of it is to be built again.
+  waiting: bool,
 }
 
 #[cfg(test)]
@@ -4796,7 +4997,7 @@ impl Planet {
       Self::water_sampler(params),
       Some(Self::water_spec(params)),
       1,
-      Self::water_config(w, lod),
+      Self::water_config(w, t, lod),
       Self::CACHE_CAPACITY,
     );
     Self {
@@ -4808,6 +5009,7 @@ impl Planet {
       colors: ColorMap::default(),
       grass: GrassField::new(),
       grass_reach: Some(GRASS_REACH as f64),
+      waiting: t.source == TerrainSource::RealEarth && !Broker::shared().started(),
     }
   }
 
@@ -4863,7 +5065,7 @@ impl Planet {
       leaf_subdivisions: Self::LEAF_SUBDIVISIONS,
       lod,
       frame_budget_ms: Self::FRAME_BUDGET_MS,
-      max_relief: (Self::RADIUS as f64 * t.displacement_amp) as f32,
+      max_relief: t.max_relief(),
       metallic: 1.0,
       reflectance: 0.04,
       roughness: 1.0,
@@ -4992,13 +5194,14 @@ impl Planet {
   }
 
   /// Water layer tuning.
-  fn water_config(w: &WaterParams, lod: LodParams) -> LayerConfig {
+  fn water_config(w: &WaterParams, land: &TerrainParams, lod: LodParams) -> LayerConfig {
+    let lakes = if land.source == TerrainSource::RealEarth { Earth::HIGHEST_LAKE * land.highest() } else { 0. };
     LayerConfig {
       prefix: "water_q",
       leaf_subdivisions: Self::LEAF_SUBDIVISIONS,
       lod,
       frame_budget_ms: Self::FRAME_BUDGET_MS,
-      max_relief: (Self::RADIUS as f64 * w.displacement_amp) as f32,
+      max_relief: (Self::RADIUS as f64 * w.displacement_amp) as f32 + lakes,
       metallic: 0.,
       // Water's (refractive index 1.33), half most things'.
       reflectance: 0.02,
@@ -5042,6 +5245,7 @@ impl Planet {
     let eye = focus_points.first().map(|&p| self.rotation.inverse() * (p - Self::center()));
     let focus_points = local.as_slice();
     let mut grass = Vec::new();
+    let known = self.prepare_earth(focus_points);
     // Hand finished worker builds to their layers.
     if let Some(workers) = self.terrain.builds.workers.clone() {
       grass = workers.drain_grass();
@@ -5053,10 +5257,12 @@ impl Planet {
           self.water.builds.accept(key, data);
         }
       }
-      for map in self.colors.update(&workers, self.water.tag) {
-        match map {
-          Painted::Colors(pixels) => renderer.set_ground_colors(pixels),
-          Painted::Clouds(pixels) => renderer.set_usual_clouds(&pixels),
+      if known {
+        for map in self.colors.update(&workers, self.water.tag) {
+          match map {
+            Painted::Colors(pixels) => renderer.set_ground_colors(pixels),
+            Painted::Clouds(pixels) => renderer.set_usual_clouds(&pixels),
+          }
         }
       }
     }
@@ -5081,6 +5287,75 @@ impl Planet {
       self.grass.clear(renderer);
     }
     scene.refresh_queries();
+  }
+
+  /// Whether the land is known well enough to build on: always, unless it's the real
+  /// Earth and its coarsest level isn't here. Takes in tiles that have come, fetches those
+  /// under whoever is at `focus_points` (the main thread puts bodies on the ground by
+  /// them), and gives the workers what every patch takes.
+  fn prepare_earth(&mut self, focus_points: &[Vector3<f32>]) -> bool {
+    /// Height above the ground (m) from which its finest tiles aren't needed yet.
+    const HIGH: f32 = 2_000.;
+    /// How far (m) around someone the finest tiles are kept here.
+    const AROUND: f32 = 400.;
+    let Some(earth) = self.terrain.sampler.earth() else {
+      return true;
+    };
+    let broker = Broker::shared();
+    broker.update(now_ms());
+    if !broker.started() {
+      return false;
+    }
+    if let Some(workers) = &self.terrain.builds.workers {
+      workers.share_coarsest();
+    }
+    for point in focus_points {
+      let offset = point - Vector3::from(Self::CENTER);
+      let up = offset.try_normalize(1e-6).unwrap_or_else(Vector3::y);
+      if offset.norm() - Self::RADIUS - earth.rough_height(up) < HIGH {
+        broker.ready(&earth.needs_around(up, AROUND), 0.);
+      }
+    }
+    if std::mem::take(&mut self.waiting) {
+      self.terrain.rebuild();
+      self.water.rebuild();
+    }
+    true
+  }
+
+  /// Fetches the real Earth's coarsest level if `land` is of it, a step each call. Says how
+  /// it's coming along: nothing if it's here or isn't wanted, `Ok` while it's on its way,
+  /// or why it can't be had.
+  pub fn fetch_earth(land: &TerrainParams) -> Option<Result<(), String>> {
+    if land.source != TerrainSource::RealEarth {
+      return None;
+    }
+    let broker = Broker::shared();
+    broker.update(now_ms());
+    if broker.started() {
+      return None;
+    }
+    Some(broker.error().map_or(Ok(()), Err))
+  }
+
+  /// Whether the ground within `reach` metres of `dir` (a world-space direction) is known
+  /// as well as it can be: always, unless its tiles of the real Earth are still to come.
+  /// Fetches them then.
+  pub fn ground_known(&self, dir: Vector3<f64>, reach: f32) -> bool {
+    let Some(earth) = self.terrain.sampler.earth() else { return true };
+    Broker::shared().ready(&earth.needs_around(self.unturned(dir), reach), -1.)
+  }
+
+  /// Changes when more of the ground within `reach` metres of `dir` becomes known: what
+  /// was planned on it is worth planning again then. See [`Self::ground_known`].
+  pub fn ground_version(&self, dir: Vector3<f64>, reach: f32) -> usize {
+    let Some(earth) = self.terrain.sampler.earth() else { return 0 };
+    Broker::shared().arrived(&earth.needs_around(self.unturned(dir), reach))
+  }
+
+  /// Whether the exact ground at `dir` is known here, on the main thread.
+  fn exact(&self, dir: Vector3<f64>) -> bool {
+    self.terrain.sampler.earth().is_none_or(|earth| earth.exact(self.unturned(dir)))
   }
 
   /// Whether a world-space point is below the water's surface, waves included.
@@ -5135,6 +5410,10 @@ impl Planet {
     } else {
       Vector3::y()
     };
+    if !self.exact(up) {
+      // It may stand on ground that isn't known here yet.
+      return;
+    }
     let surface_r = self.surface_radius(up);
     if dist < surface_r - Self::UNDERGROUND_BUFFER {
       body.set_translation(center + up * (surface_r + clearance), true);
@@ -5155,6 +5434,8 @@ impl Planet {
   pub fn hold_until_ground_loaded(&self, scene: &mut Scene, node: &str) -> bool {
     /// Bodies farther than this (m) above the ground aren't held: they're flying.
     const NEAR: f64 = 50.;
+    /// How far off (m) the ground may be while it's only roughly known.
+    const ROUGH: f64 = 100.;
     let Some(body) = scene.get_body(node) else {
       return false;
     };
@@ -5163,12 +5444,13 @@ impl Planet {
     let Some(up) = offset.try_normalize(1e-6) else {
       return false;
     };
+    let off = if self.exact(up) { 0. } else { ROUGH };
     let height = offset.norm() - self.surface_radius(up);
-    if height > NEAR {
+    if height > NEAR + off {
       return false;
     }
     // Patches approximate the exact surface: look a little past it.
-    let reach = height.max(0.) + Self::UNDERGROUND_BUFFER + 10.;
+    let reach = height.max(0.) + Self::UNDERGROUND_BUFFER + 10. + off;
     if scene.cast_ray(Point3::from(position), -up, reach, Some(node)).is_some() {
       return false;
     }
@@ -5762,7 +6044,7 @@ mod tests {
   fn water_reflects_half_as_much_head_on_as_the_land() {
     let params = PlanetParams::default();
     let land = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), LodParams::default(), true, GroundView::Biomes);
-    let water = Planet::water_config(&params.water, LodParams::default());
+    let water = Planet::water_config(&params.water, &params.terrain, LodParams::default());
     assert_eq!((land.reflectance, water.reflectance), (0.04, 0.02));
     assert_eq!(water.metallic, 0.0);
   }
@@ -6165,7 +6447,7 @@ mod tests {
     let params = PlanetParams::default();
     let sampler = WaterSampler::from_params(&params.water, &params.terrain);
     let roots = QuadtreeLayer::build_roots(&Geometry::from_genmesh(&IcoSphere::new()), &sampler);
-    let config = Planet::water_config(&params.water, LodParams::default());
+    let config = Planet::water_config(&params.water, &params.terrain, LodParams::default());
     let job = LeafJob::new(&roots[0], &config);
     let data = job.run(&sampler);
     let g = &data.geometry;
@@ -6195,7 +6477,7 @@ mod tests {
     let params = PlanetParams::default();
     let sampler = WaterSampler::from_params(&params.water, &params.terrain);
     let mut roots = QuadtreeLayer::build_roots(&Geometry::from_genmesh(&IcoSphere::new()), &sampler);
-    let config = Planet::water_config(&params.water, LodParams::default());
+    let config = Planet::water_config(&params.water, &params.terrain, LodParams::default());
     // A leaf far down, by the way to it.
     let way = [3usize, 1, 0, 2, 3, 3, 1, 2, 0, 3];
     let mut leaf = &mut roots[7];
@@ -7195,7 +7477,7 @@ mod lod_bench {
     ] {
       println!("{lod:?}");
       let land_cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), lod, true, GroundView::Biomes);
-      let water_cfg = Planet::water_config(&params.water, lod);
+      let water_cfg = Planet::water_config(&params.water, &params.terrain, lod);
       for height in [2.0_f32, 6.0, 17.0, 60.0, 80.0, 300.0, 1_000.0, 2_000.0, 5_000.0, 10_000.0, 20_000.0] {
         let focus = [ground + dir * height];
         let (mut l, mut w) = ([0usize; 14], [0usize; 14]);
@@ -7226,7 +7508,7 @@ mod lod_bench {
       let ground = Vector3::from(Planet::CENTER) + dir * land.radius(dir).max(Planet::RADIUS);
       let (eye, player, shuttle) = (ground + dir * 4. - side * 8., ground + dir, ground + dir * 5. + side * 25.);
       let land_cfg = Planet::terrain_config(&params.terrain, TextureSource::Url(String::new()), LodParams::default(), true, GroundView::Biomes);
-      let water_cfg = Planet::water_config(&params.water, LodParams::default());
+      let water_cfg = Planet::water_config(&params.water, &params.terrain, LodParams::default());
       for (name, focus) in [("eye", vec![eye]), ("eye + player", vec![eye, player]), ("all three", vec![eye, player, shuttle])] {
         let rule = QuadtreeLayer::lod_rule(&land, &land_cfg, land_cfg.lod, &focus);
         let l: usize = QuadtreeLayer::build_roots(&ico, &land).iter().map(|r| count(r, &land, &rule)).sum();

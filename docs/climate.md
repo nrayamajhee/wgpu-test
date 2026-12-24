@@ -50,7 +50,8 @@ Five terms combine to produce local air temperature:
 
 ![Annual rainfall curve and cold-air moisture cap](diagrams/climate-rain-snow.svg)
 
-Precipitation follows a latitude curve adjusted by regional noise and cold-air
+On the [Real Earth](real-earth.md#climate) it comes from a map. Elsewhere,
+precipitation follows a latitude curve adjusted by regional noise and cold-air
 capacity:
 
 | Parameter | Default | Effect |

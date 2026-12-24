@@ -114,9 +114,9 @@ clouds remain visible.
 
 ## How high
 
-The clouds sit low in the 8 km air, but clear of the ground: the base at 300 m,
+The clouds sit low in the 16 km air, but clear of the ground: the base at 300 m,
 as high as the planet's ~300 m peaks, so mountains rise into them as Earth's high
-ones do, and the top at 1 km, where 37 % of the sea-level air is left. Above them
+ones do, and the top at 1 km, where 61 % of the sea-level air is left. Above them
 there's room to fly on wings. Strict 1:100 scaling would place
 clouds at 10–30 m—ground fog instead of sky. From eye height (1.8 m), the base
 spans ~0.6 of the horizon (480 m, vs. ~0.2 on Earth).

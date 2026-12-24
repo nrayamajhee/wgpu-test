@@ -11,15 +11,17 @@ Sébastien Hillaire's
 
 | Constituent | Effect | Thins out by *e* every |
 |---|---|---|
-| Molecules (Rayleigh) | Scatters blue ~6× more than red: blue skies, red sunsets | 1/8 of air height (1 km) |
-| Haze (Mie) | Scatters all wavelengths mostly forward: solar glow | 1/20 of air height (400 m) |
+| Molecules (Rayleigh) | Scatters blue ~6× more than red: blue skies, red sunsets | 1/8 of air height (2 km) |
+| Haze (Mie) | Scatters all wavelengths mostly forward: solar glow | 1/20 of air height (800 m) |
 | Ozone | Absorbs some green and red, keeping twilight blue | Peak layer ~1/4 of the way up |
 
-Default air height is 8 km (scale height 1 km)—eight times taller than strict
-1:100 Earth scale (1 km / 85 m). That gives the 1:1 shuttle room to fly on
-wings well above the clouds and mountains, and [flight physics](flight.md#wings)
-shares this air profile. Because sky color depends on total air traversed, each
-constituent keeps Earth's total column density regardless of shell height.
+Default air height is 16 km, thinning by *e* every 2 km. That's much taller than
+strict 1:100 Earth scale: 16× Earth's edge of space (100 km → 1 km), and ~24× the
+height over which its air thins (8.5 km → 85 m). It gives the 1:1 shuttle room to
+fly on wings well above the clouds and mountains, and
+[flight physics](flight.md#wings) shares this air profile. Because sky color
+depends on total air traversed, each constituent keeps Earth's total column density
+regardless of shell height.
 
 ## Tables instead of rays
 
@@ -83,11 +85,15 @@ handover invisible.
 ![Atmosphere scale heights and small-planet sunset path](diagrams/atmosphere-sunset-curve.svg)
 
 Earth's horizon crosses ~35× more air than straight up, whereas this smaller
-planet curves away so quickly that an 8 km shell crosses only ~10×—producing
-pale yellow sunsets. As the one non-physical tweak, [`Atmosphere`](api/wgpu_test/renderer/atmosphere/struct.Atmosphere.html)
-stretches low-sun paths toward Earth-like optical depth: ~3.5× at the horizon
-for **Sunset Color** `1.0`, and ~4.8× at the default `1.5`, with zero boost
-overhead (`0` gives the planet's true pale sunset).
+planet curves away so quickly that a 16 km shell crosses only ~7×—producing
+pale yellow sunsets, paler the taller the air. As the one non-physical tweak,
+[`Atmosphere`](api/wgpu_test/renderer/atmosphere/struct.Atmosphere.html)
+stretches low-sun paths toward Earth-like optical depth: ~5× at the horizon
+for **Sunset Color** `1.0`, and ~7× at the default `1.5`, with zero boost
+overhead (`0` gives the planet's true pale sunset). The stretch grows with the air's
+height, so sunsets stay as warm in tall air. It counts both on sunlight's way in and
+on the scattered light's way on to you, which turns the sky orange low around the sun
+and leaves it blue higher up. A high sun gets none, nor do the hills behind the haze.
 
 <div class="shots grid">
 <figure><a href="screenshots/24-golden-hour.png"><img src="screenshots/24-golden-hour.png" alt="Yellow sunset glow behind clouds" loading="lazy"></a><figcaption>The sun drops to the horizon.</figcaption></figure>
@@ -96,7 +102,7 @@ overhead (`0` gives the planet's true pale sunset).
 
 ## Time of day
 
-The sun orbits the planet once per day. Local time follows longitude under the
+The sun orbits the planet once per day, rising in the east. Local time follows longitude under the
 camera: 12:00 at solar noon, 18:00 at sunset, and night on the far side.
 
 <div class="shots">
@@ -148,7 +154,7 @@ across worlds and persist in the browser:
 | Time of Day | Noon at default sun | 0–24 h | Local time under camera (also your landing time if unchanged) |
 | Moon | ~2.8 days before full | 0–29.53 days | Lunar phase from new moon to new moon |
 | Day Length | 24 min | 0–60 min | Real minutes per full day (`0` freezes sun; at 24, 1 game min = 1 real s) |
-| Height | 8 km | 3–30 km | Top of air; sets space boundary for [flight](flight.md#wings) on next launch |
+| Height | 16 km | 3–30 km | Top of air; sets space boundary for [flight](flight.md#wings) on next launch |
 | Air | 1 × Earth | 0–5 | Overhead optical depth (paler days, redder dusks; visual only, no drag change) |
 | Haze | 1.5 × clear day | 0–20 | Solar glow size and aerial visibility |
 | Sunset Color | 1.5 × Earth | 0–3 | Low-sun reddening factor |

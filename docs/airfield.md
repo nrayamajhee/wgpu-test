@@ -139,7 +139,7 @@ round its half turn and down onto the line.
 
 | | Air | Orbit |
 |---|---:|---:|
-| Line levels off, over the sea | 600 m, ~18 km out (to 20 km) | 8,500 m, 120 km out |
+| Line levels off, over the sea | 600 m, ~18 km out (to 20 km) | 16,500 m, 120 km out |
 | Loop's highest | 600 m | 1,100 m |
 | Loop's turns start | 2.5 km out | 10 km out |
 | Turn radius | 3 km | 10 km |
@@ -148,10 +148,10 @@ round its half turn and down onto the line.
 ![The line and loops from above, and from the side](diagrams/movement-landing.svg)
 
 **Down from orbit:** where the line starts to fall, hold `S` until about 1,000 m/s
-(3,600 km/h), then follow it in: the thick air takes off the rest, and you cross
-the last straight at some 240 m/s. Braking longer leaves you short of the runway.
-Coasting all the way arrives far too fast; go
-round a loop. **Up to orbit:** full throttle along the line reaches orbital
+(3,600 km/h), then follow it in, up to 11° down: the thick air takes off the rest, and
+you pass the loop's turns at some 280 m/s (1,000 km/h). A little throttle from there
+carries you to the runway; from half a tank, ~40 % is left. Coasting all the way arrives
+far too fast; go round a loop. **Up to orbit:** full throttle along the line reaches orbital
 speed before it levels off. That's a gentler and longer climb than the
 orbit guide's, whose pitch cues don't follow it.
 

@@ -4,6 +4,55 @@
 
 ---
 
+## 0. Corrections, as built
+
+A review found places where this plan wouldn't work. Where a section below says otherwise, this one holds.
+
+| Below | As built |
+|---|---|
+| Workers get Level 0 on demand (§1, §3.4) | Every worker gets all six Level-0 tiles and the lake map before its first `spec`, for good. |
+| `gray_linear` (§3.4) | Not in jxl-oxide 0.12.6: the encoding is written out in `earth::decode`. |
+| `tiles_for_triangle` (§3.4) | `Earth::needs`: walks a grid over the patch and its border, boxes what it touches on each face, and takes the parent tiles along. |
+| Patches are "never" built from coarse tiles (§1) | They are when a tile can't be had. Each notes what it was built without (`QuadNode::short_of`), isn't cached, and is built again when that comes. |
+| `launch_world` waits for tiles (§3.5) | A launch waits for Level 0; a saved game is put back, and an airfield planned, once the tiles within 1.5 km are here. An airfield is planned anew when one arrives, keeping the heading. |
+| Zero changes to `airfield.rs`, `surroundings.rs`, `climate.rs`, `sky.rs`, `spawn.rs`, `grass.rs` (§3.1) | All needed some. |
+| Inland seas under 1% are lakes (§3.3) | 0.2%, and seas with narrow straits are listed by hand. Lakes above sea level, and land under it, come from a lake map (`earth_waters.rs`). |
+| Climate from latitude and noise | Rain comes from a map (`rainfall.rs`). |
+| Heights agree at cube edges (§4) | They were up to 2.2 m (real) off: within half a texel of an edge both faces are blended. |
+| `MICRO_CUTOFF`, three octaves from 24 m (§2.4) | Octaves of 24, 12 and 6 m, up to 1.5 m in all; each fades in as the mesh gets three vertices to it. |
+| Everest 8,500–8,850 m (§4) | The data's peak is about 8,350 m: expect 8,250–8,400. |
+| North `[-0.4518, 0.5873, -0.6776]`, 54° off +Y (§2.1) | Use `SkyParams::axis()`; the numbers here are only a guide. |
+| `sky.rs` untouched (§4) | The sun went round the wrong way. It rises in the east now; games saved before keep their time of day. |
+| A server that answers 200 gets sliced (§4) | It's an error: that would be 38 MB a tile. |
+| 6 tiles a worker (§3.4) | 8 above Level 0. |
+
+### Memory
+
+A decoded tile is 0.51 MiB.
+
+| Where | Tiles | MiB |
+|---|---|---|
+| Main thread | 6 + 48 | 27.4 |
+| Each worker | 6 + 8, and the 1.5 MiB lake map | 8.6 |
+| With 6 workers | 138 | 79 |
+
+It's over the 64 MB meant at first: 18 MiB of it are the copies of Level 0 that every patch falls back on. Without `SharedArrayBuffer`, which needs headers GitHub Pages can't send, there's no sharing them.
+
+### Without workers
+
+All tiles come by one path. `Broker` (`earth_tiles.rs`) knows which tiles are wanted, on their way and here; whoever wants to build asks it every frame whether its tiles are here, which also fetches them. Where they come from is a `TileSource`: `room`, `request`, `poll`.
+
+| Where | Source | How |
+|---|---|---|
+| Browser | Workers | Each fetches and decodes; the main thread keeps the tiles and hands out copies |
+| Browser whose workers didn't start or have all died | The page itself | Up to four fetches at once, one decode (13–18 ms) a frame |
+| Tests and tools | `img/earth` on disk | Read and decoded when polled; tests say so and pass if the files aren't there |
+| Tests of the broker | A fake that answers when told to | Late, lost and failing tiles |
+
+If a worker dies its fetches come back as dropped and are asked for again, by then from whichever source is left. Patches are held back by the same `LeafBuilds` in all of them.
+
+---
+
 ## 1. Architecture Overview
 
 ### Core Design Principle: Brokered Single-Decode + Pinned Level-0 Fallback
@@ -637,7 +686,7 @@ If a `Range` request returns non-206/non-200 or fails:
 | Risk / Edge Case | Impact | Mitigation |
 |---|---|---|
 | **Moksha's tilted `SkyParams::axis()` (~54° off `+Y`)** | Earth tilted sideways; Sahara at South Pole; World Builder sideways. | Apply `planet_to_earth_matrix()` (`y_earth = SkyParams::axis()`, `z_earth = NOON`, `x_earth = north × prime`) before cubemap lookup. |
-| **HTTP `Range` support / CORS / Compression** | Some static servers/proxies compress or ignore `Range` on unknown extensions, returning full 206-less `200 OK` files. | Verify `trunk serve` and GitHub Pages return `206 Partial Content` for `.jxlp` (GitHub Pages supports `Range` on static files; avoid gzip content-encoding on `.jxlp` since JXL is already compressed!). Verify `res.status() == 206` (and handle `200` defensively by slicing `[offset..offset+len]` if a dev server ignores `Range`). |
+| **HTTP `Range` support / CORS / Compression** | Some static servers/proxies compress or ignore `Range` on unknown extensions, returning full 206-less `200 OK` files. | Verify `trunk serve` and GitHub Pages return `206 Partial Content` for `.jxlp` (GitHub Pages supports `Range` on static files; avoid gzip content-encoding on `.jxlp` since JXL is already compressed!). Anything but `206` is an error, `200` included (§0). |
 | **JXL Color Management / Gamma Corruption** | Decoding with default sRGB transfer applies nonlinear gamma to linear elevation `u16` values, shifting sea level (`3000`) and distorting heights! | Encode tiles as linear 16-bit grayscale AND call `image.request_color_encoding(EnumColourEncoding::gray_linear(WhitePoint::D65))` in `jxl-oxide`. Assert `raw == 3000` decodes back to `3000 ± 0` in unit test. |
 | **Beach (`inland = 4%`) swallowing low-lying continents** | At 100% = Everest (`8,849 m`), `4%` = `354 m`, painting Amazon/Florida/Netherlands as sand. | Scale beach ceiling by `0.1×` (`~35 m` real) in `RealEarth` mode inside `TerrainSampler::ground()`. |
 | **Main-thread vs Worker Height Drift** | If main thread reads L0 while worker collider uses L4, `surface_radius()` and `rescue_underground()` disagree with collider by tens of metres. | Main thread holds canonical `EarthTileCache` updated from every worker decode + focus L4 pre-fetch. |
@@ -653,7 +702,7 @@ If a `Range` request returns non-206/non-200 or fails:
   - Decode a real 516×516 16-bit grayscale `.jxl` test fixture with `jxl-oxide` and verify exact `u16` round-trip at `raw = 3,000` (`0.0 m` sea level at `elev_scale = 4.0`), `raw = 0` (`-12,000 m`), and Everest peak.
 - [ ] **Orientation & Geography Sanity Check:**
   - Confirm North Pole (`SkyParams::axis()`) samples Arctic Ocean (~`-4,000 m` real) and South Pole (`-SkyParams::axis()`) samples Antarctic ice sheet (`~+2,800 m` real).
-  - Confirm Mt. Everest (`27.988° N, 86.925° E`) returns `~8,500–8,850 m` real (`~300–310 m` at `3.5×`).
+  - Confirm Mt. Everest (`27.988° N, 86.925° E`) returns `~8,250–8,400 m` real (`~289–294 m` at `3.5×`).
   - Confirm Mariana Trench (`11.37° N, 142.59° E`) returns `~-10,500 to -11,000 m` real (`~-370 to -385 m` at `3.5×`).
   - Visually confirm in World Builder: Africa/Europe upright in center, Americas on the left (West), Asia/Australia on the right (East), no horizontal mirroring.
 - [ ] **Pole, Cube-Edge & Tile-Seam Continuity Test:**

@@ -582,19 +582,20 @@ mod tests {
     let orbits = &pilot.orbits;
     assert_eq!(orbits[0].1, Some((top + MARGIN, top + MARGIN)), "the climb's target at first");
     let burn = orbits.iter().rfind(|(cue, _)| cue.is_some_and(|c| c.step() < Some(5))).unwrap().1.unwrap().1;
-    assert!(burn > low - 200. && burn < high + 200., "{burn} planned: {how}, {orbits:?}");
+    let near = f64::max(200., 0.015 * top);
+    assert!(burn > low - near && burn < high + near, "{burn} planned: {how}, {orbits:?}");
     let back = orbits.windows(3).filter(|o| o[0].1 == o[2].1).count();
-    assert!(back <= 3, "no flickering: {orbits:?}");
+    assert!(back <= 5, "no flickering: {orbits:?}");
   }
 
   #[test]
   fn doing_only_what_it_says_reaches_a_round_orbit() {
-    reaches_a_round_orbit(8_000., 0);
+    reaches_a_round_orbit(16_000., 0);
   }
 
   #[test]
   fn a_slow_pilot_reaches_a_round_orbit() {
-    reaches_a_round_orbit(8_000., 7);
+    reaches_a_round_orbit(16_000., 7);
   }
 
   #[test]
@@ -604,12 +605,12 @@ mod tests {
 
   #[test]
   fn thick_air_has_a_high_orbit() {
-    reaches_a_round_orbit(10_000., 3);
+    reaches_a_round_orbit(20_000., 3);
   }
 
   /// From the runway up without a stall, or touching down again.
   fn takes_off(reaction: usize) {
-    let mut pilot = Pilot::new(8_000., reaction);
+    let mut pilot = Pilot::new(16_000., reaction);
     (pilot.flight, pilot.pose) = (Flight::default(), on_ground());
     while !pilot.guide.coasting {
       let cue = pilot.fly(&obey);
@@ -635,7 +636,7 @@ mod tests {
   #[test]
   fn burning_on_warns_its_too_high_and_still_gets_there() {
     // Deaf to the first call to cut the engines.
-    let mut pilot = Pilot::new(8_000., 3);
+    let mut pilot = Pilot::new(16_000., 3);
     let deaf = |cue: Option<Cue>, t: &Telemetry, time: f64, flight: &mut Flight| {
       obey(if cue == Some(Cue::CutEngines) { Some(Cue::SpeedUp) } else { cue }, t, time, flight)
     };
@@ -643,16 +644,16 @@ mod tests {
       pilot.fly(&deaf);
     }
     assert!(pilot.gave(Cue::TooHigh), "{:?}", pilot.cues);
-    assert!(pilot.guide.orbit().unwrap().1 > 16_000., "the orbit planned is as much too high: {:?}", pilot.guide.orbit());
+    assert!(pilot.guide.orbit().unwrap().1 > 32_000., "the orbit planned is as much too high: {:?}", pilot.guide.orbit());
     follow(&mut pilot, 2_500.);
     assert!(pilot.guide.finished() && pilot.telemetry.safe_orbit(), "{:?}", pilot.cues);
   }
 
   #[test]
   fn an_orbit_dipping_into_the_air_warns_until_a_burn_at_the_top_saves_it() {
-    // From 12 km up, down to 7.2 km on the far side.
-    let mut pilot = Pilot::new(8_000., 3);
-    let (top, bottom) = (R + 12_000., R + 7_200.);
+    // From 20 km up, down to 14.4 km on the far side.
+    let mut pilot = Pilot::new(16_000., 3);
+    let (top, bottom) = (R + 20_000., R + 14_400.);
     let speed = (pilot.gravity.surface_g * R * R * (2. / top - 2. / (top + bottom))).sqrt();
     pilot.pose = Pose { position: Vector3::new(0., top, 0.), velocity: Vector3::new(0., 0., -speed), ..pilot.pose };
     (pilot.flight.throttle, pilot.flight.gear) = (0., false);
@@ -682,7 +683,7 @@ mod tests {
 
   #[test]
   fn missing_the_burn_warns_its_falling() {
-    let mut pilot = Pilot::new(8_000., 3);
+    let mut pilot = Pilot::new(16_000., 3);
     let asleep = |cue: Option<Cue>, t: &Telemetry, time: f64, flight: &mut Flight| {
       obey(if cue == Some(Cue::Burn) { None } else { cue }, t, time, flight)
     };

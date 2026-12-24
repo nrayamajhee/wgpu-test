@@ -22,6 +22,12 @@
 //! jobs run first (`-∞`), then leaf/grass jobs by distance, then color-map
 //! strips (`+∞`).
 //!
+//! **The real Earth's tiles.** Workers fetch and decode them for the main thread
+//! (`fetch`), which keeps them and gives each worker copies of those its builds take
+//! (`tile`) just before them, and takes them away again (`forget`). It chooses who
+//! builds what with that in mind, and knows what each has. The coarsest level goes to
+//! every worker for good.
+//!
 //! Messages are tagged with the layer's sampler tag, so results for a replaced
 //! sampler are dropped. Off wasm (tests) there are no workers and layers build
 //! inline.
@@ -32,7 +38,7 @@ use std::rc::Rc;
 #[cfg(not(target_arch = "wasm32"))]
 use super::{
   grass::{GrassJob, GrassTile},
-  LeafJob, NoiseParams, PackedLeaf, SamplerSpec,
+  LeafJob, NoiseParams, PackedLeaf, SamplerSpec, TileId,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -73,7 +79,9 @@ impl LeafWorkers {
   /// No-op off wasm32.
   pub(super) fn send_spec(&self, _slot: u8, _tag: u32, _spec: &SamplerSpec) {}
   /// No-op off wasm32.
-  pub(super) fn send_job(&self, _slot: u8, _tag: u32, _key: u64, _priority: f32, _job: &LeafJob) {}
+  pub(super) fn send_job(&self, _slot: u8, _tag: u32, _key: u64, _priority: f32, _job: &LeafJob, _needs: &[TileId]) {}
+  /// No-op off wasm32.
+  pub(super) fn share_coarsest(&self) {}
   /// No-op off wasm32.
   pub(super) fn cancel(&self, _slot: u8, _tag: u32, _key: u64) {}
   /// No-op off wasm32.
@@ -93,7 +101,7 @@ impl LeafWorkers {
     Vec::new()
   }
   /// No-op off wasm32.
-  pub(super) fn send_grass(&self, _tag: u32, _key: u64, _priority: f32, _job: &GrassJob) {}
+  pub(super) fn send_grass(&self, _tag: u32, _key: u64, _priority: f32, _job: &GrassJob, _needs: &[TileId]) {}
   /// Always returns an empty list off wasm32.
   pub(super) fn drain_grass(&self) -> Vec<(u32, u64, Option<GrassTile>)> {
     Vec::new()
@@ -117,15 +125,18 @@ mod wasm {
   use std::collections::{HashMap, HashSet};
   use std::rc::Rc;
 
-  use js_sys::{Array, Float32Array, Float64Array, Object, Reflect, Uint32Array, Uint8Array};
+  use js_sys::{Array, Float32Array, Float64Array, Object, Reflect, Uint16Array, Uint32Array, Uint8Array};
   use wasm_bindgen::prelude::*;
   use wasm_bindgen::JsCast;
   use web_sys::{DedicatedWorkerGlobalScope, Event, MessageChannel, MessageEvent, MessagePort, Worker};
 
+  use super::super::earth::Tiles;
+  use super::super::earth_tiles::{fetch_tile, Arrival};
+  use super::super::earth_waters::Waters;
   use super::super::{
     albedo_pixels, color_map,
     grass::{self, GrassJob, GrassTile},
-    LeafCollider, LeafJob, NoiseParams, PackedLeaf, Planet, SamplerSpec, TerrainSampler, WaterSampler,
+    LeafCollider, LeafJob, NoiseParams, PackedLeaf, Planet, SamplerSpec, TerrainSampler, TileId, WaterSampler,
   };
   use super::PER_WORKER;
   use crate::renderer::{Floats, Indices};
@@ -145,6 +156,9 @@ mod wasm {
   /// Completed or dropped grass tile scatters: `(tag, key_with_bit, Some(tile) | None)`.
   type GrassResults = Rc<RefCell<Vec<(u32, u64, Option<GrassTile>)>>>;
 
+  /// Tiles of the real Earth that came of [`LeafWorkers::send_fetch`], or didn't.
+  type Fetched = Rc<RefCell<Vec<(TileId, Arrival)>>>;
+
   /// One worker and its bookkeeping.
   struct Slot {
     /// Underlying Web Worker handle.
@@ -155,8 +169,13 @@ mod wasm {
     dead: Cell<bool>,
     /// Messages queued before the worker signals `"ready"`.
     backlog: RefCell<Vec<JsValue>>,
-    /// `(tag, key)` of leaf and grass jobs sent and not yet answered or cancelled.
-    in_flight: RefCell<HashSet<(u32, u64)>>,
+    /// `(tag, key)` of leaf and grass jobs sent and not yet answered or cancelled, and
+    /// the tiles they take.
+    in_flight: RefCell<HashMap<(u32, u64), Vec<TileId>>>,
+    /// Tiles it has, and when each was last needed.
+    tiles: RefCell<HashMap<TileId, u64>>,
+    /// Tiles it's fetching.
+    fetching: RefCell<HashSet<TileId>>,
     /// Size (bytes) of its wasm memory, as of its last reply.
     memory: Cell<f64>,
   }
@@ -168,6 +187,53 @@ mod wasm {
         let _ = self.worker.post_message(&msg);
       } else {
         self.backlog.borrow_mut().push(msg);
+      }
+    }
+
+    /// Tiles above the coarsest level it's to hold: enough for the builds it has at
+    /// once, which are close together. Half a megabyte each.
+    const ROOM: usize = 8;
+
+    /// Sends it those of `needs` it doesn't have, and the coarsest level at first. Those
+    /// needed longest ago make room, unless a build it still has takes them.
+    fn give(&self, needs: &[TileId], tiles: &Tiles) {
+      let about = |kind: &str, id: TileId| {
+        let msg = Object::new();
+        set(&msg, "kind", &kind.into());
+        set(&msg, "id", &id.key().into());
+        msg
+      };
+      let mut held = self.tiles.borrow_mut();
+      let mut coarsest = Vec::new();
+      if held.is_empty() {
+        let Some(waters) = Waters::shared(tiles) else { return };
+        let msg = Object::new();
+        set(&msg, "kind", &"waters".into());
+        set(&msg, "cells", &Uint8Array::from(waters.cells()));
+        self.post(msg.into());
+        coarsest.extend(TileId::coarsest());
+      }
+      let now = held.values().max().map_or(1, |last| last + 1);
+      for &id in coarsest.iter().chain(needs) {
+        if held.contains_key(&id) {
+          held.insert(id, now);
+        } else if let Some(samples) = tiles.get(id) {
+          let msg = about("tile", id);
+          set(&msg, "samples", &Uint16Array::from(&samples[..]));
+          self.post(msg.into());
+          held.insert(id, now);
+        }
+      }
+      let mut finer: Vec<_> = held.iter().filter(|(id, _)| id.level > 0).map(|(id, last)| (*last, *id)).collect();
+      if finer.len() > Self::ROOM {
+        finer.sort();
+        let spare = finer.len() - Self::ROOM;
+        let busy = self.in_flight.borrow();
+        let unused = |id: &TileId| !needs.contains(id) && !busy.values().any(|taken| taken.contains(id));
+        for (_, id) in finer.into_iter().filter(|(_, id)| unused(id)).take(spare) {
+          held.remove(&id);
+          self.post(about("forget", id).into());
+        }
       }
     }
   }
@@ -184,6 +250,8 @@ mod wasm {
     colors: Strips,
     /// Scattered grass tiles: `(tag, key, tile)`, the tile `None` if dropped.
     grass: GrassResults,
+    /// Tiles fetched: see [`Self::take_tiles`].
+    fetched: Fetched,
     /// Retained JS message closures keeping worker callbacks alive.
     _handlers: Vec<Closure<dyn FnMut(MessageEvent)>>,
     /// Retained JS error closures keeping worker callbacks alive.
@@ -246,6 +314,7 @@ mod wasm {
       let albedo: Rc<RefCell<HashMap<u32, Vec<u8>>>> = Rc::default();
       let colors: Strips = Rc::default();
       let grass: GrassResults = Rc::default();
+      let fetched: Fetched = Rc::default();
       let (mut slots, mut handlers, mut error_handlers) = (Vec::new(), Vec::new(), Vec::new());
       let url = worker_url();
       for _ in 0..count {
@@ -258,9 +327,12 @@ mod wasm {
           dead: Cell::new(false),
           backlog: RefCell::default(),
           in_flight: RefCell::default(),
+          tiles: RefCell::default(),
+          fetching: RefCell::default(),
           memory: Cell::default(),
         });
         let (s, r, a, c, g) = (slot.clone(), results.clone(), albedo.clone(), colors.clone(), grass.clone());
+        let f = fetched.clone();
         let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |e: MessageEvent| {
           let msg = e.data();
           let tag = get(&msg, "tag").as_f64().unwrap_or(0.) as u32;
@@ -307,18 +379,29 @@ mod wasm {
               s.in_flight.borrow_mut().remove(&(tag, key));
               g.borrow_mut().push((tag, key, None));
             }
+            Some("fetched") => {
+              let id = TileId::from_key(get(&msg, "id").as_f64().unwrap_or(0.) as u32);
+              if s.fetching.borrow_mut().remove(&id) {
+                let arrival = match get(&msg, "error").as_string() {
+                  Some(error) => Arrival::Failed(error),
+                  None => Arrival::Tile(get(&msg, "samples").unchecked_into::<Uint16Array>().to_vec().into()),
+                };
+                f.borrow_mut().push((id, arrival));
+              }
+            }
             _ => {}
           }
         });
         slot.worker.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
         // A worker that fails gives its unanswered jobs back (as dropped), so
         // they're requested again elsewhere or built inline.
-        let (s, r, g) = (slot.clone(), results.clone(), grass.clone());
+        let (s, r, g, f) = (slot.clone(), results.clone(), grass.clone(), fetched.clone());
         let on_error = Closure::<dyn FnMut(Event)>::new(move |_e: Event| {
           gloo_console::error!("leaf worker failed; building its patches elsewhere");
           s.dead.set(true);
           s.backlog.borrow_mut().clear();
-          for (tag, key) in s.in_flight.take() {
+          f.borrow_mut().extend(s.fetching.take().into_iter().map(|id| (id, Arrival::Dropped)));
+          for ((tag, key), _) in s.in_flight.take() {
             if key & grass::KEY_BIT != 0 {
               g.borrow_mut().push((tag, key, None));
             } else {
@@ -337,6 +420,7 @@ mod wasm {
         albedo,
         colors,
         grass,
+        fetched,
         _handlers: handlers,
         _error_handlers: error_handlers,
       })
@@ -349,7 +433,53 @@ mod wasm {
 
     /// The live worker with the fewest builds in flight.
     fn least_busy(&self) -> Option<&Rc<Slot>> {
-      self.live().min_by_key(|s| s.in_flight.borrow().len())
+      self.least_busy_with(&[])
+    }
+
+    /// The live worker to build something with the tiles `needs`: copying one costs about
+    /// as much as waiting for a few builds.
+    fn least_busy_with(&self, needs: &[TileId]) -> Option<&Rc<Slot>> {
+      const COPY: usize = 3;
+      self.live().min_by_key(|s| {
+        let (held, builds) = (s.tiles.borrow(), s.in_flight.borrow().len());
+        let full = !needs.is_empty() && builds >= PER_WORKER;
+        (full, builds + COPY * needs.iter().filter(|id| !held.contains_key(id)).count())
+      })
+    }
+
+    /// Gives every worker the real Earth's coarsest level, if it hasn't got it: whatever
+    /// it builds of it takes that.
+    pub(in super::super) fn share_coarsest(&self) {
+      for slot in self.live().filter(|slot| slot.tiles.borrow().is_empty()) {
+        slot.give(&[], &Tiles::shared());
+      }
+    }
+
+    /// Has a worker fetch tile `id`, `length` bytes of the file at `url` from `start` on.
+    /// [`Self::take_tiles`] has it then.
+    pub(in super::super) fn send_fetch(&self, id: TileId, url: &str, start: u64, length: u32) {
+      let Some(s) = self.live().min_by_key(|s| s.fetching.borrow().len()) else {
+        self.fetched.borrow_mut().push((id, Arrival::Dropped));
+        return;
+      };
+      let msg = Object::new();
+      set(&msg, "kind", &"fetch".into());
+      set(&msg, "id", &id.key().into());
+      set(&msg, "url", &url.into());
+      set(&msg, "start", &(start as f64).into());
+      set(&msg, "length", &length.into());
+      s.fetching.borrow_mut().insert(id);
+      s.post(msg.into());
+    }
+
+    /// Tiles on their way.
+    pub(in super::super) fn fetching(&self) -> usize {
+      self.live().map(|s| s.fetching.borrow().len()).sum()
+    }
+
+    /// Tiles fetched since the last call.
+    pub(in super::super) fn take_tiles(&self) -> Vec<(TileId, Arrival)> {
+      self.fetched.take()
     }
 
     /// Whether any worker can take jobs.
@@ -385,10 +515,11 @@ mod wasm {
     }
 
     /// Sends a leaf patch build for layer `slot` (`0` = land, `1` = water) to
-    /// the least busy live worker; lower `priority` builds first. Queues a
-    /// dropped (`None`) result immediately if no worker is alive.
-    pub(in super::super) fn send_job(&self, slot: u8, tag: u32, key: u64, priority: f32, job: &LeafJob) {
-      let Some(s) = self.least_busy() else {
+    /// the least busy live worker, with the tiles it `needs`; lower `priority` builds
+    /// first. Queues a dropped (`None`) result immediately if no worker is alive.
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn send_job(&self, slot: u8, tag: u32, key: u64, priority: f32, job: &LeafJob, needs: &[TileId]) {
+      let Some(s) = self.least_busy_with(needs) else {
         self.results.borrow_mut().push((tag, key, None));
         return;
       };
@@ -402,7 +533,10 @@ mod wasm {
       set(&msg, "key", &(key as f64).into());
       set(&msg, "priority", &(priority as f64).into());
       set(&msg, "job", &json.as_str().into());
-      s.in_flight.borrow_mut().insert((tag, key));
+      if !needs.is_empty() {
+        s.give(needs, &Tiles::shared());
+      }
+      s.in_flight.borrow_mut().insert((tag, key), needs.to_vec());
       s.post(msg.into());
     }
 
@@ -410,7 +544,7 @@ mod wasm {
     /// it hasn't started it yet.
     pub(in super::super) fn cancel(&self, slot: u8, tag: u32, key: u64) {
       for s in &self.slots {
-        if s.in_flight.borrow_mut().remove(&(tag, key)) {
+        if s.in_flight.borrow_mut().remove(&(tag, key)).is_some() {
           let msg = Object::new();
           set(&msg, "kind", &"cancel".into());
           set(&msg, "slot", &(slot as f64).into());
@@ -468,10 +602,10 @@ mod wasm {
     }
 
     /// Sends a grass tile to scatter on the land of `tag` to the least busy
-    /// live worker; `key` has [`grass::KEY_BIT`] set and lower `priority` builds
+    /// live worker, with the tiles it `needs`; `key` has [`grass::KEY_BIT`] set and lower `priority` builds
     /// first. Queues a dropped (`None`) result immediately if no worker is alive.
-    pub(in super::super) fn send_grass(&self, tag: u32, key: u64, priority: f32, job: &GrassJob) {
-      let Some(s) = self.least_busy() else {
+    pub(in super::super) fn send_grass(&self, tag: u32, key: u64, priority: f32, job: &GrassJob, needs: &[TileId]) {
+      let Some(s) = self.least_busy_with(needs) else {
         self.grass.borrow_mut().push((tag, key, None));
         return;
       };
@@ -484,7 +618,10 @@ mod wasm {
       set(&msg, "key", &(key as f64).into());
       set(&msg, "priority", &(priority as f64).into());
       set(&msg, "job", &json.as_str().into());
-      s.in_flight.borrow_mut().insert((tag, key));
+      if !needs.is_empty() {
+        s.give(needs, &Tiles::shared());
+      }
+      s.in_flight.borrow_mut().insert((tag, key), needs.to_vec());
       s.post(msg.into());
     }
 
@@ -571,8 +708,8 @@ mod wasm {
         Some(Task::Leaf { slot, tag, key, job, .. }) => {
           let data = match &self.samplers.borrow()[slot] {
             Some((current, sampler)) if *current == tag => Some(match sampler {
-              Sampler::Land(s) => job.run(s).pack(),
-              Sampler::Water(s) => job.run(s).pack(),
+              Sampler::Land(s) => job.build(s),
+              Sampler::Water(s) => job.build(s),
             }),
             _ => None,
           };
@@ -636,7 +773,7 @@ mod wasm {
     }
 
     /// Handles an incoming main-thread message (`spec`, `job`, `grass`,
-    /// `cancel`, `colors`, or `albedo`).
+    /// `cancel`, `colors`, `albedo`, or one about tiles).
     fn on_message(&self, msg: &JsValue) {
       let slot = (get(msg, "slot").as_f64().unwrap_or(0.) as usize).min(1);
       let tag = get(msg, "tag").as_f64().unwrap_or(0.) as u32;
@@ -702,6 +839,33 @@ mod wasm {
             }
           }
         }
+        Some("waters") => Waters::keep(get(msg, "cells").unchecked_into::<Uint8Array>().to_vec()),
+        Some("tile") => {
+          let samples = get(msg, "samples").unchecked_into::<Uint16Array>().to_vec();
+          Tiles::shared().insert(tile_of(msg), samples.into());
+        }
+        Some("forget") => Tiles::shared().remove(tile_of(msg)),
+        Some("fetch") => {
+          let (id, url) = (tile_of(msg), get(msg, "url").as_string().unwrap_or_default());
+          let [start, length] = ["start", "length"].map(|key| get(msg, key).as_f64().unwrap_or(0.));
+          let out = self.out.clone();
+          // While it's on its way, builds go on.
+          wasm_bindgen_futures::spawn_local(async move {
+            let tile = fetch_tile(&url, start as u64, length as u32).await;
+            let reply = reply("fetched", 0, 0.);
+            set(&reply, "id", &id.key().into());
+            let transfer = Array::new();
+            match tile {
+              Ok(samples) => {
+                let samples = Uint16Array::from(&samples[..]);
+                transfer.push(&samples.buffer());
+                set(&reply, "samples", &samples);
+              }
+              Err(error) => set(&reply, "error", &error.into()),
+            }
+            let _ = out.post_message_with_transfer(&reply, &transfer);
+          });
+        }
         Some("cancel") => {
           let key = get(msg, "key").as_f64().unwrap_or(0.);
           self
@@ -760,6 +924,12 @@ mod wasm {
     let _ = scope.post_message(&ready);
   }
 
+  /// The tile of the real Earth that `msg` is about.
+  #[allow(dead_code)]
+  fn tile_of(msg: &JsValue) -> TileId {
+    TileId::from_key(get(msg, "id").as_f64().unwrap_or(0.) as u32)
+  }
+
   /// Sets property `key` on JS object `o`.
   fn set(o: &Object, key: &str, value: &JsValue) {
     let _ = Reflect::set(o, &key.into(), value);
@@ -810,6 +980,9 @@ mod wasm {
       f32s("cv", &flat);
       u32s("ci", i.as_flattened());
     }
+    if !data.short_of.is_empty() {
+      u32s("short", &data.short_of.iter().map(|id| id.key()).collect::<Vec<_>>());
+    }
     transfer
   }
 
@@ -825,6 +998,9 @@ mod wasm {
       bounds: ([b[0], b[1], b[2]], b[3]),
       collider: LeafCollider::Js(f32s("cv"), u32s("ci")),
       origin: [o[0], o[1], o[2]],
+      short_of: get(msg, "short")
+        .dyn_into::<Uint32Array>()
+        .map_or_else(|_| Vec::new(), |keys| keys.to_vec().into_iter().map(TileId::from_key).collect()),
     }
   }
 }

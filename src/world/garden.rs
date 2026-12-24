@@ -76,7 +76,7 @@ impl Garden {
   const BED_KEYS: u64 = Self::KEYS | 1 << 8;
   /// Distance (m) all of it's seen from, and the bed.
   pub const DISTANCE: f64 = 36.;
-  const NEAR: f64 = 40.;
+  const NEAR: f64 = 32.;
   /// Steepest it's seen from (rad), and at first: as good as straight above, where there'd
   /// be no telling which way is up.
   pub const ABOVE: f64 = std::f64::consts::PI * 89.5 / 180.;

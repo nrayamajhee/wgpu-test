@@ -18,6 +18,18 @@ pub(super) trait Land {
   /// Linear color of the ground of that `lie`, `steepness` degrees steep: the
   /// share of the light it gets that it sends back.
   fn color(&self, dir: Vector3<f32>, lie: (f32, f32), steepness: f32, spacing: f32) -> [f32; 3];
+  /// Radius of the water at `dir` where there is any.
+  fn water(&self, _dir: Vector3<f32>) -> f32 {
+    Planet::RADIUS
+  }
+  /// How many times the land was only roughly known so far, as the data for it wasn't
+  /// here yet, and how many times more of it came in.
+  fn missing(&self) -> usize {
+    0
+  }
+  fn arrivals(&self) -> usize {
+    0
+  }
 }
 
 /// What a place sees of the land around it.
@@ -57,6 +69,8 @@ struct Kept {
   colors: Grid<[f32; 3]>,
   /// Cached horizon occlusion and surrounding color views.
   views: Grid<View>,
+  /// [`Land::missing`] and [`Land::arrivals`] when it was last empty.
+  known: (usize, usize),
 }
 
 /// Values by [`GridPoint::key`].
@@ -147,6 +161,7 @@ impl Surroundings {
   /// What `dir` sees of `land`, for a mesh with `spacing` (rad) between its
   /// vertices.
   pub fn at(&self, land: &impl Land, dir: Vector3<f32>, spacing: f32) -> View {
+    self.forget_rough(land);
     let finest = (FRAC_PI_2 / (Self::CELL * spacing).max(1e-6)).log2().floor() as i64;
     let level = finest.clamp(Self::LEVELS.0 as i64 + 1, Self::LEVELS.1 as i64) as u32;
     let mut seen = View::default();
@@ -159,6 +174,19 @@ impl Surroundings {
       seen.color = [0, 1, 2].map(|i| seen.color[i] + share * view.color[i]);
     }
     seen
+  }
+
+  /// Forgets everything if some of it is from land only roughly known, now that more is.
+  fn forget_rough(&self, land: &impl Land) {
+    let now = (land.missing(), land.arrivals());
+    let known = self.kept.borrow().known;
+    if now.1 != known.1 {
+      let mut kept = self.kept.borrow_mut();
+      if now.0 != known.0 {
+        *kept = Kept::default();
+      }
+      kept.known = now;
+    }
   }
 
   /// Computes and caches the horizon occlusion and surrounding color at `point`
@@ -199,7 +227,7 @@ impl Surroundings {
     let view = View { hidden, color: color.map(|c| c / weight) };
     let mut kept = self.kept.borrow_mut();
     if kept.lies.len() > Self::MOST {
-      *kept = Kept::default();
+      *kept = Kept { known: kept.known, ..Kept::default() };
     }
     kept.views.insert(point.key(), view);
     view
@@ -224,16 +252,17 @@ impl Surroundings {
     across(t1).cross(&across(t2)).normalize()
   }
 
-  /// Cached [`Land::lie`] at `point`, clamping radii below sea level to
-  /// [`Planet::RADIUS`].
+  /// Cached [`Land::lie`] at `point`, clamping radii below the water to
+  /// [`Land::water`].
   fn lie(&self, land: &impl Land, point: GridPoint) -> (f32, f32) {
     let key = point.key();
     if let Some(lie) = self.kept.borrow().lies.get(&key) {
       return *lie;
     }
-    let (radius, ridge) = land.lie(point.direction(), Self::cell(point.level));
+    let dir = point.direction();
+    let (radius, ridge) = land.lie(dir, Self::cell(point.level));
     // The sea lies flat over its bed.
-    let lie = (radius.max(Planet::RADIUS), ridge);
+    let lie = (radius.max(land.water(dir)), ridge);
     self.kept.borrow_mut().lies.insert(key, lie);
     lie
   }

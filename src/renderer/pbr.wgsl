@@ -844,7 +844,7 @@ fn shade(in: VertexOutput, front_facing: bool) -> vec4<f32> {
     color = shown * mix(MOON_WHITE * dot(color, vec3(0.2126, 0.7152, 0.0722)), color, shown);
   }
 
-  var haze = Crossing(in.haze_light, in.haze_clear);
+  var haze = Crossing(in.haze_light, in.haze_clear, in.haze_clear);
   if atmosphere.camera.w < 0.5 {
     if center_distance > top_radius() {
       // Past the air: all of it is in front, as it is for the sky there.

@@ -14,10 +14,13 @@
 //! Everything is a yearly mean, so the time of day doesn't matter. See the
 //! book's *Climate* page.
 
-use nalgebra::{Unit, Vector3};
+use std::rc::Rc;
+
+use nalgebra::{Matrix3, Unit, Vector3};
 use serde::{Deserialize, Serialize};
 
 use super::planet::{smooth_step, NoiseParams, SimplexFbm, SPHERE_NOISE_SPAN};
+use super::rainfall::Rainfall;
 use super::SkyParams;
 
 /// Settings of a [`Climate`]. The defaults give Earth's.
@@ -115,22 +118,48 @@ pub struct Climate {
   temperature_variation: f32,
   /// Yearly mean air temperature below which the sea stays frozen (°C).
   sea_freezes: f32,
-  /// Usual precipitation at the equator (mm/yr).
-  equator_rain: f32,
-  /// Latitude of the driest desert belt (rad).
-  desert_latitude: f32,
-  /// Usual precipitation at [`Self::desert_latitude`] (mm/yr).
-  desert_rain: f32,
-  /// Angular distance past [`Self::desert_latitude`] over which rain recovers (rad).
-  recovery: f32,
-  /// Usual temperate-band precipitation before cold-air reduction (mm/yr).
-  temperate_rain: f32,
+  /// Usual precipitation by latitude.
+  belts: RainBelts,
+  /// The real Earth's rain instead, and what turns directions on the planet into those it
+  /// goes by.
+  rainfall: Option<(Rc<Rainfall>, Matrix3<f32>)>,
   /// Regional precipitation variation amplitude (mm/yr).
   rain_variation: f32,
   /// Regional temperature noise field.
   warmth: SimplexFbm,
   /// Regional precipitation noise field (offset seed from [`Self::warmth`]).
   wetness: SimplexFbm,
+}
+
+/// Usual precipitation (mm/yr) by latitude: see [`ClimateParams`].
+struct RainBelts {
+  equator_rain: f32,
+  /// In radians, as [`Self::recovery`].
+  desert_latitude: f32,
+  desert_rain: f32,
+  recovery: f32,
+  temperate_rain: f32,
+}
+
+impl RainBelts {
+  fn new(p: &ClimateParams) -> Self {
+    Self {
+      equator_rain: p.equator_rain.max(0.),
+      desert_latitude: p.desert_latitude.to_radians().max(1e-3),
+      desert_rain: p.desert_rain.max(0.),
+      recovery: p.recovery.to_radians().max(1e-3),
+      temperate_rain: p.temperate_rain.max(0.),
+    }
+  }
+
+  /// Usual at `latitude` (rad, `0..`), before the cold takes its share.
+  fn at(&self, latitude: f32) -> f32 {
+    if latitude < self.desert_latitude {
+      self.equator_rain + (self.desert_rain - self.equator_rain) * smooth_step(latitude / self.desert_latitude)
+    } else {
+      self.desert_rain + (self.temperate_rain - self.desert_rain) * smooth_step((latitude - self.desert_latitude) / self.recovery)
+    }
+  }
 }
 
 impl Climate {
@@ -199,15 +228,20 @@ impl Climate {
       lapse: p.peak_cooling / highest.max(1.),
       temperature_variation: p.temperature_variation,
       sea_freezes: p.sea_freezes,
-      equator_rain: p.equator_rain.max(0.),
-      desert_latitude: p.desert_latitude.to_radians().max(1e-3),
-      desert_rain: p.desert_rain.max(0.),
-      recovery: p.recovery.to_radians().max(1e-3),
-      temperate_rain: p.temperate_rain.max(0.),
+      belts: RainBelts::new(p),
+      rainfall: None,
       rain_variation: p.rain_variation,
       warmth: SimplexFbm::from_noise(&p.variation, SPHERE_NOISE_SPAN),
       wetness: SimplexFbm::from_noise(&wetness, SPHERE_NOISE_SPAN),
     }
+  }
+
+  /// With the real Earth's rain, `turned` making directions on the planet those that
+  /// [`Rainfall::at`] goes by. The settings then make it wetter or drier than it is by as
+  /// much as they do the usual rain there.
+  pub(super) fn on_earth(mut self, turned: Matrix3<f32>) -> Self {
+    self.rainfall = Some((Rainfall::shared(), turned));
+    self
   }
 
   /// The climate in `direction` (a unit vector from the planet's center),
@@ -223,11 +257,15 @@ impl Climate {
   pub fn at_sea_level(&self, direction: Vector3<f32>) -> Conditions {
     let temperature = self.sea_level_temperature(direction);
     let latitude = direction.dot(&self.axis).abs().min(1.).asin();
-    let usual = if latitude < self.desert_latitude {
-      self.equator_rain + (self.desert_rain - self.equator_rain) * smooth_step(latitude / self.desert_latitude)
-    } else {
-      self.desert_rain + (self.temperate_rain - self.desert_rain) * smooth_step((latitude - self.desert_latitude) / self.recovery)
-    };
+    let usual = self.belts.at(latitude);
+    if let Some((rainfall, turned)) = &self.rainfall {
+      /// Share of the variation left: the map has the large regions.
+      const LEFT: f32 = 0.25;
+      let earths = ClimateParams::default();
+      let wetter = (usual / RainBelts::new(&earths).at(latitude).max(1.)).min(20.);
+      let varied = 1. + LEFT * self.rain_variation / earths.rain_variation * Self::variation(&self.wetness, direction);
+      return Conditions { temperature, precipitation: rainfall.at(turned * direction) * wetter * varied.max(0.) };
+    }
     let (cold, mild) = Self::COLD;
     let carried = Self::COLD_RAIN + (1. - Self::COLD_RAIN) * smooth_step((temperature - cold) / (mild - cold));
     let varied = usual + self.rain_variation * Self::variation(&self.wetness, direction);

@@ -100,6 +100,8 @@ enum LaunchStage {
   Landing(ViewportFlight),
 }
 
+/// How long (ms) opening the page waits for the real Earth's elevation.
+const EARTH_WAIT_MS: f64 = 15_000.;
 /// Farthest the World Builder zooms out, from the planet's centre (m).
 const BUILDER_MAX_DISTANCE: f64 = (Planet::RADIUS as f64) * 2.5;
 /// Duration (s) of the camera flight into the spawn view.
@@ -194,6 +196,12 @@ async fn async_main() -> Result<(), JsValue> {
   };
   render(&mut scene, &mut renderer, &mut viewport);
   loading.reveal_scene();
+
+  // The land the real Earth's made of. Without a connection the page opens all the same.
+  let started = fluid::now();
+  while matches!(Planet::fetch_earth(&world_gen.params().terrain), Some(Ok(()))) && fluid::now() - started < EARTH_WAIT_MS {
+    loading.step("Loading Earth Elevation").await;
+  }
 
   loading.step("Loading Water").await;
   let mut preview = PlanetPreview::new(&world_gen.params(), app_state.quality().terrain.lod());
@@ -1081,6 +1089,8 @@ fn run_loop(
   // whether the land's been levelled for it.
   let mut planned: Option<Result<Isometry3<f64>, Unfit>> = None;
   let mut laid = false;
+  // What was known of the land when it was planned ([`Planet::ground_version`]).
+  let mut planned_on = None;
   // How far (rad) the shuttle's been turned while choosing where to land, and how far
   // out the World Builder's camera was before, to go back there.
   let mut spawn_turn = 0.;
@@ -1323,7 +1333,15 @@ fn run_loop(
             (sample.in_flight, sample.ready, sample.workers) = preview.build_queue();
           }
 
-          if world_gen.take_launch_request() {
+          // The real Earth has to be here to launch into: a launch waits for it, unless
+          // it can't be had.
+          let earth = preview.as_ref().and_then(|_| Planet::fetch_earth(&world_gen.params().terrain));
+          if matches!(earth, Some(Err(_))) && world_gen.take_launch_request() {
+            games.take_restore();
+          }
+          let waiting = earth.is_some();
+          world_gen.show_earth_status(earth);
+          if !waiting && world_gen.take_launch_request() {
             // From the World Builder, a new game; else a saved one, put back.
             if !games.restoring() {
               games.new_game();
@@ -1335,7 +1353,7 @@ fn run_loop(
               *viewport = there.planet_view;
             }
             *launching = true;
-            (planned, laid, spawn_turn) = (None, false, 0.);
+            (planned, planned_on, laid, spawn_turn) = (None, None, false, 0.);
             planet_distance = viewport.distance();
             trigger_launch = true;
           }
@@ -1352,10 +1370,12 @@ fn run_loop(
           let mut restored = false;
           match launch.as_mut() {
             Some(LaunchStage::ToSpawnView(flight)) => {
-              if let Some(save) = games.take_restore() {
+              if games.restoring_to().is_some_and(|dir| !planet.ground_known(planet.rotation() * dir, spawn::AIRFIELD_REACH)) {
+                // Its land's still to come.
+              } else if let Some(save) = games.take_restore() {
                 // A saved game: straight down to where it was.
                 let end = spawn::restore(scene, viewport, planet, player, airfield, &save);
-                world_gen.show_sky(save.time, Some(save.air_height(world_gen.air_set())));
+                world_gen.show_sky(save.sky_time(), Some(save.air_height(world_gen.air_set())));
                 *player.environment_mut() = environment_in(&world_gen.sky());
                 if let Some(settings) = save.settings {
                   app_state.set_lens(settings.lens);
@@ -1378,6 +1398,9 @@ fn run_loop(
               } else {
                 flight.advance(frame_dt.clamp(0., MAX_FRAME_DT));
                 flight.apply(viewport);
+                if spawn::land_changed(scene, planet, &mut planned_on) {
+                  planned = None;
+                }
                 let site = *planned.get_or_insert_with(|| spawn::plan_airfield(scene, planet, airfield, spawn_turn != 0.));
                 app_state.block_spawn(site.err());
                 if flight.done() {
@@ -1398,8 +1421,8 @@ fn run_loop(
                 spawn::hover_below_camera(scene, viewport, planet, spawn_turn);
                 planned = None;
               }
-              // Taken up again to be moved.
-              if laid && !app_state.runway_placed() {
+              // Taken up again to be moved, or the land turns out otherwise.
+              if spawn::land_changed(scene, planet, &mut planned_on) || laid && !app_state.runway_placed() {
                 (planned, laid) = (None, false);
               }
               let site = *planned.get_or_insert_with(|| spawn::plan_airfield(scene, planet, airfield, spawn_turn != 0.));

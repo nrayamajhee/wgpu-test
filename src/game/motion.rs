@@ -80,11 +80,11 @@ pub struct Environment {
 }
 
 impl Default for Environment {
-  /// Default sky air: sea-level density up to 8 km with a 1 km scale height
+  /// Default sky air: sea-level density up to 16 km with a 2 km scale height
   /// (matching [`SkyParams`](crate::world::SkyParams) defaults) and
   /// `water_density = 25.0`.
   fn default() -> Self {
-    Self::with_air(8_000.0, 1_000.0)
+    Self::with_air(16_000.0, 2_000.0)
   }
 }
 
