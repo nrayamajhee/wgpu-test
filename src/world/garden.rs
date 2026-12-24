@@ -1,5 +1,6 @@
 //! The World Builder's grass plots. See [`Garden`].
 
+use gloo_console::log;
 use nalgebra::{Isometry3, Point3, Similarity3, UnitQuaternion, Vector3};
 use rapier3d::prelude::RigidBodyBuilder;
 use wasm_bindgen::JsValue;
@@ -12,15 +13,18 @@ use crate::scene::{Group, Scene};
 /// the distances ([`Self::DISTANCES`]) grass is drawn as from there, however near it is.
 /// The nearest is at the front (`+Z`), the bottom seen from above.
 ///
-/// In front of them all is the bed, for the one biome that's looked at: a square wide
-/// enough for the widest patches, and its three tiles again, in a row. They're the
-/// square's middle.
+/// While one biome is looked at, the bed is there in their place: a square wide enough
+/// for the widest patches, and its three tiles again, in a row. They're the square's
+/// middle.
 #[derive(Default)]
 pub struct Garden {
-  /// What the columns were grown from, and whether any grass came of it.
+  /// What the columns were grown from, and whether any grass came of it, while they're
+  /// the ones there.
   columns: Option<(Vegetation, [[f32; 3]; Self::BIOMES], bool)>,
   /// The same for the bed, and which biome's it is.
   bed: Option<(Vegetation, [f32; 3], bool, usize)>,
+  /// The ground of whichever of the two isn't there, out of the scene.
+  away: Option<Group>,
   /// The biome that's looked at (all of them if none), and the distance (m) the camera's
   /// still on its way to for that.
   looked_at: Option<usize>,
@@ -52,6 +56,9 @@ impl Plot {
 
 impl Garden {
   pub const NODE: &'static str = "Garden";
+  /// All the columns' ground, and all the bed's.
+  const COLUMNS_NODE: &'static str = "Garden_columns";
+  const BED_NODE: &'static str = "Garden_bed";
   const BIOMES: usize = Biomes::CLIMATE_NAMES.len();
   /// Distances (m) the plots are drawn as from: full clumps, then simple ones, first as
   /// thick as they're scattered, then fewer and wider. Much farther, and hardly a clump is
@@ -65,10 +72,10 @@ impl Garden {
   /// patches 20 m wide.
   const REACH: i32 = 2;
   const SQUARE: f64 = (2 * Self::REACH + 1) as f64 * Self::TILE;
-  /// How far (m) in front of the columns the square's middle is, for neither to be seen
-  /// with the other, and the row of tiles from the square's.
-  const BED: f64 = 48.;
+  /// How far (m) in front of the square's middle its row of tiles is, and in front of the
+  /// garden's the square's: behind it, for the two together to be in the middle.
   const ROW: f64 = Self::SQUARE / 2. + 1. + Self::TILE / 2.;
+  const BED: f64 = (Self::SQUARE / 2. - Self::ROW - Self::TILE / 2.) / 2.;
   /// How thick (m) the ground is.
   const GROUND: f64 = 0.4;
   /// Keys of the plots' grass, clear of any the planet's tiles have, and of the bed's.
@@ -87,7 +94,7 @@ impl Garden {
 
   /// The bed's square, or its tile for a distance.
   fn bed_node(row: Option<usize>) -> String {
-    row.map_or(format!("{}_bed", Self::NODE), |row| format!("{}_bed_{row}", Self::NODE))
+    row.map_or(format!("{}_square", Self::BED_NODE), |row| format!("{}_{row}", Self::BED_NODE))
   }
 
   /// Each tile's column and row.
@@ -119,7 +126,8 @@ impl Garden {
     (-Self::along(row) * 1.5, Self::BED + Self::ROW)
   }
 
-  /// The ground, for the scene.
+  /// The ground, for the scene: the columns' and the bed's, for [`Self::update`] to take
+  /// one of out.
   ///
   /// # Errors
   /// If it can't be uploaded.
@@ -128,26 +136,52 @@ impl Garden {
     let columns = Self::tiles().map(|(biome, row)| (Self::node(biome, row), Self::TILE, (Self::across(biome), Self::along(row))));
     let row = (0..Self::DISTANCES.len()).map(|row| (Self::bed_node(Some(row)), Self::TILE, Self::in_row(row)));
     let square = (Self::bed_node(None), Self::SQUARE, (0., Self::BED));
-    for (node, side, (x, z)) in columns.chain(row).chain([square]) {
-      let shape = Geometry::cuboid([side, Self::GROUND, side].map(|side| side as f32));
-      let mesh = Mesh::new(renderer, &shape, &Material::new(Color::rgb(1., 1., 1.)).with_roughness(0.95)).await?;
-      let at = Similarity3::new(Vector3::new(x, -Self::GROUND / 2., z), Vector3::zeros(), 1.);
-      group.add_child(Group::new(node).with_transform(at).with_mesh(mesh));
+    for (name, tiles) in [(Self::COLUMNS_NODE, columns.collect::<Vec<_>>()), (Self::BED_NODE, row.chain([square]).collect())] {
+      let mut ground = Group::new(name);
+      for (node, side, (x, z)) in tiles {
+        let shape = Geometry::cuboid([side, Self::GROUND, side].map(|side| side as f32));
+        let mesh = Mesh::new(renderer, &shape, &Material::new(Color::rgb(1., 1., 1.)).with_roughness(0.95)).await?;
+        let at = Similarity3::new(Vector3::new(x, -Self::GROUND / 2., z), Vector3::zeros(), 1.);
+        ground.add_child(Group::new(node).with_transform(at).with_mesh(mesh));
+      }
+      group.add_child(ground);
     }
     Ok(group)
   }
 
-  /// Grows what's looked at (biome `look_at`'s bed, or the columns) as `t` says, at
-  /// `place` on a planet turned by `turn`, if it isn't yet, or takes all its grass out
-  /// without a `place`.
+  /// Has the bed there and not the columns if `bed`, or else the other way round, both
+  /// their ground and their grass.
+  fn swap(&mut self, scene: &mut Scene, renderer: &Renderer, bed: bool) {
+    let (there, gone) = if bed { (Self::BED_NODE, Self::COLUMNS_NODE) } else { (Self::COLUMNS_NODE, Self::BED_NODE) };
+    if !scene.contains(there) {
+      if let Some(Err(err)) = self.away.take().map(|ground| scene.add_group_to(Self::NODE, ground)) {
+        log!("Couldn't show", there, err);
+      }
+    }
+    // Both are there when the garden is first shown.
+    if let Some(ground) = scene.take_group(gone) {
+      self.away = Some(ground);
+    }
+    if bed && self.columns.take().is_some() {
+      Self::tiles().for_each(|(biome, row)| renderer.drop_grass(Self::key(biome, row)));
+    }
+    if !bed && self.bed.take().is_some() {
+      Self::bed_keys().for_each(|key| renderer.drop_grass(key));
+    }
+  }
+
+  /// Has only what's looked at there (biome `look_at`'s bed, or the columns), grown as `t`
+  /// says, at `place` on a planet turned by `turn`, or takes all its grass out without a
+  /// `place`.
   pub fn update(&mut self, scene: &mut Scene, renderer: &Renderer, place: Option<Isometry3<f64>>, turn: UnitQuaternion<f64>, t: &TerrainParams, look_at: Option<usize>) {
     let Some(place) = place else {
       if self.columns.is_some() || self.bed.is_some() {
         Self::tiles().map(|(biome, row)| Self::key(biome, row)).chain(Self::bed_keys()).for_each(|key| renderer.drop_grass(key));
-        *self = Self::default();
+        *self = Self { away: self.away.take(), ..Self::default() };
       }
       return;
     };
+    self.swap(scene, renderer, look_at.is_some());
     let colors = t.biomes.by_climate().map(|biome| biome.finish.linear());
     let mut paint = |node: String, [r, g, b]: [f32; 3]| {
       if let Some(mesh) = scene.get_mesh_mut(&node) {
@@ -196,8 +230,8 @@ impl Garden {
     self.columns = Some((v.clone(), colors, any));
   }
 
-  /// Turns `viewport`, orbiting the garden at `place`, to the bed if biome `look_at` is
-  /// looked at, or to the columns, smoothly, `dt` (s) on.
+  /// Turns `viewport` to the garden at `place`, as near as the bed is seen from if biome
+  /// `look_at` is looked at, or as the columns are, smoothly, `dt` (s) on.
   pub fn look(&mut self, viewport: &mut Viewport, place: Isometry3<f64>, look_at: Option<usize>, dt: f64) {
     /// How fast it goes there: by a factor of e each 1/6 s.
     const PACE: f64 = 6.;
@@ -206,7 +240,7 @@ impl Garden {
     }
     self.looked_at = look_at;
     let done = 1. - (-dt * PACE).exp();
-    let to = place * Point3::new(0., 0., if look_at.is_some() { Self::BED + (Self::ROW + Self::TILE / 2. - Self::SQUARE / 2.) / 2. } else { 0. });
+    let to = Point3::from(place.translation.vector);
     let at = viewport.target_position();
     if (to - at).norm() > 1e-3 {
       viewport.follow((at + (to - at) * done).coords, place.rotation * Vector3::y());
@@ -236,7 +270,7 @@ impl Garden {
     /// How far (m) a name is off the edge of its tile.
     const OFF: f64 = 0.8;
     let distances = Self::DISTANCES.iter().map(|distance| metres(*distance as f64)).enumerate();
-    if let Some(biome) = self.looked_at {
+    if let Some((.., biome)) = self.bed {
       let name = sign(Biomes::CLIMATE_NAMES[biome].to_owned(), Point3::new(0., 0., Self::BED - Self::SQUARE / 2. - OFF));
       // At the left of each.
       let distances = distances.map(|(row, text)| {
